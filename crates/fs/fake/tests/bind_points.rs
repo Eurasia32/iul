@@ -155,6 +155,41 @@ fn a_mount_point_stays_and_so_does_what_it_shows() {
     check("then the stashed directory is an ordinary one", rmdir("/mnt/empty"), 0);
     check("and the host's directory is still there", i32::from(empty.is_dir()), 1);
 
+    // Embedder translate hook root cannot be removed or renamed away either.
+    let hooked = base.join("hooked");
+    std::fs::create_dir_all(&hooked).unwrap();
+    static HOOK_TARGET: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    let _ = HOOK_TARGET.set(c(hooked.canonicalize().unwrap().to_str().unwrap()));
+    unsafe extern "C" fn hook(
+        path: *const std::ffi::c_char,
+        _ctx: u64,
+        out: *mut std::ffi::c_char,
+        out_size: usize,
+    ) -> bool {
+        let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+        let Some(rest) = p.strip_prefix(b"/hooked") else { return false };
+        if !rest.is_empty() && !rest.starts_with(b"/") {
+            return false;
+        }
+        let base = HOOK_TARGET.get().unwrap().as_bytes();
+        let total = base.len() + rest.len();
+        if total + 1 > out_size {
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(base.as_ptr(), out.cast::<u8>(), base.len());
+            std::ptr::copy_nonoverlapping(rest.as_ptr(), out.cast::<u8>().add(base.len()), rest.len());
+            *out.cast::<u8>().add(total) = 0;
+        }
+        true
+    }
+    fs_fake::fakefs_set_path_translate_hook(Some(hook));
+    check("rmdir of a hook mount root", rmdir("/hooked"), EBUSY);
+    check("unlink of a hook mount root", unlink("/hooked"), EISDIR);
+    check("rename of a hook mount root", rename("/hooked", "/moved_hook"), EBUSY);
+    check("hooked host dir survived", i32::from(hooked.is_dir()), 1);
+    fs_fake::fakefs_set_path_translate_hook(None);
+
     let _ = std::fs::remove_dir_all(&base);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

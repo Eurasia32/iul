@@ -58,35 +58,12 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
         r.map_or_else(crate::rx_err, |()| 0)
     };
 
-    // Embedder hook routes have no meta.db rows; reject cross-boundary moves
-    // and moves of a hook mount root itself.
-    if bindmount::bindmount_has_translate_hook() {
-        let (src_h, dst_h) = (translate(mount, src_c), translate(mount, dst_c));
-        let is_h = |r: &Option<(Vec<u8>, bool)>| matches!(r, Some((_, true)));
-        if is_h(&src_h) || is_h(&dst_h) {
-            if is_h(&src_h) != is_h(&dst_h) {
-                return EXDEV;
-            }
-            if is_hook_root(mount, src_c) || is_hook_root(mount, dst_c) {
-                return EBUSY;
-            }
-            fakefs_paths_changed_pub();
-            let (Some((a, true)), Some((b, true))) = (&src_h, &dst_h) else {
-                unreachable!();
-            };
-            let err = host_rename(a, b);
-            if err < 0 {
-                return err;
-            }
-            record_rename(dst_c);
-            return 0;
-        }
-    }
-
     // Single-lock snapshot of both endpoints avoids TOCTOU between mount-point
-    // checks and host paths. Order matches Linux: mount-point refusal (EROFS
-    // if parent mount is RO, else EBUSY) before EXDEV, and EROFS on a read-only
-    // mount before EBUSY for a directory holding a nested mount.
+    // checks and host paths, and runs before the embedder hook so table
+    // read-only / mount-point / holds_point rules are never bypassed.
+    // Order matches Linux: mount-point refusal (EROFS if parent mount is RO,
+    // else EBUSY) before EXDEV, and EROFS on a read-only mount before EBUSY for
+    // a directory holding a nested mount.
     let (src_info, dst_info, same_mount) = inspect_bind_pair(mount, src_c, dst_c);
     if let Some(e) = point_refusal(&src_info).or_else(|| point_refusal(&dst_info)) {
         return e;
@@ -101,6 +78,34 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
     if src_info.holds_point || (exchange && dst_info.holds_point) {
         return EBUSY;
     }
+
+    // Embedder hook routes have no meta.db rows; reject moves of a hook mount
+    // root itself (EBUSY) before cross-boundary EXDEV.
+    if bindmount::bindmount_has_translate_hook() {
+        let (src_h, dst_h) = (translate(mount, src_c), translate(mount, dst_c));
+        let is_h = |r: &Option<(Vec<u8>, bool)>| matches!(r, Some((_, true)));
+        if is_h(&src_h) || is_h(&dst_h) {
+            if (is_h(&src_h) && is_hook_root(mount, src_c))
+                || (is_h(&dst_h) && is_hook_root(mount, dst_c))
+            {
+                return EBUSY;
+            }
+            if is_h(&src_h) != is_h(&dst_h) {
+                return EXDEV;
+            }
+            fakefs_paths_changed_pub();
+            let (Some((a, true)), Some((b, true))) = (&src_h, &dst_h) else {
+                unreachable!();
+            };
+            let err = host_rename(a, b);
+            if err < 0 {
+                return err;
+            }
+            record_rename(dst_c);
+            return 0;
+        }
+    }
+
     if !same_mount {
         return EXDEV;
     }

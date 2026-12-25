@@ -162,7 +162,7 @@ pub(crate) fn point_refusal(info: &bindmount::PathInfo) -> Option<c_int> {
 /// (`path` is hook-routed, while its parent is not, or `path` is `/`).
 pub(crate) fn is_hook_root(mount: &ffi::mount, path: &CStr) -> bool {
     let Some(norm) = bindpath::normalize_bytes(path.to_bytes(), PATH_MAX) else {
-        return false;
+        return true;
     };
     if norm == b"/" {
         return true;
@@ -212,6 +212,7 @@ pub(crate) fn leaves_its_mount(
 
 /// What [`translate`] answers.
 type Routed = Option<(Vec<u8>, bool)>;
+
 /// The `meta.db` this mount is backed by.
 ///
 /// It lives in an anonymous union with `void *data`, which bindgen spells

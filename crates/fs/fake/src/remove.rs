@@ -26,28 +26,9 @@ fn remove(mount: &ffi::mount,
     what: Remove,
 ) -> c_int {
     let path_c = path;
-    // Embedder hook routes have no meta.db row; still protect a hook mount root
-    // from being removed on the host.
-    if bindmount::bindmount_has_translate_hook()
-        && let Some((host, true)) = translate(mount, path_c)
-    {
-        if is_hook_root(mount, path_c) {
-            let is_dir = Path::new(OsStr::from_bytes(&host)).is_dir();
-            return match what {
-                Remove::Unlink if is_dir => EISDIR,
-                Remove::Rmdir if !is_dir => ENOTDIR,
-                _ => EBUSY,
-            };
-        }
-        if let Err(e) = what.host(&host) {
-            return e;
-        }
-        record_unlink(path_c);
-        return 0;
-    }
-
     // Single-lock snapshot closes the TOCTOU between checking mount-point
-    // status and obtaining the translated host path.
+    // status and obtaining the translated host path, and runs before the
+    // embedder hook so table read-only / mount-point rules are never bypassed.
     let info = inspect_bind(mount, path_c);
     if let Some(e) = point_refusal(&info) {
         if e == EBUSY {
@@ -71,6 +52,26 @@ fn remove(mount: &ffi::mount,
     }
     if info.read_only {
         return EROFS;
+    }
+
+    // Embedder hook routes have no meta.db row; still protect a hook mount root
+    // from being removed on the host.
+    if bindmount::bindmount_has_translate_hook()
+        && let Some((host, true)) = translate(mount, path_c)
+    {
+        if is_hook_root(mount, path_c) {
+            let is_dir = Path::new(OsStr::from_bytes(&host)).is_dir();
+            return match what {
+                Remove::Unlink if is_dir => EISDIR,
+                Remove::Rmdir if !is_dir => ENOTDIR,
+                _ => EBUSY,
+            };
+        }
+        if let Err(e) = what.host(&host) {
+            return e;
+        }
+        record_unlink(path_c);
+        return 0;
     }
 
     let via_bind = info.host_path.is_some();
