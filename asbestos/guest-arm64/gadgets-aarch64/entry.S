@@ -53,6 +53,10 @@ NAME(fiber_enter):
     add _pc, x0, #FIBER_BLOCK_code
 
     // _cpu is already x1 (frame pointer, cpu_state is at offset 0)
+    // One address space for as long as it runs: `execve` is a syscall.
+    ldr _changes, [x2, #TLB_mmu]
+    add _changes, _changes, #MMU_changes
+
     // _tlb needs to point to TLB_entries
     add _tlb, x2, #TLB_entries
 
@@ -89,8 +93,7 @@ fiber_ret_chain:
     // reuses host virtual addresses, so a stale one would silently read or write
     // wrong data, and each is refused by the generation it was filled at.
     ldr x8, [_tlb, #(-TLB_entries+TLB_mem_changes)]
-    ldr x9, [_tlb, #(-TLB_entries+TLB_mmu)]
-    ldr x9, [x9, #MMU_changes]
+    ldr x9, [_changes]
     cmp x8, x9
     b.ne poke
     // Record last_block for block chaining in main loop

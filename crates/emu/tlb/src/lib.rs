@@ -111,14 +111,17 @@ fn translator() -> &'static Translator {
 /// The two globals it compares against are `crates/asbestos/diag`'s.
 ///
 /// **This is a contract with the gadgets**, which compute the same index in
-/// assembly, and with `emu/tlb.h`, which computes it in a `forceinline`. The
-/// two halves of an address are exclusive-ored so that a stride of exactly
-/// `TLB_SIZE` pages — which a page-table walk or a large `memset` produces —
-/// does not hit one entry over and over.
+/// assembly (`tlb_lookup` in `gadgets.h`). The two halves of a page number are
+/// added so that a stride of exactly `TLB_SIZE` pages — which a page-table walk
+/// or a large `memset` produces — does not hit one entry over and over.
+///
+/// Added and not exclusive-ored, as they were until 2026-12-26, because a page
+/// and the next may never share an entry: the gadgets find out that an access
+/// straddles the two by the entry its start hashes to not being the page it ends
+/// on. Thirty-two bits of the page number are as many as the sum needs.
 pub(crate) fn index(addr: u64) -> usize {
-    let bits = ffi::PAGE_BITS as u64;
-    (((addr >> bits) ^ (addr >> (bits + ffi::TLB_BITS as u64))) & (ffi::TLB_SIZE as u64 - 1))
-        as usize
+    let page = (addr >> ffi::PAGE_BITS) as u32;
+    (page.wrapping_add(page >> ffi::TLB_BITS) & (ffi::TLB_SIZE - 1)) as usize
 }
 
 /// The page an address is in, as an entry's `page` field holds it: the address
@@ -221,7 +224,6 @@ pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
             }
             (*tlb).mmu = mmu;
         }
-        (*tlb).dirty_page = EMPTY;
         (*tlb).mem_changes = generation(mmu);
     }
 }
@@ -280,13 +282,11 @@ pub fn tlb_live_count() -> usize {
 /// What is given up is the compiler naming a field nobody initialised, which is
 /// why the paragraph below exists.
 ///
-/// **All-zero is not quite a usable TLB.** The entries are: one says guest page 0
-/// is cached at host address 0, and at generation 0, which no address space is
-/// ever at ([`next_generation`]). But `dirty_page` names page 0 rather than
-/// "none" — `EMPTY` is 1 for exactly that reason — and there is no address
-/// space. [`tlb_refresh`] sets both, and every caller runs it before the first
-/// guest access: `task_run_current`'s loop does it at the top of every
-/// iteration.
+/// **All-zero is a usable table of nothing**: an entry says guest page 0 is cached
+/// at host address 0, and at generation 0, which no address space is ever at
+/// ([`next_generation`]). What a new TLB lacks is an address space.
+/// [`tlb_refresh`] sets it, and every caller runs that before the first guest
+/// access: `task_run_current`'s loop does it at the top of every iteration.
 pub fn tlb_new() -> *mut ffi::tlb {
     // SAFETY: all-zero is a valid `tlb` -- every field is a pointer, an
     // integer, an array of those, or the frame's `Option<Box>`, whose `None`
@@ -356,7 +356,6 @@ pub unsafe extern "C" fn tlb_handle_miss(
     }
 
     unsafe {
-        (*tlb).dirty_page = page;
         let entry = &mut (*tlb).entries[index(addr)];
         entry.page = page;
         entry.data_minus_addr = (ptr as usize).wrapping_sub(page as usize);
@@ -388,9 +387,8 @@ mod tests {
 
     #[test]
     fn the_index_is_what_the_gadgets_compute() {
-        // `((addr >> 12) ^ (addr >> 25)) & 8191`. Written out here because the
-        // assembly computes it independently -- this is one of the two places
-        // that have to agree, and the other cannot be tested from Rust.
+        // Written out as the assembly has it, which computes it on its own:
+        // `lsr x9, x7, #12; add w9, w9, w9, lsr #13; ubfiz x9, x9, #5, #13`.
         assert_eq!(ffi::TLB_BITS, 13);
         assert_eq!(ffi::TLB_SIZE, 8192);
         for addr in [
@@ -400,15 +398,29 @@ mod tests {
             0xdead_b000,
             0xffff_f000,
             0x1_2345_6789,
+            0xc0_0000_0000,
+            0xffff_ffff_f000,
         ] {
-            let want = (((addr >> 12) ^ (addr >> 25)) & 8191) as usize;
+            let page = (addr >> 12) & 0xffff_ffff;
+            let want = ((page + (page >> 13)) & 8191) as usize;
             assert_eq!(index(addr), want, "{addr:#x}");
+        }
+    }
+
+    /// Or an access that straddles the two would find the second page where it
+    /// looks for the first, and take it for a hit.
+    #[test]
+    fn a_page_and_the_next_never_share_an_entry() {
+        // Everything the index sees of a page number is its low 26 bits, but for
+        // the wrap at 32, which is the last of these.
+        for page in (0..1u64 << 26).chain([(1 << 32) - 1, (1 << 36) - 1]) {
+            assert_ne!(index(page << 12), index((page + 1) << 12), "{page:#x}");
         }
     }
 
     #[test]
     fn the_two_halves_of_an_address_are_mixed() {
-        // Which is the point of the exclusive-or: a stride of exactly TLB_SIZE
+        // Which is the point of the sum: a stride of exactly TLB_SIZE
         // pages -- what a page-table walk or a large memset produces -- would
         // otherwise land on one entry every time.
         let stride = 8192u64 << 12;

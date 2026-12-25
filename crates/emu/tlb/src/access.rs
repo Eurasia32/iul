@@ -164,12 +164,8 @@ impl Tlb<'_> {
     }
 
     /// A host pointer to write `addr` through, resolving a miss.
-    ///
-    /// Records the page as dirty, which is what the JIT's coherence check reads.
     pub(crate) fn write_ptr(self, addr: u64) -> Option<*mut u8> {
         if let Some(p) = self.cached(addr, true) {
-            // SAFETY: `new`'s contract.
-            unsafe { (*self.raw()).dirty_page = page_base(addr) };
             return Some(p);
         }
         // SAFETY: `new`'s contract is the miss handler's.

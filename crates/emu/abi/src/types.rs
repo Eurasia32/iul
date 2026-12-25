@@ -41,42 +41,33 @@ const _: () = {
         "Offset of field: mmu::writers_waiting"
     );
 };
+/// One cached translation. The order is the lookup's: a read takes `page` and
+/// `gen_` in one load, a write `gen_` and `page_if_writable`. Thirty-two bytes,
+/// because the assembly indexes entries by a shift of five.
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct tlb_entry {
     pub page: page_t,
-    pub page_if_writable: page_t,
-    pub data_minus_addr: usize,
     /// The coherence generation: a snapshot of `mmu.changes` when this entry
     /// was populated, which is how a stale entry is detected — a page remapped
     /// by copy-on-write, `mmap` or `munmap` on another thread while this one
     /// was mid-block.
-    ///
-    /// It sits in what used to be the 32-byte padding slot, because the
-    /// assembly indexes entries by `lsl #5`.
     pub gen_: usize,
+    pub page_if_writable: page_t,
+    pub data_minus_addr: usize,
 }
 const _: () = {
     assert!(std::mem::size_of::<tlb_entry>() == 32, "Size of tlb_entry");
+    assert!(std::mem::align_of::<tlb_entry>() == 8, "Alignment of tlb_entry");
+    assert!(std::mem::offset_of!(tlb_entry, page) == 0, "Offset of field: tlb_entry::page");
+    assert!(std::mem::offset_of!(tlb_entry, gen_) == 8, "Offset of field: tlb_entry::gen_");
     assert!(
-        std::mem::align_of::<tlb_entry>() == 8,
-        "Alignment of tlb_entry"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, page) == 0,
-        "Offset of field: tlb_entry::page"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, page_if_writable) == 8,
+        std::mem::offset_of!(tlb_entry, page_if_writable) == 16,
         "Offset of field: tlb_entry::page_if_writable"
     );
     assert!(
-        std::mem::offset_of!(tlb_entry, data_minus_addr) == 16,
+        std::mem::offset_of!(tlb_entry, data_minus_addr) == 24,
         "Offset of field: tlb_entry::data_minus_addr"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, gen_) == 24,
-        "Offset of field: tlb_entry::gen_"
     );
 };
 /// No `Copy` since 2026-10-01: it owns its frame, and a 288 KB `Copy` was
@@ -84,7 +75,6 @@ const _: () = {
 #[repr(C)]
 pub struct tlb {
     pub mmu: *mut mmu,
-    pub dirty_page: page_t,
     /// The generation of `mmu` this thread last noted, all of it: thirty-two
     /// bits until 2026-12-26, beside four of padding.
     pub mem_changes: u64,
@@ -93,6 +83,9 @@ pub struct tlb {
     /// assembly's calling convention has nowhere else to put it. `emu/tlb.h`
     /// said "yes, this sucks" and it is still true.
     pub segfault_addr: addr_t,
+    /// Nothing: `entries` starts at a multiple of 32, so that an entry is in one
+    /// cache line, the allocation being page-aligned.
+    pub _pad: u64,
     pub entries: [tlb_entry; 8192usize],
     /// A block cache that survives a syscall, so the dispatch loop does not
     /// look a block up again after every interrupt. Its size must match
@@ -118,15 +111,11 @@ const _: () = {
         "Offset of field: tlb::mmu"
     );
     assert!(
-        std::mem::offset_of!(tlb, dirty_page) == 8,
-        "Offset of field: tlb::dirty_page"
-    );
-    assert!(
-        std::mem::offset_of!(tlb, mem_changes) == 16,
+        std::mem::offset_of!(tlb, mem_changes) == 8,
         "Offset of field: tlb::mem_changes"
     );
     assert!(
-        std::mem::offset_of!(tlb, segfault_addr) == 24,
+        std::mem::offset_of!(tlb, segfault_addr) == 16,
         "Offset of field: tlb::segfault_addr"
     );
     assert!(

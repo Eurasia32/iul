@@ -49,10 +49,56 @@ _tlb    .req x2
 // Current instruction pointer (guest PC)
 _pc     .req x28
 
+// Where the address space's generation is (`mmu->changes`), which every TLB
+// lookup compares. fiber_enter sets it, and no gadget may use it: callee-saved,
+// so the C functions gadgets call leave it alone.
+_changes .req x27
+
 // Temporary registers for gadget use
 _tmp    .req x0
 _tmp2   .req x8
 _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low registers
+
+/*
+ * The TLB lookup: x7 is the guest address, and leaves as the host's.
+ * Clobbers x8-x10, x16, x17 and the flags. x10 leaves as `data_minus_addr`,
+ * which the CLI's crash handler takes the guest address back out of x7 with.
+ *
+ * - The page looked for is the one the access *ends* on and the entry the one
+ *   its start hashes to, so an access that straddles two pages misses, and the
+ *   miss sees that it straddles. That needs two neighbouring pages never to
+ *   share an entry, which is why the halves of the page number are added:
+ *   exclusive-ored, the pages either side of every 128 GB did, and Go's heap
+ *   begins on one.
+ * - The entry's generation is compared because another thread may have changed
+ *   the mapping since it was filled: the host pointer is then to memory the
+ *   page no longer has. (JavaScriptCore read a stale Structure that way.)
+ *
+ * The index is `crates/emu/tlb`'s `index` and must stay the same formula.
+ */
+.macro tlb_lookup type, size, id
+    .if \size > 8
+        add x8, x7, #(\size/8-1)
+        and x8, x8, #0xfffffffffffff000
+    .else
+        and x8, x7, #0xfffffffffffff000
+    .endif
+    lsr x9, x7, #12
+    add w9, w9, w9, lsr #13
+    ubfiz x9, x9, #5, #13           // TLB_BITS, and 32 bytes an entry
+    add x9, x9, _tlb
+    .ifc \type,read
+        ldp x10, x16, [x9, #TLB_ENTRY_page]    // page, gen
+    .else
+        ldp x16, x10, [x9, #TLB_ENTRY_gen]     // gen, page_if_writable
+    .endif
+    ldr x17, [_changes]
+    cmp x8, x10
+    ccmp x16, x17, #0, eq
+    b.ne handle_miss_\id
+    ldr x10, [x9, #TLB_ENTRY_data_minus_addr]
+    add x7, x10, x7
+.endm
 
 // For compatibility, we use memory-based access for most guest registers
 // Only a few hot registers are cached in host registers
@@ -117,56 +163,7 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
 9:
     .endif
 #endif
-    // Cross-page check: if page offset > (0x1000 - access_size), need special handling
-    and w8, w7, #0xfff
-    cmp x8, #(0x1000-(\size/8))
-    .ifc \type,read
-        b.hi crosspage_load_\id
-    .else
-        b.hi crosspage_write_prep_\id
-    .endif
-
-    // Extract page-aligned address (48-bit address space, clear low 12 bits)
-    and x8, x7, #0xfffffffffffff000
-    .ifc \type,write
-        str x8, [_tlb, #(-TLB_entries+TLB_dirty_page)]
-    .endif
-
-    // TLB index calculation: (addr >> 12) ^ (addr >> 25) masked to TLB_SIZE-1,
-    // which is `crates/emu/tlb`'s `index` and must stay the same formula
-    ubfx x9, x7, #12, #13       // (addr >> 12) & 0x1fff (TLB_BITS=13)
-    eor x9, x9, x7, lsr #25    // XOR with (addr >> 25) = (addr >> (12+13))
-    and w9, w9, #0x1fff          // mask to TLB_SIZE-1
-    lsl x9, x9, #5
-    add x9, x9, _tlb
-
-    .ifc \type,read
-        ldr x10, [x9, #TLB_ENTRY_page]
-    .else
-        ldr x10, [x9, #TLB_ENTRY_page_if_writable]
-    .endif
-
-    cmp x8, x10
-    b.ne handle_miss_\id
-
-    // Coherence check: this cached entry's host pointer is only valid while
-    // mmu->changes still equals the generation captured when it was filled.
-    // If another thread remapped the page (CoW/mmap/munmap) mmu->changes has
-    // advanced and data_minus_addr points at the stale host backing — treat
-    // it as a miss and re-translate. Fixes JSC reading a null methodTable /
-    // stale Structure after a concurrent GC/allocator remap.
-    ldr x10, [x9, #TLB_ENTRY_gen]
-    ldr x8, [_tlb, #(-TLB_entries+TLB_mmu)]
-    ldr x8, [x8, #MMU_changes]
-    cmp x10, x8
-    b.ne handle_miss_\id
-
-    ldr x10, [x9, #TLB_ENTRY_data_minus_addr]
-
-    // NOTE: segfault_addr is NOT stored here for performance.
-    // On JIT crash (stale TLB SIGSEGV), crash_handler reconstructs
-    // guest_addr = (x7 - x10) & 0xffffffffffff from ucontext registers.
-    add x7, x10, x7                // host_addr = data_minus_addr + guest_addr
+    tlb_lookup \type, \size, \id
 back_\id:
 .endm
 
@@ -208,9 +205,22 @@ back_\id:
 .irp type, read,write
 .macro \type\()_bullshit size, id
 handle_miss_\id :
+    .if \size > 8
+        // Straddling two pages is a miss too: see tlb_lookup.
+        and w8, w7, #0xfff
+        cmp w8, #(0x1000-(\size/8))
+        .ifc \type,read
+            b.hi crosspage_load_\id
+        .else
+            b.hi crosspage_write_prep_\id
+        .endif
+    .endif
     bl NAME(handle_\type\()_miss)
     cbz x0, segfault_\type\()_\id
     mov _addr, x0
+    .ifc \type,write
+        mov x16, #1                 // not a crosspage store: see write_done
+    .endif
     b back_\id
 segfault_\type\()_\id :
     .ifc \type,read
@@ -226,6 +236,7 @@ crosspage_load_\id :
 crosspage_write_prep_\id :
     str x7, [_cpu, #LOCAL_value_addr]
     add _addr, _cpu, #LOCAL_value
+    mov x16, #0                     // see write_done
     b back_\id
 crosspage_store_\id :
     mov x19, #(\size/8)
@@ -257,29 +268,7 @@ watch_hit_\id :
     ldp x23, x24, [sp, #0x20]
     ldp x21, x22, [sp, #0x10]
     ldp x19, x20, [sp], #0x60
-    // Fall through to the normal write_prep path (re-do the cross-page check)
-    and w8, w7, #0xfff
-    cmp x8, #(0x1000-(\size/8))
-    b.hi crosspage_write_prep_\id
-    and x8, x7, #0xfffffffffffff000
-    str x8, [_tlb, #(-TLB_entries+TLB_dirty_page)]
-    ubfx x9, x7, #12, #13
-    eor x9, x9, x7, lsr #25
-    and w9, w9, #0x1fff
-    lsl x9, x9, #5
-    add x9, x9, _tlb
-    ldr x10, [x9, #TLB_ENTRY_page_if_writable]
-    cmp x8, x10
-    b.ne handle_miss_\id
-    // The generation, as the main path checks it: the TLB is not flushed when
-    // the address space changes, so a matching page alone is not a hit.
-    ldr x10, [x9, #TLB_ENTRY_gen]
-    ldr x8, [_tlb, #(-TLB_entries+TLB_mmu)]
-    ldr x8, [x8, #MMU_changes]
-    cmp x10, x8
-    b.ne handle_miss_\id
-    ldr x10, [x9, #TLB_ENTRY_data_minus_addr]
-    add x7, x10, x7
+    tlb_lookup write, \size, \id
     b back_\id
 .endif
 #endif
@@ -287,10 +276,12 @@ watch_hit_\id :
 
 .endr
 
+// After the store itself: one that straddles two pages went to a buffer, and
+// goes on from there. x16 tells, from write_prep on, so nothing in between may
+// use it: 0 for the buffer, and otherwise the generation the lookup compared,
+// which is never 0 (`emu_tlb::next_generation`).
 .macro write_done size, id
-    add x8, _cpu, #LOCAL_value
-    cmp x8, x7
-    b.eq crosspage_store_\id
+    cbz x16, crosspage_store_\id
 back_write_done_\id :
 .endm
 
