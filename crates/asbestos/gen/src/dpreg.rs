@@ -124,10 +124,9 @@ fn logical_shifted(g: &mut Gen, insn: u32) -> c_int {
 
     // A logical operation of a register with itself has a constant answer.
     if rn == rm && n == 0 && opc != 3 {
-        // `EOR Xd, Xn, Xn` is zero, which is a `MOVZ` of nothing.
-        if opc == 2 && rd != 31 {
-            g.gadget(gadget_movz);
-            g.emit(rd as u64 | ((sf as u64) << 32));
+        // `EOR Xd, Xn, Xn` is zero.
+        if opc == 2 {
+            g.constant(rd, 0);
             return DECODED;
         }
         // `AND` and `ORR` of a register with itself are that register.

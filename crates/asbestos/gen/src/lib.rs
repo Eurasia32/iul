@@ -269,6 +269,16 @@ impl Gen<'_> {
         self.emit(g as usize as u64);
     }
 
+    /// `Xd = value`, for an instruction whose result is known when it is compiled.
+    /// Into register 31, which is `XZR` for every one of them, it is nothing.
+    pub fn constant(&mut self, rd: u32, value: u64) {
+        if rd != 31 {
+            self.gadget(gadgets::gadget_mov_const);
+            self.emit(rd as u64);
+            self.emit(value);
+        }
+    }
+
     /// End the block with an interrupt, pointing the guest's pc at the
     /// instruction that caused it so a signal handler sees the right address.
     pub fn interrupt(&mut self, which: c_int) {

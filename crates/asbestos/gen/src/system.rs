@@ -36,7 +36,6 @@
 //! `DCZID_EL0`'s block size drives `memset`. `tests/guest/src/bin/sysreg_probe.rs`
 //! compares every one of them against a real CPU.
 
-use crate::features::gadget_mrs_const;
 use crate::gadgets::*;
 use crate::{BLOCK_ENDS, DECODED, Gen};
 use std::ffi::c_int;
@@ -273,16 +272,12 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
     // Everything else readable goes through one gadget with a register id.
     if insn & 0xfff0_0000 == 0xd530_0000 {
         if let Some(value) = feature_register(insn) {
-            g.gadget(gadget_mrs_const);
-            g.emit(rt);
-            g.emit(value);
+            g.constant(rt as u32, value);
             return DECODED;
         }
         match readable(insn) {
             Some(Read::Const(value)) => {
-                g.gadget(gadget_mrs_const);
-                g.emit(rt);
-                g.emit(value);
+                g.constant(rt as u32, value);
                 return DECODED;
             }
             Some(Read::Live(which)) => {
@@ -294,11 +289,9 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
             None => {}
         }
         // And the rest of the ID block reads as zero rather than trapping; see
-        // `reads_as_zero`. `MOVZ` of nothing is the whole implementation, which
-        // is why this needs no gadget or register id of its own.
+        // `reads_as_zero`.
         if reads_as_zero(insn) {
-            g.gadget(gadget_movz);
-            g.emit(rt | (1 << 32));
+            g.constant(rt as u32, 0);
             return DECODED;
         }
     }
@@ -442,16 +435,13 @@ mod tests {
         assert!(!reads_as_zero(mrs(3, 0, 4, 0)), "another op1");
         assert!(!reads_as_zero(mrs(0, 1, 4, 0)), "another CRn");
 
-        // And the decoder emits a `MOVZ` of nothing for one, into the register
-        // the instruction names.
+        // And the decoder emits a constant zero for one, into the register the
+        // instruction names.
         let mut d = Decoder::new();
         assert!(
             d.decodes(decode, mrs(0, 0, 6, 2)),
             "ID_AA64ISAR2_EL1 decodes"
         );
-        let (gadget, operand) = d.last_pair();
-        assert_eq!(gadget, gadget_movz as *const () as usize as u64);
-        assert_eq!(operand & 0x1f, 7, "into the register MRS names");
-        assert_eq!((operand >> 16) & 0xffff, 0, "and the immediate is zero");
+        assert_eq!(d.last_pair(), (7, 0), "the register MRS names, and zero");
     }
 }

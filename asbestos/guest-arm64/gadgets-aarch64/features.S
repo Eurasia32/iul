@@ -21,21 +21,6 @@
 .text
 
 /*
- * MRS Xt, <ID register>: a constant from `asbestos_features::caps`.
- * Code stream: [gadget addr][rt][value]
- */
-.gadget mrs_const
-    ldr x8, [_pc]
-    ldr x10, [_pc, #8]
-    add _pc, _pc, #16
-    and x8, x8, #0x1f
-    cmp x8, #31
-    b.eq 1f
-    add x9, _cpu, #CPU_x0
-    str x10, [x9, x8, lsl #3]
-1:  gret
-
-/*
  * DotProd: SDOT and UDOT, vector and by element.
  *
  * Each 32-bit lane of Vd gains the sum of four products of the corresponding

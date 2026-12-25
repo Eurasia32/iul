@@ -33,7 +33,6 @@ gadgets! {
     gadget_flagm_rmif,
     gadget_flagm_setf,
     gadget_flagm_xaflag,
-    gadget_mrs_const,
     gadget_rdm_h,
     gadget_sb,
     gadget_rdm_s,

@@ -60,120 +60,37 @@
     gret
 
 /*
- * Move wide immediate (MOVZ, MOVK, MOVN)
- * Code stream: [gadget addr][rd | hw<<8 | imm16<<16 | sf<<32]
+ * A constant into a register: MOVZ, MOVN, ADR, ADRP, EOR of a register with
+ * itself, and MRS of a register whose value is fixed. The decoder has worked the
+ * value out, at the width of the instruction, and leaves out one that goes to
+ * XZR.
+ * Code stream: [gadget addr][rd][value]
+ *
+ * MOVZ and MOVN shifted and masked their immediate here on every execution
+ * until 2026-12-25.
  */
-
-// MOVZ - Move wide with zeros
-.gadget movz
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #2    // hw
-    ubfx x11, x8, #16, #16  // imm16
-    ubfx x12, x8, #32, #1   // sf
-
-    // Shift imm16 by hw*16
-    lsl x10, x10, #4        // hw * 16
-    lsl x11, x11, x10       // imm16 << (hw*16)
-
-    // For 32-bit, zero-extend
-    cbz x12, 1f
-    b 2f
-1:  and x11, x11, #0xffffffff
-2:
-    // Store to register
-    add x13, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 3f
-    str x11, [x13, x9, lsl #3]
-3:  gret
-
-// MOVK - Move wide with keep
-.gadget movk
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #2    // hw
-    ubfx x11, x8, #16, #16  // imm16
-    ubfx x12, x8, #32, #1   // sf
-
-    // Load current value
-    add x13, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 3f
-    ldr x14, [x13, x9, lsl #3]
-
-    // For 32-bit operations, only keep lower 32 bits of current value
-    cbz x12, 1f
-    b 2f
-1:  and x14, x14, #0xffffffff
-2:
-
-    // Create mask for the 16-bit field
-    lsl x10, x10, #4        // hw * 16
-    mov x15, #0xffff
-    lsl x15, x15, x10       // mask at position
-    lsl x11, x11, x10       // value at position
-
-    // Clear and insert
-    bic x14, x14, x15
-    orr x14, x14, x11
-
-    // For 32-bit, zero-extend result (clear upper 32 bits)
-    cbz x12, 4f
-    b 5f
-4:  and x14, x14, #0xffffffff
-5:
-
-    // Store back
-    str x14, [x13, x9, lsl #3]
-3:  gret
-
-// MOVN - Move wide with NOT
-.gadget movn
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #2    // hw
-    ubfx x11, x8, #16, #16  // imm16
-    ubfx x12, x8, #32, #1   // sf
-
-    lsl x10, x10, #4
-    lsl x11, x11, x10
-    mvn x11, x11            // NOT
-
-    cbz x12, 1f
-    b 2f
-1:  and x11, x11, #0xffffffff
-2:
-    add x13, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 3f
-    str x11, [x13, x9, lsl #3]
-3:  gret
+.gadget mov_const
+    ldp x8, x10, [_pc], #16
+    add x9, _cpu, #CPU_x0
+    str x10, [x9, x8, lsl #3]
+    gret
 
 /*
- * ADR/ADRP - PC-relative address
- * Code stream: [gadget addr][rd][target]
- * The target is a full 64-bit word: the result is an ordinary register value
- * and wraps below zero for a negative offset, so it cannot be squeezed into
- * the 48 bits of a guest address next to the register number.
+ * MOVK: sixteen bits into a register, the rest kept.
+ * Code stream: [gadget addr][rd][bits kept][bits set]
+ *
+ * The bits kept are what the halfword's position and the instruction's width
+ * leave: a 32-bit one clears the top half. rd is not XZR.
  */
-.gadget adr
-    ldr x8, [_pc]
-    ldr x10, [_pc, #8]         // target
-    add _pc, _pc, #16
-    and x9, x8, #0x1f          // rd
-    add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    str x10, [x11, x9, lsl #3]
+.gadget movk
+    ldp x8, x10, [_pc], #16
+    ldr x11, [_pc], #8
+    add x9, _cpu, #CPU_x0
+    ldr x12, [x9, x8, lsl #3]
+    and x12, x12, x10
+    orr x12, x12, x11
+    str x12, [x9, x8, lsl #3]
     gret
-1:  gret
 
 /*
  * ADD/SUB immediate
@@ -3468,7 +3385,7 @@ msub_store:
     gret
 
 // MRS Xt, <sysreg> - the system registers whose value is read when the
-// instruction runs. Every register whose value is fixed is `mrs_const`, with
+// instruction runs. Every register whose value is fixed is `mov_const`, with
 // the value computed by the decoder (crates/asbestos/gen/src/system.rs).
 // Code stream: [gadget addr][rt][sysreg_id]
 // sysreg_id values, a contract with `system.rs`'s `id`:
