@@ -4,6 +4,8 @@
 //! A watch is on a file (`inotify::Inode`), so an event names two: the file and
 //! the directory its name is in. Looking those up is a `stat` or two, which is
 //! why a caller asks [`inotify::wanted`] first; the usual answer is one load.
+//! The name is only for a directory's watch, so before finding that out it asks
+//! [`inotify::wanted_by_name`].
 
 use inotify::{Change, File, Inode, Name};
 use taskview::ffi;
@@ -46,7 +48,9 @@ pub fn fd_touched(fd: &ffi::fd, mask: u32) {
     };
     let mut buf = [0u8; ffi::MAX_PATH as usize + 1];
     // An `O_TMPFILE` file has no name to go by, and a removed one may not.
-    let named = fd.unnamed.is_none() && mount.fs.is_some_and(|fs| fs.getpath(fd, &mut buf) >= 0);
+    let named = inotify::wanted_by_name(mask)
+        && fd.unnamed.is_none()
+        && mount.fs.is_some_and(|fs| fs.getpath(fd, &mut buf) >= 0);
     inotify::report(&Change::Touched {
         at: if named { name_on(mount, ffi::path_bytes(&buf)) } else { Name::NONE },
         file: File {
@@ -55,4 +59,89 @@ pub fn fd_touched(fd: &ffi::fd, mask: u32) {
         },
         mask,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inotify::Wants;
+    use std::ffi::{CStr, c_int};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A filesystem of one file, `/d/f`, that counts what it is asked: on
+    /// realfs and fakefs each of these is a call to the host.
+    struct Counting;
+
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    const DIR: u64 = 3;
+    const FILE: u64 = 7;
+
+    impl ffi::FsOps for Counting {
+        fn name(&self) -> Option<&'static CStr> {
+            None
+        }
+        fn magic(&self) -> u32 {
+            0
+        }
+        fn getpath(&self, _: &ffi::fd, buf: &mut [u8]) -> c_int {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            ffi::fill_path(buf, b"/d/f")
+        }
+        fn stat(&self, _: &ffi::mount, path: &CStr) -> Option<Result<ffi::statbuf, c_int>> {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(path, c"/d");
+            Some(Ok(ffi::statbuf { inode: DIR, mode: ffi::S_IFDIR | 0o755, ..Default::default() }))
+        }
+    }
+
+    /// The directory, the name and the file of each change reported.
+    static HEARD: Mutex<Vec<(Option<u64>, String, u64)>> = Mutex::new(Vec::new());
+
+    fn hear(change: &Change<'_>) {
+        let Change::Touched { at, file, .. } = change else {
+            panic!("a write reported as {change:?}");
+        };
+        let name = String::from_utf8(at.name.to_vec()).unwrap();
+        HEARD.lock().unwrap().push((at.dir.map(|d| d.ino), name, file.inode.ino));
+    }
+
+    /// What `act` had reported, and how many questions that took.
+    fn told(act: impl FnOnce()) -> (Vec<(Option<u64>, String, u64)>, u32) {
+        ASKED.store(0, Ordering::Relaxed);
+        HEARD.lock().unwrap().clear();
+        act();
+        (std::mem::take(&mut *HEARD.lock().unwrap()), ASKED.load(Ordering::Relaxed))
+    }
+
+    fn wants(watches: &[(u64, u32)]) -> Wants {
+        watches.iter().fold(Wants::default(), |all, &(ino, mask)| {
+            all.and(Wants::of(File { inode: Inode { ino, dev: 1 }, is_dir: ino == DIR }, mask))
+        })
+    }
+
+    /// One test, since what is wanted is the whole process's.
+    #[test]
+    fn a_write_looks_its_name_up_only_for_a_directorys_watch() {
+        inotify::set_report_hook(hear);
+        let mount = fs_mounttable::DetachedMount::leak(&Counting, 1);
+        let mut fd = ffi::fd::with_ops(None);
+        // Never published, so the reference is never given back: the mount is
+        // for ever.
+        fd.mount = mount.as_ptr();
+        fd.type_ = ffi::S_IFREG as ffi::mode_t_;
+        fd.inode = Some(std::sync::Arc::new(ffi::inode_data::new(FILE, None)));
+        let write = || fd_touched(&fd, inotify::IN_MODIFY);
+
+        inotify::set_wanted(Wants::default());
+        assert_eq!(told(write), (vec![], 0), "nobody is watching");
+        inotify::set_wanted(wants(&[(9, inotify::IN_CLOSE_WRITE), (DIR, inotify::IN_CREATE)]));
+        assert_eq!(told(write), (vec![], 0), "nobody is watching for that");
+        // `tail -f` of any file at all, and somebody else's watch for new files.
+        inotify::set_wanted(wants(&[(9, inotify::IN_MODIFY), (DIR, inotify::IN_CREATE)]));
+        assert_eq!(told(write), (vec![(None, String::new(), FILE)], 0), "a file's watch needs no name");
+        inotify::set_wanted(wants(&[(DIR, inotify::IN_MODIFY)]));
+        assert_eq!(told(write), (vec![(Some(DIR), "f".into(), FILE)], 2), "a directory's does");
+        inotify::set_wanted(Wants::default());
+    }
 }

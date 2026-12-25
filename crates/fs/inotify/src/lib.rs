@@ -52,6 +52,8 @@ static HOOK: OnceLock<ReportFn> = OnceLock::new();
 
 /// Everything any watch asked for. See [`wanted`].
 static WANTED: AtomicU32 = AtomicU32::new(0);
+/// What the watches on directories did. See [`wanted_by_name`].
+static WANTED_BY_NAME: AtomicU32 = AtomicU32::new(0);
 
 /// Install the dispatcher. The first call wins; later ones are ignored, which
 /// makes this safe to call from every `inotify_init1`.
@@ -60,13 +62,15 @@ pub fn set_report_hook(f: ReportFn) {
 }
 
 /// The registry, saying what its watches ask for between them. Under its lock.
-pub fn set_wanted(mask: u32) {
-    WANTED.store(mask, Ordering::Relaxed);
+pub fn set_wanted(wants: Wants) {
+    WANTED.store(wants.any, Ordering::Relaxed);
+    WANTED_BY_NAME.store(wants.by_name, Ordering::Relaxed);
 }
 
 /// The registry, for one more watch. Under its lock.
-pub fn want_also(mask: u32) {
-    WANTED.fetch_or(mask | IN_IGNORED, Ordering::Relaxed);
+pub fn want_also(wants: Wants) {
+    WANTED_BY_NAME.fetch_or(wants.by_name, Ordering::Relaxed);
+    WANTED.fetch_or(wants.any, Ordering::Relaxed);
 }
 
 /// Whether any watch asked for any of `mask` -- `IN_IGNORED` for "is there a
@@ -78,6 +82,16 @@ pub fn want_also(mask: u32) {
 /// asked about yet.
 pub fn wanted(mask: u32) -> bool {
     WANTED.load(Ordering::Relaxed) & mask != 0
+}
+
+/// Whether a watch on a directory asked for any of `mask`.
+///
+/// Only a directory's watch is told the name of what changed, and finding a
+/// name from a description is what a change costs. A watch on a file is found
+/// by the file: `tail -f` made every write in the guest, to whatever file, ask
+/// the host for a path and `stat` the directory above it, until 2026-12-25.
+pub fn wanted_by_name(mask: u32) -> bool {
+    WANTED_BY_NAME.load(Ordering::Relaxed) & mask != 0
 }
 
 /// Hand one change to whatever is watching.

@@ -273,7 +273,7 @@ fn notify_touched(mount: &Mount, path: &PathBuf, mask: c_uint) {
     if inotify::wanted(mask)
         && let Ok(st) = mount.stat(path)
     {
-        let at = name_on(mount.get(), path.bytes());
+        let at = if inotify::wanted_by_name(mask) { name_on(mount.get(), path.bytes()) } else { inotify::Name::NONE };
         inotify::report(&inotify::Change::Touched { at, file: file_on(mount.get(), &st), mask });
     }
 }
