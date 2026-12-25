@@ -114,21 +114,39 @@ fn open_inner(
     // the mount's open runs the symlink is already gone. Leaving it unresolved
     // makes the S_ISLNK check below return ELOOP, as Linux does.
     //
+    // O_EXCL with O_CREAT is O_NOFOLLOW too, as in Linux's `build_open_flags`:
+    // the caller asks for a file nobody has put a name at, and a symlink is a
+    // name. Followed, a dangling one planted in /tmp had the file made wherever
+    // it pointed.
+    //
+    // A create through a trailing slash asks for a regular file at a name it
+    // spells as a directory. Linux answers EISDIR whatever is there, once the
+    // directories above it have been walked.
+    //
     // `last_existed` is whether O_CREAT is about to make this. The walk already
     // looks -- that is how it decides whether the parent-directory write check
     // applies to a create -- so this reuses its answer instead of asking again.
-    let walk_flags = (if flags & ffi::O_NOFOLLOW_ as c_int != 0 {
-        ffi::N_SYMLINK_NOFOLLOW
+    let create = flags & ffi::O_CREAT_ as c_int != 0;
+    let exclusive = create && flags & ffi::O_EXCL_ as c_int != 0;
+    let as_directory = create && name.to_bytes().last() == Some(&b'/');
+    let walk_flags = if as_directory {
+        ffi::N_NAME
     } else {
-        ffi::N_SYMLINK_FOLLOW
-    }) as c_int
-        | if flags & ffi::O_CREAT_ as c_int != 0 {
-            ffi::N_PARENT_DIR_WRITE_CREATE as c_int
+        let link = if exclusive || flags & ffi::O_NOFOLLOW_ as c_int != 0 {
+            ffi::N_SYMLINK_NOFOLLOW
         } else {
-            0
+            ffi::N_SYMLINK_FOLLOW
         };
+        link | if create { ffi::N_PARENT_DIR_WRITE_CREATE } else { 0 }
+    } as c_int;
     let resolved = crate::normalize::resolve_scoped(at, name.to_bytes(), walk_flags, how.scope)
         .map_err(Errno::from_negative_or_eio)?;
+    if as_directory {
+        return Err(Errno::EISDIR);
+    }
+    if exclusive && resolved.last_existed == Some(true) {
+        return Err(Errno::EEXIST);
+    }
     if let Some(file) = &resolved.magic {
         return reopen(file, flags);
     }
@@ -142,22 +160,7 @@ fn open_inner(
     // `open("new", O_CREAT|O_RDWR, 0400)` answered EACCES *and left the file
     // behind* -- an error and a file, where Linux hands back a writable
     // descriptor.
-    let creating = flags & ffi::O_CREAT_ as c_int != 0 && resolved.last_existed == Some(false);
-
-    // A create through a trailing slash. The walk refuses one whose last
-    // component *exists* and is not a directory; this is the other half, where
-    // nothing is there and the caller has asked for a regular file at a name it
-    // spelled as a directory. Linux's `do_last`:
-    //
-    //     if (nd->last.name[nd->last.len])   /* the byte after the name */
-    //             return -EISDIR;
-    //
-    // `open("new/", O_CREAT)` used to make a regular file called `new`.
-    // Answered from the *caller's* string, because the normalised path has had
-    // the slash taken off it and this is the only thing that still knows.
-    if creating && name.to_bytes().last() == Some(&b'/') {
-        return Err(Errno::EISDIR);
-    }
+    let creating = create && resolved.last_existed == Some(false);
 
     // `OPENAT2_REGULAR`, asked of what is there before the mount opens it, so
     // that a FIFO is refused rather than waited on and a device's driver
@@ -209,6 +212,17 @@ fn open_inner(
     // `open(O_WRONLY|O_TRUNC)` of a running program emptied the program and
     // then answered ETXTBSY.
     let truncating = flags & ffi::O_TRUNC_ as c_int != 0 && !path_only;
+    let wants_write = flags & (ffi::O_WRONLY_ | ffi::O_RDWR_ | ffi::O_TRUNC_) as c_int != 0;
+    // Refuse write-intent opens of existing regular files on a read-only mount
+    // before touching the underlying filesystem, so realfs does not report
+    // host-mode EACCES over EROFS or record a write event.
+    if !creating && !path_only && wants_write && mount.get().read_only() {
+        if let Ok(st) = mount.stat(&path)
+            && is(st.mode, S_IFREG)
+        {
+            return Err(Errno::EROFS);
+        }
+    }
     // The mount's failure is its reference's to release, which `?` does by
     // dropping `mount` here; on the success path it is handed to the fd below.
     let nofollow = if own_link { ffi::O_NOFOLLOW_ as c_int } else { 0 };
@@ -225,15 +239,7 @@ fn open_inner(
     // `fail(fd, e)` closure called from nine places.
     let mut fd = fs_fdobj::NewFd::from(fd);
     if creating {
-        notify(&full, inotify::IN_CREATE, 0);
-    }
-    // Remembered so close can report IN_CLOSE_WRITE, and so a write can report
-    // IN_MODIFY without asking the filesystem for the path again.
-    if flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int != 0 {
-        fd.inotify_path = Some(full.as_cstr().to_owned());
-        if flags & ffi::O_TRUNC_ as c_int != 0 {
-            notify(&full, inotify::IN_MODIFY, 0);
-        }
+        notify_made(mount.get(), &path, false);
     }
 
     // The mount's reference moves to the descriptor, which releases it on
@@ -260,6 +266,14 @@ fn open_inner(
     // again below, after `dev_open`.
     fd.set_flags(fs_fdobj::status::at_open(flags as u32) | (flags as u32 & ffi::O_NOCTTY_));
     fd.created = creating;
+
+    // A file on a read-only mount is not opened to be written, or emptied:
+    // before who is asking, as Linux's `sb_permission` is. A directory goes on
+    // to be EISDIR; a device or a FIFO is written to without writing to the
+    // mount.
+    if wants_write && !path_only && is(ty, S_IFREG) && fd.mount().is_some_and(ffi::mount::read_only) {
+        return Err(Errno::EROFS);
+    }
 
     // Not for a file this call created. Linux does not permission-check one it
     // has just made -- you named the mode, you get the descriptor -- and
@@ -334,6 +348,9 @@ fn open_inner(
     }
 
     if (is(ty, S_IFBLK) || is(ty, S_IFCHR)) && !path_only {
+        if fd.mount().is_some_and(ffi::mount::nodev) {
+            return Err(Errno::EACCES);
+        }
         const DEV_BLOCK: c_int = 0;
         const DEV_CHAR: c_int = 1;
         let kind = if is(ty, S_IFBLK) { DEV_BLOCK } else { DEV_CHAR };
@@ -375,6 +392,7 @@ fn open_inner(
         if err < 0 {
             return Err(Errno::from_negative_or_eio(err));
         }
+        fd_touched(&fd, inotify::IN_MODIFY);
     }
     Ok(fd)
 }
@@ -389,6 +407,9 @@ fn tmpfile(dir: PathBuf, flags: c_int, mode: c_int) -> Result<fs_fdobj::Owned, E
     let dir_stat = mount.stat(&path).map_err(Errno::from_negative_or_eio)?;
     if !is(dir_stat.mode & S_IFMT, S_IFDIR) {
         return Err(Errno::ENOTDIR);
+    }
+    if mount.get().read_only() {
+        return Err(Errno::EROFS);
     }
     const AC_W: c_int = 2;
     const AC_X: c_int = 1;
@@ -427,22 +448,17 @@ pub fn generic_link_unnamed(fd: &ffi::fd, dst_at: ffi::At<'_>, dst_name: &CStr) 
     if !unnamed.linkable {
         return errno::ENOENT;
     }
-    let mut dst = match super::normalize(
-        dst_at,
-        dst_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut dst = match crate::ops::new_name(dst_at, dst_name, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let full = dst.clone_buf();
     let dst_mount = Mount::of(&mut dst);
     if fd.mount().map(std::ptr::from_ref) != Some(std::ptr::from_ref(dst_mount.get())) {
         return errno::EXDEV;
     }
     let err = dst_mount.fs().link_unnamed(fd, dst_mount.get(), dst.as_cstr());
     if err >= 0 {
-        notify(&full, inotify::IN_CREATE, 0);
+        notify_made(dst_mount.get(), &dst, true);
     }
     err
 }

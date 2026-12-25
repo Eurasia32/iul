@@ -177,6 +177,18 @@ impl Queue<'_> {
         self.lock().queue_mut().arrive(sig, info, blockable)
     }
 
+    /// Linux's `force_sig_info_to_task` in a single lock acquisition: if `sig`
+    /// is currently ignored or blocked, reset its disposition to `SIG_DFL` and
+    /// unblock it, then queue `info` and report `(arrival, is_default_handler)`.
+    ///
+    /// Keeping the check, reset, and arrival under one lock eliminates the
+    /// TOCTOU where a sibling thread toggles `SIG_IGN` between the check and
+    /// delivery, which would otherwise drop a synchronous fault signal and spin
+    /// forever on the faulting instruction.
+    pub fn force_deliver(&self, sig: c_int, info: SigInfo, blockable: bool) -> (Arrival, bool) {
+        self.lock().force_arrive(sig, info, blockable)
+    }
+
     /// Record a signal a *process* sent, which the target's disposition may
     /// discard.
     ///

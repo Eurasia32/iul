@@ -59,11 +59,11 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
     // A write-intent open under a read-only bind mount is refused here rather
     // than by the mode bits: the guest runs as root and bypasses the DAC
     // check, so the 0555 on the mount directory blocks nothing.
-    if flags & oflags::WRITING != 0 && is_under_readonly_bind_mount(path_c) {
+    if flags & oflags::WRITING != 0 && is_under_readonly_bind_mount(mount, path_c) {
         return Err(Errno::EROFS);
     }
 
-    let bind = translate(path_c);
+    let bind = translate(mount, path_c);
     let via_hook = matches!(bind, Some((_, true)));
     let mut fd = match &bind {
         // A bind-mounted path is opened by its host path directly rather than
@@ -88,12 +88,10 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
                 f.real_fd = Some(host_fd);
                 f
             });
-            // The same path realfs_open records, for the same reason: this
-            // descriptor carries REALFS_FDOPS, so realfs_write reports through
-            // it.
-            if flags & oflags::WRITING != 0 {
-                fd.change_path = Some(path.to_owned());
-            }
+            // The same path realfs_open records, so that realfs_write reports
+            // through it -- and recorded for a file opened to read as well,
+            // which is what `opened_read_only` asks about.
+            fd.change_path = Some(path.to_owned());
             fd
         }
         None => realfs::realfs_open_at(mount, path, flags, 0o666)?
@@ -115,26 +113,39 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
         return Ok(fd);
     }
 
+    // A file that is there is looked up and nothing more, which is every open
+    // but the one that makes it. All of them took a write transaction until
+    // 2026-12-25: a write lock on the database, and an empty lookup cache for
+    // whatever resolved a path next.
     let db = mount_db(mount);
-    let mut tx = db.write();
-    let mut inode = tx.path_stat(path_c.to_bytes()).map(|(_, i)| i).unwrap_or(0);
-    if flags & oflags::CREAT != 0 && inode == 0 {
-        // The create's own answer, rather than a second lookup: it returns the
-        // inode it made and 0 when it made none. Asking again cost two
-        // statements on every O_CREAT open and could not tell a create that
-        // was refused from one that worked.
-        inode = tx.path_create(
-            path_c.to_bytes(),
-            &new_row(mode as u32 | libc::S_IFREG as u32, 0),
-        );
-    }
-    // A commit that went back leaves no row, so the inode above names nothing
-    // and every later stat of this path answers ENOENT. Reported here instead.
-    if !tx.commit() {
-        inode = 0;
+    let mut inode = db.lookup_inode(path_c.to_bytes());
+    if inode == 0 && flags & oflags::CREAT != 0 {
+        // Looked up again with the write lock held: two threads that open the
+        // same new name both get here, and one file has one row.
+        let mut tx = db.write();
+        // The create's own answer, rather than a third lookup: it returns the
+        // inode it made and 0 when it made none.
+        match tx.path_stat(path_c.to_bytes()) {
+            Some((_, existing)) => {
+                inode = existing;
+                tx.rollback();
+            }
+            None => {
+                inode = tx.path_create(
+                    path_c.to_bytes(),
+                    &new_row(mode as u32 | libc::S_IFREG as u32, 0),
+                );
+                // A commit that went back leaves no row, so the inode above names
+                // nothing and every later stat of this path answers ENOENT. Reported
+                // here instead.
+                if !tx.commit() {
+                    inode = 0;
+                }
+            }
+        }
     }
     if inode == 0 {
-        if is_under_bind_mount(path_c) {
+        if is_under_bind_mount(mount, path_c) {
             inode = ensure_inode(mount, path_c);
         }
         if inode == 0 {

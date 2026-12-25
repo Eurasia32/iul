@@ -38,7 +38,7 @@
   open(a dangling symlink)                               -> ENOENT
   lstat(a dangling symlink)                              -> a symlink
   open(a dangling symlink, O_CREAT)                      -> opened
-  open(a dangling symlink, O_CREAT|O_EXCL)               -> opened
+  open(a dangling symlink, O_CREAT|O_EXCL)               -> EEXIST
   open(a symlink, O_NOFOLLOW)                            -> ELOOP
   open(a symlink to a directory, O_NOFOLLOW)             -> ELOOP
   open(a loop of two)                                    -> ELOOP

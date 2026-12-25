@@ -5,8 +5,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::{
-    EBUSY, EISDIR, EROFS, ensure_inode, ffi, is_under_bind_mount,
-    is_under_readonly_bind_mount, mount_db, mount_point_refusal, translate,
+    EBUSY, EISDIR, ENOENT, ENOTDIR, EROFS, ensure_inode, ffi, inspect_bind, is_hook_root,
+    mount_db, point_refusal, translate,
 };
 
 // ------------------------------------------------------------- removal
@@ -26,36 +26,71 @@ fn remove(mount: &ffi::mount,
     what: Remove,
 ) -> c_int {
     let path_c = path;
-    if let Some(e) = mount_point_refusal(path_c) {
-        // An `unlink` is told that it is a directory before that it is busy.
-        let dir = || translate(path_c).is_some_and(|(host, _)| Path::new(OsStr::from_bytes(&host)).is_dir());
-        return if e == EBUSY && matches!(what, Remove::Unlink) && dir() { EISDIR } else { e };
-    }
-    if is_under_readonly_bind_mount(path_c) {
-        return EROFS;
-    }
-    let bind = translate(path_c);
-    // A hook-routed path has no meta.db row to remove.
-    if let Some((host, true)) = &bind {
-        if let Err(e) = what.host(host) {
+    // Embedder hook routes have no meta.db row; still protect a hook mount root
+    // from being removed on the host.
+    if bindmount::bindmount_has_translate_hook()
+        && let Some((host, true)) = translate(mount, path_c)
+    {
+        if is_hook_root(mount, path_c) {
+            let is_dir = Path::new(OsStr::from_bytes(&host)).is_dir();
+            return match what {
+                Remove::Unlink if is_dir => EISDIR,
+                Remove::Rmdir if !is_dir => ENOTDIR,
+                _ => EBUSY,
+            };
+        }
+        if let Err(e) = what.host(&host) {
             return e;
         }
         record_unlink(path_c);
         return 0;
     }
 
+    // Single-lock snapshot closes the TOCTOU between checking mount-point
+    // status and obtaining the translated host path.
+    let info = inspect_bind(mount, path_c);
+    if let Some(e) = point_refusal(&info) {
+        if e == EBUSY {
+            let is_dir = info
+                .host_path
+                .as_deref()
+                .and_then(|h| std::fs::metadata(Path::new(OsStr::from_bytes(h))).ok())
+                .map(|m| m.is_dir())
+                .unwrap_or_else(|| {
+                    mount_db(mount)
+                        .lookup_path(path_c.to_bytes())
+                        .is_some_and(|(st, _)| (st.mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32)
+                });
+            return match what {
+                Remove::Unlink if is_dir => EISDIR,
+                Remove::Rmdir if !is_dir => ENOTDIR,
+                _ => EBUSY,
+            };
+        }
+        return e;
+    }
+    if info.read_only {
+        return EROFS;
+    }
+
+    let via_bind = info.host_path.is_some();
     // A path under a bind mount may have no row yet -- the host tree is
     // grafted in rather than copied -- and removing a name with no row would
     // leave the database with nothing to take out.
-    if is_under_bind_mount(path_c) {
+    if via_bind {
         ensure_inode(mount, path_c);
     }
 
     let db = mount_db(mount);
     let mut tx = db.write();
-    let via_bind = bind.is_some();
-    let err = match &bind {
-        Some((host, _)) => what.host(host).err().unwrap_or(0),
+    // For non-bind paths, require a meta.db row before touching the host so a
+    // case-variant spelling on APFS cannot unlink an untracked graft symlink.
+    if !via_bind && tx.path_inode(path_c.to_bytes()) == 0 {
+        tx.rollback();
+        return ENOENT;
+    }
+    let err = match info.host_path.as_deref() {
+        Some(host) => what.host(host).err().unwrap_or(0),
         None => what.realfs(mount, path),
     };
     if err < 0 {

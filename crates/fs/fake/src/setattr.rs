@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use crate::{
     EIO, ENOENT, EROFS, ensure_inode, ffi, is_under_bind_mount,
-    fd_db, is_under_readonly_bind_mount, mount_db, translate,
+    fd_db, is_under_readonly_bind_mount, mount_db, opened_read_only, translate,
 };
 
 // ----------------------------------------------------------------- setattr
@@ -52,12 +52,12 @@ pub fn fakefs_rs_setattr(mount: &ffi::mount,
     attr: ffi::Attr,
 ) -> c_int {
     let path_c = path;
-    if is_under_readonly_bind_mount(path_c) {
+    if is_under_readonly_bind_mount(mount, path_c) {
         return EROFS;
     }
 
     // A hook-routed path has no meta.db row, so the change goes to the host.
-    if let Some((host, true)) = translate(path_c) {
+    if let Some((host, true)) = translate(mount, path_c) {
         let host = std::path::Path::new(std::ffi::OsStr::from_bytes(&host));
         if let ffi::Attr::Size(size) = attr {
             // `truncate(2)` by path rather than an open and `set_len`: opening
@@ -86,7 +86,7 @@ pub fn fakefs_rs_setattr(mount: &ffi::mount,
     }
     // No row. A path under a bind mount gets one made and the change applied
     // to it; anything else does not exist.
-    if !is_under_bind_mount(path_c) {
+    if !is_under_bind_mount(mount, path_c) {
         return ENOENT;
     }
     if ensure_inode(mount, path_c) == 0 {
@@ -129,7 +129,7 @@ pub fn fakefs_rs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
     // the descriptor's word for it and handed attr_size straight to realfs, so
     // an ftruncate through a descriptor opened before the mount was marked
     // read-only went through.
-    if fd.change_path.as_deref().is_some_and(is_under_readonly_bind_mount) {
+    if opened_read_only(fd) {
         return EROFS;
     }
     if let ffi::Attr::Size(_) = attr {

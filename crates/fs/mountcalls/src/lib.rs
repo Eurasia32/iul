@@ -14,6 +14,16 @@
 //! anyone's files, and a tmpfs over `/etc` needs no ownership of anything
 //! underneath it. An unprivileged `umount` took a filesystem away from every
 //! process rather than from its own view of one.
+//!
+//! # realfs is not one of the types
+//!
+//! Its source is a **host** path, and the capability a mount asks for is the
+//! guest's: root in a fakefs guest has it. `mount -t real / /mnt` was every
+//! file the emulator's process can open -- the app's container, and the
+//! `meta.db` that says what this root may do -- with `/proc/mounts` naming
+//! where to look. What of the host a guest sees is the embedder's to decide,
+//! and it has two ways to: `do_mount`, which takes the filesystem and not its
+//! name, and `fakefs_bind_mount`.
 
 
 use std::ffi::{CStr, c_int};
@@ -38,9 +48,9 @@ pub use statmount::{sys_listmount, sys_statmount};
 #[derive(Clone, Copy)]
 struct Fs(&'static ffi::FsHandle);
 
-// The four this kernel is built with, named as ordinary dependencies since
-// 2026-09-09. They were four `extern "C"` statics under a keep-c-abi marker,
-// and the marker gave two reasons.
+// The filesystems a guest may name, as ordinary dependencies since 2026-09-09.
+// They were `extern "C"` statics under a keep-c-abi marker, and the marker gave
+// two reasons.
 //
 // The first was a **cycle**: `crates/fs/proc` called this crate's
 // `fs_registered_name` for `/proc/filesystems`, so `use proc::procfs` closed a
@@ -52,7 +62,7 @@ struct Fs(&'static ffi::FsHandle);
 // anything that links this crate, including its own test binary, for four
 // pointers". That was never what the declarations bought. `FILESYSTEMS` holds a
 // pointer to each table and each table holds function pointers into its
-// filesystem, so the linker keeps all four either way; what an `extern` static
+// filesystem, so the linker keeps them either way; what an `extern` static
 // removed was the compiler's ability to check the type, and it cost a
 // `#[no_mangle] static realfs` **duplicate** in this crate's own test binary
 // (`tools/dup-stubs.py` reported it).
@@ -63,8 +73,7 @@ struct Fs(&'static ffi::FsHandle);
 /// list is written once at startup and read on every mount.
 static FILESYSTEMS: Mutex<Vec<Fs>> = Mutex::new(Vec::new());
 
-/// Put the four this kernel is built with in the list, and tell procfs how to
-/// read it.
+/// Put the three a guest may name in the list, and tell procfs how to read it.
 ///
 /// **Called explicitly, from `become_first_process`.** It was seeded on first
 /// use until 2026-09-09, on the argument that nothing should then depend on an
@@ -88,11 +97,10 @@ pub fn register_default_filesystems() {
     }
     // `/proc/filesystems` reads this list and procfs is in it, so the crate
     // that owns the file is told how to read the registry rather than
-    // depending on it -- which is what let the four tables below become
+    // depending on it -- which is what let the tables below become
     // ordinary dependencies. See `crates/fs/proc`'s `FS_NAMES`.
     proc::set_registered_name_hook(fs_registered_names);
     list.extend([
-        Fs(&realfs::realfs),
         Fs(&proc::procfs),
         Fs(&devpts::devptsfs),
         Fs(&tmpfs::tmpfs),
@@ -213,6 +221,11 @@ pub fn sys_mount(
     } else {
         vec![0u8; 1]
     };
+    // No type at all is EINVAL, which Linux answers for a null one; only a
+    // call that changes an existing mount may leave it out.
+    if type_addr == 0 {
+        return Err(Errno::EINVAL);
+    }
     // A type name is a short identifier, not a path.
     let mut type_raw = [0u8; 100];
     let err = mmapcalls::usermem::read_current_string(type_addr, &mut type_raw);
@@ -232,17 +245,17 @@ pub fn sys_mount(
         return Err(Errno::EINVAL);
     }
 
-    let Some(fs) = fs_by_name(as_str(&type_raw)) else {
-        return Err(Errno::EINVAL);
-    };
-
-    // The point has to exist and has to be a directory, and both questions are
+    // The point has to exist, the type has to be one there is, and the point
+    // has to be a directory: Linux's order, measured by `mount_rules`, and all
     // asked before anything is allocated.
     let mut stat = ffi::statbuf::default();
     let err = fs_generic::generic_statat(ffi::At::Pwd, cstr(&point_raw), &mut stat, true);
     if err < 0 {
         return Err(Errno::from_negative_or_eio(err));
     }
+    // ENODEV, "no such filesystem type": it answered EINVAL, which tells
+    // mount(8) that an option was wrong.
+    let fs = fs_by_name(as_str(&type_raw)).ok_or(Errno::ENODEV)?;
     if stat.mode & ffi::S_IFMT != ffi::S_IFDIR {
         return Err(Errno::ENOTDIR);
     }
@@ -315,12 +328,15 @@ fn resolved(raw: &[u8], follow: u32) -> Result<Vec<u8>, Errno> {
 mod tests {
     use super::*;
 
-    /// The four filesystems a guest can name without an embedder registering
-    /// anything.
+    /// The three filesystems a guest can name. Not `real` -- see the module
+    /// comment -- and not `fake`, whose source is a host path too.
     #[test]
-    fn the_default_filesystems_are_registered_and_named() {
+    fn no_filesystem_a_guest_can_name_takes_a_host_path() {
         register_default_filesystems();
-        assert_eq!(fs_registered_names(), [c"real", c"proc", c"devpts", c"tmpfs"]);
+        assert_eq!(fs_registered_names(), [c"proc", c"devpts", c"tmpfs"]);
+        for host in [&b"real"[..], b"fake"] {
+            assert!(fs_by_name(host).is_none(), "{}", String::from_utf8_lossy(host));
+        }
     }
 
     /// Looking one up by name, which is what `mount(2)`'s type argument does.
@@ -335,7 +351,7 @@ mod tests {
     fn a_filesystem_is_found_by_its_exact_name() {
         register_default_filesystems();
         assert!(fs_by_name(b"tmpfs").is_some());
-        assert!(fs_by_name(b"real").is_some());
+        assert!(fs_by_name(b"proc").is_some());
         // Not a prefix and not a suffix: the whole name is the comparison, so
         // "tmp" and "tmpfs2" are neither of them tmpfs.
         assert!(fs_by_name(b"tmp").is_none());

@@ -216,6 +216,49 @@ fn main() {
     }
     setfsuid(start);
 
+    h.group("the-root-directory-is-a-directory-too");
+    // The rule asks for the directory above the name, and for a name in `/`
+    // that directory is the root -- which the walk spells as the empty path.
+    // It was handed to the mount as `/`, a name no mount knows its own root by,
+    // so nothing was found to check and nothing was refused: any user could
+    // move `/etc` aside and make another.
+    let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { libc::stat(c"/".as_ptr(), &mut root_st) };
+    check!(h, root_st.st_mode & 0o022 == 0, "nobody but its owner may write /: {:o}", root_st.st_mode & 0o7777);
+    const MINE: &str = "/dwp_mine";
+    unsafe {
+        libc::rmdir(cs(MINE).as_ptr());
+        libc::rmdir(c"/dwp_new".as_ptr());
+        libc::mkdir(cs(MINE).as_ptr(), 0o777);
+        libc::chmod(cs(MINE).as_ptr(), 0o777);
+    }
+    let root_stranger = root_st.st_uid + 7;
+    setfsuid(root_stranger);
+    for (name, r) in [
+        ("mkdir in /", unsafe { sys::clear_errno(); (libc::mkdir(c"/dwp_new".as_ptr(), 0o755), sys::errno()) }),
+        ("symlink in /", unsafe { sys::clear_errno(); (libc::symlink(c"x".as_ptr(), c"/dwp_link".as_ptr()), sys::errno()) }),
+        ("open(O_CREAT) in /", unsafe {
+            sys::clear_errno();
+            (libc::open(c"/dwp_file".as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644), sys::errno())
+        }),
+        ("rename of a name in /", unsafe {
+            sys::clear_errno();
+            (libc::rename(cs(MINE).as_ptr(), c"/dwp_moved".as_ptr()), sys::errno())
+        }),
+        ("rmdir of a name in /", unsafe { sys::clear_errno(); (libc::rmdir(cs(MINE).as_ptr()), sys::errno()) }),
+    ] {
+        check!(h, r.0 < 0 && r.1 == libc::EACCES, "{name} is EACCES: r={} errno={}", r.0, r.1);
+    }
+    setfsuid(start);
+    unsafe {
+        for d in [c"/dwp_new", c"/dwp_moved", c"/dwp_mine"] {
+            libc::rmdir(d.as_ptr());
+        }
+        for f in [c"/dwp_link", c"/dwp_file"] {
+            libc::unlink(f.as_ptr());
+        }
+    }
+
     h.group("access-answers-for-the-real-ids");
     // `access(2)` is deliberately about the *real* uid, so that a set-id
     // program can ask whether the user who invoked it may do something. That

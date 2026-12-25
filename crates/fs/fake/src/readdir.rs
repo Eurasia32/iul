@@ -156,7 +156,7 @@ pub fn fakefs_rs_readdir(fd: &ffi::fd) -> Result<Option<ffi::dir_entry>, c_int> 
         // A hook-routed entry is not in meta.db by design. The inode realfs
         // gave came straight from the host directory, so it is stable for the
         // duration of this open descriptor.
-        if matches!(translate(&entry_c), Some((_, true))) {
+        if fd.mount().is_some_and(|m| matches!(translate(m, &entry_c), Some((_, true)))) {
             return Ok(Some(*entry));
         }
 
@@ -179,7 +179,7 @@ pub fn fakefs_rs_readdir(fd: &ffi::fd) -> Result<Option<ffi::dir_entry>, c_int> 
         }
         if entry.inode == 0 {
             let ino = match fd.mount() {
-                Some(mount) if is_under_bind_mount(&entry_c) => ensure_inode(mount, &entry_c),
+                Some(mount) if is_under_bind_mount(mount, &entry_c) => ensure_inode(mount, &entry_c),
                 _ => 0,
             };
             if ino == 0 {
