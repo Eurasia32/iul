@@ -17,18 +17,25 @@ fn fs_name(mount: &ffi::mount) -> &'static [u8] {
     }
 }
 
-/// `\t`, ` ` and `\\` are the separators of the mounts format, so a path
-/// containing one is escaped rather than allowed to split a field.
-pub(crate) fn escaped(bytes: &[u8]) -> String {
-    let mut s = String::new();
+/// A path or a source, as one field of the mounts format: Linux's `seq_escape`
+/// of ` \t\n\\`, which separate fields and lines, and of `#` in a source,
+/// which would begin a comment in an `fstab`.
+///
+/// Bytes in and bytes out: a name is not text, and one that was UTF-8 was
+/// encoded a second time here until 2026-12-25, so nothing that reads this file
+/// could find a mount point with an accent in its name again.
+pub(crate) fn escaped(out: &mut Vec<u8>, bytes: &[u8], also: &[u8]) {
     for &b in bytes {
-        match b {
-            b'\t' | b' ' | b'\\' => s += &format!("\\{b:03o}"),
-            _ => s.push(b as char),
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\\') || also.contains(&b) {
+            out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+        } else {
+            out.push(b);
         }
     }
-    s
 }
+
+/// What [`escaped`] escapes in a source besides.
+const SOURCE: &[u8] = b"#";
 
 /// The mount table `/proc/<pid>/mounts` lists: the task's namespace's. The
 /// ones at the top of `/proc` are the reader's, as `self/mounts` is.
@@ -48,7 +55,7 @@ fn with_table<T>(e: &mut ffi::proc_entry, f: impl FnOnce(&[&ffi::mount]) -> T) -
 }
 
 pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -> c_int {
-    let mut s = String::new();
+    let mut s = Vec::new();
     // The table is crates/fs/mounttable and it owns its own lock, held across
     // the whole walk -- so the listing is one snapshot and, more importantly,
     // a mount this is halfway through formatting cannot be freed under it.
@@ -62,12 +69,12 @@ pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data
         for mount in mounts {
             let point = mount.point.to_bytes();
             let point: &[u8] = if point.is_empty() { b"/" } else { point };
-            s += &escaped(mount.source.to_bytes());
-            s.push(' ');
-            s += &escaped(point);
-            s.push(' ');
-            s += &String::from_utf8_lossy(fs_name(mount));
-            s.push(' ');
+            escaped(&mut s, mount.source.to_bytes(), SOURCE);
+            s.push(b' ');
+            escaped(&mut s, point, b"");
+            s.push(b' ');
+            s.extend_from_slice(fs_name(mount));
+            s.push(b' ');
 
             let flags = mount.flags as u32;
             let mut opts = vec![
@@ -91,11 +98,11 @@ pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data
             if !info.is_empty() {
                 opts.push(String::from_utf8_lossy(info).into_owned());
             }
-            s += &opts.join(",");
-            s += " 0 0\n";
+            s.extend_from_slice(opts.join(",").as_bytes());
+            s.extend_from_slice(b" 0 0\n");
         }
     });
-    out(buf, &s);
+    buf.append(&s);
     0
 }
 
@@ -149,7 +156,7 @@ pub(crate) fn proc_mountinfo_show(
             })
             .collect()
     });
-    out(buf, &mountinfo(&rows));
+    buf.append(&mountinfo(&rows));
     0
 }
 
@@ -165,20 +172,19 @@ pub(crate) struct MountRow {
 }
 
 /// The whole file, as a pure function of the table.
-pub(crate) fn mountinfo(rows: &[MountRow]) -> String {
-    let mut s = String::new();
+pub(crate) fn mountinfo(rows: &[MountRow]) -> Vec<u8> {
+    let mut s = Vec::new();
     for row in rows {
         let parent = parent_of(&row.point, rows).unwrap_or(row.id);
         let opts = options(row.flags);
-        s += &format!(
-            "{} {parent} {}:{} / {} {opts} - {} {} {opts}\n",
-            row.id,
-            fs_devices::dev_major(row.dev),
-            fs_devices::dev_minor(row.dev),
-            escaped(&row.point),
-            String::from_utf8_lossy(&row.fstype),
-            escaped(&row.source),
-        );
+        let (major, minor) = (fs_devices::dev_major(row.dev), fs_devices::dev_minor(row.dev));
+        s.extend_from_slice(format!("{} {parent} {major}:{minor} / ", row.id).as_bytes());
+        escaped(&mut s, &row.point, b"");
+        s.extend_from_slice(format!(" {opts} - ").as_bytes());
+        s.extend_from_slice(&row.fstype);
+        s.push(b' ');
+        escaped(&mut s, &row.source, SOURCE);
+        s.extend_from_slice(format!(" {opts}\n").as_bytes());
     }
     s
 }

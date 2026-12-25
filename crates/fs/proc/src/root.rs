@@ -43,8 +43,19 @@ fn readlink_self(_e: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
     // program that reads the link to find its own pid gets "2/" out of one
     // that has one. Path resolution never needed it — a separator goes in
     // between the expanded target and the rest of the path anyway.
-    let pid = taskview::current_pid();
+    //
+    // The *process*, whichever of its threads asks. It was the calling thread
+    // until 2026-12-25, so a runtime that reads `/proc/self/stat` from a worker
+    // was told the worker's number and name, and had its path go away with the
+    // worker.
+    let pid = taskview::current_tgid();
     ffi::fill_path(buf, format!("{pid}").as_bytes())
+}
+
+/// `/proc/thread-self`: the one that is the calling thread.
+fn readlink_thread_self(_e: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
+    let link = format!("{}/task/{}", taskview::current_tgid(), taskview::current_pid());
+    ffi::fill_path(buf, link.as_bytes())
 }
 
 /// `/proc/devices`: which driver is at which major number.
@@ -154,7 +165,7 @@ pub static proc_net_children: Children<11> = Children([
         file(c"unix", crate::net::SHOWS[4].1),
     ]);
 
-const ROOT_LEN: usize = 14;
+const ROOT_LEN: usize = 15;
 static ROOT_ENTRIES: Children<ROOT_LEN> = Children([
         file(c"cpuinfo", Some(show_cpuinfo)),
         file(c"devices", Some(show_devices)),
@@ -183,6 +194,12 @@ static ROOT_ENTRIES: Children<ROOT_LEN> = Children([
         },
         file(c"stat", Some(show_stat)),
         crate::sysctl::entry(),
+        ffi::proc_dir_entry {
+            name: Some(c"thread-self"),
+            mode: libc::S_IFLNK,
+            readlink: Some(readlink_thread_self),
+            ..blank()
+        },
         file(c"uptime", Some(show_uptime)),
         file(c"version", Some(show_version)),
     ]);
@@ -320,7 +337,7 @@ mod mountinfo_tests {
     /// block, which is what every parser splits on.
     #[test]
     fn a_line_has_the_fields_a_parser_expects() {
-        let text = mountinfo(&table());
+        let text = String::from_utf8(mountinfo(&table())).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 5);
         for l in &lines {
@@ -349,7 +366,7 @@ mod mountinfo_tests {
     #[test]
     fn a_space_in_a_mount_point_is_escaped() {
         let t = vec![row(1, "/mnt/two words", "src", "real", 0, 0)];
-        let line = mountinfo(&t);
+        let line = String::from_utf8(mountinfo(&t)).unwrap();
         assert!(line.contains("two\\040words"), "{line}");
         assert_eq!(line.split_whitespace().count(), 10);
     }
@@ -456,10 +473,22 @@ mod tests {
     fn the_mounts_format_escapes_its_own_separators() {
         // A mount point with a space in it would otherwise split a field, and
         // a reader would take the tail for the filesystem type.
-        assert_eq!(escaped(b"/mnt/my disk"), "/mnt/my\\040disk");
-        assert_eq!(escaped(b"/a\tb"), "/a\\011b");
-        assert_eq!(escaped(b"/a\\b"), "/a\\134b");
-        assert_eq!(escaped(b"/plain/path"), "/plain/path");
+        let field = |bytes: &[u8], also: &[u8]| {
+            let mut out = Vec::new();
+            escaped(&mut out, bytes, also);
+            out
+        };
+        assert_eq!(field(b"/mnt/my disk", b""), b"/mnt/my\\040disk");
+        assert_eq!(field(b"/a\tb", b""), b"/a\\011b");
+        assert_eq!(field(b"/a\\b", b""), b"/a\\134b");
+        assert_eq!(field(b"/plain/path", b""), b"/plain/path");
+        // A newline would start another mount's line.
+        assert_eq!(field(b"/a\nb", b""), b"/a\\012b");
+        assert_eq!(field(b"/a#b", b""), b"/a#b");
+        assert_eq!(field(b"a#b", b"#"), b"a\\043b");
+        // And the rest is what it was, UTF-8 or not.
+        assert_eq!(field("/mnt/caf\u{e9}".as_bytes(), b""), "/mnt/caf\u{e9}".as_bytes());
+        assert_eq!(field(b"/mnt/\xff", b""), b"/mnt/\xff");
     }
 
     #[test]

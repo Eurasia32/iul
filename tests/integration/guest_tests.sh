@@ -817,6 +817,8 @@ run "descriptor limit" sh -c \
 # consistent and wrong does not pass.
 run "proc status" "$IUL" -r "$ROOTFS" /bin/sh -c 'mkdir -p /mnt; exec /tmp/proc_status'
 run "proc status signal masks" "$IUL" -r "$ROOTFS" /tmp/proc_sigmask
+run "what a reader of /proc takes for granted" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'rm -rf /tmp/pviews; /tmp/proc_views /tmp/pviews'
 # On fakefs, because the set-user-ID program has to belong to somebody else.
 run "a descriptor on a process's memory, across its exec" "$IUL" -f "$FAKEFS" /tmp/proc_mem_exec
 run "rt_sigprocmask and rt_sigaction at the syscall boundary" "$IUL" -r "$ROOTFS" /tmp/signal_abi

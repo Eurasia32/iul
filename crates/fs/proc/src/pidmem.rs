@@ -228,6 +228,34 @@ enum Range {
     Environ,
 }
 
+/// What a process has written over its own arguments, when it has:
+/// `get_mm_cmdline`'s special case for `setproctitle(3)`.
+///
+/// `sshd`, `nginx` and PostgreSQL say what each worker is doing by writing it
+/// where `argv` was and on into the environment behind it. The last byte of
+/// the arguments is a terminator until somebody does that, so one that is not
+/// zero says that this is a title: a string from the first argument on, of at
+/// most a page, that ends where the environment does at the latest.
+fn proctitle(space: &Space, argv: (u64, u64), env: (u64, u64)) -> Option<Vec<u8>> {
+    let (start, end) = argv;
+    let mut last = [0u8];
+    if end <= start || mmapcalls::usermem::read_held(&mut space.read(), end - 1, &mut last) != 0 || last[0] == 0 {
+        return None;
+    }
+    let limit = if env.0 == end { env.1.max(end) } else { end };
+    let mut title = vec![0u8; (limit - start).min(u64::from(ffi::PAGE_SIZE)) as usize];
+    if mmapcalls::usermem::read_held(&mut space.read(), start, &mut title) != 0 {
+        return None;
+    }
+    title.truncate(title_len(&title));
+    Some(title)
+}
+
+/// A string and its terminator, or all of what has none.
+fn title_len(bytes: &[u8]) -> usize {
+    bytes.iter().position(|&b| b == 0).map_or(bytes.len(), |nul| nul + 1)
+}
+
 /// One range of the address space, copied out whole.
 ///
 /// A zombie has no address space, and Linux answers the three files
@@ -260,15 +288,22 @@ fn range_show(entry: &mut ffi::proc_entry, buf: &mut ffi::proc_data, which: Rang
     //
     // `Space::take` has already released `general_lock`, so this nests inside
     // nothing; see `read_mm_fields` in `pidsnap` for why that matters.
-    let (start, end) = {
+    let ((start, end), env) = {
         let held = space.read();
         let image = held.image();
-        match which {
+        let range = match which {
             Range::Cmdline => image.argv,
             Range::Environ => image.env,
             Range::Auxv => image.auxv,
-        }
+        };
+        (range, image.env)
     };
+    if matches!(which, Range::Cmdline)
+        && let Some(title) = proctitle(&space, (start, end), env)
+    {
+        buf.append(&title);
+        return 0;
+    }
     // `end < start` would underflow to something enormous. With the read lock
     // above it should no longer be reachable -- both pairs are written together
     // under the write lock when the stack is laid out at execve -- but it stays,
@@ -433,6 +468,15 @@ pub(crate) use pidmaps::file_regions;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title is a string and its terminator; one that fills the page has
+    /// none, and is all of it.
+    #[test]
+    fn a_title_ends_with_its_terminator() {
+        assert_eq!(title_len(b"nginx: worker\0PATH=/bin\0"), 14);
+        assert_eq!(title_len(b"no end"), 6);
+        assert_eq!(title_len(b"\0"), 1);
+    }
 
     #[test]
     fn the_range_cap_is_a_bound_and_not_a_guess() {

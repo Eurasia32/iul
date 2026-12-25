@@ -272,6 +272,14 @@ fn proc_pread(fd: &ffi::fd, buf: &mut [u8], off: libc::off_t) -> ssize_t {
         return pread(&mut state.entry, buf, off);
     }
 
+    // A read at the beginning is a read of the file as it is now: Linux's
+    // `seq_read_iter` starts over at position 0, whichever call brought the
+    // reader there. Only a seek did until 2026-12-25, so a program that keeps
+    // `/proc/self/statm` open and `pread`s it at 0 was told the first answer
+    // for ever.
+    if off == 0 {
+        state.data.valid = false;
+    }
     let err = refresh(state);
     if err < 0 {
         return err as ssize_t;
