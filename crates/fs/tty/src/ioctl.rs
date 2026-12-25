@@ -182,7 +182,7 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
             // master that is what the slave wrote. It dropped the slave's.
             TCIFLUSH | TCIOFLUSH => {
                 tty_.lock().ldisc.buffer.clear();
-                tty_.notify_consumed();
+                tty_.made_room();
                 0
             }
             TCOFLUSH => 0,
@@ -243,7 +243,7 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
                 state.ldisc.buffer.clear();
                 state.termios = *new;
             }
-            settings.notify_consumed();
+            settings.made_room();
             0
         }
         // TCSETSW drains the output first; there is no output buffer here.
@@ -266,7 +266,7 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
                 state.ldisc.buffer.clear();
                 state.set_termios2(new);
             }
-            settings.notify_consumed();
+            settings.made_room();
             0
         }
         (TCSETS2 | TCSETSW2, Arg::Termios2(new)) => {

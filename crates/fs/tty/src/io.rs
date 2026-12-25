@@ -27,6 +27,9 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
     // the terminal's lock, which is below it in the order.
     let mut signals: u64 = 0;
     let mut wake = false;
+    // A signal character throws away what was queued and an erase takes some of
+    // it back, which is room for somebody else's write.
+    let mut freed = false;
     let mut echo: Vec<u8> = Vec::new();
 
     let mut state = tty.lock();
@@ -46,7 +49,10 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
                     Step::NeedRoom
                 } else {
                     let termios = state.termios;
-                    state.ldisc.input(&termios, ch)
+                    let queued = state.ldisc.buffer.len();
+                    let step = state.ldisc.input(&termios, ch);
+                    freed |= state.ldisc.buffer.len() < queued;
+                    step
                 };
                 match step {
                     Step::Consumed(outcome) => {
@@ -99,9 +105,8 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
     if !echo.is_empty() {
         write_out(tty, &echo, false, 0);
     }
-    if signals != 0 {
-        // A signal character throws away what was queued, which is room.
-        tty.notify_consumed();
+    if freed {
+        tty.made_room();
     }
     if fg_group != 0 {
         for sig in 1..=64 {
@@ -316,7 +321,7 @@ pub fn read(open: &Open, out: &mut [u8], nonblock: bool) -> isize {
         state.ldisc.buffer.read(&mut dummy);
     }
     drop(state);
-    tty.notify_consumed();
+    tty.made_room();
     (prefix + taken) as isize
 }
 

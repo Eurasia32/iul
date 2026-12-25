@@ -771,6 +771,106 @@ fn a_short_write_never_splits_a_newline() {
     tty::release(&master);
 }
 
+/// Every event a terminal's epoll registration has been told about.
+#[derive(Default)]
+struct Heard(Mutex<Vec<u32>>);
+
+impl pollset::Watcher for Heard {
+    fn notify(&self, _key: u64, events: u32) {
+        self.0.lock().unwrap().push(events);
+    }
+    fn detach(&self, _key: u64) {}
+}
+
+impl Heard {
+    /// Register with a new description of `tty`, as an epoll set does.
+    fn on(tty: &Arc<Tty>) -> Arc<Heard> {
+        let heard = Arc::new(Heard::default());
+        let watcher: Arc<dyn pollset::Watcher> = heard.clone();
+        let list = watchers();
+        {
+            let mut list = list.watchers_locked();
+            assert!(list.reserve(&watcher));
+            list.commit(&watcher, 1);
+        }
+        assert_eq!(tty::attach(tty, &list, jobctl::O_NOCTTY), 0);
+        heard
+    }
+
+    /// Whether it has been told since the last time this was asked that the
+    /// terminal can be written to.
+    fn told_writable(&self) -> bool {
+        std::mem::take(&mut *self.0.lock().unwrap()).iter().any(|e| e & tty::POLL_WRITE as u32 != 0)
+    }
+}
+
+fn writable(open: &tty::Open) -> bool {
+    tty::poll(open) & tty::POLL_WRITE != 0
+}
+
+/// Whoever waits for one end to be writable waits for the other end's queue,
+/// and a read of that told only a writer blocked in `write`: an epoll set was
+/// never told, and `poll` found out up to a second late.
+#[test]
+fn a_poller_is_told_when_the_other_end_takes_its_input() {
+    let _serial = setup();
+    let full = [b'x'; ldisc::SIZE];
+    let mut out = vec![0u8; ldisc::SIZE];
+    // Both ways round: the master's writer and the slave's.
+    for from_master in [true, false] {
+        let (master, m, s) = raw_pair();
+        let (writer, reader) = if from_master { (&m, &s) } else { (&s, &m) };
+        let heard = Heard::on(writer.tty());
+        assert_eq!(tty::write(writer, &full, true), ldisc::SIZE as isize);
+        assert!(!writable(writer), "full");
+        heard.told_writable();
+        assert_eq!(tty::read(reader, &mut out, true), ldisc::SIZE as isize);
+        assert!(writable(writer));
+        assert!(heard.told_writable(), "from the master: {from_master}");
+        tty::release(&master);
+    }
+}
+
+/// Input goes in more ways than by being read.
+#[test]
+fn a_poller_is_told_when_the_queue_is_thrown_away() {
+    let _serial = setup();
+    type Way = fn(master: &tty::Open, slave: &tty::Open);
+    let ways: [(&str, Way); 6] = [
+        ("TCIFLUSH", |_, s| assert_eq!(ioctl::ioctl(s, ioctl::TCFLSH, Arg::Value(ioctl::TCIFLUSH)), 0)),
+        ("TCSETSF", |_, s| {
+            let mut same = s.tty().lock().termios;
+            assert_eq!(ioctl::ioctl(s, ioctl::TCSETSF, Arg::Termios(&mut same)), 0);
+        }),
+        ("TCSETSF2", |_, s| {
+            let mut same = ldisc::Termios2::of(&s.tty().lock().termios, 0, 0);
+            assert_eq!(ioctl::ioctl(s, ioctl::TCSETSF2, Arg::Termios2(&mut same)), 0);
+        }),
+        // Nobody is in the foreground, so there is nobody to signal: the queue
+        // goes all the same.
+        ("^C", |m, s| {
+            s.tty().lock().termios.lflags |= tty::ISIG;
+            assert_eq!(tty::write(m, &[3], true), 1);
+        }),
+        ("^U", |m, s| {
+            s.tty().lock().termios.lflags |= tty::ICANON;
+            assert_eq!(tty::write(m, &[21], true), 1);
+        }),
+        ("a hangup", |_, s| tty::hangup(s.tty())),
+    ];
+    for (what, way) in ways {
+        let (master, m, s) = raw_pair();
+        let heard = Heard::on(&master);
+        assert_eq!(tty::write(&m, &[b'x'; ldisc::SIZE], true), ldisc::SIZE as isize);
+        assert!(!writable(&m), "{what}: full");
+        heard.told_writable();
+        way(&m, &s);
+        assert!(writable(&m), "{what}: there is room");
+        assert!(heard.told_writable(), "{what}: and the poller is told");
+        tty::release(&master);
+    }
+}
+
 /// Unlike `tcsetattr`, `tcflush` is about the end it names. On a master it
 /// threw away what had been typed for the slave and kept what the slave had
 /// written.

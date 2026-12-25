@@ -337,8 +337,23 @@ impl Tty {
         self.state.notify(PRODUCED);
     }
 
-    pub fn notify_consumed(&self) {
+    /// Input that was queued here is gone, read or thrown away: tell whoever
+    /// waits to write to this terminal.
+    ///
+    /// Two kinds of waiter, and until 2026-12-25 only the first was told. One
+    /// is blocked in a write, on this terminal's condition. The other waits in
+    /// `poll` or `epoll_wait` for the *other* end of the pair to be writable,
+    /// which is a question about this queue (`io::has_room`). No host
+    /// descriptor stands behind a terminal, so nothing else tells it either:
+    /// `poll` found out with its next one-second look, and an epoll set, which
+    /// asks a member again only when that member says something, never.
+    ///
+    /// Not with either end's lock held, as [`Tty::wake_pollers`].
+    pub fn made_room(&self) {
         self.state.notify(CONSUMED);
+        if let Some(writer) = self.other() {
+            writer.wake_pollers(POLL_WRITE);
+        }
     }
 
     /// Whether this is a master whose slave has been opened and has no open
@@ -813,7 +828,7 @@ pub fn hangup(tty: &Arc<Tty>) {
         session
     };
     tty.notify_produced();
-    tty.notify_consumed();
+    tty.made_room();
     // Without the terminal's lock: a watcher may ask the description for its
     // readiness, and answering that takes it. This used to be an open-coded
     // copy of poll_wakeup with a trylock, because it is reached from a terminal
