@@ -44,10 +44,10 @@ pub fn fakefs_rs_mkdir(mount: &ffi::mount,
     mode: u16,
 ) -> c_int {
     let path_c = path;
-    if is_under_readonly_bind_mount(path_c) {
+    if is_under_readonly_bind_mount(mount, path_c) {
         return EROFS;
     }
-    let bind = translate(path_c);
+    let bind = translate(mount, path_c);
     // A hook-routed path has no meta.db row, so the host directory is all
     // there is to make.
     if let Some((host, true)) = &bind {
@@ -99,14 +99,14 @@ pub fn fakefs_rs_symlink(mount: &ffi::mount,
     link: &CStr,
 ) -> c_int {
     let (target_c, link_c) = (target, link);
-    if is_under_readonly_bind_mount(link_c) {
+    if is_under_readonly_bind_mount(mount, link_c) {
         return EROFS;
     }
     // fakefs's symlink is a regular file holding the target plus an S_IFLNK
     // mode bit in meta.db. A hook-routed path has no row, so that
     // representation cannot round-trip -- and creating the file anyway would
     // leave something no later stat or readlink could recognise as a link.
-    if matches!(translate(link_c), Some((_, true))) {
+    if matches!(translate(mount, link_c), Some((_, true))) {
         return EPERM;
     }
 
@@ -178,7 +178,7 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
     dev: u32,
 ) -> c_int {
     let path_c = path;
-    if is_under_readonly_bind_mount(path_c) {
+    if is_under_readonly_bind_mount(mount, path_c) {
         return EROFS;
     }
     // What the *host* gets. A block, character or socket node has no host

@@ -192,6 +192,41 @@ fn a_rolled_back_write_leaves_no_cache_entry_describing_it() {
     assert!(db.lookup_path(b"/r").is_none(), "it was never created");
 }
 
+/// An answer is in the cache before anybody can change what it says.
+///
+/// It was put there after the connection had been let go, so a transaction
+/// could change the row and empty the cache in between, and the answer it had
+/// made wrong went in after it and stayed. Seen once in about 1.6 million
+/// rounds of making a name while another thread looked for it; what is asserted
+/// is the order that rules it out.
+#[test]
+fn an_answer_is_cached_before_the_connection_is_let_go() {
+    let _g = serial();
+    let t = TempDb::new("stale");
+    let db = t.open();
+    std::thread::scope(|s| {
+        // The cache cannot be filled while this is held, so a lookup that
+        // missed waits here with whatever else it holds.
+        let reading = db.cache.read().unwrap();
+        let lookup = s.spawn(|| db.lookup_path(b"/made"));
+        let mut held = 0;
+        for _ in 0..5_000 {
+            held = if db.inner.try_lock().is_err() { held + 1 } else { 0 };
+            if held == 50 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(reading);
+        assert_eq!(held, 50, "the lookup let the connection go with its answer not yet in the cache");
+        assert_eq!(lookup.join().unwrap(), None);
+    });
+    let mut tx = db.write();
+    tx.path_create(b"/made", &stat(0o100644));
+    assert!(tx.commit());
+    assert!(db.lookup_path(b"/made").is_some(), "and what is made since is there");
+}
+
 #[test]
 fn the_cache_is_bounded() {
     let _serial = serial();

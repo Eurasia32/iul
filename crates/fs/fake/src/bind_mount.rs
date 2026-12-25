@@ -67,6 +67,25 @@ fn stash_name(path: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Separate case-insensitivity flags for `(fakefs data/ volume, host target volume)`.
+/// On Darwin, fail-closed to `true` when `fpathconf`/`pathconf` returns an error.
+fn volume_case_insensitivity(root: std::os::fd::BorrowedFd<'_>, host: &CStr) -> (bool, bool) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::fd::AsRawFd;
+        // `_PC_CASE_SENSITIVE` returns 1 when case-sensitive, 0 when
+        // case-insensitive, -1 on error.
+        let root_cs = unsafe { libc::fpathconf(root.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+        let host_cs = unsafe { libc::pathconf(host.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        (root_cs != 1, host_cs != 1)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (root, host);
+        (false, false)
+    }
+}
+
 /// # Safety
 ///
 /// Both paths are NUL-terminated.
@@ -156,7 +175,22 @@ pub unsafe extern "C" fn fakefs_bind_mount(
     let Ok(host_cs) = std::ffi::CString::new(host.as_str()) else {
         return EINVAL;
     };
-    let registered = bindmount::bindmount_register(&guest_cs, &host_cs, read_only);
+    let rel = fakefs.relative_path(&guest);
+    let Ok(rel_cs) = std::ffi::CString::new(rel.as_str()) else {
+        return EINVAL;
+    };
+    let root = fakefs.root();
+    let owner = fakefs.id();
+    let (guest_ci, host_ci) = volume_case_insensitivity(root, &host_cs);
+    let registered = bindmount::bindmount_register_for(
+        owner,
+        &rel_cs,
+        &guest_cs,
+        &host_cs,
+        read_only,
+        guest_ci,
+        host_ci,
+    );
     if registered < 0 {
         return registered;
     }
@@ -167,18 +201,17 @@ pub unsafe extern "C" fn fakefs_bind_mount(
     // truncate, so a mount at a guest path longer than 1023 characters put its
     // symlink somewhere else entirely -- and the lookups, which keep the whole
     // path, still routed to the mount. Refused, with room for the stash suffix.
-    let link = fix_path(&guest_cs).to_string_lossy().into_owned();
+    let link = fix_path(&rel_cs).to_string_lossy().into_owned();
     if link.len() + bindstash::SAVED_SUFFIX.len() + 1 > PATH_MAX {
-        bindmount::bindmount_unregister(&guest_cs);
+        bindmount::bindmount_unregister_for(owner, &rel_cs);
         return ENAMETOOLONG;
     }
 
-    let root = fakefs.root();
     if host_changed {
         let done =
             bindstash::stash(root, &link).and_then(|()| bindstash::symlink(root, &link, &host));
         if let Err(e) = done {
-            bindmount::bindmount_unregister(&guest_cs);
+            bindmount::bindmount_unregister_for(owner, &rel_cs);
             bindstash::restore(root, &link);
             return e;
         }
@@ -191,13 +224,13 @@ pub unsafe extern "C" fn fakefs_bind_mount(
     // inode.
     if let Some(db) = fakefs.db() {
         if host_changed {
-            meta_stash(db, guest.as_bytes());
+            meta_stash(db, rel.as_bytes());
         }
         let mut tx = db.write();
-        let ino = tx.path_inode(guest.as_bytes());
+        let ino = tx.path_inode(rel.as_bytes());
         if ino == 0 {
             tx.path_create(
-                guest.as_bytes(),
+                rel.as_bytes(),
                 &fakedb::IulStat {
                     mode: top_mode,
                     uid: 0,
@@ -240,20 +273,26 @@ pub unsafe extern "C" fn fakefs_bind_unmount(linux_path: *const c_char) -> c_int
     let Some(fakefs) = FakefsMount::owning(&guest_cs) else {
         return ENODEV;
     };
-    // SAFETY: `guest_cs` is NUL-terminated.
-    if !bindmount::bindmount_unregister(&guest_cs) {
+    let rel = fakefs.relative_path(&guest);
+    let Ok(rel_cs) = std::ffi::CString::new(rel.as_str()) else {
+        return EINVAL;
+    };
+    let Some(registered_rel) = bindmount::bindmount_unregister_for(fakefs.id(), &rel_cs) else {
         return ENOENT;
-    }
+    };
+    let Ok(registered_cs) = std::ffi::CString::new(registered_rel.as_str()) else {
+        return EINVAL;
+    };
 
     // The symlink goes and whatever the mount point held before it comes back,
     // which the registration moved aside rather than deleting.
-    let link = fix_path(&guest_cs).to_string_lossy().into_owned();
+    let link = fix_path(&registered_cs).to_string_lossy().into_owned();
     bindstash::restore(fakefs.root(), &link);
     // And its metadata: the bind's own rows go, the stashed tree's come back.
     // Leaving the bind's meant a later mount at the same guest path reused its
     // inode numbers, types and permissions for different files.
     if let Some(db) = fakefs.db() {
-        meta_restore(db, guest.as_bytes());
+        meta_restore(db, registered_rel.as_bytes());
     }
     0
 }

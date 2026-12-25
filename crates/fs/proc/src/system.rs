@@ -33,11 +33,10 @@ pub(super) fn show_version(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -
 /// Linux writes a bare tab for the others; nothing here produces that line and
 /// a reader that splits on the tab sees an empty first field either way.
 ///
-/// `fake` is absent on purpose. A fakefs mount needs a source directory holding
-/// `data/` and `meta.db`, which the embedder supplies -- `mount -t fake` cannot
-/// build one and answers EINVAL. Listing it would have `mount` try it when it
-/// is given no type, and fail. This file is what `mount -t` accepts, which is
-/// what the array in fs/mount.c holds.
+/// `fake` and `real` are absent on purpose: the source of each is a host path,
+/// which is the embedder's to name and not the guest's, so `mount -t` answers
+/// ENODEV for both. This file is what `mount -t` accepts, which is what the
+/// registry in `crates/fs/mountcalls` holds.
 /// The names of the registered filesystems — the list `mount -t` accepts,
 /// which `crates/fs/mountcalls` keeps. It answered one name per index, null
 /// past the end, until 2026-10-17: a C string protocol between two Rust crates,
@@ -45,9 +44,9 @@ pub(super) fn show_version(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -
 ///
 /// A hook, since 2026-09-09. It was `mountcalls::fs_registered_name` called
 /// directly, and that one call was the *whole* of this crate's dependency on
-/// that one — which made `mountcalls` unable to name the four filesystem tables
-/// as ordinary dependencies, because `procfs` is one of the four. Four
-/// `extern "C"` statics under a keep-c-abi marker were the consequence.
+/// that one — which made `mountcalls` unable to name the filesystem tables as
+/// ordinary dependencies, because `procfs` is one of them. `extern "C"` statics
+/// under a keep-c-abi marker were the consequence.
 ///
 /// **An empty list before anything installs it, which is not a fallback.**
 /// `mountcalls` installs this when it seeds the registry, on the first

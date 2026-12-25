@@ -14,6 +14,10 @@ use crate::path as guest_path;
 /// `utimensat` reads this in `tv_nsec` to mean "leave this timestamp alone".
 const UTIME_OMIT: i64 = 1_073_741_822;
 
+/// What a directory the archive implies and does not describe is: root's, and
+/// for anybody to enter, as `tar` run by root would make it.
+const IMPLIED_DIR: IulStat = IulStat { mode: libc::S_IFDIR as u32 | 0o755, uid: 0, gid: 0, rdev: 0 };
+
 pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
     // Refuse to import over an existing directory, as the C version did by
     // letting this mkdir fail.
@@ -42,6 +46,7 @@ pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
     {
         let mut insert_stat = tx.prepare("insert into stats (stat) values (?)")?;
         let mut insert_path = tx.prepare("insert or replace into paths values (?, ?)")?;
+        let mut has_row = tx.prepare("select 1 from paths where path = ?")?;
         let mut insert_hardlink = tx.prepare(
             "insert or replace into paths values (?, (select inode from paths where path = ? limit 1))",
         )?;
@@ -58,6 +63,32 @@ pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
                 archive_has_root = true;
             }
 
+            // `mkdir -p` for everything above the name. Tarballs do not
+            // reliably carry an entry for every parent directory, and one that
+            // is made here needs a row as much as one that is listed: the
+            // guest looks a path up one component at a time, so everything
+            // under a directory with no row was unreachable, while the
+            // directory was in the way of making it. A later entry for the
+            // directory itself replaces the row.
+            for (end, _) in path.iter().enumerate().skip(1).filter(|&(_, &b)| b == b'/') {
+                let parent = &path[..end];
+                if has_row.exists([parent])? {
+                    continue;
+                }
+                create_dir(root.as_fd(), parent)?;
+                insert_stat.execute([&IMPLIED_DIR.to_blob()[..]])?;
+                insert_path.execute(rusqlite::params![parent, tx.last_insert_rowid()])?;
+            }
+            // A name the archive has given already is given up first, as `tar`
+            // does: writing to the file that has it would write to every other
+            // name of that file too. A directory is not removed, and stays.
+            let already = has_row.exists([&path[..]])?;
+            let give_up_the_name = || {
+                if already {
+                    let _ = rustix::fs::unlinkat(root.as_fd(), guest_path::fix(&path), AtFlags::empty());
+                }
+            };
+
             if let Some(hardlink) = &entry.hardlink {
                 let Some(target) = guest_path::normalize(hardlink) else {
                     eprintln!(
@@ -66,6 +97,10 @@ pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
                     );
                     return Ok(());
                 };
+                if target == path {
+                    return Ok(());
+                }
+                give_up_the_name();
                 rustix::fs::linkat(
                     root.as_fd(),
                     guest_path::fix(&target),
@@ -84,9 +119,8 @@ pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
                 return Ok(());
             }
 
-            create_parent_dirs(root.as_fd(), &path)?;
-
-            // First create the node. A symlink is stored as a regular file
+            give_up_the_name();
+            // Then create the node. A symlink is stored as a regular file
             // whose contents are the target: the mode in meta.db is what makes
             // it a symlink to the guest.
             let mut fd: Option<OwnedFd> = None;
@@ -114,22 +148,7 @@ pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
                         }
                     }
                 }
-                FileType::Directory => {
-                    match rustix::fs::mkdirat(
-                        root.as_fd(),
-                        guest_path::fix(&path),
-                        Mode::from_bits_truncate(0o777),
-                    ) {
-                        Ok(()) => {}
-                        Err(rustix::io::Errno::EXIST) => {}
-                        Err(e) => {
-                            return Err(Error::Io {
-                                doing: format!("creating directory {}", guest_path::display(&path)),
-                                source: e.into(),
-                            });
-                        }
-                    }
-                }
+                FileType::Directory => create_dir(root.as_fd(), &path)?,
                 FileType::Fifo => mkfifo_at(root.as_fd(), &path)?,
                 FileType::Other => {
                     eprintln!(
@@ -139,7 +158,7 @@ pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
                 }
             }
 
-            // Then fill in contents, for the two types that have any.
+            // And fill in contents, for the two types that have any.
             match entry.filetype {
                 FileType::Regular => {
                     let fd = fd.take().expect("a regular file was just opened");
@@ -177,11 +196,7 @@ pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
         // The kernel resolves the root by looking up the empty blob, so a
         // tarball that carries no entry for "." still needs the row.
         if !archive_has_root {
-            let stat = IulStat {
-                mode: libc::S_IFDIR as u32 | 0o755,
-                ..IulStat::default()
-            };
-            insert_stat.execute(rusqlite::params![&stat.to_blob()[..]])?;
+            insert_stat.execute([&IMPLIED_DIR.to_blob()[..]])?;
             insert_path.execute(rusqlite::params![&b""[..], tx.last_insert_rowid()])?;
         }
     }
@@ -189,33 +204,16 @@ pub fn import(archive_path: &Path, fs: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `mkdir -p` for everything above the last component of `path`.
-///
-/// Tarballs do not reliably carry an entry for every parent directory.
-fn create_parent_dirs(root: BorrowedFd<'_>, path: &[u8]) -> Result<()> {
-    for (i, _) in path.iter().enumerate().filter(|&(_, &b)| b == b'/') {
-        if i == 0 {
-            // The leading slash: the prefix would be the empty root, which
-            // already exists.
-            continue;
-        }
-        let prefix = &path[..i];
-        match rustix::fs::mkdirat(
-            root,
-            guest_path::fix(prefix),
-            Mode::from_bits_truncate(0o777),
-        ) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::EXIST) => {}
-            Err(e) => {
-                return Err(Error::Io {
-                    doing: format!("creating directory {}", guest_path::display(prefix)),
-                    source: e.into(),
-                });
-            }
-        }
+/// A directory on the host, whose mode there is not the guest's. One that is
+/// there already is fine.
+fn create_dir(root: BorrowedFd<'_>, path: &[u8]) -> Result<()> {
+    match rustix::fs::mkdirat(root, guest_path::fix(path), Mode::from_bits_truncate(0o777)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
+        Err(e) => Err(Error::Io {
+            doing: format!("creating directory {}", guest_path::display(path)),
+            source: e.into(),
+        }),
     }
-    Ok(())
 }
 
 fn set_times(

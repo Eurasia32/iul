@@ -624,6 +624,238 @@ fn t_rename(h: &mut Harness, d: &Dir) {
     );
 }
 
+/// A call that makes, removes or renames a **name** works on that name: a
+/// symlink there is not followed, with a trailing slash or without one.
+///
+/// Linux's `filename_parentat` stops at the last component for all of them, so
+/// `rmdir(link)` is about the link. Following it removed the directory the link
+/// pointed at, and `mkdir` and `open(O_CREAT|O_EXCL)` of a dangling link made
+/// whatever it named -- which is what `O_EXCL` in a directory other people can
+/// write is there to prevent. Every answer here was measured on Linux 7.4.
+fn t_last_component(h: &mut Harness, d: &Dir) {
+    h.group("last-component");
+    check!(h, sys::mkdir(&d.p("lc"), 0o755) == 0, "a directory to work in");
+    let p = |name: &str| d.p(&format!("lc/{name}"));
+    check!(h, sys::mkdir(&p("empty"), 0o755) == 0, "an empty directory");
+    check!(h, sys::write_file(&p("file"), b"x"), "a file");
+    check!(h, sys::symlink("empty", &p("ldir")) == 0, "a link to the directory");
+    check!(h, sys::symlink("nowhere", &p("dang")) == 0, "a dangling link");
+    let made_nothing = || sys::lstat(&p("nowhere")).is_none();
+
+    check_fails!(h, sys::rmdir(&p("ldir")), libc::ENOTDIR, "rmdir of a link to an empty directory");
+    check!(h, sys::stat(&p("empty")).is_some(), "the directory the link names is still there");
+    let _ = sys::mkdir(&p("empty"), 0o755);
+    check_fails!(h, sys::rmdir(&p("ldir/")), libc::ENOTDIR, "and with a trailing slash");
+    check!(h, sys::stat(&p("empty")).is_some(), "still there after that one");
+    let _ = sys::mkdir(&p("empty"), 0o755);
+    check_fails!(h, sys::rmdir(&p("dang")), libc::ENOTDIR, "rmdir of a dangling link");
+
+    for name in ["dang", "dang/"] {
+        check_fails!(h, sys::mkdir(&p(name), 0o755), libc::EEXIST, "mkdir({name})");
+        check!(h, made_nothing(), "mkdir({name}) made nothing where the link points");
+        let _ = sys::rmdir(&p("nowhere"));
+    }
+    check_fails!(h, sys::mkdir(&p("ldir/"), 0o755), libc::EEXIST, "mkdir(ldir/)");
+    check_fails!(h, sys::mkdir(&p("file/"), 0o755), libc::EEXIST, "mkdir(file/)");
+
+    let excl = O_WRONLY | O_CREAT | O_EXCL;
+    check_fails!(h, sys::open(&p("dang"), excl, 0o644), libc::EEXIST, "O_CREAT|O_EXCL of a dangling link");
+    check!(h, made_nothing(), "O_EXCL made nothing where the link points");
+    let _ = sys::unlink(&p("nowhere"));
+    // Without O_EXCL the link *is* followed, and the file is made there.
+    let fd = sys::open(&p("dang"), O_WRONLY | O_CREAT, 0o644);
+    check!(h, fd >= 0, "O_CREAT alone goes through the link: errno {}", sys::errno());
+    sys::close(fd);
+    check!(h, sys::lstat(&p("nowhere")).is_some(), "and makes the file it names");
+    let _ = sys::unlink(&p("nowhere"));
+
+    for name in ["ldir/", "file/"] {
+        check_fails!(h, sys::unlink(&p(name)), libc::ENOTDIR, "unlink({name})");
+        check_fails!(h, sys::rename(&p(name), &p("moved")), libc::ENOTDIR, "rename({name}, moved)");
+    }
+    check!(h, sys::lstat(&p("ldir")).is_some(), "neither took the link away");
+    check!(h, sys::stat(&p("empty")).is_some(), "nor the directory");
+    check_fails!(h, sys::unlink(&p("empty/")), libc::EISDIR, "unlink(empty/)");
+    // A name that is not there yet, spelled as a directory, is ENOENT to the
+    // calls that would make something else.
+    check_fails!(h, sys::symlink("x", &p("new/")), libc::ENOENT, "symlink(x, new/)");
+    check_fails!(h, sys::link(&p("file"), &p("new/")), libc::ENOENT, "link(file, new/)");
+    check!(h, sys::lstat(&p("new")).is_none(), "and nothing was made at it");
+
+    // `.` and `..` are not names that can be moved, removed or made.
+    check_fails!(h, sys::rename(&p("empty/."), &p("moved")), libc::EBUSY, "rename(empty/., moved)");
+    check_fails!(h, sys::rename(&p("file"), &p("empty/.")), libc::EBUSY, "rename(file, empty/.)");
+    check_fails!(h, sys::rename(&p("empty/.."), &p("moved")), libc::EBUSY, "rename(empty/.., moved)");
+    check!(h, sys::stat(&p("empty")).is_some(), "the directory did not move");
+    check_fails!(h, sys::unlink(&p("empty/.")), libc::EISDIR, "unlink(empty/.)");
+    check_fails!(h, sys::rmdir(&p("empty/.")), libc::EINVAL, "rmdir(empty/.)");
+    check_fails!(h, sys::mkdir(&p("empty/."), 0o755), libc::EEXIST, "mkdir(empty/.)");
+}
+
+/// What rename answers for each pair of kinds, and what it leaves.
+///
+/// tmpfs asked neither kind: a directory renamed over a file replaced the
+/// file, and a file renamed over an empty directory replaced the directory. And
+/// two names of one file: POSIX says rename does nothing, tmpfs took the
+/// source away, and fakefs moved the `meta.db` row while the host moved
+/// nothing, which left a host file with no row. Measured on Linux 7.4.
+fn t_rename_kinds(h: &mut Harness, d: &Dir) {
+    h.group("rename-kinds");
+    check!(h, sys::mkdir(&d.p("rk"), 0o755) == 0, "a directory to work in");
+    let p = |name: &str| d.p(&format!("rk/{name}"));
+    let nlink = |name: &str| sys::lstat(&p(name)).map(|s| s.st_nlink as u64);
+
+    check!(h, sys::mkdir(&p("dir"), 0o755) == 0, "a directory");
+    check!(h, sys::mkdir(&p("full"), 0o755) == 0, "another");
+    check!(h, sys::write_file(&p("full/x"), b"x"), "with something in it");
+    check!(h, sys::write_file(&p("file"), b"data"), "a file");
+
+    check_fails!(h, sys::rename(&p("dir"), &p("file")), libc::ENOTDIR, "a directory onto a file");
+    check!(h, sys::read_file(&p("file")).as_deref() == Some(b"data"), "the file is still the file");
+    check!(h, sys::stat(&p("dir")).is_some_and(|s| sys::is_dir(&s)), "the directory is where it was");
+    // Put back whatever a wrong answer took away, so the rest asks about the
+    // same tree.
+    let _ = sys::rmdir(&p("file"));
+    let _ = sys::write_file(&p("file"), b"data");
+    let _ = sys::mkdir(&p("dir"), 0o755);
+
+    check_fails!(h, sys::rename(&p("file"), &p("dir")), libc::EISDIR, "a file onto an empty directory");
+    check!(h, sys::stat(&p("dir")).is_some_and(|s| sys::is_dir(&s)), "which is still a directory");
+    check!(h, sys::read_file(&p("file")).as_deref() == Some(b"data"), "and the file is still there");
+    let _ = sys::unlink(&p("dir"));
+    let _ = sys::mkdir(&p("dir"), 0o755);
+    let _ = sys::write_file(&p("file"), b"data");
+
+    check_fails!(h, sys::rename(&p("dir"), &p("full")), libc::ENOTEMPTY, "a directory onto a full one");
+    check_fails!(h, sys::rename(&p("full"), &p("full/in")), libc::EINVAL, "a directory into itself");
+    check!(h, sys::rename(&p("full"), &p("full")) == 0, "a full directory onto itself: errno {}", sys::errno());
+    check!(h, sys::read_file(&p("full/x")).as_deref() == Some(b"x"), "keeps what is in it");
+
+    // Onto itself: nothing happens, and the link count says so.
+    check!(h, sys::rename(&p("file"), &p("file")) == 0, "a file onto itself: errno {}", sys::errno());
+    check!(h, nlink("file") == Some(1), "one name, one link: {:?}", nlink("file"));
+
+    // Two names of one file: nothing happens either, and both names stay.
+    check!(h, sys::link(&p("file"), &p("other")) == 0, "a second name: errno {}", sys::errno());
+    check!(h, sys::rename(&p("file"), &p("other")) == 0, "renaming one onto the other: errno {}", sys::errno());
+    check!(h, nlink("file") == Some(2), "the source name is still there: {:?}", nlink("file"));
+    check!(h, nlink("other") == Some(2), "and so is the destination: {:?}", nlink("other"));
+    // What the bookkeeping was left at: each name still opens and unlinks.
+    check!(h, sys::read_file(&p("file")).as_deref() == Some(b"data"), "the source reads");
+    check!(h, sys::unlink(&p("file")) == 0, "and unlinks: errno {}", sys::errno());
+    let fd = sys::open(&p("file"), O_WRONLY | O_CREAT | O_EXCL, 0o644);
+    check!(h, fd >= 0, "and its name is free again: errno {}", sys::errno());
+    sys::close(fd);
+    check!(h, nlink("other") == Some(1), "the other name is the only link left: {:?}", nlink("other"));
+
+    check!(h, sys::rename(&p("dir"), &p("newdir")) == 0, "a directory to a free name");
+    check!(h, sys::mkdir(&p("dir2"), 0o755) == 0, "one more");
+    check!(h, sys::rename(&p("dir2"), &p("newdir")) == 0, "and over an empty one: errno {}", sys::errno());
+}
+
+/// Entries read from `fd` by `getdents64`, `buf` bytes at a time, as
+/// `(d_off, name)`; at most `max` of them, or all.
+fn listing(fd: i32, buf: usize, max: usize) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    let mut b = vec![0u8; buf];
+    while out.len() < max {
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, b.as_mut_ptr(), b.len()) };
+        if n <= 0 {
+            break;
+        }
+        let mut at = 0;
+        while at < n as usize && out.len() < max {
+            let off = i64::from_le_bytes(b[at + 8..at + 16].try_into().unwrap());
+            let len = u16::from_le_bytes(b[at + 16..at + 18].try_into().unwrap()) as usize;
+            let name = &b[at + 19..at + len];
+            let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            out.push((off, String::from_utf8_lossy(&name[..end]).into_owned()));
+            at += len;
+        }
+    }
+    out
+}
+
+/// A `d_off` is a place to resume from, for as long as the descriptor lives:
+/// seeking to one answers every entry after it that is still there, once, even
+/// when names have come and gone since it was read.
+fn t_directory_positions(h: &mut Harness, d: &Dir) {
+    h.group("directory-positions");
+    check!(h, sys::mkdir(&d.p("dp"), 0o755) == 0, "a directory");
+    let p = |name: &str| d.p(&format!("dp/{name}"));
+    const N: usize = 300;
+    let mut all_made = true;
+    for i in 0..N {
+        all_made &= sys::write_file(&p(&format!("entry{i:03}")), b"");
+    }
+    check!(h, all_made, "with {N} files in it");
+    let fd = sys::open(&d.p("dp"), O_RDONLY, 0);
+    check!(h, fd >= 0, "opening it");
+    let all = listing(fd, 700, usize::MAX);
+    check!(h, all.len() == N + 2, "the whole listing, a few at a time: {} entries", all.len());
+
+    // Every position, one entry past each: the listing is the rest of `all`.
+    let mut wrong = Vec::new();
+    for i in (0..all.len()).step_by(7) {
+        let at = sys::lseek(fd, all[i].0, libc::SEEK_SET);
+        let rest: Vec<_> = listing(fd, 4096, 3).into_iter().map(|e| e.1).collect();
+        let want: Vec<_> = all[i + 1..].iter().take(3).map(|e| e.1.clone()).collect();
+        if at != all[i].0 || rest != want {
+            wrong.push((i, at, rest));
+        }
+    }
+    check!(h, wrong.is_empty(), "resuming at a d_off: wrong at {:?}", wrong.first());
+
+    // Names come and go on both sides of the position.
+    let mid = all.len() / 2;
+    let is_file = |n: &str| n.starts_with("entry");
+    let gone: Vec<String> = all
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| is_file(&e.1) && i % 5 == 0)
+        .map(|(_, e)| e.1.clone())
+        .collect();
+    for name in &gone {
+        sys::unlink(&p(name));
+    }
+    for i in 0..40 {
+        sys::write_file(&p(&format!("later{i:02}")), b"");
+    }
+    let mut want: Vec<String> = all[mid + 1..].iter().map(|e| e.1.clone()).filter(|n| !gone.contains(n)).collect();
+    for buf in [4096usize, 300] {
+        check!(h, sys::lseek(fd, all[mid].0, libc::SEEK_SET) == all[mid].0, "seeking back to the middle");
+        // What was made since may or may not be listed; POSIX leaves it open.
+        let mut rest: Vec<String> = listing(fd, buf, usize::MAX)
+            .into_iter()
+            .map(|e| e.1)
+            .filter(|n| !n.starts_with("later"))
+            .collect();
+        rest.sort();
+        want.sort();
+        let extra: Vec<_> = rest.iter().filter(|n| !want.contains(n)).collect();
+        let missing: Vec<_> = want.iter().filter(|n| !rest.contains(n)).collect();
+        check!(
+            h,
+            extra.is_empty() && missing.is_empty() && rest.len() == want.len(),
+            "after the middle, {buf} bytes at a time: {} entries, wanted {}; not expected {extra:?}, missing {missing:?}",
+            rest.len(),
+            want.len()
+        );
+    }
+
+    // A rewind starts over, and sees the directory as it is now.
+    sys::lseek(fd, 0, libc::SEEK_SET);
+    let now = listing(fd, 4096, usize::MAX);
+    check!(
+        h,
+        now.len() == N + 2 - gone.len() + 40,
+        "after a rewind: {} entries, wanted {}",
+        now.len(),
+        N + 2 - gone.len() + 40
+    );
+    sys::close(fd);
+}
+
 fn t_unlink_rmdir(h: &mut Harness, d: &Dir) {
     h.group("unlink");
     check!(
@@ -1906,10 +2138,13 @@ fn main() -> std::process::ExitCode {
     t_hardlink(&mut h, &d);
     t_symlink(&mut h, &d);
     t_rename(&mut h, &d);
+    t_rename_kinds(&mut h, &d);
+    t_last_component(&mut h, &d);
     t_unlink_rmdir(&mut h, &d);
     t_open_unlinked(&mut h, &d);
     t_mkdir(&mut h, &d);
     t_directory_listing(&mut h, &d);
+    t_directory_positions(&mut h, &d);
     t_fifo(&mut h, &d);
     t_root_listing(&mut h);
     t_attribute_race(&mut h, &d);

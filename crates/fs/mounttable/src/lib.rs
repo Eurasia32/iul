@@ -318,11 +318,18 @@ pub fn mount_find(path: &CStr) -> MountRef {
 ///
 /// `buf` holds a NUL-terminated normalised guest path, and the answer's path
 /// is too -- the trim only moves the contents down.
+///
+/// A mount's own root is the **empty** path, the machine's root included,
+/// whether the caller spelled that one `""` as the path walk does or `/`. The
+/// root mount used to be handed `/` as it came, which is no name there: fakefs
+/// keys its root row on the empty blob, and realfs takes the slash off and asks
+/// the host for `""`. The write permission a create needs on the directory
+/// above it was asked of `/`, found nothing, and so refused nothing.
 pub fn find_mount_and_trim_path(buf: &mut [u8]) -> MountRef {
     let len = buf.iter().position(|&b| b == 0).expect("a NUL-terminated path");
     let path = CStr::from_bytes_with_nul(&buf[..=len]).expect("the first NUL ends it");
     let mount = mount_find(path);
-    let point = point_of(&mount).len();
+    let point = if &buf[..len] == b"/" { len } else { point_of(&mount).len() };
     // `copy_within` is `memmove`: the two ranges overlap whenever the point is
     // shorter than what follows it, which is every path below a mount point.
     buf.copy_within(point..len, 0);

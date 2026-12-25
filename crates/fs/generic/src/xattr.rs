@@ -44,21 +44,21 @@ pub fn generic_xattr(
         Err(e) => return e as isize,
     };
     let mount = Mount::of(&mut path);
-    let changes = changes(&call);
+    // A set or a removal may add or take away a `security.capability`, which
+    // [`super::killpriv`]'s mark has to hear about.
+    let changes = call.changes();
+    if changes && let Err(e) = mount.writable(&path) {
+        return e as isize;
+    }
     let r = mount.fs().xattr(mount.get(), path.as_cstr(), call, follow_links);
     if changes
         && r >= 0
         && let Ok(st) = mount.stat(&path)
     {
         fs_inode::privs_changed_at(mount.get(), st.inode);
+        notify_touched(&mount, &path, inotify::IN_ATTRIB);
     }
     r
-}
-
-/// A set or a removal may add or take away a `security.capability`, which
-/// [`super::killpriv`]'s mark has to hear about.
-fn changes(call: &ffi::XattrCall) -> bool {
-    matches!(call, ffi::XattrCall::Set { .. } | ffi::XattrCall::Remove { .. })
 }
 
 /// The same on an open descriptor. As [`generic_xattr`].
@@ -71,10 +71,14 @@ pub fn generic_fxattr(fd: &ffi::fd, call: ffi::XattrCall) -> isize {
     let Some(fs) = fd.mount().and_then(|mount| mount.fs) else {
         return EOPNOTSUPP as isize;
     };
-    let changes = changes(&call);
+    let changes = call.changes();
+    if changes && fd.mount().is_some_and(ffi::mount::read_only) {
+        return errno::EROFS as isize;
+    }
     let r = fs.fxattr(fd, call);
     if changes && r >= 0 {
         super::killpriv::privs_changed(fd);
+        fd_touched(fd, inotify::IN_ATTRIB);
     }
     r
 }
