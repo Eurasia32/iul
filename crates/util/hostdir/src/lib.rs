@@ -7,13 +7,24 @@
 //! `realfs_close`, with every `readdir`, `telldir` and `seekdir` an `unsafe`
 //! call on the raw pointer. This type is the one place that holds it.
 //!
-//! **Why not `rustix::fs::Dir`.** It has no `telldir`, so the cookie a guest's
-//! `lseek(SEEK_CUR)` answers with cannot be read from it; and after one
-//! failed `readdir` it reports end-of-directory for ever, where this kernel
-//! reports the error each time and lets the guest decide.
+//! # A position is a count, and what was read is kept
+//!
+//! A cookie is how many entries come before it, and every entry read since the
+//! last rewind is kept so that the count still means the same one after names
+//! have been made and removed. A guest is given a cookie with every entry it
+//! lists (`d_off`), so they have to cost nothing to make.
+//!
+//! The host's `telldir` made them until 2026-12-25. Darwin's allocates a record
+//! for each position it gives out, keeps it until `closedir`, and looks through
+//! all of them for the next -- so a listing cost its length squared: 28 us an
+//! entry at 24,000 of them against 1.5 at 1,500, on an arm64 Mac.
+//!
+//! **Why not `rustix::fs::Dir`.** After one failed `readdir` it reports
+//! end-of-directory for ever, where this kernel reports the error each time and
+//! lets the guest decide.
 //!
 //! **The lock.** `readdir` on one `DIR` is not safe from two threads, and a
-//! `telldir`/`readdir`/`seekdir` sequence is one operation to a caller.
+//! `tell`/`read`/`seek` sequence is one operation to a caller.
 //! `sys_getdents64` holds the description's lock across a whole listing, which
 //! covers the second; the `Mutex` here makes the first a property of the type
 //! rather than of its callers.
@@ -23,7 +34,26 @@ use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard};
 
-pub struct HostDir(Mutex<NonNull<libc::DIR>>);
+pub struct HostDir(Mutex<Stream>);
+
+struct Stream {
+    dir: NonNull<libc::DIR>,
+    /// Every entry the host has given since the last rewind, in order.
+    seen: Vec<Seen>,
+    /// Their names, end to end.
+    names: Vec<u8>,
+    /// How many of `seen` come before the position. The host's own stream is
+    /// always at the end of them.
+    at: usize,
+}
+
+struct Seen {
+    ino: u64,
+    kind: u8,
+    /// Where its name ends in `Stream::names`; it begins where the one before
+    /// it ends.
+    name_end: usize,
+}
 
 // SAFETY: a `DIR` is not tied to the thread that opened it, and every use of
 // the pointer is under the mutex.
@@ -37,6 +67,47 @@ pub struct Entry<'a> {
     /// The host's `DT_*`, which is Linux's numbering.
     pub kind: u8,
     pub name: &'a [u8],
+    /// Whether it was read before, and is what was there then: a name that has
+    /// been removed since is still answered.
+    pub again: bool,
+}
+
+impl Stream {
+    /// Read one more entry from the host into `seen`. `false` at the end.
+    ///
+    /// `readdir` reports both "end" and "error" as null and tells them apart
+    /// by `errno`, which it does not otherwise set -- so `errno` is cleared
+    /// first.
+    fn extend(&mut self) -> io::Result<bool> {
+        clear_errno();
+        // SAFETY: the stream is open and `&mut self` makes this the only call.
+        let dirent = unsafe { libc::readdir(self.dir.as_ptr()) };
+        if dirent.is_null() {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(0) | None => Ok(false),
+                _ => Err(err),
+            };
+        }
+        // SAFETY: `readdir` answered a valid entry, which stays valid until
+        // the next call on this stream.
+        let d = unsafe { &*dirent };
+        let name = unsafe { std::ffi::CStr::from_ptr(d.d_name.as_ptr()) }.to_bytes();
+        // How many there are is the directory's to say, and a guest can make
+        // as many as it likes: an error, not an abort.
+        let no_room = |_| io::Error::from_raw_os_error(libc::ENOMEM);
+        self.seen.try_reserve(1).map_err(no_room)?;
+        self.names.try_reserve(name.len()).map_err(no_room)?;
+        self.names.extend_from_slice(name);
+        self.seen.push(Seen { ino: d.d_ino, kind: d.d_type, name_end: self.names.len() });
+        Ok(true)
+    }
+
+    fn entry(&self, index: usize, again: bool) -> Entry<'_> {
+        let start = index.checked_sub(1).map_or(0, |before| self.seen[before].name_end);
+        let Seen { ino, kind, name_end } = self.seen[index];
+        Entry { ino, kind, name: &self.names[start..name_end], again }
+    }
 }
 
 impl HostDir {
@@ -49,57 +120,49 @@ impl HostDir {
         let dir = unsafe { libc::fdopendir(fd.as_raw_fd()) };
         let dir = NonNull::new(dir).ok_or_else(io::Error::last_os_error)?;
         let _owned_by_the_stream = fd.into_raw_fd();
-        Ok(Self(Mutex::new(dir)))
+        Ok(Self(Mutex::new(Stream { dir, seen: Vec::new(), names: Vec::new(), at: 0 })))
     }
 
-    fn lock(&self) -> MutexGuard<'_, NonNull<libc::DIR>> {
+    fn lock(&self) -> MutexGuard<'_, Stream> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The next entry, handed to `f`; `Ok(None)` at the end.
-    ///
-    /// `readdir` reports both "end" and "error" as null and tells them apart
-    /// by `errno`, which it does not otherwise set -- so `errno` is cleared
-    /// first. The entry is only valid until the next call on the stream,
-    /// which the lock held across `f` is what guarantees.
     pub fn read<R>(&self, f: impl FnOnce(Entry<'_>) -> R) -> io::Result<Option<R>> {
-        let dir = self.lock();
-        clear_errno();
-        // SAFETY: the stream is open and the lock makes this the only call.
-        let dirent = unsafe { libc::readdir(dir.as_ptr()) };
-        if dirent.is_null() {
-            let err = io::Error::last_os_error();
-            return match err.raw_os_error() {
-                Some(0) | None => Ok(None),
-                _ => Err(err),
-            };
+        let mut s = self.lock();
+        let again = s.at < s.seen.len();
+        if !again && !s.extend()? {
+            return Ok(None);
         }
-        // SAFETY: `readdir` answered a valid entry, which stays valid until
-        // the next call on this stream -- after `f` returns and the lock goes.
-        let d = unsafe { &*dirent };
-        let name = unsafe { std::ffi::CStr::from_ptr(d.d_name.as_ptr()) }.to_bytes();
-        Ok(Some(f(Entry { ino: d.d_ino, kind: d.d_type, name })))
+        s.at += 1;
+        Ok(Some(f(s.entry(s.at - 1, again))))
     }
 
-    /// `telldir`: a cookie that only [`HostDir::seek`] means anything to.
+    /// The position: a cookie for [`HostDir::seek`], good until a rewind.
     pub fn tell(&self) -> i64 {
-        let dir = self.lock();
-        // SAFETY: the stream is open, under the lock.
-        unsafe { libc::telldir(dir.as_ptr()) }
+        self.lock().at as i64
     }
 
-    /// `seekdir` to a cookie from [`HostDir::tell`].
+    /// Go to a position from [`HostDir::tell`]. 0 is a rewind, which reads the
+    /// directory again and sees what has changed. One past what has been read
+    /// -- another stream's, or a guess -- is that many entries on, or the end.
     pub fn seek(&self, cookie: i64) {
-        let dir = self.lock();
-        // SAFETY: the stream is open, under the lock. A cookie that did not
-        // come from `telldir` is the host's to interpret; it is not memory.
-        unsafe { libc::seekdir(dir.as_ptr(), cookie as libc::c_long) };
+        let mut s = self.lock();
+        let want = usize::try_from(cookie).unwrap_or(0);
+        if want == 0 {
+            // SAFETY: the stream is open, under the lock.
+            unsafe { libc::rewinddir(s.dir.as_ptr()) };
+            s.seen.clear();
+            s.names.clear();
+        }
+        while s.seen.len() < want && matches!(s.extend(), Ok(true)) {}
+        s.at = want.min(s.seen.len());
     }
 }
 
 impl Drop for HostDir {
     fn drop(&mut self) {
-        let dir = *self.0.get_mut().unwrap_or_else(|p| p.into_inner());
+        let dir = self.0.get_mut().unwrap_or_else(|p| p.into_inner()).dir;
         // SAFETY: the stream is open and this is its only owner. `closedir`
         // closes the descriptor `open` was given as well.
         unsafe { libc::closedir(dir.as_ptr()) };
@@ -159,15 +222,37 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A position nobody gave out: past the end is the end, and one on another
+    /// stream over the same directory is as many entries on.
+    #[test]
+    fn a_position_past_what_was_read_is_that_far_on() {
+        let (root, dir) = dir_with(&["a", "b", "c"]);
+        let all: Vec<_> = std::iter::from_fn(|| dir.read(|e| e.name.to_vec()).unwrap()).collect();
+        assert_eq!(all.len(), 5);
+        let other = HostDir::open(fs::File::open(&root).unwrap().into()).unwrap();
+        other.seek(3);
+        assert_eq!((other.tell(), other.read(|e| (e.name.to_vec(), e.again)).unwrap()), (3, Some((all[3].clone(), false))));
+        other.seek(1);
+        assert_eq!(other.read(|e| (e.name.to_vec(), e.again)).unwrap(), Some((all[1].clone(), true)));
+        other.seek(1000);
+        assert!(other.read(|_| ()).unwrap().is_none());
+        assert_eq!(other.tell(), 5);
+        other.seek(-1);
+        assert_eq!(other.tell(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Every cookie of a listing answers what followed it, for as long as the
     /// stream is open, whatever happens to the directory meanwhile.
     #[test]
     fn a_cookie_outlives_what_happens_to_the_directory() {
         let all: Vec<String> = (0..500).map(|i| format!("n{i:03}")).collect();
-        let (root, dir) = dir_with(&["positions"]);
+        let (root, _) = dir_with(&["positions"]);
         for n in &all {
             fs::write(root.join(n), b"").unwrap();
         }
+        // Opened once they are there: a stream reads ahead as it is made.
+        let dir = HostDir::open(fs::File::open(&root).unwrap().into()).unwrap();
         let mut seen = Vec::new();
         while let Some(name) = dir.read(|e| e.name.to_vec()).unwrap() {
             seen.push((name, dir.tell()));
@@ -207,9 +292,8 @@ mod tests {
 
     /// A listing costs what its length says, and not its square.
     ///
-    /// `sys_getdents64` asks for a position after every entry, and Darwin's
-    /// `telldir` keeps each one it gives out in a list and searches that list
-    /// for the next. At 24,000 entries that was most of the time.
+    /// `sys_getdents64` asks for a position after every entry. See the module
+    /// comment for what the host's `telldir` made of that.
     #[test]
     fn a_listing_costs_the_same_per_entry_however_long_it_is() {
         let per_entry = |n: usize| {
@@ -255,7 +339,7 @@ mod tests {
         let raw = {
             let d = dir.lock();
             // SAFETY: the stream is open.
-            unsafe { libc::dirfd(d.as_ptr()) }
+            unsafe { libc::dirfd(d.dir.as_ptr()) }
         };
         let ino = |fd| {
             let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();

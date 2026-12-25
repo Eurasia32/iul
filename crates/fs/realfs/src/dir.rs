@@ -54,6 +54,22 @@ pub(crate) fn realfs_readdir(fd: &ffi::fd) -> Result<Option<ffi::dir_entry>, c_i
             // passes through. Darwin reports DT_UNKNOWN for some filesystems,
             // which is the value the guest should see in that case anyway.
             entry.type_ = e.kind;
+            // One that was read before, by a caller that went back to it: what
+            // has that name now, and nothing if it has been removed since. One
+            // lookup for each, and a listing goes back over one entry a
+            // buffer -- the one that did not fit.
+            if e.again
+                && let Some(host) = fd.host()
+            {
+                match rustix::fs::statat(host, e.name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => {
+                        entry.inode = st.st_ino;
+                        entry.type_ = (st.st_mode >> 12) as u8 & 0xf;
+                    }
+                    Err(rustix::io::Errno::NOENT) => return None,
+                    Err(_) => {}
+                }
+            }
             Some(entry)
         });
         match next {
@@ -80,10 +96,9 @@ pub(crate) fn realfs_seekdir(fd: &ffi::fd, ptr: c_ulong) {
 /// Called by the VFS with a live descriptor.
 pub unsafe fn realfs_lseek(fd: &ffi::fd, offset: i64, whence: c_int) -> i64 {
     unsafe {
-        // A directory that has been read from is positioned by seekdir, whose
-        // cookies are the only thing telldir's results mean anything to -- so
-        // every whence has to be answered in those terms, not in the host
-        // descriptor's bytes.
+        // A directory is positioned in its stream's terms -- entries, which is
+        // what a `d_off` counts -- and never in the host descriptor's, which
+        // the stream shares and reads on from.
         //
         // `SEEK_CUR` used to fall through to the host, which for a directory
         // opened with `opendir` answers a byte offset into the host's own
@@ -94,7 +109,7 @@ pub unsafe fn realfs_lseek(fd: &ffi::fd, offset: i64, whence: c_int) -> i64 {
         //
         // A negative `SEEK_SET` used to be passed to `seekdir` and *returned*,
         // and -1 as an offset is EPERM to a caller. Linux answers EINVAL.
-        if fd.dir.get().is_some() {
+        if u32::from(fd.type_) & ffi::S_IFMT == ffi::S_IFDIR && stream(fd).is_some() {
             match whence as u32 {
                 ffi::LSEEK_SET => {
                     if offset < 0 {
@@ -116,10 +131,14 @@ pub unsafe fn realfs_lseek(fd: &ffi::fd, offset: i64, whence: c_int) -> i64 {
                     }
                     return new;
                 }
-                // SEEK_END and the two data/hole whences are the host's, which
-                // for a directory answers what the host filesystem thinks. A
-                // caller that seeks a directory to its end is not asking a
-                // question with a portable answer.
+                // After the last entry. The offset is not looked at: a caller
+                // that seeks a directory from its end is not asking a question
+                // with a portable answer.
+                ffi::LSEEK_END => {
+                    realfs_seekdir(fd, i64::MAX as c_ulong);
+                    return realfs_telldir(fd) as i64;
+                }
+                // The two data/hole whences are the host's.
                 _ => {}
             }
         }
