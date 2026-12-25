@@ -146,6 +146,116 @@ fn main() {
     check!(h, w == pid && libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
         "and the parked sender gets through: status={st:#x}");
 
+    h.group("a receive that cannot store what it took");
+    // The message is gone and its room is there, so a sender waiting for that
+    // room goes on. `msgp` is no address.
+    let r = msgsnd(id, 1, b"012345678", 0);
+    check!(h, r.0 == 0 && counts(id) == (10, 2), "the queue is full: {r:?} {:?}", counts(id));
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let (r, _) = msgsnd(id, 5, b"waited", 0);
+        unsafe { libc::_exit(if r == 0 { 0 } else { 1 }) };
+    }
+    unsafe { libc::usleep(200_000) };
+    // The nine bytes, by their place: the first message is the one byte.
+    let (r, _, _, text) = msgrcv(id, 32, 0, 0);
+    check!(h, r == 1 && text == b"x", "one byte of room: {r} {text:?}");
+    let r = unsafe { libc::syscall(libc::SYS_msgrcv, id, 8usize, 32usize, 0usize, 0) };
+    check!(h, r == -1 && guest_tests::sys::errno() == libc::EFAULT, "EFAULT: {r}");
+    let mut st = 0;
+    let through = (0..100).any(|_| {
+        unsafe { libc::usleep(20_000) };
+        unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) == pid }
+    });
+    check!(h, through && st == 0, "the sender got through: status={st:#x}");
+    if !through {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+    }
+    let (r, _, t, _) = msgrcv(id, 32, 0, IPC_NOWAIT);
+    check!(h, (r, t) == (6, 5), "and its message is the only one: {r} {t}");
+
+    h.group("a stop while waiting");
+    // Job control ends no wait: with no handler run, the call goes on.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let (r, e, _, _) = msgrcv(id, 32, 0, 0);
+        unsafe { libc::_exit(if r == 5 { 0 } else { e }) };
+    }
+    unsafe {
+        libc::usleep(200_000);
+        libc::kill(pid, libc::SIGSTOP);
+        libc::waitpid(pid, &mut st, libc::WUNTRACED);
+        check!(h, libc::WIFSTOPPED(st), "stopped: {st:#x}");
+        libc::kill(pid, libc::SIGCONT);
+        libc::usleep(200_000);
+    }
+    msgsnd(id, 1, b"after", 0);
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+        "msgrcv answers the message that came after it was continued: status={st:#x}");
+
+    // And a handler ends it, `SA_RESTART` or not.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        extern "C" fn nothing(_: libc::c_int) {}
+        let (r, e, _, _) = unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = nothing as *const () as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+            msgrcv(id, 32, 0, 0)
+        };
+        unsafe { libc::_exit(if r == -1 && e == libc::EINTR { 0 } else { 1 }) };
+    }
+    unsafe {
+        libc::usleep(200_000);
+        libc::kill(pid, libc::SIGUSR1);
+        libc::usleep(200_000);
+    }
+    msgsnd(id, 1, b"later", 0);
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "EINTR after a handler: status={st:#x}");
+    msgrcv(id, 32, 0, IPC_NOWAIT);
+
+    if unsafe { libc::geteuid() } == 0 {
+        h.group("the group of a queue");
+        // Readable by group 4321 alone, and asked for by somebody else.
+        let mut ds = [0u8; 120];
+        let theirs = msgget(0x6eab_5556, 0o640 | IPC_CREAT);
+        msgctl(theirs, IPC_STAT, ds.as_mut_ptr() as u64);
+        ds[8..12].copy_from_slice(&4321u32.to_le_bytes());
+        check!(h, msgctl(theirs, IPC_SET, ds.as_mut_ptr() as u64) == 0, "its group is 4321");
+        let asked = |groups: &[u32], mode: i32| {
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                unsafe {
+                    libc::setgroups(groups.len() as _, groups.as_ptr());
+                    libc::setresgid(1234, 1234, 1234);
+                    libc::setresuid(1234, 1234, 1234);
+                }
+                let r = msgget(0x6eab_5556, mode);
+                unsafe { libc::_exit(if r == theirs { 0 } else { guest_tests::sys::errno() }) };
+            }
+            let mut st = 0;
+            unsafe { libc::waitpid(pid, &mut st, 0) };
+            libc::WEXITSTATUS(st)
+        };
+        let r = asked(&[], 0o400);
+        check!(h, r == libc::EACCES, "nobody of it may not read: {r}");
+        let r = asked(&[4321], 0o400);
+        check!(h, r == 0, "a supplementary group is a group: {r}");
+        let r = asked(&[4321], 0o600);
+        check!(h, r == libc::EACCES, "which may not write: {r}");
+        for mode in [0o020, 0o002] {
+            let r = asked(&[4321], mode);
+            check!(h, r == libc::EACCES, "whichever class of the mode asks to, {mode:#o}: {r}");
+        }
+        let r = asked(&[], 0);
+        check!(h, r == 0, "and asking for nothing needs nothing: {r}");
+        msgctl(theirs, IPC_RMID, 0);
+    }
+
     h.group("removal wakes waiters");
 
     let doomed = msgget(IPC_PRIVATE, 0o600 | IPC_CREAT);

@@ -99,6 +99,10 @@ fn now() -> i64 {
 }
 
 /// The calling task's identity, for the permission checks.
+fn in_group(gid: u32) -> bool {
+    taskview::with_current_creds(|c| c.in_group(gid)).unwrap_or(false)
+}
+
 fn creds() -> (Caller, u32, u32) {
     // With no task this dereferenced null; it answers what `capable` and
     // `current_fsids` answer for one now.
@@ -128,12 +132,12 @@ fn find(id: i32, want: u16) -> Result<Arc<SemSet>, Errno> {
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
         .ok_or(Errno::EINVAL)?;
-    let (caller, euid, egid) = creds();
+    let (caller, euid, _) = creds();
     let perm = set.state.lock().perm;
     if set.state.lock().removed {
         return Err(Errno::EIDRM);
     }
-    may(&perm, caller.ipc_owner, euid, egid, want)?;
+    may(&perm, caller.ipc_owner, euid, in_group, want)?;
     Ok(set)
 }
 
@@ -159,7 +163,7 @@ pub fn sys_semget(key: i32, nsems: c_int, flags: c_int) -> Result<i64, Errno> {
             drop(s);
             // A lookup needs whatever the caller asked for in the mode, which
             // for the ordinary `semget(key, n, 0o600)` is read and write.
-            may(&perm, caller.ipc_owner, euid, egid, f.mode >> 6)?;
+            may(&perm, caller.ipc_owner, euid, in_group, f.wanted())?;
             return Ok(id as i64);
         }
         if !f.create {
