@@ -8,9 +8,9 @@
 //! webpack, an editor's index.
 //!
 //! What lives here is the part that is a data structure and a wire format: who
-//! is watching what, which events they asked for, and the byte layout a read
-//! returns. What stays in C is where the events come from — the VFS operations
-//! that create, delete, rename and modify things.
+//! is watching what, which events they asked for, which of them a change is
+//! told to, and the byte layout a read returns. Where a change comes from is
+//! the VFS and the descriptor calls, through `crates/fs/fdobj`'s `watch`.
 //!
 //! The record, as an aarch64 guest reads it:
 //!
@@ -28,6 +28,7 @@
 //! `fs/cmsg-rs` were both written to make impossible.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 mod model;
 
@@ -43,26 +44,47 @@ pub use model::*;
 // The hook the filesystem calls
 // ---------------------------------------------------------------------------
 
-/// What a filesystem event is handed to.
-///
-/// `path` is a normalized guest path, `mask` one event, and `cookie` pairs the
-/// two halves of a rename.
-pub type NotifyFn = fn(path: &[u8], mask: u32, cookie: u32);
+/// What a change is handed to.
+pub type ReportFn = fn(&Change<'_>);
 
 /// Installed once by `crates/kernel/inotifycalls`, which owns the instances.
-static HOOK: OnceLock<NotifyFn> = OnceLock::new();
+static HOOK: OnceLock<ReportFn> = OnceLock::new();
+
+/// Everything any watch asked for. See [`wanted`].
+static WANTED: AtomicU32 = AtomicU32::new(0);
 
 /// Install the dispatcher. The first call wins; later ones are ignored, which
 /// makes this safe to call from every `inotify_init1`.
-pub fn set_notify_hook(f: NotifyFn) {
+pub fn set_report_hook(f: ReportFn) {
     let _ = HOOK.set(f);
 }
 
-/// Hand one event to whatever is watching.
+/// The registry, saying what its watches ask for between them. Under its lock.
+pub fn set_wanted(mask: u32) {
+    WANTED.store(mask, Ordering::Relaxed);
+}
+
+/// The registry, for one more watch. Under its lock.
+pub fn want_also(mask: u32) {
+    WANTED.fetch_or(mask | IN_IGNORED, Ordering::Relaxed);
+}
+
+/// Whether any watch asked for any of `mask` -- `IN_IGNORED` for "is there a
+/// watch at all".
+///
+/// Read without a lock, on every write: a change should cost nothing measurable
+/// when nobody is watching for it, and describing one takes a `stat` or two.
+/// One that races the very first `inotify_add_watch` is one the watcher had not
+/// asked about yet.
+pub fn wanted(mask: u32) -> bool {
+    WANTED.load(Ordering::Relaxed) & mask != 0
+}
+
+/// Hand one change to whatever is watching.
 ///
 /// # Why the indirection
 ///
-/// The descriptor layer and the VFS produce these events and the *syscalls*
+/// The descriptor layer and the VFS produce these changes and the *syscalls*
 /// consume them, so the direct call went downward-to-upward:
 /// `crates/fs/fdobj` depended on `crates/kernel/inotifycalls`, which depends
 /// on `crates/fs/poll`, which reaches `fs/fdobj` again — a cycle cargo
@@ -71,26 +93,10 @@ pub fn set_notify_hook(f: NotifyFn) {
 /// that owns the instances installs it.
 ///
 /// Nothing is installed until the first `inotify_init1`, and nothing can be
-/// watching before then, so an event before that is dropped rather than
+/// watching before then, so a change before that is dropped rather than
 /// queued.
-/// The cookie for the next rename.
-///
-/// Linux uses one cookie per rename so a watcher can match `IN_MOVED_FROM` with
-/// `IN_MOVED_TO`; any value will do as long as it does not repeat while both
-/// halves are still queued.
-///
-/// Here rather than in `crates/kernel/inotifycalls` for the reason
-/// [`notify_path`] gives: the VFS is what renames, and reaching up to the
-/// syscall crate for a counter is the edge that made `fs-generic` ->
-/// `kernel-inotifycalls` -> `kernel-pathcalls` -> `kernel-fdattr` ->
-/// `fs-generic` a cycle.
-pub fn next_cookie() -> u32 {
-    static COOKIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    COOKIE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn notify_path(path: &[u8], mask: u32, cookie: u32) {
+pub fn report(change: &Change<'_>) {
     if let Some(f) = HOOK.get() {
-        f(path, mask, cookie);
+        f(change);
     }
 }

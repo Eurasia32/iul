@@ -79,7 +79,7 @@ pub fn fakefs_rs_stat(mount: &ffi::mount, path: &CStr) -> Result<ffi::statbuf, c
     // A hook-routed path bypasses meta.db, so it is answered from the host
     // alone. Asked first, because the answer decides whether the database is
     // consulted at all.
-    if let Some((host, true)) = translate(path_c) {
+    if let Some((host, true)) = translate(mount, path_c) {
         let Some(host_stat) = host_lstat(&host, false) else {
             return Err(kernel_errno::errno_map());
         };
@@ -100,7 +100,7 @@ pub fn fakefs_rs_stat(mount: &ffi::mount, path: &CStr) -> Result<ffi::statbuf, c
     if looked.is_none() {
         // A path under a bind mount gets its row made on first access, so that
         // the host tree can be grafted in without copying it.
-        if !is_under_bind_mount(path_c) {
+        if !is_under_bind_mount(mount, path_c) {
             return Err(ENOENT);
         }
         if ensure_inode(mount, path_c) == 0 {
@@ -117,7 +117,7 @@ pub fn fakefs_rs_stat(mount: &ffi::mount, path: &CStr) -> Result<ffi::statbuf, c
     // through realfs: realfs uses AT_SYMLINK_NOFOLLOW, which for the mount
     // point itself answers about the symlink that implements the graft rather
     // than about the directory it names.
-    if let Some((host, _)) = translate(path_c) {
+    if let Some((host, _)) = translate(mount, path_c) {
         let Some(host_stat) = host_lstat(&host, true) else {
             return Err(kernel_errno::errno_map());
         };
@@ -165,7 +165,7 @@ pub fn fakefs_rs_fstat(fd: &ffi::fd) -> Result<ffi::statbuf, c_int> {
     if realfs::realfs_getpath(fd, &mut buf) == 0 {
         let len = ffi::path_bytes(&buf).len();
         if let Ok(p) = CStr::from_bytes_with_nul(&buf[..=len])
-            && matches!(translate(p), Some((_, true)))
+            && fd.mount().is_some_and(|m| matches!(translate(m, p), Some((_, true))))
         {
             let host_mode = out.mode;
             synthesise_mode(out, host_mode);

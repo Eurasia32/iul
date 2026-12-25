@@ -9,97 +9,134 @@ pub fn generic_renameat(
     dst_name: &CStr,
     flags: c_uint,
 ) -> c_int {
-    // Rename removes the source from its parent directory and puts a name in
-    // the destination's, so **both** parents need write permission -- the
-    // destination either way, because replacing an existing name changes that
-    // directory too.
-    let mut src = match normalize(
-        src_at,
-        src_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_DELETE) as c_int,
-    ) {
-        Ok(p) => p,
+    let mut src = match Entry::resolve(src_at, src_name, 0) {
+        Ok(e) => e,
         Err(e) => return e,
     };
-    let mut dst = match normalize(
-        dst_at,
-        dst_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE) as c_int,
-    ) {
-        Ok(p) => p,
+    let mut dst = match Entry::resolve(dst_at, dst_name, 0) {
+        Ok(e) => e,
         Err(e) => return e,
     };
-    if fs_mounttable::contains_mount_point(src.as_cstr()) {
-        return errno::EBUSY;
-    }
-    // A trailing slash on either name is a claim that it is a directory, and
-    // the walk enforces that only where the name *exists* -- so a destination
-    // that is not there yet arrives here having said "directory" and being
-    // about to become whatever the source is. Linux's `do_renameat2`:
-    //
-    //     if (flags & RENAME_NOREPLACE) ...
-    //     if (old_last.name[old_last.len] || new_last.name[new_last.len])
-    //             if (!d_is_dir(old_dentry)) -> ENOTDIR
-    //
-    // `rename("file", "other/")` used to move the file to `other`.
-    // Answered from the callers' strings, because a normalised path has had
-    // the slash taken off it.
-    let wrote_slash = |name: &CStr| name.to_bytes().last() == Some(&b'/');
-    if wrote_slash(src_name) || wrote_slash(dst_name) {
-        // The mount's own stat of the already-normalised source, the way
-        // `sticky_check` asks: going back through `generic_statat` would
-        // normalise a second time and it wants a directory descriptor this
-        // does not have.
-        let mut probe = PathBuf::new();
-        if probe.set(src.bytes()).is_ok() {
-            let mount = Mount::of(&mut probe);
-            let answer = mount.stat(&probe);
-            drop(mount);
-            if let Ok(st) = answer
-                && st.mode & S_IFMT != S_IFDIR
-            {
-                return errno::ENOTDIR;
-            }
-        }
-    }
-    let (src_full, dst_full) = (src.clone_buf(), dst.clone_buf());
-    // Both ends: the source leaves its directory, and an existing destination is
-    // removed from its own. sticky_check answers Ok for a destination that does
-    // not exist yet, which is the common case.
-    if let Err(e) = sticky_check(&src_full) {
-        return e;
-    }
-    if let Err(e) = sticky_check(&dst_full) {
-        return e;
-    }
-
-    let mount = Mount::of(&mut src);
-    let dst_mount = Mount::of(&mut dst);
-    if mount.as_ptr() != dst_mount.as_ptr() {
-        return errno::EXDEV;
-    }
+    let (src_full, dst_full) = (src.path.clone_buf(), dst.path.clone_buf());
+    let mount = Mount::of(&mut src.path);
+    let dst_mount = Mount::of(&mut dst.path);
+    let what = match may_rename(&mount, &src, &src_full, &dst_mount, &dst, &dst_full, flags) {
+        Ok(Some(what)) => what,
+        Ok(None) => return 0,
+        Err(e) => return e,
+    };
     let err = mount
             .fs()
             .rename(
-mount.get(), src.as_cstr(), dst.as_cstr(), flags);
-    if err >= 0 {
-        // One cookie for both halves, so a watcher can pair them.
-        let cookie = inotify::next_cookie();
-        notify(&src_full, inotify::IN_MOVED_FROM, cookie);
-        notify(&dst_full, inotify::IN_MOVED_TO, cookie);
-        notify(&src_full, inotify::IN_MOVE_SELF, 0);
+mount.get(), src.path.as_cstr(), dst.path.as_cstr(), flags);
+    if err >= 0 && inotify::wanted(inotify::IN_IGNORED) {
+        let from = name_on(mount.get(), src.path.bytes());
+        let to = name_on(mount.get(), dst.path.bytes());
+        let moved = file_on(mount.get(), &what.src);
         // An exchange moves *both* names, so vfs_rename calls fsnotify_move
         // twice, the second in the opposite direction and with its own cookie.
         // A watcher pairing by cookie sees two complete moves rather than one
         // move and two unpaired halves.
-        if flags & ffi::RENAME_EXCHANGE_ != 0 {
-            let back = inotify::next_cookie();
-            notify(&dst_full, inotify::IN_MOVED_FROM, back);
-            notify(&src_full, inotify::IN_MOVED_TO, back);
-            notify(&dst_full, inotify::IN_MOVE_SELF, 0);
+        let exchange = flags & ffi::RENAME_EXCHANGE_ != 0;
+        let replaced = what.dst.filter(|_| !exchange).map(|st| last_name(&mount, &st));
+        inotify::report(&inotify::Change::Moved { from, to, file: moved, replaced });
+        if exchange && let Some(st) = &what.dst {
+            let file = file_on(mount.get(), st);
+            inotify::report(&inotify::Change::Moved { from: to, to: from, file, replaced: None });
         }
     }
     err
+}
+
+/// What a rename is about to move, and what it finds in its place.
+struct Renamed {
+    src: ffi::statbuf,
+    dst: Option<ffi::statbuf>,
+}
+
+/// Whether the two names may be renamed, in the order Linux's `do_renameat2`
+/// asks. `src` and `dst` are relative to their mounts and the two `_full` paths
+/// are the guest's. `Ok(None)` is a rename that has nothing to do.
+///
+/// Measured by `fs_conformance`'s `last-component` and `rename-kinds`, and by
+/// `path_probe`.
+fn may_rename(
+    mount: &Mount,
+    src: &Entry,
+    src_full: &PathBuf,
+    dst_mount: &Mount,
+    dst: &Entry,
+    dst_full: &PathBuf,
+    flags: c_uint,
+) -> Result<Option<Renamed>, c_int> {
+    if mount.as_ptr() != dst_mount.as_ptr() {
+        return Err(errno::EXDEV);
+    }
+    let exchange = flags & ffi::RENAME_EXCHANGE_ != 0;
+    let noreplace = flags & ffi::RENAME_NOREPLACE_ != 0;
+    // `.`, `..` and `/` cannot be moved or replaced: `rename("dir/.", "x")`
+    // moved `dir`.
+    if src.last != path::Last::Name {
+        return Err(errno::EBUSY);
+    }
+    if dst.last != path::Last::Name {
+        return Err(if noreplace { errno::EEXIST } else { errno::EBUSY });
+    }
+    if fs_mounttable::contains_mount_point(src_full.as_cstr()) {
+        return Err(errno::EBUSY);
+    }
+    // Before either name is looked for.
+    if mount.get().read_only() {
+        return Err(errno::EROFS);
+    }
+    let src_stat = mount.stat(&src.path)?;
+    let dst_stat = mount.stat(&dst.path);
+    if noreplace && dst_stat.is_ok() {
+        return Err(errno::EEXIST);
+    }
+    // A trailing slash is a claim that the name is a directory: what is moved
+    // has to be one, whichever of the two it was written on. An exchange moves
+    // both, so there each name answers for itself.
+    let is_dir = |st: &ffi::statbuf| is(st.mode, S_IFDIR);
+    let slash_on_the_source = src.slash || dst.slash && !exchange;
+    if slash_on_the_source && !is_dir(&src_stat) || exchange && dst.slash && !is_dir(&dst_stat?) {
+        return Err(errno::ENOTDIR);
+    }
+    // One name twice, or two names of one file: POSIX has rename do nothing
+    // and say it did, so both names stay and no watcher hears of a move. The
+    // filesystems know it too, under their own locks, but only this can say so
+    // for a host whose rename does otherwise.
+    //
+    // Two names need two links, and a directory has no second one. The same
+    // file at another spelling without that is `readme` found by asking for
+    // `README`, on a host volume that ignores case, and renaming it is how the
+    // spelling is changed.
+    let one_file = dst_stat.is_ok_and(|st| (st.dev, st.inode) == (src_stat.dev, src_stat.inode));
+    let linked_twice = !is_dir(&src_stat) && src_stat.nlink > 1;
+    if one_file && (src.path.bytes() == dst.path.bytes() || linked_twice) {
+        return Ok(None);
+    }
+    // The source leaves its directory and a name goes into the destination's,
+    // so **both** parents need write permission -- the destination either way,
+    // because replacing an existing name changes that directory too.
+    for name in [src_full, dst_full] {
+        path::check_parent_writable(name.bytes(), path::ParentWrite::Always)?;
+    }
+    // Both ends: the source leaves its directory, and an existing destination is
+    // removed from its own. sticky_check answers Ok for a destination that does
+    // not exist yet, which is the common case.
+    sticky_check(src_full)?;
+    sticky_check(dst_full)?;
+    // Linux's `may_delete`: only a directory replaces a directory, and only an
+    // empty one is replaced, which the filesystem knows.
+    if !exchange && let Ok(st) = &dst_stat {
+        match (is_dir(&src_stat), is_dir(st)) {
+            (true, false) => return Err(errno::ENOTDIR),
+            (false, true) => return Err(errno::EISDIR),
+            _ => {}
+        }
+    }
+    Ok(Some(Renamed { src: src_stat, dst: dst_stat.ok() }))
 }
 
 pub fn symlink_at(
@@ -107,22 +144,17 @@ pub fn symlink_at(
     at: ffi::At<'_>,
     link_name: &CStr,
 ) -> c_int {
-    let mut link = match normalize(
-        at,
-        link_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut link = match new_name(at, link_name, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let full = link.clone_buf();
     let mount = Mount::of(&mut link);
     // Stored verbatim rather than walked: it means whatever it means when
     // the guest follows it.
     let err = mount.fs().symlink(
 mount.get(), target, link.as_cstr());
     if err >= 0 {
-        notify(&full, inotify::IN_CREATE, 0);
+        notify_made(mount.get(), &link, false);
     }
     err
 }
@@ -155,6 +187,14 @@ pub unsafe extern "C" fn generic_symlinkat(
 }
 
 
+/// The path of a name about to be made: free, and in a directory the caller
+/// may write.
+pub(crate) fn new_name(at: ffi::At<'_>, name: &CStr, directory: bool) -> Result<PathBuf, c_int> {
+    let entry = Entry::resolve(at, name, ffi::N_PARENT_DIR_WRITE_CREATE)?;
+    entry.free(directory)?;
+    Ok(entry.path)
+}
+
 pub fn mknod_at(
     at: ffi::At<'_>,
     name: &CStr,
@@ -169,17 +209,17 @@ pub fn mknod_at(
     if !capable(taskview::caps::CAP_MKNOD) && (is(m, S_IFBLK) || is(m, S_IFCHR)) {
         return errno::EPERM;
     }
-    let mut path = match normalize(
-        at,
-        name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut path = match new_name(at, name, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
     let mount = Mount::of(&mut path);
-    mount.fs().mknod(
-mount.get(), path.as_cstr(), mode, dev)
+    let err = mount.fs().mknod(
+mount.get(), path.as_cstr(), mode, dev);
+    if err >= 0 {
+        notify_made(mount.get(), &path, false);
+    }
+    err
 }
 
 /// `iul.h`'s `generic_mknodat`, which is [`mknod_at`] with the base converted.
@@ -225,6 +265,10 @@ pub fn generic_setattrat(
         Ok(st) => st,
         Err(e) => return e,
     };
+    // `truncate` says what a directory is before it asks about the mount.
+    if mount.get().read_only() && !(matches!(attr, ffi::Attr::Size(_)) && is(stat.mode, S_IFDIR)) {
+        return errno::EROFS;
+    }
     // A symlink's mode is not changed, by anyone: Linux's `notify_change`
     // answers EOPNOTSUPP before it asks who the caller is, since 6.6. Only a
     // walk that did not follow reaches one -- `fchmodat2(AT_SYMLINK_NOFOLLOW)`
@@ -271,6 +315,8 @@ pub fn generic_setattrat(
         && is(stat.mode & S_IFMT, S_IFREG)
         && u64::try_from(size) == Ok(stat.size)
     {
+        // Told all the same: `notify_change` ran.
+        notify_touched(&mount, &path, inotify::IN_MODIFY);
         return 0;
     }
     let err = mount.fs().setattr(
@@ -292,8 +338,12 @@ mount.get(), path.as_cstr(), attr);
             mount.fs().setattr(mount.get(), path.as_cstr(), mode_attr);
         }
     }
-    if err >= 0 && !matches!(attr, ffi::Attr::Size(_)) {
-        fs_inode::privs_changed_at(mount.get(), stat.inode);
+    if err >= 0 {
+        let size = matches!(attr, ffi::Attr::Size(_));
+        if !size {
+            fs_inode::privs_changed_at(mount.get(), stat.inode);
+        }
+        notify_touched(&mount, &path, if size { inotify::IN_MODIFY } else { inotify::IN_ATTRIB });
     }
     err
 }
@@ -318,10 +368,17 @@ pub fn generic_utime(
         Err(e) => return e,
     };
     let mount = Mount::of(&mut path);
-    mount
+    if let Err(e) = mount.writable(&path) {
+        return e;
+    }
+    let err = mount
             .fs()
             .utime(
-mount.get(), path.as_cstr(), atime, mtime, follow_links)
+mount.get(), path.as_cstr(), atime, mtime, follow_links);
+    if err >= 0 {
+        notify_touched(&mount, &path, inotify::IN_ATTRIB);
+    }
+    err
 }
 
 pub fn generic_readlinkat(
@@ -343,20 +400,15 @@ pub fn mkdir_at(
     name: &CStr,
     mode: u16,
 ) -> c_int {
-    let mut path = match normalize(
-        at,
-        name,
-        (ffi::N_SYMLINK_FOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut path = match new_name(at, name, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let full = path.clone_buf();
     let mount = Mount::of(&mut path);
     let err = mount.fs().mkdir(
 mount.get(), path.as_cstr(), mode);
     if err >= 0 {
-        notify(&full, inotify::IN_CREATE | inotify::IN_ISDIR, 0);
+        notify_made(mount.get(), &path, false);
     }
     err
 }
@@ -389,36 +441,29 @@ pub unsafe extern "C" fn generic_mkdirat(
 
 
 pub fn generic_rmdirat(at: ffi::At<'_>, name: &CStr) -> c_int {
-    // Before the path is normalised, because normalising is what hides it:
-    // `dir/.` becomes `dir`, and this removed `dir`. Measured -- a real arm64
-    // kernel answers EINVAL for a last component of `.`, ENOTEMPTY for `..` and
-    // EBUSY for the root, and Linux's do_rmdir checks the *parsed* last
-    // component for exactly that reason.
-    let last = path::rmdir_last_component_bytes(name.to_bytes());
-    if last < 0 {
-        return last;
-    }
-    let mut path = match normalize(
-        at,
-        name,
-        (ffi::N_SYMLINK_FOLLOW | ffi::N_PARENT_DIR_WRITE_DELETE) as c_int,
-    ) {
-        Ok(p) => p,
+    let entry = match Entry::resolve(at, name, ffi::N_PARENT_DIR_WRITE_DELETE) {
+        Ok(e) => e,
         Err(e) => return e,
     };
+    match entry.last {
+        path::Last::Name => {}
+        path::Last::Dot => return errno::EINVAL,
+        path::Last::DotDot => return errno::ENOTEMPTY,
+        path::Last::Root => return errno::EBUSY,
+    }
+    let mut path = entry.path;
     if fs_mounttable::contains_mount_point(path.as_cstr()) {
         return errno::EBUSY;
     }
-    let full = path.clone_buf();
-    if let Err(e) = sticky_check(&full) {
+    if let Err(e) = sticky_check(&path) {
         return e;
     }
     let mount = Mount::of(&mut path);
+    let watched = doomed(&mount, &path);
     let err = mount.fs().rmdir(
 mount.get(), path.as_cstr());
     if err >= 0 {
-        notify(&full, inotify::IN_DELETE | inotify::IN_ISDIR, 0);
-        notify(&full, inotify::IN_DELETE_SELF, 0);
+        notify_removed(&mount, &path, watched);
     }
     err
 }

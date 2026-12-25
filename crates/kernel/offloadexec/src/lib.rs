@@ -69,6 +69,8 @@ use pipes::{Sink, make_pipe, start_pipe_forward};
 mod signals;
 use signals::arm_signal_forwarding;
 #[cfg(target_os = "macos")]
+mod slices;
+#[cfg(target_os = "macos")]
 mod spawn_support;
 #[cfg(target_os = "macos")]
 use spawn_support::build_native_env;

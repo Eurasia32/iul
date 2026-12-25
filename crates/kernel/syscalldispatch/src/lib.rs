@@ -83,14 +83,32 @@ use crate::faults::{handle_int_breakpoint, handle_int_gpf, handle_int_undefined}
 pub mod faults;
 mod syscall;
 
-/// The syscalls whose return is not forward progress: `futex`, `nanosleep`,
-/// `ppoll`, `epoll_pwait` and `wait4` on aarch64.
+/// The syscalls whose return is not forward progress.
 ///
 /// One that returns and retries — musl's `futex_wait` loops on `EINTR` — is a
 /// thread going round again, not a thread getting anywhere, and refreshing the
-/// progress timestamp for one hides exactly the hang the futex-stall
-/// diagnostic exists to find.
-const BLOCKING: [u32; 5] = [22, 73, 95, 98, 101];
+/// progress timestamp for one hides exactly the hang `IUL_IDLE_EXIT` exists to
+/// find.
+///
+/// By name, from the table. They were five numbers until 2026-12-25, under a
+/// comment calling 95 `wait4`: that is `waitid`, and neither `wait4` nor
+/// `clock_nanosleep`, which every libc's `sleep` is, was in the list.
+const BLOCKING: [u64; 11] = {
+    use kernel_syscallrestart::nr::*;
+    [
+        NR_FUTEX,
+        NR_FUTEX_WAIT,
+        NR_FUTEX_WAITV,
+        NR_NANOSLEEP,
+        NR_CLOCK_NANOSLEEP,
+        NR_PPOLL,
+        NR_PSELECT,
+        NR_EPOLL_PWAIT,
+        NR_EPOLL_PWAIT2,
+        NR_WAIT4,
+        NR_WAITID,
+    ]
+};
 
 use guest_errno::c_int_::{EINTR, ENOSYS};
 
@@ -173,7 +191,7 @@ pub unsafe fn handle_interrupt(interrupt: c_int) {
                 code: ffi::TRAP_TRACE_ as c_int,
                 ..Default::default()
             };
-            signaldeliver::send_signal(signaldeliver::Target::Me, ffi::SIGTRAP_ as c_int, info);
+            signaldeliver::force_deliver_signal(ffi::SIGTRAP_ as c_int, info);
         }
         ffi::INT_TIMER => {
             let hook = *TIMER_TICK_HOOK.read().unwrap_or_else(|e| e.into_inner());
@@ -382,13 +400,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_five_blocking_numbers_skip_the_progress_timestamp() {
-        // A blocking syscall that returns and retries is not forward progress,
-        // and refreshing the timestamp for one hides the hang this exists to
-        // find. The numbers are futex, nanosleep, ppoll, epoll_pwait and wait4
-        // on aarch64.
-        assert_eq!(BLOCKING, [22, 73, 95, 98, 101]);
-        for n in [0u32, 1, 63, 64, 221, 260] {
+    fn the_waits_are_not_progress_and_the_rest_are() {
+        // The numbers a guest uses, written out: the list is by name, and what
+        // was wrong with it was which number a name had.
+        for (n, name) in [(98, "futex"), (115, "clock_nanosleep"), (260, "wait4"), (95, "waitid"), (22, "epoll_pwait")] {
+            assert!(BLOCKING.contains(&n), "{name} is a wait");
+        }
+        for n in [0, 1, 63, 64, 221] {
             assert!(!BLOCKING.contains(&n), "{n} is not a blocking syscall");
         }
     }

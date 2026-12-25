@@ -7154,25 +7154,6 @@ make_fp_across fminnmv, fminnmv
     gret
     read_bullshit 256, ldp_simd_q_1
 
-movi_mvni_clear_high:
-    str xzr, [x14, #8]      // Clear upper 64 bits for 64-bit vectors
-    gret
-
-movi_zero:
-    // MOVI with imm8=0: fill with zeros (or expand imm8 based on cmode)
-    // For simplicity, if imm8=0, just zero the register
-    cbz x12, movi_really_zero
-
-    // TODO: implement proper immediate expansion based on cmode
-    // For now, treat any non-zero imm8 as undefined
-    mov w0, #INT_UNDEFINED
-    b fiber_exit
-
-movi_really_zero:
-    str xzr, [x14]
-    str xzr, [x14, #8]
-    gret
-
 /*
  * SET_VEC_IMM - Load immediate vector value
  * Code stream: [gadget][rd][imm_lo][imm_hi]

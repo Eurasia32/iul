@@ -43,7 +43,7 @@ use kernel_sigqueue::{SigInfo, mask_of};
 use strace::strace;
 use usercopy::GuestMem;
 
-use crate::{Target, current, deliver_signal, ffi, send_exit_signal};
+use crate::{Target, current, ffi, send_exit_signal};
 
 #[path = "ptrace.rs"]
 mod ptrace;
@@ -404,15 +404,7 @@ fn force_sigsegv(guard: &mut QueueGuard<'_>, sig: c_int) {
     if sig == segv {
         guard.table_mut().set(segv, Disposition::default());
     }
-    let blocked = guard.queue().blocked() & mask_of(segv) != 0;
-    let ignored = guard.table().action(segv) == Action::Ignore;
-    if blocked || ignored {
-        guard.table_mut().set(segv, Disposition::default());
-        let queue = guard.queue_mut();
-        let mask = queue.blocked();
-        queue.set_blocked(mask & !mask_of(segv));
-    }
-    guard.queue_mut().arrive(segv, kernel_info(), true);
+    let _ = guard.force_arrive(segv, kernel_info(), true);
 }
 
 // ---------------------------------------------------------------------------
@@ -588,11 +580,11 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
 
     let mut frame = [0u8; FRAME_SIZE];
     if GuestMem::current().read(sp, &mut frame) != 0 {
-        deliver_signal(Target::Me, ffi::SIGSEGV_ as c_int, kernel_info());
+        crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, kernel_info());
         return Err(Errno::EFAULT);
     }
     let Some(decoded) = sigframe::decode(&frame) else {
-        deliver_signal(Target::Me, ffi::SIGSEGV_ as c_int, kernel_info());
+        crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, kernel_info());
         return Err(Errno::EFAULT);
     };
 

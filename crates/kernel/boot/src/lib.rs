@@ -221,7 +221,7 @@ pub extern "C" fn become_first_process() -> c_int {
     // rescan" -- which surfaces as a hang in a poll rather than as anything to
     // do with settings. Asked here, before the first guest thread exists.
     util_iulenv::assert_initialised();
-    // The four filesystems `mount -t` accepts, and the hook `/proc/filesystems`
+    // The filesystems `mount -t` accepts, and the hook `/proc/filesystems`
     // reads them through. Here rather than on first use because nothing mounts
     // procfs through `crates/fs/mountcalls` -- this crate and every embedder
     // call `fs_mount::do_mount` with the table directly -- so a guest that
