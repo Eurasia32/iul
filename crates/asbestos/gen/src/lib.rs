@@ -279,6 +279,16 @@ impl Gen<'_> {
         self.emit(which as u64);
     }
 
+    /// End the block by leaving the interpreter, at whatever address the decoder
+    /// has reached. The dispatch loop goes on from there, and looks at what has
+    /// been invalidated first.
+    pub fn exit(&mut self) -> c_int {
+        let ip = self.ip();
+        self.gadget(gadgets::gadget_exit);
+        self.emit(ip);
+        BLOCK_ENDS
+    }
+
     /// An instruction this decoder does not know. Ends the block.
     pub fn undefined(&mut self) -> c_int {
         self.interrupt(ffi::INT_UNDEFINED as c_int);

@@ -19,10 +19,9 @@
 //! # What the gadgets call, and what they do not
 //!
 //! The gadgets have inline fast paths for plain loads and stores. What reaches
-//! here is what they will not do inline: the atomics, the exclusive pair, the
-//! interleaved SIMD, `ic ivau`, and `ldp`/`stp`. Thirteen `c_load`/`c_store`
-//! functions sat beside these until 2026-09-02 and **nothing called any of
-//! them**.
+//! here is what they will not do inline: the atomics, the exclusive pair and the
+//! interleaved SIMD. Thirteen `c_load`/`c_store` functions sat beside these
+//! until 2026-09-02 and **nothing called any of them**.
 //!
 //! # A returned `-1` is a fault, and the caller raises it
 //!
@@ -648,19 +647,6 @@ slow! {
             cpu.set_reg(rs, old as u32 as u64);
             cpu.set_reg(rs + 1, old >> 32);
         }
-        SLOW_OK
-    }
-
-    /// `ic ivau`: the guest asking for an instruction-cache line to be
-    /// invalidated, which is how it says it has written code. Operand: `Xt`.
-    fn slow_ic_ivau(cpu, tlb, _addr, arg) {
-        // The page's compiled blocks are invalidated by the *store* that wrote
-        // the code, through `mem_ptr`'s W^X path. What this has to do is make
-        // sure the store is visible, which reading the page through the TLB
-        // does -- and answer a fault by doing nothing, because `ic ivau` on an
-        // unmapped address is the guest's problem and not a fault this can
-        // report.
-        let _ = tlb.read_ptr(cpu.reg(arg));
         SLOW_OK
     }
 

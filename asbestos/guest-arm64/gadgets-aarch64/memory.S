@@ -1365,8 +1365,9 @@
     gret
 
 /*
- * IC IVAU and the interleaved SIMD accesses (LD2-4/ST2-4) are `slow_call`s
- * into `emu_tlb::access` since 2026-10-17.
+ * The interleaved SIMD accesses (LD2-4/ST2-4) are `slow_call`s into
+ * `emu_tlb::access` since 2026-10-17, and IC IVAU one into
+ * `asbestos_blockcache`.
  */
 
 /*

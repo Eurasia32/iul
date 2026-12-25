@@ -361,6 +361,7 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
         env.no_block_cache >= 2 || (env.no_jit_reuse && (0xc000_0000..0xe000_0000).contains(&ip));
     if fresh {
         let mut cache = run.asbestos.cache();
+        let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
         // SAFETY: the TLB is this thread's (`Run::new`).
         let block = unsafe { asbestos_gen::compile::compile_raw(ip, run.tlb) };
         if !block.is_null() {
@@ -383,6 +384,8 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     let mut cache = run.asbestos.cache();
     let mut block = cache.lookup(ip);
     if block.is_null() {
+        // Until the block is in the index, or there is not going to be one.
+        let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
         // SAFETY: as above.
         block = unsafe { compile_protected(run.asbestos, &mut cache, ip, run.tlb) };
         if block.is_null() {

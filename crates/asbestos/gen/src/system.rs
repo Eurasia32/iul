@@ -9,15 +9,18 @@
 //! # The three that do something
 //!
 //! Most of what is here is architecturally a no-op in an emulator whose memory
-//! is the host's. Three are not:
+//! is the host's. Four are not:
 //!
 //! - **`IC IVAU`**, which is the guest saying "I rewrote the code at this
-//!   address". It must not be a no-op: the interpreter otherwise only notices
-//!   a code change through a write-TLB miss, so a store through an
-//!   already-writable entry leaves the translated block stale. JavaScriptCore
-//!   repatches its JIT code in place and issues `DC CVAU` + `IC IVAU` per
-//!   cache line; treating this as nothing left the pre-patch translation
-//!   running.
+//!   address". It throws the page's blocks away. The interpreter otherwise only
+//!   notices a code change through a write-TLB miss on the page that was
+//!   *stored* to, which a store through another mapping of the memory is not,
+//!   and which a store can slip past while another thread compiles;
+//!   `crates/asbestos/blockcache` has both.
+//! - **`ISB`**, which is the guest saying "fetch what follows again". It ends
+//!   the block, because the rest of it was translated before the barrier. A
+//!   thread that rewrites the instructions it is about to reach ran the old
+//!   ones otherwise.
 //! - **The barriers**, because guest threads are real host threads sharing
 //!   real memory, so a guest barrier has to be a host barrier.
 //! - **`CLREX`**, which clears the exclusive monitor. It was a no-op until
@@ -198,10 +201,15 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
                 g.gadget(gadget_clrex);
                 return DECODED;
             }
-            // `DSB`, `DMB`, `ISB`, at any domain and ordering.
-            4..=6 => {
+            // `DSB` and `DMB`, at any domain and ordering.
+            4 | 5 => {
                 g.gadget(gadget_dmb);
                 return DECODED;
+            }
+            // `ISB`: the barrier, and the instructions after it fetched again.
+            6 => {
+                g.gadget(gadget_dmb);
+                return g.exit();
             }
             // `DSB nXS` (FEAT_XS), which is a `DSB` over a subset of what an
             // ordinary one covers — so issuing the full barrier is stronger
@@ -224,7 +232,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
 
     // `IC IVAU`: the guest telling the interpreter it rewrote code here.
     if insn & 0xffff_ffe0 == 0xd50b_7520 {
-        g.slow_call(emu_tlb::access::slow_ic_ivau, (insn & 0x1f) as u64);
+        g.slow_call(asbestos_blockcache::slow_ic_ivau, (insn & 0x1f) as u64);
         return DECODED;
     }
 

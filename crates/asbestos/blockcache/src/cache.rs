@@ -543,9 +543,15 @@ impl Cache {
         }
     }
 
-    /// Undo the chaining for one block: everything that jumped straight into
-    /// it gets the original address back, and it is taken out of the lists of
-    /// whatever it was jumping into. Called **before** it leaves the indexes.
+    /// Undo the chaining for one block, in both directions: everything that
+    /// jumped straight into it gets the original address back, and so does every
+    /// exit of its own. Called **before** it leaves the indexes.
+    ///
+    /// Its own exits matter although nothing will look it up again: a thread may
+    /// be inside it, and the block it was chained to may be retired next, by the
+    /// same store. They were left patched until 2026-12-25, so of two blocks on
+    /// one page the first retired still jumped into the second -- the old code,
+    /// after an `ISB` -- and a block chained to itself never let go at all.
     pub(crate) fn disconnect(&mut self, block: Held) {
         let block = block.as_ptr();
         // SAFETY: `Held`'s invariant for `block`; every slot points into its
@@ -560,6 +566,7 @@ impl Cache {
                     continue;
                 }
                 let target = chain::block_of_code(*slot);
+                *slot = (*block).old_jump_ip[i];
                 if let Some(list) = self.preds.get_mut(&target) {
                     list.remove((block as usize, i));
                     if list.len() == 0 {
