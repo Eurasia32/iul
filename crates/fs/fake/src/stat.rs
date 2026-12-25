@@ -145,6 +145,15 @@ pub(crate) fn known_attributes(mount: &ffi::mount, path: &CStr) -> Option<ffi::s
     Some(stat)
 }
 
+/// The path a directory was opened by, if that names this directory still and not what a
+/// bind mount or the embedder's hook puts there. One that was moved or replaced meanwhile
+/// is not the inode of that path.
+pub(crate) fn still_named(fd: &ffi::fd) -> Option<&[u8]> {
+    let (path, mount) = (fd.opened_as.as_deref()?, fd.mount()?);
+    let named = translate(mount, path).is_none() && mount_db(mount).lookup_inode(path.to_bytes()) == fd.fake_inode;
+    named.then_some(path.to_bytes())
+}
+
 /// `lstat` or `stat` of a host path. `follow` is what the two callers differ
 /// on: the mount point is stat'ed through the graft, and a hook-routed path is
 /// not.

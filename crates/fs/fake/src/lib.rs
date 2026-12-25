@@ -660,8 +660,14 @@ impl ffi::FsOps for Fakefs {
     fn fsetattr(&self, fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         fakefs_rs_fsetattr(fd, attr)
     }
+    /// The host is asked (`F_GETPATH`) for what `meta.db` cannot say: a file, which is asked
+    /// for seldom, and a directory that has another name by now. A directory is asked for
+    /// each name that is looked up in it.
     fn getpath(&self, fd: &ffi::fd, buf: &mut [u8]) -> c_int {
-        realfs::realfs_getpath(fd, buf)
+        match stat::still_named(fd) {
+            Some(path) => ffi::fill_path(buf, if path.is_empty() { b"/" } else { path }),
+            None => realfs::realfs_getpath(fd, buf),
+        }
     }
     fn utime(&self,
         mount: &ffi::mount,

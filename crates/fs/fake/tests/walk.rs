@@ -2,7 +2,8 @@
 //! only where the host has a say.
 //!
 //! A path of six names was six `fstatat`s for the mode of each, and `meta.db` has that. It
-//! is what the host's part of a `find` and a `tar` was mostly made of.
+//! is what the host's part of a `find` and a `tar` was mostly made of. And a name that is
+//! looked up in a directory was one `fcntl` for what the directory is called.
 //!
 //! Its own test binary: see `mount_registry.rs` for why.
 
@@ -11,7 +12,7 @@ use iul as _;
 
 use fs_fake::{fakefs, fakefs_bind_mount};
 use guest_errno::c_int_::ENOENT;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_int};
 use taskview::ffi;
 
 const PWD: ffi::At<'static> = ffi::At::Pwd;
@@ -51,6 +52,25 @@ fn a_walk_asks_the_host_only_about_what_is_the_hosts() {
     std::fs::rename(root.join("data/d"), base.join("away")).unwrap();
     assert_eq!(stat(c"/d").err(), Some(ENOENT));
     assert_eq!(walk(c"/d").map(of), Ok((ffi::S_IFDIR | 0o711, 1000, 0)));
+
+    // And what a directory that is open is called, for as long as it is.
+    let called = |fd: &ffi::fd| {
+        let mut buf = [0u8; 256];
+        assert_eq!(fs_generic::generic_getpath(fd, &mut buf), 0);
+        String::from_utf8(ffi::path_bytes(&buf).to_vec()).unwrap()
+    };
+    let open = |p: &CStr| fs_generic::generic_openat(PWD, p, ffi::O_RDONLY_ as c_int, 0).unwrap_or_else(|e| panic!("{p:?}: {}", e.as_c_int()));
+    assert_eq!(fs_generic::mkdir_at(PWD, c"/up", 0o755), 0);
+    assert_eq!(fs_generic::mkdir_at(PWD, c"/up/in", 0o755), 0);
+    let (top, up, inner) = (open(c"/"), open(c"/up"), open(c"/up/in"));
+    std::fs::rename(root.join("data/up"), base.join("up")).unwrap();
+    assert_eq!((called(&top), called(&up), called(&inner)), ("/".into(), "/up".into(), "/up/in".into()));
+    std::fs::rename(base.join("up"), root.join("data/up")).unwrap();
+    assert_eq!(fs_generic::generic_renameat(PWD, c"/up", PWD, c"/moved", 0), 0);
+    assert_eq!((called(&up), called(&inner)), ("/moved".into(), "/moved/in".into()));
+    // Another at the old name is another.
+    assert_eq!(fs_generic::mkdir_at(PWD, c"/up", 0o755), 0);
+    assert_eq!((called(&up), called(&open(c"/up"))), ("/moved".into(), "/up".into()));
 
     // What is under a bind mount comes and goes without `meta.db` hearing of it.
     assert_eq!(fs_generic::mkdir_at(PWD, c"/m", 0o755), 0);

@@ -118,7 +118,11 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
     // 2026-12-25: a write lock on the database, and an empty lookup cache for
     // whatever resolved a path next.
     let db = mount_db(mount);
-    let mut inode = db.lookup_inode(path_c.to_bytes());
+    let known = db.lookup_path(path_c.to_bytes());
+    if bind.is_none() && known.is_some_and(|(row, _)| row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32) {
+        fd.opened_as = Some(path.to_owned());
+    }
+    let mut inode = known.map_or(0, |(_, inode)| inode);
     if inode == 0 && flags & oflags::CREAT != 0 {
         // Looked up again with the write lock held: two threads that open the
         // same new name both get here, and one file has one row.
