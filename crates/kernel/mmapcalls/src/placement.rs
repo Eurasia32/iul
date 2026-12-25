@@ -307,6 +307,34 @@ pub mod share {
     pub fn unmap(addr: u64, pages: u64) {
         mem_write().unmap_always(page_of(addr), pages);
     }
+
+    /// Unmap what is left of the `pages` pages of `fd` that [`map`] put at
+    /// `addr`. A page the guest has mapped something else over since is not of
+    /// them and stays, which is `shmdt`'s rule; it went too until 2026-12-26.
+    pub fn detach(fd: &fs_fdobj::Owned, addr: u64, pages: u64) {
+        let mut guard = mem_write();
+        let first = page_of(addr);
+        let theirs = |guard: &WriteGuard, i: u64| {
+            guard.pt(first + i).is_some_and(|entry| {
+                entry.data().is_some_and(|data| {
+                    data.shared()
+                        && data.fd().is_some_and(|of| std::ptr::eq(of.as_ptr(), fd.as_ptr()))
+                        && data.file_offset() as u64 + entry.offset as u64 == i << PAGE_BITS
+                })
+            })
+        };
+        let mut at = 0;
+        while at < pages {
+            let from = at;
+            while at < pages && theirs(&guard, at) {
+                at += 1;
+            }
+            if at > from {
+                guard.unmap_always(first + from, at - from);
+            }
+            at += 1;
+        }
+    }
 }
 
 const MREMAP_MAYMOVE: c_uint = 1;
