@@ -280,6 +280,10 @@ pub struct PidStat {
     pub env_start: u64,
     pub env_end: u64,
     pub exit_code: c_int,
+    /// Fields 14 to 17: the time the process has used -- or the one thread,
+    /// under `task/<tid>` -- and its reaped children.
+    pub own: grouprusage::Times,
+    pub children: grouprusage::Times,
 }
 
 pub fn stat(entry: &mut ffi::proc_entry) -> Option<PidStat> {
@@ -288,6 +292,8 @@ pub fn stat(entry: &mut ffi::proc_entry) -> Option<PidStat> {
     {
         let found = Found::get(entry)?;
         let task = found.task();
+        // Before the lock below: it asks the host about every thread.
+        (out.own, out.children) = rescalls::task_times(task, entry.meta.is_some_and(|m| m.in_thread_dir));
         let general = general_of(&found);
         let masks = signal_masks(task);
         let group = found.group();

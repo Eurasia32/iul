@@ -10,9 +10,12 @@ pub(super) fn format_stat(st: &crate::pidsnap::PidStat, comm: &str) -> String {
     );
     // 10-13: page faults, minor and major, self and children. Not counted.
     s += "0 0 0 0 ";
-    // 14-17: user and system time, self and children. These would come from
-    // getrusage, which is not tracked per task here.
-    s += "0 0 0 0 ";
+    // 14-17: user and system time, its own and its reaped children's, in
+    // hundredths of a second. Four zeroes until 2026-12-25, so `ps` and `top`
+    // showed every process as having used nothing.
+    for t in [st.own, st.children] {
+        s += &format!("{} {} ", ticks(t.utime_us), ticks(t.stime_us));
+    }
     // 18-22: priority, nice, threads, itimer (deprecated), start time. The
     // last is hundredths since boot; zero made every process as old as the
     // machine, because `ps -o etime` and `top` compute an age by subtracting
@@ -68,6 +71,12 @@ pub(super) fn format_stat(st: &crate::pidsnap::PidStat, comm: &str) -> String {
     );
     s
 }
+
+/// Microseconds in `USER_HZ`, which is 100 on every architecture.
+fn ticks(us: i64) -> i64 {
+    us / 10_000
+}
+
 fn limit_value(v: u64) -> String {
     if v == RLIM_INFINITY {
         "unlimited".to_string()

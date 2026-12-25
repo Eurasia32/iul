@@ -211,6 +211,29 @@ pub fn task_cpu(pid: c_int, per_thread: bool) -> Option<hostrusage::Rusage> {
     Some(ru)
 }
 
+/// What `/proc/<pid>/stat` reports of a task: the time its process has used,
+/// or the thread alone, and what the process's reaped children did.
+///
+/// Of any task, where [`task_cpu`] is a clock's and refuses other processes'
+/// threads. The handle is `pids_lock` held, which is what both need.
+pub fn task_times(task: kernel_pids::Task<'_>, thread: bool) -> (grouprusage::Times, grouprusage::Times) {
+    let Some(group) = task.group() else {
+        return Default::default();
+    };
+    let (gone, children) = group.times().both();
+    let mut own = if thread { grouprusage::Times::default() } else { gone };
+    let mut count = |t| {
+        let ru = thread_cpu(t);
+        own.add(ru.utime, ru.stime);
+    };
+    if thread {
+        count(task);
+    } else {
+        group.threads().for_each(count);
+    }
+    (own, children)
+}
+
 /// One thread's time, asked of its host thread.
 ///
 /// Nothing for one created and not yet started, and nothing for one that is

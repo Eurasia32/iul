@@ -135,6 +135,48 @@ fn main() {
     check!(h, child_start as i128 > start,
         "and started after its parent: {child_start} vs {start}");
 
+    h.group("the-time-it-has-used");
+    // Fields 14 to 17, what `ps` prints as TIME and `top` takes %CPU from. They
+    // were four zeroes until 2026-12-25. A thread does the work, so that the
+    // process's file and the main thread's have different answers.
+    let burn = |ms: i64| {
+        let used = || {
+            let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
+        };
+        while used() < ms {
+            std::hint::spin_loop();
+        }
+    };
+    let cpu = |path: &str| {
+        let f = stat_of(path).map(|(f, _)| f).unwrap_or_default();
+        (field(&f, 14) + field(&f, 15), field(&f, 16) + field(&f, 17))
+    };
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            burn(300);
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            // Taken here, by the thread they are about.
+            (cpu(&format!("/proc/self/task/{tid}/stat")).0, cpu("/proc/self/stat").0)
+        });
+        let (thread, process) = worker.join().unwrap();
+        check!(h, (28..100).contains(&thread), "the thread that worked 300 ms says so: {thread} ticks");
+        check!(h, process >= thread, "and its process as much: {process}");
+    });
+    let main = cpu(&format!("/proc/self/task/{}/stat", unsafe { libc::getpid() })).0;
+    let whole = cpu("/proc/self/stat").0;
+    check!(h, main < 28 && whole >= 28, "the main thread did not, and the worker's stays with the process: {main} and {whole}");
+    check!(h, cpu("/proc/self/stat").1 < 20, "no child has used anything yet: {}", cpu("/proc/self/stat").1);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        burn(300);
+        unsafe { libc::_exit(0) };
+    }
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    let children = cpu("/proc/self/stat").1;
+    check!(h, (28..100).contains(&children), "a reaped child's 300 ms are the children's: {children} ticks");
+
     h.group("the-fields-past-thirty-nine");
     // The ones that were absent entirely. Their *values* are uninteresting --
     // no realtime priority, SCHED_OTHER, no delay accounting, no nested guest

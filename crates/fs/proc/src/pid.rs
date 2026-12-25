@@ -629,6 +629,19 @@ mod tests {
         assert_eq!(after.split_whitespace().count(), 50);
     }
 
+    /// Fields 14 to 17, in hundredths of a second and rounded down.
+    #[test]
+    fn stat_reports_the_time_used() {
+        let st = crate::pidsnap::PidStat {
+            own: grouprusage::Times { utime_us: 1_234_567, stime_us: 9_999 },
+            children: grouprusage::Times { utime_us: 10_000, stime_us: 2_000_000 },
+            ..sample()
+        };
+        let line = format_stat(&st, "x");
+        let f: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(f[13..17], ["123", "0", "1", "200"], "{line}");
+    }
+
     #[test]
     fn statm_reports_seven_fields() {
         let line = format_statm(391, 391, 0);
