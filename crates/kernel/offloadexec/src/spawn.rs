@@ -25,6 +25,10 @@ pub(super) fn exec_posix_spawn(
     use std::os::unix::process::ExitStatusExt;
 
     let program = Path::new(OsStr::from_bytes(native_path.to_bytes()));
+    let Some(cwd) = host_cwd() else {
+        printk("native_offload: the working directory is no directory of the host's");
+        return ENOEXEC;
+    };
     let mut command = std::process::Command::new(program);
     // `argv[0]` is the **host** path, which `Command` sets from the program:
     // the program is being told what it is on this side.
@@ -72,9 +76,7 @@ pub(super) fn exec_posix_spawn(
 
     // The child gets its own working directory and the parent's is never
     // touched, which is why the spawn path needs none of CWD_LOCK.
-    if let Some(cwd) = host_cwd() {
-        command.current_dir(cwd);
-    }
+    command.current_dir(cwd);
 
     // The write ends belong to the child once it is spawned, and `Command`
     // closes this side's copies when it drops -- on a failed spawn too, which

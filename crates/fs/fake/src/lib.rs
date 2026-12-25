@@ -89,22 +89,6 @@ fn fs_context() -> u64 {
     taskview::current_fs_context()
 }
 
-/// The embedder's spelling of [`translate`], published in `fs/fake.h`.
-///
-/// ServerBox and the native-offload handlers call it by this name, which is why
-/// it keeps the C symbol: it is an interface rather than a leftover. It was the
-/// last thing in `fs/fake.c` that read `current`.
-///
-/// Answers whether a bind mount claimed the path. `out_path` is written only on
-/// a hit, and never past `out_size`.
-///
-/// Where a bind mount sends this path, of at most `MAX_PATH` bytes -- the
-/// guest's bound, where [`translate`] keeps to the host's. It wrote into a
-/// caller's buffer through a pointer until 2026-09-30.
-pub fn fakefs_bind_mount_translate_path(path: &CStr) -> Option<std::ffi::CString> {
-    bindmount::bindmount_translate(path, fs_context(), ffi::MAX_PATH as usize).map(|(host, _)| host)
-}
-
 #[inline]
 pub(crate) fn owner_of(mount: &ffi::mount) -> usize {
     mount.id().as_ptr() as usize

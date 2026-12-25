@@ -404,8 +404,8 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
  * The first is the one an embedder normally wants. When a guest `execve()`'s
  * basename matches a registered name, execution is intercepted and routed to
  * an in-process handler function, which runs on the guest thread and receives
- * argc/argv with guest absolute paths already translated to host paths, plus
- * pipe-backed stdio descriptors. Output written to `stdout_fd`/`stderr_fd` is
+ * argc/argv with guest paths already translated to host paths, plus pipe-backed
+ * stdio descriptors. Output written to `stdout_fd`/`stderr_fd` is
  * forwarded through the guest TTY driver, so it appears in the terminal.
  *
  *     static int my_tool_main(int argc, char **argv,
@@ -421,6 +421,16 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
  * emulating the ELF. Notes for handler authors: the working directory is the
  * host equivalent of the guest's; `stdin_fd` may be -1 when the guest's stdin
  * is not readable; and a handler takes priority over host-binary lookup.
+ *
+ * An argument that is an absolute path, or has a `..` in it, comes as the host
+ * path of the file the guest's own `open` would reach: through its symlinks, the
+ * root `fs_chroot` gave the session, bind mounts, and no further up than that
+ * root. Any other relative path is left for the working directory to mean, and a
+ * path inside an option (`--out=/x`) is not seen. When an argument or the working
+ * directory is somewhere the host has no file for, such as a tmpfs, the handler
+ * is not called and the guest's own program of that name runs. Until 2026-12-25
+ * the path was joined to the root filesystem's directory as it was typed, which
+ * did none of this, and let `/../x` name a file of the application's.
  *
  * The macOS CLI also offloads to a host binary through `posix_spawn`:
  *

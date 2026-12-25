@@ -19,6 +19,10 @@ kernel-sighand = { path = "../sighand" }
 kernel-pids = { path = "../pids" }
 util-logline = { path = "../../util/logline" }
 fs-fake = { path = "../../fs/fake" }
+# The walk that says where a guest path leads, and the mount it leads to.
+fs-generic = { path = "../../fs/generic" }
+fs-mounttable = { path = "../../fs/mounttable" }
+bindpath = { path = "../../fs/bindpath" }
 kernel-posixtimers = { path = "../../kernel/posixtimers" }
 kernel-exitcalls = { path = "../../kernel/exitcalls" }
 kernel-taskcalls = { path = "../../kernel/taskcalls" }
@@ -43,4 +47,5 @@ iul = { path = "../../iul" }
 asbestos-gadgets = { path = "../../asbestos/gadgets" }
 kernel-boot = { path = "../boot" }
 realfs = { path = "../../fs/realfs" }
-fs-generic = { path = "../../fs/generic" }
+tmpfs = { path = "../../fs/tmpfs" }
+fs-mount = { path = "../../fs/mount" }

@@ -16,11 +16,12 @@
 //!
 //! # Which host path a guest path is
 //!
-//! [`host_path_for_guest`] is the one answer, and bind mounts win. This kernel
-//! bind-mounts guest directories onto real host locations outside the fakefs
-//! `data/` tree, and a native handler that ignored them would read and write
-//! the wrong files while the guest saw a filesystem that had diverged from
-//! itself.
+//! `paths.rs` is the one answer: what the guest's own `open` would come to, and
+//! where the filesystem that has it keeps it. A native program that is told
+//! anything else reads and writes the wrong files while the guest sees a
+//! filesystem that has diverged from itself, or files that are not the guest's.
+//! Where there is no answer -- a file on a tmpfs has no host path -- the program
+//! is emulated, if the guest has one of that name.
 //!
 //! The C did this with `char[PATH_MAX]` buffers and a `snprintf` whose
 //! truncation it checked in three of the five places. A truncated path is not a
@@ -63,7 +64,7 @@ use logline::printk;
 mod registration;
 use registration::{contains, register_new_files};
 mod paths;
-use paths::{host_cwd, host_path_for_guest, root_source};
+use paths::host_cwd;
 mod pipes;
 use pipes::{host_thread, outputs};
 mod signals;
@@ -254,10 +255,7 @@ struct Chdir {
 }
 
 impl Chdir {
-    fn to(dir: Option<&Path>) -> Chdir {
-        let Some(dir) = dir else {
-            return Chdir { saved: None };
-        };
+    fn to(dir: &Path) -> Chdir {
         let Ok(saved) = std::env::current_dir() else {
             return Chdir { saved: None };
         };
@@ -289,35 +287,34 @@ fn exec_handler(
     guest_file: &[u8],
     argv: &[Vec<u8>],
 ) -> c_int {
-    let root = root_source();
+    let name = String::from_utf8_lossy(guest_file);
+    let not_on_the_host = |what: &str| {
+        printk(&format!("native_offload: [builtin] {name}: {what} is no file or directory of the host's"));
+        ENOEXEC
+    };
     // Unlike the spawn path, which redirects through DYLD interpose, an
     // in-process handler needs explicit translation: it calls the host's own
-    // `open`. A URL is not a filesystem path and is passed through.
-    let translated: Vec<CString> = argv
-        .iter()
-        .map(|a| {
-            let want = root.is_some() && a.starts_with(b"/") && !contains(a, b"://");
-            let bytes = if want {
-                host_path_for_guest(a)
-                    .map(|p| p.into_os_string().into_vec())
-                    .unwrap_or_else(|| a.clone())
-            } else {
-                a.clone()
-            };
-            CString::new(bytes).unwrap_or_default()
-        })
-        .collect();
+    // `open`.
+    let mut translated = Vec::with_capacity(argv.len());
+    for (i, arg) in argv.iter().enumerate() {
+        let given = match paths::argument(arg) {
+            Some(given) => given,
+            // What it was called, which it does not open.
+            None if i == 0 => arg.clone(),
+            None => return not_on_the_host(&String::from_utf8_lossy(arg)),
+        };
+        translated.push(CString::new(given).unwrap_or_default());
+    }
+    let Some(cwd) = host_cwd() else {
+        return not_on_the_host("the working directory");
+    };
     let mut ptrs: Vec<*mut c_char> = translated
         .iter()
         .map(|s| s.as_ptr() as *mut c_char)
         .collect();
     ptrs.push(std::ptr::null_mut());
 
-    printk(&format!(
-        "native_offload: [builtin] {} (pid {})",
-        String::from_utf8_lossy(guest_file),
-        taskview::current_pid()
-    ));
+    printk(&format!("native_offload: [builtin] {name} (pid {})", taskview::current_pid()));
 
     let stdio = Stdio::take();
     let handler_stdin = Stdio::real_fd(&stdio.stdin);
@@ -335,7 +332,7 @@ fn exec_handler(
 
     let ret = {
         let _cwd_guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _chdir = Chdir::to(host_cwd().as_deref());
+        let _chdir = Chdir::to(&cwd);
 
         // Publish which offload this task is running, so a signal can find the
         // abort callback while the handler is in flight, and only then. The
@@ -357,10 +354,7 @@ fn exec_handler(
     }
     drop(stdio);
 
-    printk(&format!(
-        "native_offload: [builtin] {} exited with code {ret}",
-        String::from_utf8_lossy(guest_file)
-    ));
+    printk(&format!("native_offload: [builtin] {name} exited with code {ret}"));
     register_new_files(argv);
     exit_with(ret << 8)
 }

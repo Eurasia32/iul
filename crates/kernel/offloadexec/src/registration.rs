@@ -1,6 +1,6 @@
 //! Register files created by native offloads in a fakefs database.
 
-use super::paths::{guest_cwd, with_root_fakefs};
+use super::paths::Place;
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -10,7 +10,13 @@ use super::*;
 /// The dylib redirects every path transparently, so this kernel does not know
 /// which files a native run created. What it can do is look: any regular file
 /// in a directory the command mentioned, with no row in `meta.db`, is one.
+///
+/// `db` is the fakefs that has the file, and `guest_path` what it calls it.
 fn register_file_if_new(db: &fakedb::Db, guest_path: &[u8], host_path: &Path) {
+    // Nearly every file has one, and looking takes no write lock.
+    if db.lookup_inode(guest_path) != 0 {
+        return;
+    }
     let Ok(meta) = std::fs::metadata(host_path) else {
         return;
     };
@@ -60,8 +66,8 @@ fn register_file_if_new(db: &fakedb::Db, guest_path: &[u8], host_path: &Path) {
 }
 
 /// One directory, not recursive.
-fn scan_dir_for_new_files(db: &fakedb::Db, guest_dir: &[u8]) {
-    let Some(host_dir) = host_path_for_guest(guest_dir) else {
+fn scan_dir_for_new_files(dir: &Place) {
+    let (Some((db, guest_dir)), Some(host_dir)) = (dir.database(), dir.host()) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&host_dir) else {
@@ -79,11 +85,7 @@ fn scan_dir_for_new_files(db: &fakedb::Db, guest_dir: &[u8]) {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(true) {
             continue;
         }
-        let mut guest_path = guest_dir.to_vec();
-        if guest_path.last() != Some(&b'/') {
-            guest_path.push(b'/');
-        }
-        guest_path.extend_from_slice(name);
+        let guest_path = [guest_dir, b"/", name].concat();
         register_file_if_new(db, &guest_path, &host_dir.join(entry.file_name()));
     }
 }
@@ -92,44 +94,31 @@ fn scan_dir_for_new_files(db: &fakedb::Db, guest_dir: &[u8]) {
 ///
 /// Native processes commonly write to the cwd through a relative name — yt-dlp
 /// calls ffmpeg with one — so it is always scanned.
+///
+/// Each by the filesystem that has it: they were looked up by the guest's
+/// spelling in the root's database until 2026-12-25, so a file made in another
+/// mount was never seen, and `./out` was entered under that name.
 pub(super) fn register_new_files(argv: &[Vec<u8>]) {
-    // Only when the guest's root is a fakefs: on realfs the host files *are*
-    // the guest's and there is no database to put a row in.
-    //
-    // All of it inside the closure, which is what holds the root mount: the
-    // scans below are `read_dir`s and transactions and used to run with the
-    // reference already released. See `with_root_fakefs`.
-    with_root_fakefs(|db| register_into(db, argv));
-}
-
-fn register_into(db: &fakedb::Db, argv: &[Vec<u8>]) {
-    let cwd = guest_cwd();
-    if let Some(ref cwd) = cwd {
-        scan_dir_for_new_files(db, cwd);
-    }
-
+    let mut dirs: Vec<Place> = Place::of(b".").into_iter().collect();
     // From 1: argv[0] is the program, not a file it was asked about.
     for arg in argv.iter().skip(1) {
-        let looks_like_path = arg.starts_with(b"/") || arg.starts_with(b"./");
-        if !looks_like_path || contains(arg, b"://") {
+        if !arg.contains(&b'/') || contains(arg, b"://") {
             continue;
         }
-        // Both as a file, and as a directory to scan for pattern-generated
-        // siblings.
-        if let Some(host) = host_path_for_guest(arg) {
-            register_file_if_new(db, arg, &host);
-        }
-        let Some(slash) = arg.iter().rposition(|&b| b == b'/') else {
+        // Both as a file, which may be one the scan passes over, and as a
+        // directory to scan for pattern-generated siblings.
+        let Ok(file) = Place::of(arg) else {
             continue;
         };
-        if slash == 0 {
-            continue;
+        if let (Some((db, name)), Some(host)) = (file.database(), file.host()) {
+            register_file_if_new(db, name, &host);
         }
-        let parent = &arg[..slash];
-        if cwd.as_deref() != Some(parent) {
-            scan_dir_for_new_files(db, parent);
+        let dir = file.parent();
+        if !dirs.iter().any(|d| d.is(&dir)) {
+            dirs.push(dir);
         }
     }
+    dirs.iter().for_each(scan_dir_for_new_files);
 }
 
 pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {

@@ -17,12 +17,13 @@ use taskview::ffi;
 
 pub const SIGKILL: c_int = 9;
 
-/// The guest's root, on the host.
+/// The guest's root, on the host. The directory it is in is this process's too.
 pub fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("iul-offload-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let dir = dir.join("root");
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
         exitcalls::set_exit_hook(exited);

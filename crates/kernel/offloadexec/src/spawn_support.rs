@@ -32,7 +32,7 @@ pub(super) fn build_native_env(program: &Path, envp: &[Vec<u8>]) -> Vec<(OsStrin
 
     // Path redirection, which fakefs and realfs both need: a guest absolute
     // path has to reach the rootfs directory on the host.
-    if let (Some(root), Some(dylib)) = (root_source(), dylib_path()) {
+    if let (Some(root), Some(dylib)) = (paths::host_root(), dylib_path()) {
         if !slices::takes_arm64_library(program) {
             printk(&format!(
                 "native_offload: {} cannot load an arm64 library, so its paths are the host's",
