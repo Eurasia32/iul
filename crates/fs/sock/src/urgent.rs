@@ -200,9 +200,15 @@ mod tests {
         assert!(!p.pending(), "ahead");
         assert_eq!(p.read(8), b"ab");
         assert!(!p.pending(), "at it");
-        // And another at that same mark is not mistaken for it.
+        // And another at that same mark is not mistaken for it. The mark is there
+        // already, so what is waited for is the byte.
         p.send(b"?");
-        assert!(p.pending() && p.pending());
+        let end = Instant::now() + Duration::from_secs(5);
+        while !p.pending() {
+            assert!(Instant::now() < end, "it never came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(p.pending(), "asking does not take it");
         assert_eq!(p.take(), Ok(b'?'));
         assert!(!p.pending());
     }
