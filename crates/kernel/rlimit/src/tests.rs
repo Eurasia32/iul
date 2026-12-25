@@ -20,7 +20,7 @@ fn every_resource_number_and_no_others() {
 fn a_soft_limit_above_the_hard_one_is_refused_even_for_root() {
     for sys_resource in [true, false] {
         assert_eq!(
-            check_set(sys_resource, lim(10, 5), lim(0, INFINITY)),
+            check_set(CPU, sys_resource, lim(10, 5), lim(0, INFINITY)),
             Err(EINVAL)
         );
     }
@@ -29,13 +29,13 @@ fn a_soft_limit_above_the_hard_one_is_refused_even_for_root() {
 #[test]
 fn raising_the_hard_limit_needs_privilege_and_lowering_never_does() {
     let old = lim(100, 100);
-    assert_eq!(check_set(false, lim(100, 200), old), Err(EPERM));
-    assert_eq!(check_set(true, lim(100, 200), old), Ok(()));
+    assert_eq!(check_set(CPU, false, lim(100, 200), old), Err(EPERM));
+    assert_eq!(check_set(CPU, true, lim(100, 200), old), Ok(()));
     // Lowering, and lowering to nothing, are both fine unprivileged.
-    assert_eq!(check_set(false, lim(50, 50), old), Ok(()));
-    assert_eq!(check_set(false, lim(0, 0), old), Ok(()));
+    assert_eq!(check_set(CPU, false, lim(50, 50), old), Ok(()));
+    assert_eq!(check_set(CPU, false, lim(0, 0), old), Ok(()));
     // Equal is not raising.
-    assert_eq!(check_set(false, lim(100, 100), old), Ok(()));
+    assert_eq!(check_set(CPU, false, lim(100, 100), old), Ok(()));
 }
 
 /// A hard limit an unprivileged caller lowered cannot be raised again --
@@ -46,7 +46,7 @@ fn an_unprivileged_hard_limit_only_ever_falls() {
     for old_max in [0u64, 1, 64, 1024, INFINITY] {
         for new_max in [0u64, 1, 64, 1024, INFINITY] {
             for new_cur in [0u64, 1, 64, 1024, INFINITY] {
-                let r = check_set(false, lim(new_cur, new_max), lim(0, old_max));
+                let r = check_set(CPU, false, lim(new_cur, new_max), lim(0, old_max));
                 if r.is_ok() {
                     assert!(new_max <= old_max, "{new_max} > {old_max} was accepted");
                     assert!(new_cur <= new_max, "cur {new_cur} > max {new_max}");
@@ -56,22 +56,37 @@ fn an_unprivileged_hard_limit_only_ever_falls() {
     }
 }
 
+/// Every resource but the descriptors may be unlimited; those stop at
+/// `fs.nr_open`, for a caller with every capability too. Measured.
+#[test]
+fn descriptors_have_a_ceiling_nobody_raises() {
+    let old = lim(1024, 4096);
+    assert_eq!(check_set(NOFILE, true, lim(1024, NR_OPEN), old), Ok(()));
+    assert_eq!(check_set(NOFILE, true, lim(1024, NR_OPEN + 1), old), Err(EPERM));
+    assert_eq!(check_set(NOFILE, true, lim(INFINITY, INFINITY), old), Err(EPERM));
+    // An incoherent pair is still the first thing said.
+    assert_eq!(check_set(NOFILE, true, lim(INFINITY, 1), old), Err(EINVAL));
+    for resource in (0..NLIMITS).filter(|&r| r != NOFILE) {
+        assert_eq!(check_set(resource, true, lim(INFINITY, INFINITY), old), Ok(()), "{resource}");
+    }
+}
+
 /// INFINITY is a value like any other, and is the largest: an unprivileged
 /// caller may not reach it from anything smaller, and may always leave it.
 #[test]
 fn infinity_is_the_top_of_the_order() {
     assert_eq!(
-        check_set(false, lim(INFINITY, INFINITY), lim(0, 1024)),
+        check_set(CPU, false, lim(INFINITY, INFINITY), lim(0, 1024)),
         Err(EPERM)
     );
-    assert_eq!(check_set(false, lim(1024, 1024), lim(0, INFINITY)), Ok(()));
+    assert_eq!(check_set(CPU, false, lim(1024, 1024), lim(0, INFINITY)), Ok(()));
     assert_eq!(
-        check_set(false, lim(INFINITY, INFINITY), lim(0, INFINITY)),
+        check_set(CPU, false, lim(INFINITY, INFINITY), lim(0, INFINITY)),
         Ok(())
     );
     // cur = INFINITY with a finite max is still incoherent.
     assert_eq!(
-        check_set(true, lim(INFINITY, 1024), lim(0, INFINITY)),
+        check_set(CPU, true, lim(INFINITY, 1024), lim(0, INFINITY)),
         Err(EINVAL)
     );
 }
@@ -172,7 +187,7 @@ fn ownership_is_reported_before_the_nice_value() {
 /// hard limit.
 #[test]
 fn reaching_a_process_is_not_permission_to_raise_its_hard_limit() {
-    assert_eq!(check_set(false, lim(0, 4096), lim(0, 1024)), Err(EPERM));
+    assert_eq!(check_set(CPU, false, lim(0, 4096), lim(0, 1024)), Err(EPERM));
 }
 
 /// Nice is never *lowered* by an unprivileged caller, over the whole range.

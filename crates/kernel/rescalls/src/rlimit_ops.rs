@@ -71,7 +71,7 @@ pub fn sys_setrlimit64(resource: c_uint, rlim_addr: u64) -> Result<(), Errno> {
     let guard = PidsGuard::take();
     let limits = limits_of(guard.me())?;
     let old = limits.get(resource).ok_or(Errno::EINVAL)?;
-    rlimit::check_set(privileged, rlimit::Rlimit { cur, max }, old)
+    rlimit::check_set(resource, privileged, rlimit::Rlimit { cur, max }, old)
         .map_err(Errno::from_negative_or_eio)?;
     if limits.set(resource, rlimit::Rlimit { cur, max }) {
         Ok(())
@@ -132,6 +132,7 @@ pub fn sys_prlimit64(
         let old = limits.get(resource).ok_or(Errno::EINVAL)?;
         if let Some((new_cur, new_max)) = new_limit {
             rlimit::check_set(
+                resource,
                 privileged,
                 rlimit::Rlimit {
                     cur: new_cur,
