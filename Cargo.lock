@@ -594,6 +594,7 @@ dependencies = [
  "fs-mounttable",
  "fs-netlink",
  "fs-poll",
+ "fs-pollset",
  "fs-sockaddr",
  "fs-sockrestart",
  "fs-unixname",

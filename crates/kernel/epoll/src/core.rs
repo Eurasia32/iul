@@ -63,6 +63,8 @@ pub(crate) struct Delivery {
 pub struct HostInterest {
     pub events: u32,
     pub edge: bool,
+    /// Writability only when it changes: [`Members::holds_back_writable`].
+    pub write_once: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,6 +107,7 @@ struct Description {
     watchers: Arc<Watchers>,
     registrations: Option<RegistrationId>,
     is_socket: bool,
+    holds_back_writable: bool,
     graph_target: Option<GraphNode>,
     /// What the backend was last told, which is what it has to change from.
     watched: HostInterest,
@@ -165,6 +168,7 @@ impl Core {
         events: u32,
         data: u64,
         is_socket: bool,
+        holds_back_writable: bool,
         graph_target: Option<GraphNode>,
     ) -> Result<AddResult, Error> {
         if self.registration_by_pair.contains_key(&(key, fd_number)) {
@@ -188,6 +192,7 @@ impl Core {
                     watchers: Arc::clone(watchers),
                     registrations: None,
                     is_socket,
+                    holds_back_writable,
                     graph_target,
                     watched: HostInterest::default(),
                 });
@@ -381,10 +386,7 @@ impl Core {
     pub fn host_interest(&self, description: DescriptionId) -> Option<HostInterest> {
         let description = self.descriptions.get(description)?;
         let mut next = description.registrations;
-        let mut interest = HostInterest {
-            events: 0,
-            edge: false,
-        };
+        let mut interest = HostInterest { write_once: description.holds_back_writable, ..HostInterest::default() };
         let mut any = false;
         while let Some(id) = next {
             let registration = self

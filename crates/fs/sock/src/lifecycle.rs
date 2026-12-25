@@ -23,8 +23,11 @@ fn sock_close(fd: &mut ffi::fd) -> c_int {
     // They hold descriptors, one of which may be a unix socket and close
     // through here, so they go once the table is unlocked.
     let peer = state_of(fd).map_or(0, SocketState::peer);
-    let left = unixpeer::with_table(|t| t.close(peer));
+    //
+    // And senders waiting for this one to read, who are to ask the host again.
+    let (senders, left) = unixpeer::with_table(|t| (t.read(peer), t.close(peer)));
     drop(left);
+    senders.into_iter().for_each(|then| then());
     // The state itself, last: everything above reads it.
     drop(fd.take_driver_state::<SocketState>());
     realfs::realfs_close(fd)
@@ -58,6 +61,10 @@ impl ffi::FdOps for SocketFd {
     }
     fn host_revents(&self, fd: &ffi::fd, revents: c_int) -> c_int {
         crate::state::host_revents(fd, revents)
+    }
+    /// See `SocketState::refused`.
+    fn holds_back_writable(&self, fd: &ffi::fd) -> bool {
+        Sock::of(fd).is_some_and(|s| s.is_unix() && s.ty() != guest::SOCK_STREAM)
     }
     /// Yes: readiness is the host's answer about the socket's `real_fd`.
     fn poll_follows_host_fd(&self) -> bool {

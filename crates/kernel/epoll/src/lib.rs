@@ -93,6 +93,11 @@ pub trait Members {
     /// A host descriptor that answers for this one, or -1.
     fn host_fd(member: &Self::Member) -> c_int;
     fn is_socket(member: &Self::Member) -> bool;
+    /// Whether [`Members::poll`] may say a member is not writable while its host
+    /// descriptor is. Its watchers are told when that ends.
+    fn holds_back_writable(_member: &Self::Member) -> bool {
+        false
+    }
 }
 
 impl pollset::Watcher for Epoll {

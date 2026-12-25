@@ -21,6 +21,7 @@ impl Core {
             events,
             data,
             is_socket,
+            false,
             graph_target,
         )
     }
@@ -322,7 +323,7 @@ mod core_tests {
             core.host_interest(first.description),
             Some(HostInterest {
                 events: READ | WRITE | ERR | HUP,
-                edge: false,
+                ..HostInterest::default()
             })
         );
 
@@ -566,7 +567,10 @@ mod host {
 
     /// A socket whose readiness is what the host says of it, as
     /// `crates/fs/poll`'s is.
-    struct Socket(UnixStream);
+    ///
+    /// The second is what `crates/fs/sock` knows of a unix datagram socket and
+    /// the host does not: that there is no room, whatever the host says.
+    struct Socket(UnixStream, std::sync::atomic::AtomicBool);
 
     impl Members for Socket {
         type Member = Socket;
@@ -577,13 +581,17 @@ mod host {
             // SAFETY: one live `pollfd`.
             unsafe { libc::poll(&mut p, 1, 0) };
             let hup = if p.revents & libc::POLLHUP != 0 { HUP | RDHUP } else { 0 };
-            let ready = p.revents as u32 & (READ | WRITE | ERR) | hup;
+            let full = member.1.load(Ordering::SeqCst);
+            let ready = p.revents as u32 & (READ | if full { 0 } else { WRITE } | ERR) | hup;
             (ready | (ready & READ) << 6 | (ready & WRITE) << 6) as c_int
         }
         fn host_fd(member: &Socket) -> c_int {
             member.0.as_raw_fd()
         }
         fn is_socket(_: &Socket) -> bool {
+            true
+        }
+        fn holds_back_writable(_: &Socket) -> bool {
             true
         }
     }
@@ -602,7 +610,7 @@ mod host {
             mine.set_nonblocking(true).unwrap();
             while (&mine).write(&[0; 4096]).is_ok() {}
             theirs.write_all(b"x").unwrap();
-            let set = Set { epoll: epoll_state_new().unwrap(), member: Arc::new(Socket(mine)), list: Arc::default() };
+            let set = Set { epoll: epoll_state_new().unwrap(), member: Arc::new(Socket(mine, false.into())), list: Arc::default() };
             set.add(3, events);
             (set, theirs)
         }
@@ -653,6 +661,26 @@ mod host {
                 assert!(passes < 20, "{passes}");
             }
             closer.join().unwrap();
+        }
+    }
+
+    /// A socket the host calls writable and its driver does not: the set hears
+    /// that from the host once and sleeps, and the rest from the driver.
+    #[test]
+    fn a_member_that_holds_back_writable_does_not_keep_a_set_awake() {
+        for events in [WRITE, WRITE | EDGE] {
+            let (mine, _theirs) = UnixStream::pair().unwrap();
+            let set = Set { epoll: epoll_state_new().unwrap(), member: Arc::new(Socket(mine, true.into())), list: Arc::default() };
+            set.add(3, events);
+            for _ in 0..2 {
+                let (ready, passes) = set.wait(200);
+                assert_eq!(ready, []);
+                assert!(passes < 20, "{passes} passes in 0.2 s");
+                set.member.1.store(false, Ordering::SeqCst);
+                pollset::poll_watchers_notify(&set.list, WRITE);
+                assert_eq!(set.wait(5000).0, [WRITE], "told, wanting {events:#x}");
+                set.member.1.store(true, Ordering::SeqCst);
+            }
         }
     }
 

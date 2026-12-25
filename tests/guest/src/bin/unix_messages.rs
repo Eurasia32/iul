@@ -16,6 +16,9 @@
 //! - Sending one took a lock shared by the whole system, held while the send
 //!   waited for room.
 //!
+//! And whether it goes at all: a datagram to a receiver that is full waits, or
+//! is `EAGAIN`. The host's answer to both is `ENOBUFS`.
+//!
 //! `fd_passing` is the other half: that descriptors arrive at all.
 
 use guest_tests::{Harness, check, sys};
@@ -296,6 +299,94 @@ fn t_datagram_connect_sends_nothing(h: &mut Harness, dir: &str) {
     sys::unlink(&path);
 }
 
+fn t_a_full_receiver(h: &mut Harness) {
+    h.group("full");
+    let (tx, rx) = pair(libc::SOCK_DGRAM);
+    let message = [3u8; 1000];
+    let send = |flags| unsafe { libc::send(tx, message.as_ptr().cast(), message.len(), flags) };
+    let mut queued = 0;
+    while queued < 100_000 && send(libc::MSG_DONTWAIT) == 1000 {
+        queued += 1;
+    }
+    let e = sys::errno();
+    check!(h, e == libc::EAGAIN, "a full receiver is EAGAIN to a sender that may not wait: errno {e} after {queued}");
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        let mut b = [0u8; 2000];
+        (0..=queued).filter(|_| sys::read(rx, &mut b) == 1000).count()
+    });
+    let t = std::time::Instant::now();
+    let n = send(0);
+    let (e, took) = (sys::errno(), t.elapsed());
+    check!(h, n == 1000, "and one that may waits for room: {n} errno {e}");
+    check!(h, took > Duration::from_millis(100), "until there is some: {took:?}");
+    check!(h, reader.join().ok() == Some(queued + 1), "and every message arrives");
+    sys::close(tx);
+    sys::close(rx);
+}
+
+/// A sender told `EAGAIN` waits for `POLLOUT`, and that has to mean the
+/// receiver has read. The host calls a datagram socket writable whatever state
+/// its receiver is in, so the wait ended at once, for ever, or for an
+/// edge-triggered one never ended.
+fn t_waiting_for_a_full_receiver(h: &mut Harness, dir: &str) {
+    h.group("full-poll");
+    let cpu = || {
+        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    };
+    let path = format!("{dir}/full");
+    let (name, len) = address(&path);
+    let connected = || unsafe {
+        sys::unlink(&path);
+        let rx = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0);
+        libc::bind(rx, (&raw const name).cast(), len);
+        let tx = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0);
+        libc::connect(tx, (&raw const name).cast(), len);
+        (tx, rx)
+    };
+    for (kind, tx, rx) in [("a pair", pair(libc::SOCK_DGRAM)), ("a connected socket", connected())].map(|(k, (t, r))| (k, t, r)) {
+        let one = || unsafe { libc::send(tx, [5u8; 1000].as_ptr().cast(), 1000, libc::MSG_DONTWAIT) };
+        let ep = unsafe { libc::epoll_create1(0) };
+        for (how, events) in [("level", libc::EPOLLOUT), ("edge", libc::EPOLLOUT | libc::EPOLLET)] {
+            let mut ev = libc::epoll_event { events: events as u32, u64: 0 };
+            let mut out = [ev];
+            unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, tx, &mut ev) };
+            let mut wait = |ms| unsafe { libc::epoll_wait(ep, out.as_mut_ptr(), 1, ms) };
+            check!(h, wait(1000) == 1, "{kind}, {how}: writable while there is room");
+            let mut queued = 0;
+            while queued < 100_000 && one() == 1000 {
+                queued += 1;
+            }
+            let mut p = libc::pollfd { fd: tx, events: libc::POLLOUT, revents: 0 };
+            let n = unsafe { libc::poll(&mut p, 1, 100) };
+            check!(h, n == 0, "{kind}, {how}: poll does not say so when there is none: {n} {:#x}", p.revents);
+            let before = cpu();
+            let n = wait(500);
+            let used = cpu() - before;
+            check!(h, n == 0 && used < Duration::from_millis(150), "{kind}, {how}: nor epoll, which sleeps: {n}, {used:?} of CPU");
+            let reader = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                let mut b = [0u8; 2000];
+                (0..queued).filter(|_| sys::read(rx, &mut b) == 1000).count()
+            });
+            let t = std::time::Instant::now();
+            let n = wait(10_000);
+            check!(h, n == 1 && t.elapsed() < Duration::from_secs(5), "{kind}, {how}: and epoll says when there is: {n} after {:?}", t.elapsed());
+            let n = one();
+            check!(h, n == 1000, "{kind}, {how}: which is true: {n} errno {}", sys::errno());
+            check!(h, reader.join().ok() == Some(queued), "{kind}, {how}: every message arrived");
+            sys::read(rx, &mut [0u8; 2000]);
+            unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_DEL, tx, &mut ev) };
+        }
+        for fd in [ep, tx, rx] {
+            sys::close(fd);
+        }
+    }
+    sys::unlink(&path);
+}
+
 fn main() {
     let mut h = Harness::new();
     unsafe { libc::alarm(60) };
@@ -306,6 +397,8 @@ fn main() {
     t_a_partial_read_takes_the_descriptors(&mut h);
     t_an_ignored_descriptor_is_closed(&mut h);
     t_a_blocked_sender_blocks_nobody_else(&mut h);
+    t_a_full_receiver(&mut h);
+    t_waiting_for_a_full_receiver(&mut h, &dir);
     sys::rmdir(&dir);
     std::process::exit(h.finish());
 }

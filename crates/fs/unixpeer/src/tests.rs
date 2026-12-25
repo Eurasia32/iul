@@ -269,6 +269,34 @@ fn a_datagrams_descriptors_wait_at_the_socket_it_names() {
     assert_eq!(t.take(two, named.id()).map(|m| m.id()), Some(named.id()));
 }
 
+/// A sender the receiver had no room for is told once, by whatever makes room:
+/// a receive, or the receiver going away.
+#[test]
+fn a_refused_sender_is_told_when_the_receiver_has_read() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let mut t = Table::default();
+    let (receiver, sender) = (t.open(cred(1)).unwrap(), t.open(cred(2)).unwrap());
+    let told = Arc::new(AtomicUsize::new(0));
+    let tell = || -> WhenRead {
+        let told = Arc::clone(&told);
+        Box::new(move || {
+            told.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    assert!(!t.when_read(sender, tell()), "it sends to nobody we know");
+    assert!(t.set_socket_id(receiver, 7) && t.expect_peer(sender, 7, b"/tmp/log", true));
+    assert!(t.when_read(sender, tell()));
+    assert_eq!(told.load(Ordering::SeqCst), 0);
+    t.read(receiver).into_iter().for_each(|then| then());
+    assert!(t.read(receiver).is_empty(), "once");
+    // And a pair, whose receiver is its peer.
+    let (a, b) = (t.open(cred(1)).unwrap(), t.open(cred(1)).unwrap());
+    t.link(a, b);
+    assert!(t.when_read(a, tell()));
+    t.read(b).into_iter().for_each(|then| then());
+    assert_eq!(told.load(Ordering::SeqCst), 2);
+}
+
 /// Connect, send, close, and only then does the server accept: the bytes are
 /// still there, and so are the descriptors and who sent them.
 #[test]

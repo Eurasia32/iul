@@ -50,3 +50,4 @@ util-strace = { path = "../../util/strace" }
 
 fs-sockrestart = { path = "../sockrestart" }
 fs-poll = { path = "../poll" }
+fs-pollset = { path = "../pollset" }

@@ -82,10 +82,10 @@ const NO_EVENT: libc::kevent = libc::kevent {
 /// ended at once with nothing to deliver. Once is enough for those: the hangup
 /// itself is the next transition, and `Core`'s queue is what remembers it.
 fn filters(interest: HostInterest) -> [(i16, Option<bool>); 3] {
-    let HostInterest { events, edge } = interest;
+    let HostInterest { events, edge, write_once } = interest;
     [
         (libc::EVFILT_READ, (events != 0).then_some(edge || events & (READ | RDNORM) == 0)),
-        (libc::EVFILT_WRITE, (events & (WRITE | WRNORM) != 0).then_some(edge)),
+        (libc::EVFILT_WRITE, (events & (WRITE | WRNORM) != 0).then_some(edge || write_once)),
         // Which ends of a connection it also reports is the host's business.
         (libc::EVFILT_EXCEPT, (events & PRI != 0).then_some(true)),
     ]

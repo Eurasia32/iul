@@ -143,6 +143,9 @@ pub fn sys_connect(sock_fd: c_int, addr: u64, len: c_uint) -> Result<(), Errno> 
         }
     }
 
+    // What a datagram was refused for was the receiver it had.
+    sock.state().refused.store(false, Ordering::Release);
+
     // A stream's two ends find each other by what the connecting one sends and
     // `accept` takes out again. A datagram socket is never accepted, and what it
     // sends is a datagram: the server's first was `iulPeer*` and a number, which

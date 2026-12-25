@@ -151,6 +151,7 @@ pub fn epoll_add<M: Members>(
             events,
             data,
             M::is_socket(fd),
+            M::holds_back_writable(fd),
             Some(graph_target),
         )?;
         if let Some(host_fd) = Some(M::host_fd(fd))

@@ -54,7 +54,14 @@ pub(crate) fn receive(
     ask: Ask,
 ) -> Result<(host::Received, Vec<fs_fdobj::Owned>), Errno> {
     let ask = Ask { control: ask.control || sock.is_unix(), ..ask };
-    let got = collect(sock.real()?, sock.ty() == guest::SOCK_STREAM, sock.nonblocking(), bufs, ask)?;
+    let stream = sock.ty() == guest::SOCK_STREAM;
+    let got = collect(sock.real()?, stream, sock.nonblocking(), bufs, ask)?;
+    if sock.is_unix() && !stream && ask.flags & libc::MSG_PEEK == 0 {
+        // There is room for a sender that found none.
+        for then in unixpeer::with_table(|t| t.read(sock.peer())) {
+            then();
+        }
+    }
     let id = got.rights.as_ref().and_then(rights::redeem);
     let message = id.and_then(|id| unixpeer::with_table(|t| t.take(sock.peer(), id)));
     Ok((got, message.map_or_else(Vec::new, |m| m.fds)))

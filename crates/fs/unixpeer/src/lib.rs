@@ -190,7 +190,13 @@ struct Endpoint {
     /// listener that simply stops accepting never ends that — six runs in
     /// eight of the socket race probe hung there.
     outbox: Vec<ControlMessage>,
+    /// Datagram senders this socket had no room for, to be told when it has
+    /// received something. See [`Table::when_read`].
+    refused: Vec<WhenRead>,
 }
+
+/// What to do for a sender once there may be room for it.
+pub type WhenRead = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 pub struct Table {
@@ -426,6 +432,38 @@ impl Table {
         }
     }
 
+    /// The endpoint that receives what `h` sends: for a datagram the socket
+    /// bound to id `to` or connected to, and otherwise the peer.
+    fn receiver(&self, h: u64, to: Option<u64>) -> Option<u64> {
+        let connected = |e: &Expected| e.datagram.then_some(e.id);
+        let named = to.or_else(|| self.endpoints.get(&h)?.expected.as_ref().and_then(connected));
+        named.and_then(|id| self.bound.get(&id).copied()).or_else(|| self.peer_of(h))
+    }
+
+    /// The socket `h` sends to had no room for a datagram: have `then` run once
+    /// it has received one, or closed. The host says nothing about either to the
+    /// sender. False if that socket is not one of ours, or there is no memory to
+    /// remember it with; `then` is dropped.
+    pub fn when_read(&mut self, h: u64, then: WhenRead) -> bool {
+        let to = self.receiver(h, None);
+        let Some(ep) = to.and_then(|to| self.endpoints.get_mut(&to)) else {
+            return false;
+        };
+        let room = ep.refused.try_reserve(1).is_ok();
+        if room {
+            ep.refused.push(then);
+        }
+        room
+    }
+
+    /// `h` has received a message, or is about to close: whom to tell. For the
+    /// caller to run **with this table unlocked**, since telling a poller asks
+    /// it questions.
+    #[must_use]
+    pub fn read(&mut self, h: u64) -> Vec<WhenRead> {
+        self.endpoints.get_mut(&h).map_or_else(Vec::new, |ep| std::mem::take(&mut ep.refused))
+    }
+
     /// A control message this socket is sending: to the peer's inbox; for a
     /// datagram, to that of the socket bound to id `to` or connected to; or
     /// onto this socket's own outbox if there is no peer yet.
@@ -437,9 +475,7 @@ impl Table {
     /// cannot grow -- for the caller to release once this table's lock is not
     /// held, which closing a unix socket takes.
     pub fn queue(&mut self, h: u64, to: Option<u64>, fds: Vec<fs_fdobj::Owned>) -> Result<Queued, Vec<fs_fdobj::Owned>> {
-        let connected = |e: &Expected| e.datagram.then_some(e.id);
-        let named = to.or_else(|| self.endpoints.get(&h)?.expected.as_ref().and_then(connected));
-        let to = named.and_then(|id| self.bound.get(&id).copied()).or_else(|| self.peer_of(h));
+        let to = self.receiver(h, to);
         let Some(ep) = self.endpoints.get_mut(&to.unwrap_or(h)) else {
             return Err(fds);
         };

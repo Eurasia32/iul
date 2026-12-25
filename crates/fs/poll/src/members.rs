@@ -225,6 +225,9 @@ impl kernel_epoll::Members for EpollMember {
     fn is_socket(fd: &ffi::fd) -> bool {
         member_is_socket(fd)
     }
+    fn holds_back_writable(fd: &ffi::fd) -> bool {
+        fd.ops.is_some_and(|ops| ops.holds_back_writable(fd))
+    }
 }
 
 /// The four `epoll_watch_*` functions below are Rust-only since 2026-09-06.
