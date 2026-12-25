@@ -25,10 +25,9 @@
 //! not per thread because Linux shares the list across `CLONE_SYSVSEM` threads
 //! and every thread library sets that flag.
 //!
-//! An undo that would take a value out of range is **dropped** rather than
-//! clamped or applied. Linux does the same, and the alternative is worse in
-//! both directions: clamping invents a value nobody asked for, and applying it
-//! makes a semaphore negative, which nothing else in the family can produce.
+//! An undo that would take a value out of range is **clamped** to it
+//! ([`plan::undone`]). It was dropped until 2026-12-25, and this said Linux did
+//! the same; measured, it ends at 0 or at `SEMVMX`.
 //!
 //! # One lock per set, and the table is not held across a wait
 //!

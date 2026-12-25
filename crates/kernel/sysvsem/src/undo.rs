@@ -96,11 +96,7 @@ pub fn group_exiting(tgid: i32) {
         if s.removed || num >= s.sems.len() {
             continue;
         }
-        let want = s.sems[num].value as i32 + adj;
-        if !(0..=plan::SEMVMX).contains(&want) {
-            continue;
-        }
-        s.sems[num].value = want as u16;
+        s.sems[num].value = plan::undone(s.sems[num].value, adj);
         s.sems[num].pid = tgid;
         drop(s);
         set.state.notify(CHANGED);
