@@ -387,7 +387,8 @@ void iul_set_hostname(const char *hostname);
 void iul_set_uname_version(const char *version);
 
 /* Refuse a `fork` the embedder's own runtime could not survive. Returning
- * non-zero makes the guest's fork fail with EAGAIN. */
+ * non-zero makes the guest's fork fail with EAGAIN. Until 2026-12-25 only a
+ * negative number refused, and the guest was given it as the errno. */
 typedef int (*iul_fork_guard_t)(void);
 void iul_set_fork_guard(iul_fork_guard_t guard);
 /* Drive the embedder's periodic work off the guest's timer tick. */

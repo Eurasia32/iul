@@ -463,11 +463,9 @@ def rust_extern_declared() -> set[str]:
 #: reason. An entry that stops applying fails the run, like every other
 #: allowlist here -- it would otherwise cover whatever lands on that name next.
 HEADER_ONLY_ALLOWED: dict[str, str] = {
-    # Four setters an *embedder* calls. Nothing in this tree installs one --
+    # Setters an *embedder* calls. Nothing in this tree installs one --
     # that is the point of a hook -- so the only mention is the declaration
     # ServerBox compiles against.
-    "iul_set_fork_guard":
-        "an embedder refuses a fork its own runtime cannot survive",
     "iul_set_timer_tick_hook":
         "an embedder drives its own periodic work off the guest's tick",
     "native_offload_set_abort_handler":
