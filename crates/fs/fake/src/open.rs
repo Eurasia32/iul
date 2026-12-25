@@ -26,9 +26,10 @@ mod oflags {
     pub const WRITING: c_int = WRONLY | RDWR | CREAT | TRUNC | APPEND;
 }
 
-/// The guest's open flags as the host's.
+/// The guest's open flags as the host's, and `O_CLOEXEC`, for the reason
+/// `realfs::flags` has.
 fn host_open_flags(flags: c_int) -> c_int {
-    let mut out = 0;
+    let mut out = libc::O_CLOEXEC;
     for (guest, host) in [
         (oflags::WRONLY, libc::O_WRONLY),
         (oflags::RDWR, libc::O_RDWR),
