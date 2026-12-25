@@ -19,6 +19,7 @@
 //! that knows where the family is in them.
 
 use std::ffi::c_int;
+use std::io::IoSliceMut;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use rustix::io::Errno as HostErrno;
@@ -204,19 +205,7 @@ pub(crate) fn send_to(fd: BorrowedFd<'_>, buf: &[u8], flags: c_int, addr: Option
     }
 }
 
-/// Bytes received into `buf`, and the sender's address as the host wrote it
-/// -- which it does not for a connected socket; see [`AddrBuf::is_some`].
-pub(crate) fn recv_from(fd: BorrowedFd<'_>, buf: &mut [u8], flags: c_int) -> HostResult<(usize, AddrBuf)> {
-    let mut from = AddrBuf::new();
-    let (addr, len) = from.parts();
-    // SAFETY: `buf` is `buf.len()` writable bytes, and `addr` as `sockname`.
-    let n = check(unsafe { libc::recvfrom(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), flags, addr, len) })?;
-    // The host's count is of the datagram, which `MSG_TRUNC` lets exceed the
-    // buffer on some hosts; what is *in* the buffer is the smaller.
-    Ok((n.min(buf.len()), from))
-}
-
-/// The same, without asking for the address.
+/// Bytes received into `buf`, and nothing about them.
 pub(crate) fn recv(fd: BorrowedFd<'_>, buf: &mut [u8], flags: c_int) -> HostResult<usize> {
     rustix::net::recv(fd, buf, RecvFlags::from_bits_retain(flags as u32)).map(|(n, _)| n)
 }
@@ -298,6 +287,20 @@ pub(crate) fn send_msg(
     }
 }
 
+impl Received {
+    /// What [`recv`] answers: a count and nothing else to say.
+    pub(crate) fn of(bytes: usize) -> Received {
+        Received {
+            bytes,
+            full_len: bytes,
+            flags: 0,
+            name: AddrBuf { len: 0, ..AddrBuf::new() },
+            rights: None,
+            control: Vec::new(),
+        }
+    }
+}
+
 /// What a `recvmsg` got.
 pub(crate) struct Received {
     /// What landed in the buffers.
@@ -345,6 +348,15 @@ pub(crate) fn readable_now(fd: BorrowedFd<'_>) -> bool {
     rustix::event::poll(&mut p, Some(&rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 })).is_ok_and(|n| n > 0)
 }
 
+/// Whether nothing will arrive after what is waiting: the peer has finished
+/// sending, or the connection is gone.
+pub(crate) fn at_end(fd: BorrowedFd<'_>) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut p = [PollFd::new(&fd, PollFlags::IN)];
+    let _ = poll(&mut p, Some(&Timespec { tv_sec: 0, tv_nsec: 0 }));
+    p[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
+}
+
 /// One control message as the host delivered it: Darwin's level and type,
 /// and the payload.
 #[derive(Debug, PartialEq, Eq)]
@@ -381,7 +393,7 @@ pub(crate) fn parse_host_cmsgs(buf: &[u8]) -> Vec<HostCmsg> {
 /// sender is reported as the host wrote it.
 pub(crate) fn recv_msg(
     fd: BorrowedFd<'_>,
-    bufs: &mut [Vec<u8>],
+    bufs: &mut [IoSliceMut<'_>],
     want_name: bool,
     want_control: bool,
     flags: c_int,

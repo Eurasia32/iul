@@ -211,7 +211,7 @@ fn accept_common(
                 if !taskview::current_signal_pending() {
                     continue;
                 }
-                return Err(Errno::from_negative_or_eio(interrupted_accept(real)));
+                return Err(interrupted_accept(real));
             }
             Err((e, _)) => return Err(rx_err(e)),
         };

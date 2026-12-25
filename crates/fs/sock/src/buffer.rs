@@ -1,6 +1,7 @@
 //! Buffered send and receive syscall handling.
 
 use std::ffi::{c_int, c_uint};
+use std::io::IoSliceMut;
 
 use sockabi::guest;
 use strace::strace;
@@ -8,9 +9,10 @@ use usercopy::GuestMem;
 
 use rustix::io::Errno as HostErrno;
 
+use crate::receive::{Ask, receive};
 use crate::{
     AddrFor, Errno, Sock, get_u32, host, netlink_send, put_addr, put_u32, read_addr_for, rx_err,
-    sock_wait_readable_for_rs, write_host_addr,
+    write_host_addr,
 };
 
 // ---------------------------------------------------------------------------
@@ -157,102 +159,18 @@ pub fn sys_recvfrom(
     }
     buffer.resize(want, 0u8);
 
-    let real = sock.real()?;
-    // What the host said the sender was, from the first read that asked. The
-    // address is only asked for when the guest gave somewhere to put it.
-    let want_addr = sockaddr_addr != 0 && sockaddr_len_addr != 0;
-    let mut from: Option<host::AddrBuf> = None;
-    // `MSG_TRUNC` on a message socket answers the datagram's whole length,
-    // which Linux does and Darwin does not (it answers what fitted): the
-    // length is asked of the host just before the receive that takes it.
-    // On a stream the flag means "discard", which the host does the same.
-    let datagram_len = real_flags & libc::MSG_TRUNC != 0 && sock.ty() != guest::SOCK_STREAM;
-    let mut full_len: Option<usize> = None;
-    let mut receive = |buf: &mut [u8], flags: c_int, first: bool| {
-        let pending = if datagram_len && first { Some(host::pending_datagram_len(real)?) } else { None };
-        let n = if want_addr && first {
-            host::recv_from(real, buf, flags).map(|(n, addr)| {
-                from = Some(addr);
-                n
-            })
-        } else {
-            host::recv(real, buf, flags)
-        }?;
-        if let Some(p) = pending {
-            full_len = Some(p.max(n));
-        }
-        Ok(n)
-    };
+    // What the host said the sender was. It is only asked when the guest gave
+    // somewhere to put it.
+    let name = sockaddr_addr != 0 && sockaddr_len_addr != 0;
+    let ask = Ask { flags: real_flags, name, control: false, report: false };
+    let got = receive(&sock, &mut [IoSliceMut::new(&mut buffer)], ask)?;
+    // The datagram's whole length under `MSG_TRUNC`; see `receive`.
+    let answer = got.full_len;
 
-    // Whether this call should wait:
-    //   * guest flags MSG_DONTWAIT -> never wait (explicit)
-    //   * fd has O_NONBLOCK set    -> never wait (fd-level nonblock)
-    //
-    // The second case is critical: musl's res_msend creates UDP sockets with
-    // SOCK_NONBLOCK and then calls recv(fd, buf, len, 0). It relies on the
-    // kernel returning EAGAIN immediately on an empty buffer to terminate its
-    // "drain all pending responses" loop. If we wait when the fd itself is
-    // nonblock, musl loops for ever and DNS resolution appears to hang. Both
-    // the guest fd flags and the host fd's are checked, in case they diverge --
-    // fcntl on the host descriptor sets only the latter.
-    let host_nonblock = sock.host_nonblocking();
-    let guest_nonblock = sock.flags() & O_NONBLOCK_GUEST != 0;
-    let should_wait = real_flags & libc::MSG_DONTWAIT == 0 && !guest_nonblock && !host_nonblock;
-
-    let res: isize = if should_wait {
-        // MSG_WAITALL asks for the whole length, and the wait loop forcing
-        // MSG_DONTWAIT took that away: the first partial read satisfied
-        // `res >= 0` and returned. Only stream sockets can be partially filled,
-        // so only they accumulate; on a datagram socket a message arrives whole
-        // and MSG_WAITALL has nothing to add.
-        let wait_all = real_flags & libc::MSG_WAITALL != 0 && sock.ty() == guest::SOCK_STREAM;
-        let mut got = 0usize;
-        loop {
-            // The address belongs to the first message read; later reads must
-            // not overwrite it.
-            let first = got == 0;
-            match receive(&mut buffer[got..], real_flags | libc::MSG_DONTWAIT, first) {
-                Ok(0) => break, // orderly shutdown; a short result is the right answer
-                Ok(n) => {
-                    got += n;
-                    if !wait_all || got == want {
-                        break;
-                    }
-                    continue;
-                }
-                Err(HostErrno::INTR) => continue,
-                // EWOULDBLOCK is EAGAIN on every host this builds for.
-                Err(HostErrno::AGAIN) => {}
-                Err(e) => {
-                    // Whatever was already received is the result; the error
-                    // belongs to the next call.
-                    if got > 0 {
-                        break;
-                    }
-                    return Err(rx_err(e));
-                }
-            }
-            // No data yet. Wait (bounded) for readability or a guest signal,
-            // then retry.
-            let wr = sock_wait_readable_for_rs(real);
-            if wr < 0 {
-                if got > 0 {
-                    break;
-                }
-                return Err(Errno::from_negative_or_eio(wr));
-            }
-        }
-        got as isize
-    } else {
-        receive(&mut buffer, real_flags, true).map_err(rx_err)? as isize
-    };
-
-    let answer = full_len.map_or(res, |n| n as isize);
-
-    // `res` bytes were received, `want` were asked for. Copying `want` back
+    // `got.bytes` were received, `want` were asked for. Copying `want` back
     // overwrote whatever the guest had after a short read with the tail of an
     // uninitialised buffer.
-    if GuestMem.write(buffer_addr, &buffer[..res as usize]) != 0 {
+    if GuestMem.write(buffer_addr, &buffer[..got.bytes]) != 0 {
         return Err(Errno::EFAULT);
     }
 
@@ -277,15 +195,14 @@ pub fn sys_recvfrom(
             )?;
             return Ok(answer as i64);
         }
-        // And only if the host filled one in at all. It does not on a connected
-        // socket, and the accumulating loop above only asks on its first pass --
-        // so a wait that ended at `got == 0` never asked either. Writing it out
-        // regardless was worse than a disclosure of stack bytes: the translation
-        // does not recognise AF_UNSPEC and answers EINVAL, failing the whole
-        // call after the data had been delivered.
+        // And only if the host filled one in at all, which it does not on a
+        // connected socket. Writing it out regardless was worse than a
+        // disclosure of stack bytes: the translation does not recognise
+        // AF_UNSPEC and answers EINVAL, failing the whole call after the data
+        // had been delivered.
         let mut out_len = 0u32;
-        if let Some(from) = from.filter(host::AddrBuf::is_some) {
-            out_len = write_host_addr(sockaddr_addr, from.as_slice(), buffer_len)?;
+        if got.name.is_some() {
+            out_len = write_host_addr(sockaddr_addr, got.name.as_slice(), buffer_len)?;
         }
         put_u32(sockaddr_len_addr, out_len)?;
     }

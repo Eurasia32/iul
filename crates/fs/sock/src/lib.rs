@@ -61,6 +61,8 @@ mod buffer;
 use buffer::{O_NONBLOCK_GUEST, read_addr, send_err, send_flags, to_real_flags};
 pub use buffer::{sys_recvfrom, sys_sendto};
 
+mod receive;
+
 mod message;
 use message::sock_rs_drain_scm;
 pub use message::{sys_recvmsg, sys_sendmsg};
@@ -92,7 +94,6 @@ pub use lifecycle::socket_fdops_get;
 
 mod connection;
 pub use connection::*;
-pub use wait::sock_wait_readable_for_rs;
 pub(crate) use wait::caller_cred;
 
 /// The guest errno type, from `crates/util/errno`.
@@ -205,6 +206,11 @@ impl<'a> Sock<'a> {
         self.host()
             .and_then(|h| rustix::fs::fcntl_getfl(h).ok())
             .is_some_and(|f| f.contains(rustix::fs::OFlags::NONBLOCK))
+    }
+
+    /// Whether a call on this description never waits.
+    fn nonblocking(&self) -> bool {
+        self.flags() & O_NONBLOCK_GUEST != 0 || self.host_nonblocking()
     }
 
     /// This socket's state, **shared**.

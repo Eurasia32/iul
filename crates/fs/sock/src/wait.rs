@@ -26,8 +26,8 @@
 //! are. The lint sees one target.
 #![allow(clippy::unnecessary_cast)]
 
-use std::ffi::c_int;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::time::Duration;
 
 use kernel_syscallrestart::Restart;
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -35,7 +35,7 @@ use rustix::io::Errno as HostErrno;
 use rustix::net::sockopt::Timeout;
 
 
-use guest_errno::c_int_::{EAGAIN, EINTR};
+use crate::{Errno, rx_err};
 
 /// `EINTR`, and whether the syscall it interrupts may be restarted: Linux's
 /// `sock_intr_errno`, which is `ERESTARTSYS` for a wait with no timeout and
@@ -48,17 +48,17 @@ use guest_errno::c_int_::{EAGAIN, EINTR};
 /// `SA_RESTART` handler answered `EINTR` where Linux went on waiting;
 /// `sock_probe` measured a `recv` with no `SO_RCVTIMEO` interrupted by an
 /// alarm and then written to.
-fn interrupted(no_timeout: bool) -> c_int {
+fn interrupted(no_timeout: bool) -> Errno {
     if no_timeout {
         taskview::with_current_restart(|restart| restart.reclassify(Restart::IfHandlerAsks));
     }
-    EINTR
+    Errno::EINTR
 }
 
 /// `accept` was interrupted by a guest signal. It waits in the host's
 /// `accept` rather than in [`wait_for`], and its timeout is `SO_RCVTIMEO`'s,
 /// as Linux's `inet_csk_accept` uses `sock_rcvtimeo`.
-pub(crate) fn interrupted_accept(real_fd: BorrowedFd<'_>) -> c_int {
+pub(crate) fn interrupted_accept(real_fd: BorrowedFd<'_>) -> Errno {
     interrupted(timeout_ms(real_fd, Timeout::Recv) == 0)
 }
 
@@ -97,99 +97,135 @@ fn timeout_ms(real_fd: BorrowedFd<'_>, which: Timeout) -> i64 {
     i64::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX)
 }
 
-/// Wait for a descriptor to become ready. 0 when it is, `EINTR` on a guest
-/// signal, `EAGAIN` when the socket's own timeout expires, or a guest errno.
+/// The waiting of one call.
 ///
-/// `poll` **through** `rustix`, which is what took the last `unsafe` out of
-/// this file: the host's `errno` had to be saved across the trace and written
-/// back with `*__error() = saved` before `errno_map` read it.
-fn wait_for(real: BorrowedFd<'_>, events: PollFlags, timeout_opt: Timeout) -> c_int {
-    let real_fd = real.as_raw_fd();
-    let limit = timeout_ms(real, timeout_opt);
-    let start = monotonic_ms();
-    // Saturating for the same reason `timeout_ms` above is: `limit` can now be
-    // `i64::MAX` milliseconds, and a deadline past the end of time is one that
-    // never arrives, which is what the caller asked for.
-    let deadline = if limit > 0 {
-        start.saturating_add(limit)
-    } else {
-        0
-    };
-    let mut slow_logged = false;
-    loop {
-        // `current_sighand()` rather than `(*task).sighand`: this loop runs on
-        // the task's own thread holding no lock, and the group-exit valve
-        // stores to that field from another thread. A thread parked here --
-        // blocked in a host `poll` on a socket -- is exactly the population the
-        // valve gives up on, so the plain load this used to be was the same
-        // data race `taskview::signal_pending` had. The accessor is where the
-        // atomic is written.
-        if taskview::with_current_queue(|queue| queue.interrupts_a_wait()).unwrap_or(false) {
-            return interrupted(limit == 0);
-        }
-
-        let mut poll_ms: c_int = 1000;
-        if deadline > 0 {
-            let remaining = deadline - monotonic_ms();
-            if remaining <= 0 {
-                trace(&format!(
-                    "NETDIAG sock_wait(pid={} comm={} fd={real_fd} ev={events:#x}) \
-                     deadline-expired after {limit}ms",
-                    taskview::current_pid(),
-                    taskview::current_comm()
-                ));
-                return EAGAIN;
-            }
-            if remaining < poll_ms as i64 {
-                poll_ms = remaining as c_int;
-            }
-        }
-
-        taskview::set_blocking(true);
-        let tick = Timespec {
-            tv_sec: (poll_ms / 1000) as _,
-            tv_nsec: ((poll_ms % 1000) * 1_000_000) as _,
-        };
-        let pr = rustix::event::poll(&mut [PollFd::from_borrowed_fd(real, events)], Some(&tick));
-        taskview::set_blocking(false);
-
-        let saved = match pr {
-            Ok(n) if n > 0 => return 0,
-            Ok(_) => None,
-            Err(e) => Some(e),
-        };
-        let Some(saved) = saved else {
-            // Once, if this has gone three seconds with no ready event.
-            if !slow_logged && monotonic_ms() - start >= 3000 {
-                trace(&format!(
-                    "NETDIAG sock_wait(pid={} comm={} fd={real_fd} ev={events:#x}) \
-                     no-event for 3s (timeout_opt_ms={limit})",
-                    taskview::current_pid(),
-                    taskview::current_comm()
-                ));
-                slow_logged = true;
-            }
-            continue;
-        };
-        if saved == HostErrno::INTR {
-            continue;
-        }
-        trace(&format!(
-            "NETDIAG sock_wait(pid={} comm={} fd={real_fd} ev={events:?}) poll err={}",
-            taskview::current_pid(),
-            taskview::current_comm(),
-            saved.raw_os_error()
-        ));
-        // The errno is a value now, so the trace's allocations cannot move it
-        // -- which is what the host's thread-local `errno` had to be restored
-        // around.
-        return kernel_errno::raised(saved.raw_os_error());
-    }
+/// One, however many times it has to wait: `SO_RCVTIMEO` and `SO_SNDTIMEO`
+/// bound the call, so the deadline is taken once. A receive of ten bytes that
+/// arrive one at a time started its timeout again at each.
+pub(crate) struct Wait<'a> {
+    real: BorrowedFd<'a>,
+    which: Timeout,
+    /// Read from the socket the first time there is something to wait for, so
+    /// that a call that never waits does not ask.
+    limit: std::cell::OnceCell<Limit>,
 }
 
-/// Wait for a socket to become readable, honouring `SO_RCVTIMEO`.
-pub fn sock_wait_readable_for_rs(real: BorrowedFd<'_>) -> c_int {
-    wait_for(real, PollFlags::IN, Timeout::Recv)
+#[derive(Clone, Copy)]
+struct Limit {
+    /// Milliseconds, 0 for none.
+    ms: i64,
+    /// On [`monotonic_ms`]. Saturating: `ms` can be `i64::MAX`, and a deadline
+    /// past the end of time is one that never arrives, which is what was asked.
+    deadline: i64,
+}
+
+impl<'a> Wait<'a> {
+    pub(crate) fn new(real: BorrowedFd<'a>, which: Timeout) -> Wait<'a> {
+        Wait { real, which, limit: std::cell::OnceCell::new() }
+    }
+
+    fn limit(&self) -> Limit {
+        *self.limit.get_or_init(|| {
+            let ms = timeout_ms(self.real, self.which);
+            Limit { ms, deadline: monotonic_ms().saturating_add(ms) }
+        })
+    }
+
+    /// Wait for the socket to be ready. `EINTR` for a guest signal, `EAGAIN`
+    /// when the socket's own timeout expires.
+    pub(crate) fn until(&mut self, events: PollFlags) -> Result<(), Errno> {
+        self.sleep(events, None)
+    }
+
+    /// Wait for `length`, or for what would end [`Wait::until`].
+    pub(crate) fn pause(&mut self, length: Duration) -> Result<(), Errno> {
+        self.sleep(PollFlags::empty(), Some(length))
+    }
+
+    /// `poll` **through** `rustix`, which is what took the last `unsafe` out of
+    /// this file: the host's `errno` had to be saved across the trace and
+    /// written back with `*__error() = saved` before `errno_map` read it.
+    fn sleep(&mut self, events: PollFlags, length: Option<Duration>) -> Result<(), Errno> {
+        let fd = self.real.as_raw_fd();
+        let limit = self.limit();
+        let start = monotonic_ms();
+        let end = length.map(|l| start.saturating_add(l.as_millis() as i64));
+        let mut slow_logged = false;
+        loop {
+            // `current_sighand()` rather than `(*task).sighand`: this loop runs on
+            // the task's own thread holding no lock, and the group-exit valve
+            // stores to that field from another thread. A thread parked here --
+            // blocked in a host `poll` on a socket -- is exactly the population the
+            // valve gives up on, so the plain load this used to be was the same
+            // data race `taskview::signal_pending` had. The accessor is where the
+            // atomic is written.
+            if taskview::with_current_queue(|queue| queue.interrupts_a_wait()).unwrap_or(false) {
+                return Err(interrupted(limit.ms == 0));
+            }
+            let now = monotonic_ms();
+            if limit.ms > 0 && now >= limit.deadline {
+                trace(&format!(
+                    "NETDIAG sock_wait(pid={} comm={} fd={fd} ev={events:#x}) \
+                     deadline-expired after {}ms",
+                    taskview::current_pid(),
+                    taskview::current_comm(),
+                    limit.ms,
+                ));
+                return Err(Errno::EAGAIN);
+            }
+            if end.is_some_and(|end| now >= end) {
+                return Ok(());
+            }
+            let mut ms = 1000;
+            if limit.ms > 0 {
+                ms = ms.min(limit.deadline - now);
+            }
+            if let Some(end) = end {
+                ms = ms.min(end - now);
+            }
+
+            taskview::set_blocking(true);
+            let tick = Timespec {
+                tv_sec: ms / 1000,
+                tv_nsec: ms % 1000 * 1_000_000,
+            };
+            let woke = rustix::event::poll(&mut [PollFd::from_borrowed_fd(self.real, events)], Some(&tick));
+            taskview::set_blocking(false);
+
+            match woke {
+                Ok(0) => {
+                    // Once, if this has gone three seconds with no ready event.
+                    if !slow_logged && monotonic_ms() - start >= 3000 {
+                        trace(&format!(
+                            "NETDIAG sock_wait(pid={} comm={} fd={fd} ev={events:#x}) \
+                             no-event for 3s (timeout_opt_ms={})",
+                            taskview::current_pid(),
+                            taskview::current_comm(),
+                            limit.ms,
+                        ));
+                        slow_logged = true;
+                    }
+                }
+                // A pause asks about nothing, and Darwin still says a socket has
+                // hung up.
+                Ok(_) if end.is_some() => std::thread::sleep(Duration::from_millis(ms as u64)),
+                Ok(_) => return Ok(()),
+                Err(HostErrno::INTR) => {}
+                Err(e) => {
+                    trace(&format!(
+                        "NETDIAG sock_wait(pid={} comm={} fd={fd} ev={events:?}) poll err={}",
+                        taskview::current_pid(),
+                        taskview::current_comm(),
+                        e.raw_os_error()
+                    ));
+                    // The errno is a value now, so the trace's allocations cannot
+                    // move it -- which is what the host's thread-local `errno` had
+                    // to be restored around.
+                    return Err(rx_err(e));
+                }
+            }
+        }
+    }
 }
 
 /// The calling task's identity, for `SO_PEERCRED` and the credentials a unix

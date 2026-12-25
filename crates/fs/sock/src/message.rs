@@ -1,17 +1,17 @@
 //! `sendmsg` and `recvmsg` with guest iovec and control-message translation.
 
 use std::ffi::c_int;
+use std::io::IoSliceMut;
 use std::os::fd::{AsFd, BorrowedFd};
 
 use sockabi::guest;
 use strace::strace;
 use usercopy::GuestMem;
 
-use rustix::io::Errno as HostErrno;
-
+use crate::receive::{Ask, receive};
 use crate::{
-    Errno, O_NONBLOCK_GUEST, SOCKADDR_MAX, Sock, host, netlink_send, put_u32, read_addr, rx_err,
-    send_err, send_flags, sock_wait_readable_for_rs, to_real_flags, write_host_addr,
+    Errno, SOCKADDR_MAX, Sock, host, netlink_send, put_u32, read_addr, send_err, send_flags,
+    to_real_flags, write_host_addr,
 };
 
 // Descriptors in flight over a unix socket.
@@ -99,6 +99,12 @@ fn read_header(msghdr_addr: u64, dir: msghdr::Direction) -> Result<msghdr::Check
 }
 
 pub fn sys_sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64, Errno> {
+    sendmsg(sock_fd, msghdr_addr, flags).map(|(n, _)| n)
+}
+
+/// [`sys_sendmsg`], and whether all of the message went: `sendmmsg` stops at
+/// one that did not.
+pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<(i64, bool), Errno> {
     strace!("sendmsg({sock_fd}, {msghdr_addr:#x}, {flags})");
     let sock = Sock::get(sock_fd)?;
     let hdr = read_header(msghdr_addr, msghdr::Direction::Send)?;
@@ -159,7 +165,7 @@ pub fn sys_sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     // only one of them works for one of the two callers this exists for.
     if sock.is_netlink() {
         let flat: Vec<u8> = bufs.concat();
-        return Errno::split(netlink_send(sock, &flat) as i64);
+        return Errno::split(netlink_send(sock, &flat) as i64).map(|n| (n, true));
     }
 
     // msg_control. The crate has refused anything above INT_MAX with ENOBUFS,
@@ -237,7 +243,7 @@ pub fn sys_sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     let to = name.as_ref().map(|(bytes, n)| &bytes[..*n as usize]);
     let rights = carry_placeholder.then(placeholder_fd);
     match sock.real().and_then(|h| host::send_msg(h, &bufs, to, rights, real_flags).map_err(|e| send_err(e, flags))) {
-        Ok(n) => Ok(n as i64),
+        Ok(n) => Ok((n as i64, n == bufs.iter().map(Vec::len).sum())),
         Err(e) => {
             // Taken back out and dropped here, which releases the descriptors.
             if let Some(id) = queued {
@@ -275,59 +281,14 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
         bufs.push(b);
     }
 
-    // The same wait as sys_recvfrom, and for the same reason: only when the
-    // caller actually wants blocking behaviour. musl's res_msend creates
-    // nonblock sockets and calls recvmsg(fd, &mh, 0), relying on EAGAIN on an
-    // empty buffer to end its "drain pending responses" loop.
-    let host_nonblock = sock.host_nonblocking();
-    let guest_nonblock = sock.flags() & O_NONBLOCK_GUEST != 0;
-    let should_wait = real_flags & libc::MSG_DONTWAIT == 0 && !guest_nonblock && !host_nonblock;
-
-    let real = sock.real()?;
-    // A zero-length receive on a message socket still takes a message, so on
-    // an empty socket Linux waits for one or answers EAGAIN. Darwin answers 0
-    // at once, so `recvmsg(MSG_PEEK)` with no buffer -- how busybox `nc -l`
-    // waits for its first datagram and learns who sent it -- returned before
-    // anything arrived, and nc connected to garbage (`tests/guest`
-    // udp_probe). Asked before the receive, because a zero-byte datagram is a
-    // real one and also answers 0.
-    let wants_message = bufs.iter().all(Vec::is_empty) && sock.ty() != guest::SOCK_STREAM;
-    // `MSG_TRUNC` on a message socket: the datagram's whole length, which
-    // Linux answers and Darwin does not -- it answers what fitted. On a
-    // stream it means "discard", which the host does the same.
-    let datagram_len = real_flags & libc::MSG_TRUNC != 0 && sock.ty() != guest::SOCK_STREAM;
-    let receive = |bufs: &mut [Vec<u8>], flags: c_int| {
-        if wants_message && !host::readable_now(real) {
-            return Err(HostErrno::AGAIN);
-        }
-        host::recv_msg(real, bufs, hdr.name != 0, hdr.controllen != 0, flags, datagram_len)
-    };
-    let got: Result<host::Received, Errno> = if should_wait {
-        loop {
-            match receive(&mut bufs, real_flags | libc::MSG_DONTWAIT) {
-                Ok(got) => break Ok(got),
-                Err(HostErrno::INTR) => continue,
-                Err(HostErrno::AGAIN) => {}
-                Err(e) => break Err(rx_err(e)),
-            }
-            let wr = sock_wait_readable_for_rs(real);
-            if wr < 0 {
-                break Err(Errno::from_negative_or_eio(wr));
-            }
-        }
-    } else {
-        receive(&mut bufs, real_flags).map_err(rx_err)
-    };
-    let (res, err, got) = match got {
-        Ok(got) => (got.bytes as isize, None, Some(got)),
-        Err(e) => (-1, Some(e), None),
+    let got = {
+        let mut iov: Vec<IoSliceMut<'_>> = bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+        let ask = Ask { flags: real_flags, name: hdr.name != 0, control: hdr.controllen != 0, report: true };
+        receive(&sock, &mut iov, ask)?
     };
 
     // The vectors, filled to whatever was received.
-    let mut left = if res < 0 { 0 } else { res as usize };
-    // And what the call answers: the received count, or the whole datagram's
-    // length under `MSG_TRUNC` (see `datagram_len`).
-    let answer = got.as_ref().map_or(res, |g| g.full_len as isize);
+    let mut left = got.bytes;
     for (i, (base, _)) in entries.iter().enumerate() {
         let chunk = bufs[i].len().min(left);
         if chunk > 0 && GuestMem.write(*base, &bufs[i][..chunk]) != 0 {
@@ -345,8 +306,7 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     // The placeholder, closed as this binding drops -- on every path out,
     // which the explicit `close` it replaced was not on the ones that
     // returned early.
-    let placeholder = got.as_ref().and_then(|g| g.rights.as_ref());
-    if sock.is_unix() && placeholder.is_some() {
+    if sock.is_unix() && got.rights.is_some() {
 
         // MSG_PEEK leaves the message -- placeholder and all -- in the socket,
         // so consuming the queued scm here would hand its descriptors over and
@@ -359,11 +319,6 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
             // not one worth aborting over: drop the control message and let the
             // data through.
             let scm = unixpeer::with_table(|t| t.take(sock.peer()));
-
-            if res < 0 {
-                // `scm` drops here, releasing whatever it held.
-                return Err(err.unwrap_or(Errno::EIO));
-            }
 
             if let Some(scm) = scm {
                 // How many the guest has room to be *told* about. Working this
@@ -430,19 +385,10 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
         }
     }
 
-    if res < 0 {
-        // Set on every path that answers -1, which is the only way `res` is
-        // negative -- the host's own count is never below that.
-        return Err(err.unwrap_or(Errno::EIO));
-    }
-
     // An internet socket's control messages, in Linux's terms; see
     // `crate::ancillary`. Written as far as the guest has room, and truncation
     // reported, as Linux's `put_cmsg` does.
-    if !sock.is_unix()
-        && hdr.controllen != 0
-        && let Some(got) = &got
-    {
+    if !sock.is_unix() && hdr.controllen != 0 {
         let v6 = (sock.domain() == guest::PF_INET6).then(|| sock.state().v6_wants());
         let whole = crate::ancillary::to_guest(&got.control, v6);
         let write_len = whole.len().min(hdr.controllen as usize);
@@ -473,10 +419,7 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
             return Err(Errno::EFAULT);
         }
         wrote_namelen = nl.len() as u32;
-    } else if let Some(got) = &got
-        && hdr.name != 0
-        && !got.name.as_slice().is_empty()
-    {
+    } else if hdr.name != 0 && !got.name.as_slice().is_empty() {
         // Bounded by what the guest has room for. The translation copies
         // the smaller of that and the address's real length, and reports
         // the real one whether or not it all fitted -- which is what
@@ -494,7 +437,7 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     // been dropped from it.
     // The host's MSG_CTRUNC is about the host's buffer, not the guest's; this
     // call decided the guest's truncation above.
-    let host_flags = got.as_ref().map_or(0, |g| g.flags & !libc::MSG_CTRUNC);
+    let host_flags = got.flags & !libc::MSG_CTRUNC;
     let mut out_flags = msghdr::recv_flags(sockabi::flags_from_real(host_flags).real);
     if ctrunc {
         out_flags |= msghdr::MSG_CTRUNC;
@@ -507,7 +450,8 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     }
     put_u32(msghdr_addr + msghdr::CONTROLLEN_OFFSET, wrote_controllen)?;
     put_u32(msghdr_addr + msghdr::FLAGS_OFFSET, out_flags as u32)?;
-    Ok(answer as i64)
+    // The received count, or the whole datagram's length under `MSG_TRUNC`.
+    Ok(got.full_len as i64)
 }
 
 /// `MSG_CMSG_CLOEXEC`, from the guest's `sys/socket.h`.
