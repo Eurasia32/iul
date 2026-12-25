@@ -11,7 +11,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 util-errno = { path = "../../util/errno" }
-# For `set_offload_forward_hook`. Downward: this crate already reaches
+# For `set_offload_hooks`. Downward: this crate already reaches
 # delivery through `kernel-exitcalls`.
 kernel-signaldeliver = { path = "../signaldeliver" }
 fs-fakedb = { path = "../../fs/fakedb" }
@@ -47,6 +47,7 @@ kernel-hostsignal = { path = "../hostsignal" }
 iul = { path = "../../iul" }
 asbestos-gadgets = { path = "../../asbestos/gadgets" }
 kernel-boot = { path = "../boot" }
+kernel-sigdisp = { path = "../sigdisp" }
 realfs = { path = "../../fs/realfs" }
 tmpfs = { path = "../../fs/tmpfs" }
 fs-mount = { path = "../../fs/mount" }

@@ -155,7 +155,7 @@ pub fn send_process_signal(
                 .with_queue(|queue| queue.chosen(sig, blockable, recipient, || chosen.start_exit(sig)))
                 .unwrap_or_default();
             if arrival.ends_group {
-                end_group(chosen);
+                end_group(chosen, sig);
             } else {
                 if arrival.wake {
                     chosen.wake();

@@ -423,6 +423,9 @@ fn what_is_not_fatal_at_send_time() {
     let mut q = Signals::default();
     // A core-dumping signal is the delivering thread's.
     assert!(!qu(&sh, &raw mut q).send(3, info_for(3), true, Recipient::default(), never).ends_group);
+    // Unless that thread is in a native handler, and will not take it.
+    let native = Recipient { native: true, ..Default::default() };
+    assert!(qu(&sh, &raw mut q).send(6, info_for(6), true, native, || true).ends_group);
     // Stops and ignores are not fatal.
     assert!(!qu(&sh, &raw mut q).send(20, info_for(20), true, Recipient::default(), never).ends_group);
     // A handler.
@@ -446,7 +449,7 @@ fn what_is_not_fatal_at_send_time() {
 fn sigkill_ends_a_traced_or_stopped_process() {
     let sh = SigHand::new();
     let mut q = Signals::default();
-    let both = Recipient { traced: true, stopped: true, unkillable: false };
+    let both = Recipient { traced: true, stopped: true, ..Default::default() };
     assert!(qu(&sh, &raw mut q).send(9, info_for(9), false, both, || true).ends_group);
 }
 

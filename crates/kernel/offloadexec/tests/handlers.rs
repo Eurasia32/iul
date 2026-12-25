@@ -1,5 +1,5 @@
-//! What a process inside a native handler does for the others: runs beside
-//! them, stops when it is killed, and carries what it reads and writes.
+//! What a process inside a native handler is to the others: it runs beside them,
+//! and stops when it is killed.
 
 use asbestos_gadgets as _;
 use iul as _;
@@ -34,11 +34,33 @@ extern "C" fn holds(_: c_int, _: *mut *mut c_char, _: c_int, _: c_int, _: c_int)
     6
 }
 
+/// The signal `until_asked` was asked to return for, or 0.
+static ASKED: Mutex<c_int> = Mutex::new(0);
+static ASKING: Condvar = Condvar::new();
+
+extern "C" fn until_asked(_: c_int, _: *mut *mut c_char, _: c_int, _: c_int, _: c_int) -> c_int {
+    let mut held = HELD.lock().unwrap();
+    held.0 = true;
+    CHANGED.notify_all();
+    drop(held);
+    drop(ASKING.wait_while(ASKED.lock().unwrap(), |asked| *asked == 0).unwrap());
+    7
+}
+
+extern "C" fn ask(sig: c_int) -> bool {
+    *ASKED.lock().unwrap() = sig;
+    ASKING.notify_all();
+    true
+}
+
 fn handlers() {
     static MADE: Once = Once::new();
     MADE.call_once(|| {
         register("answers-5", answers_5);
         register("holds", holds);
+        register("until-asked", until_asked);
+        // SAFETY: NUL-terminated.
+        assert_eq!(unsafe { offloadexec::native_offload_set_abort_handler(c"until-asked".as_ptr(), ask) }, 0);
         std::fs::create_dir_all(root().join("dir")).unwrap();
     });
 }
@@ -58,12 +80,56 @@ fn run(args: &[&str], cwd: &'static str) -> Process {
     })
 }
 
+/// One test at a time: they share `HELD`, and the working directory.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let held = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = (false, false);
+    held
+}
+
+/// Wait until a handler that says so is in.
+fn wait_until_held() {
+    drop(CHANGED.wait_while(HELD.lock().unwrap(), |held| !held.0).unwrap());
+}
+
+/// The handler is asked for whatever ends its process, a SIGUSR1 or a SIGQUIT --
+/// which an emulated program's own thread would take, and dump core -- and not
+/// for what the guest ignores. It was asked for five signals, ignored or not.
+#[test]
+fn a_handler_is_asked_to_stop_for_the_signal_that_ends_its_process() {
+    let _serial = serial();
+    handlers();
+    const SIGQUIT: c_int = 3;
+    const SIGUSR1: c_int = 10;
+    const SIGTERM: c_int = 15;
+    for fatal in [SIGUSR1, SIGQUIT] {
+        HELD.lock().unwrap().0 = false;
+        *ASKED.lock().unwrap() = 0;
+        let process = exec(&["until-asked"], || {
+            let out = guest_file("/out");
+            (0..3).for_each(|_| install(&out));
+            let ignored = kernel_sigdisp::Disposition { handler: kernel_sigdisp::SIG_IGN, ..Default::default() };
+            let set = taskview::with_current_queue(|queue| queue.lock().table_mut().set(SIGTERM, ignored));
+            assert_eq!(set, Some(true));
+        });
+        wait_until_held();
+        process.kill(SIGTERM);
+        assert_eq!(process.status_within(Duration::from_millis(200)), None);
+        assert_eq!(*ASKED.lock().unwrap(), 0, "the guest ignores it");
+        process.kill(fatal);
+        assert_eq!(process.status(), Some(fatal), "and not the 7 it returned");
+        assert_eq!(*ASKED.lock().unwrap(), fatal);
+    }
+}
+
 #[test]
 fn a_handler_that_runs_on_does_not_stop_the_others() {
+    let _serial = serial();
     handlers();
     let home = std::env::current_dir().unwrap();
     let first = run(&["holds"], "/dir");
-    drop(CHANGED.wait_while(HELD.lock().unwrap(), |held| !held.0).unwrap());
+    wait_until_held();
     assert_eq!(std::env::current_dir().unwrap(), root().join("dir"));
 
     assert_eq!(run(&["answers-5"], "/dir").status(), Some(5 << 8), "beside it, in one directory");

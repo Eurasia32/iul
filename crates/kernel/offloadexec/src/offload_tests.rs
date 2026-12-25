@@ -56,7 +56,7 @@ fn registering_a_handler_arms_signal_forwarding() {
         unsafe { crate::native_offload_add_handler(name.as_ptr(), nothing) },
         0
     );
-    assert!(signaldeliver::offload_forward_hook_installed());
+    assert!(signaldeliver::offload_hooks_installed());
 }
 
 /// A counted list stops at the count; an uncounted one at the empty string.

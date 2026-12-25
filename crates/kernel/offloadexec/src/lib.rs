@@ -90,18 +90,6 @@ fn dylib_path() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// Tell `crates/kernel/signaldeliver` how to forward a signal to a host process
-/// running an offloaded binary.
-///
-/// Called from both registration entry points, which are the only two ways a
-/// task can come to be running one — so a signal cannot reach a proxy before
-/// this has run, and there is no ordering to get wrong. Idempotent after the
-/// first, which is an acquire load that fails.
-///
-/// It is a hook because the alternative is a cycle: this crate ends a finished
-/// offload with `do_exit`, which depends on `signaldeliver` for the five signals
-/// an exit sends.
-///
 /// # Safety
 /// `iul.h`'s contract: `spec` is a NUL-terminated `name` or `name=path`.
 #[unsafe(no_mangle)]

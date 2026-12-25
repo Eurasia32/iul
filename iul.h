@@ -533,6 +533,15 @@ int native_offload_add_prebuilt(const char *binary, const char *symbol,
  * thread's own `current` and ends in `pthread_exit`, so only that thread can
  * reap it. The only workable shape is to ask the handler to stop and return.
  *
+ * It is asked when a signal ends the handler's process, whichever signal that is:
+ * `sig`. One the guest blocks or ignores ends nothing and asks nothing. Until
+ * 2026-12-26 it was asked for five signals, those included, and for no other.
+ *
+ * It is asked once, and the process has its status by then, so what the handler
+ * returns is not seen. A handler that declines, or that has no callback, runs on
+ * as a process that cannot be killed, and what the guest sends it later is
+ * dropped.
+ *
  * The callback is invoked from the **signalling** thread while the handler is
  * still running, so it must be async-safe with respect to the handler body:
  * signal an event, do not take a lock the handler holds. Nor call anything in

@@ -1585,6 +1585,7 @@ dependencies = [
  "kernel-pids",
  "kernel-posixtimers",
  "kernel-procattr",
+ "kernel-sigdisp",
  "kernel-sighand",
  "kernel-signaldeliver",
  "kernel-taskcalls",

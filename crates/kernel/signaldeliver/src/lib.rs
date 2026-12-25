@@ -104,10 +104,18 @@ pub(crate) fn do_exit_group(status: c_int) {
     ))(status)
 }
 
-/// Forward a signal to the host process running a natively-offloaded binary,
-/// answering whether it took it.
-///
-/// A hook, and `crates/kernel/offloadexec` installs it when it registers the
+/// What a signal does to a task that runs natively.
+#[derive(Clone, Copy)]
+pub struct Offload {
+    /// Send it to the host process this task stands for, if it stands for one,
+    /// and answer whether it does.
+    pub forward: fn(&ffi::task, c_int) -> bool,
+    /// The signal ends this task's process. If the task is in an in-process
+    /// handler, ask that to return.
+    pub abort: fn(&ffi::task, c_int),
+}
+
+/// Hooks, and `crates/kernel/offloadexec` installs them when it registers the
 /// first offload binary — which is the only way a task can be running one, so
 /// there is no window where a signal could miss it.
 ///
@@ -117,20 +125,20 @@ pub(crate) fn do_exit_group(status: c_int) {
 /// crate for the five signals an exit sends. That is still true — what changed
 /// is that this direction no longer needs an edge at all, and with it goes one
 /// of the last `*mut task` to cross a C ABI boundary.
-static OFFLOAD_FORWARD: OnceLock<fn(&ffi::task, c_int) -> bool> = OnceLock::new();
+static OFFLOAD: OnceLock<Offload> = OnceLock::new();
 
-/// Install it. See [`OFFLOAD_FORWARD`].
-pub fn set_offload_forward_hook(f: fn(&ffi::task, c_int) -> bool) {
-    let _ = OFFLOAD_FORWARD.set(f);
+/// Install them. See [`OFFLOAD`].
+pub fn set_offload_hooks(offload: Offload) {
+    let _ = OFFLOAD.set(offload);
 }
 
-/// Whether the hook has been installed — for the test in
+/// Whether the hooks have been installed — for the test in
 /// `crates/kernel/offloadexec` that asserts registration installs it. With no
 /// hook a signal is delivered to the emulated task rather than forwarded, which
 /// is also what an unregistered binary gets, so no answer-checking test can
 /// tell a missing install from an ordinary signal.
-pub fn offload_forward_hook_installed() -> bool {
-    OFFLOAD_FORWARD.get().is_some()
+pub fn offload_hooks_installed() -> bool {
+    OFFLOAD.get().is_some()
 }
 
 pub mod receive;
@@ -259,7 +267,8 @@ impl Target<'_> {
         // kernel or an ancestor namespace does: Linux's `force`, which lets
         // `SIGKILL` and `SIGSTOP` through to init and nothing else.
         let force = current().is_null();
-        Recipient { traced: self.traced(), unkillable: init && !(force && !blockable(sig)), stopped }
+        let native = self.with_task(|t| t.native_offload_entry.get().is_some()) == Some(true);
+        Recipient { traced: self.traced(), unkillable: init && !(force && !blockable(sig)), stopped, native }
     }
 
     /// A fatal signal for it was sent: its group exits with that status, if
@@ -289,15 +298,23 @@ pub fn kill_threads(g: kernel_pids::Group<'_>, spare: *mut ffi::task) -> i32 {
 /// be killed and woken now, as Linux's `complete_signal` does, so that the
 /// group goes even if the thread the signal was for never runs again.
 ///
+/// A thread in a native handler is one of those: nothing in the guest reaches
+/// it, so its handler is asked, with the signal that did this. Here and not
+/// where a signal is sent, because only here is it known to end the process --
+/// one the guest blocks or ignores does not.
+///
 /// The calling thread's own group is the exception, because reaching its
 /// threads needs `pids_lock` and the callers that name [`Target::Me`] hold
 /// locks of their own. The caller is running and leaves at its next check;
 /// the first thread to leave ends the others (`crates/kernel/groupexit`).
-fn end_group(to: Target<'_>) {
+fn end_group(to: Target<'_>, sig: c_int) {
     match to {
         Target::Me => deliver_signal(Target::Me, ffi::SIGKILL_ as c_int, SigInfo::default()),
         Target::Task(t) => {
             if let Some(g) = t.group() {
+                if let Some(offload) = OFFLOAD.get() {
+                    g.threads().for_each(|t| (offload.abort)(t.task(), sig));
+                }
                 kill_threads(g, std::ptr::null_mut());
             }
         }
@@ -451,7 +468,7 @@ pub fn send_signal(to: Target<'_>, sig: c_int, info: SigInfo) {
         signalfdcalls::signalfd_notify(sig);
     }
     if arrival.ends_group {
-        end_group(to);
+        end_group(to, sig);
         // The named thread too, which `end_group`'s `SIGKILL` may not wake:
         // a thread-directed `SIGKILL` is already on its queue, so the second
         // one is no new arrival and asks for no wake. A `tgkill(SIGKILL)` to
@@ -529,10 +546,9 @@ fn about_to_queue(to: Target<'_>, sig: c_int) -> bool {
     trace_fatal_signal(task, sig);
 
     // Native offload: forward the signal to the host process running natively.
-    // A hook, because the edge only runs one way otherwise; see
-    // [`OFFLOAD_FORWARD`].
-    if let Some(forward) = OFFLOAD_FORWARD.get()
-        && to.with_task(|t| forward(t, sig)) == Some(true)
+    // A hook, because the edge only runs one way otherwise; see [`OFFLOAD`].
+    if let Some(offload) = OFFLOAD.get()
+        && to.with_task(|t| (offload.forward)(t, sig)) == Some(true)
     {
         return false;
     }

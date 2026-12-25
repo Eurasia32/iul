@@ -468,8 +468,6 @@ HEADER_ONLY_ALLOWED: dict[str, str] = {
     # ServerBox compiles against.
     "iul_set_timer_tick_hook":
         "an embedder drives its own periodic work off the guest's tick",
-    "native_offload_set_abort_handler":
-        "an embedder decides what a failed native offload does",
     "fakefs_set_rootfs_data_path":
         "an embedder points the fakefs at a directory it chose at runtime",
     "iul_set_socket_prefix":

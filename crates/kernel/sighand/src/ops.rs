@@ -55,6 +55,9 @@ pub struct Recipient {
     /// thread for anything but `SIGKILL`, so nothing else is fatal to it
     /// until it is continued.
     pub stopped: bool,
+    /// It is inside a native handler, and so takes no signal until that returns
+    /// and has nothing of the guest's to dump.
+    pub native: bool,
 }
 
 /// Whether a signal arriving for the guarded task is discarded at generation:
@@ -75,15 +78,16 @@ fn discards(guard: &super::QueueGuard<'_>, sig: c_int, blockable: bool, to: Reci
 
 /// Whether a signal just recorded for the guarded task ends its whole process
 /// now: the test at the end of Linux's `complete_signal`. The disposition is
-/// the default and terminates without a core, the task does not block it, and
-/// neither a tracer (which sees it first) nor a stop (which holds everything
+/// the default and terminates without a core -- which is dumped by the thread
+/// that takes the signal, so not in a `native` one -- the task does not block
+/// it, and neither a tracer (which sees it first) nor a stop (which holds everything
 /// but `SIGKILL`) is in the way. `SIGNAL_UNKILLABLE` is not asked: init dies
 /// here when the thread chosen does not block what the one named did
 /// (`sigfatal_probe`).
 fn ends_group(guard: &super::QueueGuard<'_>, sig: c_int, blockable: bool, to: Recipient) -> bool {
     let blocked = blockable && guard.queue().blocked() & kernel_sigqueue::mask_of(sig) != 0;
     guard.table().action(sig) == kernel_sigdisp::Action::Terminate
-        && !kernel_sigdisp::dumps_core(sig)
+        && (to.native || !kernel_sigdisp::dumps_core(sig))
         && !blocked
         && !(blockable && (to.traced || to.stopped))
 }
