@@ -44,7 +44,7 @@ pub(super) unsafe fn restore_regs(cpu: *mut ffi::cpu_state, regs: &Regs, have_fp
         taskview::cpu::set_pstate(cpu, regs.pstate);
         if have_fpsimd {
             (*cpu).fpsr = regs.fpsr;
-            (*cpu).fpcr = regs.fpcr;
+            taskview::cpu::set_fpcr(cpu, regs.fpcr);
             for (reg, v) in (*cpu).fp.iter_mut().zip(regs.vregs.iter()) {
                 reg.d = unpack_vreg(*v);
             }
@@ -118,6 +118,18 @@ mod tests {
         regs.pstate = 0x6000_0000;
         unsafe { restore_regs(&raw mut cpu, &regs, false) };
         assert!(!cpu.dit);
+    }
+
+    /// A frame is the guest's to write, and the word goes to the host's register.
+    #[test]
+    fn a_frame_sets_no_fpcr_bit_the_guest_does_not_have() {
+        let mut cpu = ffi::cpu_state::default();
+        // Flush-to-zero, with FIZ and EBF.
+        let regs = Regs { fpcr: 0x0100_2001, ..Default::default() };
+        unsafe { restore_regs(&raw mut cpu, &regs, true) };
+        assert_eq!(cpu.fpcr, 0x0100_0000);
+        // This thread's own arithmetic goes back to the default.
+        fp_sync_to_host(&ffi::cpu_state::default());
     }
 
     #[test]
