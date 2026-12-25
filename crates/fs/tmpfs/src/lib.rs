@@ -414,7 +414,7 @@ impl ffi::FdOps for TmpfsFd {
         }
         Some(match inode.host_file() {
             // SAFETY: the VFS's contract, which is `map_host`'s.
-            Ok(host) => unsafe { realfs::map::map_host(host, mem, start, pages, offset, prot, flags) },
+            Ok(host) => unsafe { realfs::map::map_host(fd, host, mem, start, pages, offset, prot, flags) },
             Err(e) => e,
         })
     }

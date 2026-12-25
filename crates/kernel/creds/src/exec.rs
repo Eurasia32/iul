@@ -77,8 +77,9 @@ impl Creds {
     /// ```
     ///
     /// Not modelled: the downgrade for a traced process or one sharing its
-    /// `fs_struct`, which needs a tracer that can attach, and `nosuid`
-    /// mounts, which nothing here mounts.
+    /// `fs_struct`, which needs a tracer that can attach. A `nosuid` mount is
+    /// the caller's: the file arrives with neither set-id bits nor
+    /// capabilities.
     pub fn exec(&self, file: &ExecFile) -> Result<Exec, c_int> {
         let old = self;
         let mut new = *self;

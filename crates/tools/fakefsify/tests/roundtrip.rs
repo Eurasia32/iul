@@ -244,8 +244,15 @@ fn import_records_every_path_and_creates_missing_parents() {
     // "..foo" is an ordinary name, not a traversal attempt.
     assert!(paths.contains(&&b"/..foo"[..]));
 
-    // Parents the archive never mentioned were created on disk.
+    // Parents the archive never mentioned were created on disk, and in the
+    // database: the guest resolves a path one component at a time and a
+    // component with no row is ENOENT, so a file below one was unreachable.
     assert!(fs.join("data/dir/nested/deep").is_dir());
+    for parent in [&b"/dir/nested"[..], b"/dir/nested/deep", b"/sub", b"/sub/double"] {
+        let (_, stat) = rows.get(parent).unwrap_or_else(|| panic!("no row for {}", String::from_utf8_lossy(parent)));
+        assert_eq!(stat.mode, libc::S_IFDIR as u32 | 0o755, "{}", String::from_utf8_lossy(parent));
+        assert_eq!((stat.uid, stat.gid), (0, 0));
+    }
 
     // Modes, ownership and device numbers survive.
     assert_eq!(rows[&b"/owned"[..]].1.uid, 1000);
@@ -261,6 +268,70 @@ fn import_records_every_path_and_creates_missing_parents() {
         std::fs::read(fs.join("data/file")).unwrap(),
         b"hello world\n"
     );
+}
+
+/// A directory's own entry says what it is, wherever in the archive it comes:
+/// `tar` writes one after the files in it when it is asked for the files first.
+#[test]
+fn a_directory_entry_after_its_contents_still_counts() {
+    let tmp = TempDir::new("late-dir");
+    let tar = tmp.join("in.tar.gz");
+    let mut late = Member::dir(b"./opt/app/");
+    late.mode = 0o700;
+    late.uid = 7;
+    write_archive(&tar, &[Member::file(b"./opt/app/bin/run", b"x"), late]);
+
+    let fs = tmp.join("fs");
+    fakefsify::import(&tar, &fs).expect("import");
+
+    let rows = read_fakefs(&fs);
+    let app = rows[&b"/opt/app"[..]].1;
+    assert_eq!((app.mode, app.uid), (libc::S_IFDIR as u32 | 0o700, 7));
+    assert_eq!(rows[&b"/opt"[..]].1.mode, libc::S_IFDIR as u32 | 0o755);
+    assert!(rows.contains_key(&b"/opt/app/bin"[..]));
+}
+
+/// A later member with the same name replaces the earlier one, as `tar x`
+/// does -- the name, and not the file it shares with another name.
+///
+/// `tar -r` updates an archive by appending. The second member was written
+/// into the file the first had made, and where that file had two names the
+/// other name's contents changed with it.
+#[test]
+fn a_later_member_replaces_the_name_and_not_a_shared_file() {
+    let tmp = TempDir::new("duplicate");
+    let tar = tmp.join("in.tar.gz");
+    let link_to_first = |path: &[u8]| {
+        let mut m = Member::new(path, FileType::Regular, 0o644);
+        m.hardlink = Some(b"./first".to_vec());
+        m
+    };
+    write_archive(
+        &tar,
+        &[
+            Member::file(b"./first", b"original"),
+            link_to_first(b"./second"),
+            Member::file(b"./second", b"changed"),
+            // A link to itself is what is there.
+            link_to_first(b"./first"),
+            // And the other kinds that can take a name over.
+            Member::file(b"./third", b"a file first"),
+            Member::new(b"./third", FileType::Fifo, 0o600),
+            Member::file(b"./fourth", b"a file first"),
+            link_to_first(b"./fourth"),
+        ],
+    );
+
+    let fs = tmp.join("fs");
+    fakefsify::import(&tar, &fs).expect("import");
+
+    assert_eq!(std::fs::read(fs.join("data/first")).unwrap(), b"original");
+    assert_eq!(std::fs::read(fs.join("data/second")).unwrap(), b"changed");
+    let rows = read_fakefs(&fs);
+    assert_ne!(rows[&b"/first"[..]].0, rows[&b"/second"[..]].0, "two files now, so two inodes");
+    assert_eq!(rows[&b"/third"[..]].1.mode, libc::S_IFIFO as u32 | 0o600);
+    assert_eq!(rows[&b"/fourth"[..]].0, rows[&b"/first"[..]].0);
+    assert_eq!(std::fs::read(fs.join("data/fourth")).unwrap(), b"original");
 }
 
 #[test]

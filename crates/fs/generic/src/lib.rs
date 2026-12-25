@@ -19,6 +19,9 @@ mod open;
 
 // The shared Rust types and constants are re-exported by kernel-taskview.
 pub use open::{O_EMPTYPATH, O_PATH_FLAGS, OpenHow, generic_link_unnamed, generic_open, generic_openat, generic_openat2};
+mod entry;
+use entry::Entry;
+use fs_fdobj::watch::{fd_touched, file_on, name_on};
 mod lookup;
 pub use lookup::{
     generic_accessat, generic_fd_is_mount_root, generic_linkat, generic_statat, generic_statat_root,
@@ -51,8 +54,8 @@ pub use taskview::ffi;
 
 mod errno {
     pub use guest_errno::c_int_::{
-        EBADF, EBUSY, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENXIO, EPERM, ETXTBSY,
-        EXDEV,
+        EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, ENXIO,
+        EPERM, EROFS, ETXTBSY, EXDEV,
     };
 }
 
@@ -180,6 +183,20 @@ impl Mount {
         self.0
     }
 
+    /// May what `path` names be changed -- its mode, owner, times, attributes
+    /// or bytes? `EROFS` on a read-only mount, whoever asks, and the mount's
+    /// own errno for a name that is not there, which Linux finds out first.
+    ///
+    /// Making, removing and renaming a name is about the directory, and
+    /// `path::check_parent_writable` asks.
+    fn writable(&self, path: &PathBuf) -> Result<(), c_int> {
+        if !self.0.read_only() {
+            return Ok(());
+        }
+        self.stat(path)?;
+        Err(errno::EROFS)
+    }
+
     /// The mount's filesystem.
     ///
     /// Every caller here reached the mount through `find_mount_and_trim_path`,
@@ -213,8 +230,52 @@ fn capable(cap: u32) -> bool {
     taskview::capable(cap)
 }
 
-fn notify(path: &PathBuf, mask: c_uint, cookie: c_uint) {
-    inotify::notify_path(path.bytes(), mask, cookie);
+/// A file about to be removed or replaced, for whoever watches it: what it is,
+/// and whether the name going is its last. Asked before, because afterwards
+/// there is nothing to ask.
+///
+/// `None` when nobody is watching anything, which is all a call then pays.
+fn doomed(mount: &Mount, path: &PathBuf) -> Option<(inotify::File, bool)> {
+    if !inotify::wanted(inotify::IN_IGNORED) {
+        return None;
+    }
+    mount.stat(path).ok().map(|st| last_name(mount, &st))
+}
+
+/// What `st` says of a name of it that goes.
+fn last_name(mount: &Mount, st: &ffi::statbuf) -> (inotify::File, bool) {
+    let file = file_on(mount.get(), st);
+    (file, file.is_dir || st.nlink <= 1)
+}
+
+/// `path` was made, or made another name (`linked`) of a file that had one.
+fn notify_made(mount: &ffi::mount, path: &PathBuf, linked: bool) {
+    if !inotify::wanted(inotify::IN_CREATE | inotify::IN_ATTRIB) {
+        return;
+    }
+    let st = mount.fs.and_then(|fs| fs.stat(mount, path.as_cstr()));
+    if let Some(Ok(st)) = st {
+        let at = name_on(mount, path.bytes());
+        inotify::report(&inotify::Change::Made { at, file: file_on(mount, &st), linked });
+    }
+}
+
+/// The name `path` was removed: `doomed`'s answer from before.
+fn notify_removed(mount: &Mount, path: &PathBuf, doomed: Option<(inotify::File, bool)>) {
+    if let Some((file, gone)) = doomed {
+        let at = name_on(mount.get(), path.bytes());
+        inotify::report(&inotify::Change::Removed { at, file, gone });
+    }
+}
+
+/// The file at `path` was changed by its name: `IN_ATTRIB` or `IN_MODIFY`.
+fn notify_touched(mount: &Mount, path: &PathBuf, mask: c_uint) {
+    if inotify::wanted(mask)
+        && let Ok(st) = mount.stat(path)
+    {
+        let at = name_on(mount.get(), path.bytes());
+        inotify::report(&inotify::Change::Touched { at, file: file_on(mount.get(), &st), mask });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -244,14 +305,8 @@ fn sticky_check(full: &PathBuf) -> Result<(), c_int> {
     let Some(slash) = bytes.iter().rposition(|&b| b == b'/') else {
         return Ok(());
     };
-    let dir_bytes = if slash == 0 {
-        b"/".as_slice()
-    } else {
-        &bytes[..slash]
-    };
-
     let mut dir = PathBuf::new();
-    if dir.set(dir_bytes).is_err() {
+    if dir.set(&bytes[..slash]).is_err() {
         return Ok(());
     }
     let dir_mount = Mount::of(&mut dir);

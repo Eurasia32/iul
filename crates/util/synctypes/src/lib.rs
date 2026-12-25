@@ -55,16 +55,14 @@ use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 
 pub use libc::{pthread_cond_t, pthread_mutex_t, pthread_t};
 
-/// The relaxed load and store these accessors use.
+/// The relaxed load and store used by the wrlock's holder-report accessors.
 ///
-/// Each of these words is a single value that nothing else is ordered against:
-/// the owner is written by the thread that just took the lock and read by a
-/// thread asking about *itself*, and the wrlock's holder record is a report.
-/// (The wrlock's own state is ordered by `crates/util/locks`, which reaches it
-/// through [`wrlock_t::val`] and chooses its orderings there.) Where two of
-/// them would have to agree, the answer is
-/// the lock, not a stronger ordering — the same reasoning `crates/kernel/abi`'s
-/// `struct fd` records for its seven.
+/// The wrlock's holder record is diagnostic only (its own state is ordered by
+/// `crates/util/locks`, which reaches it through [`wrlock_t::val`] and chooses
+/// its orderings there). [`lock_t::owner`] / [`lock_t::set_owner`] use
+/// Acquire/Release instead, because `waitfor::Parked::try_wake` reads another
+/// thread's owner word to order its broadcast after `pthread_cond_wait`
+/// released the mutex.
 const RELAXED: Ordering = Ordering::Relaxed;
 
 #[repr(C)]
@@ -141,14 +139,21 @@ impl lock_t {
     /// The thread holding it, or 0. A `pthread_t` as a word, so that this
     /// compiles on both platforms — Darwin's is a pointer and Linux's is a
     /// `c_ulong`.
+    ///
+    /// `Acquire` pairs with [`Self::set_owner`]'s `Release`: when
+    /// `waitfor::Parked::try_wake` observes another thread's id (or 0) after
+    /// `trylock` fails, that establishes happens-before from the waiter's
+    /// `pthread_cond_wait` mutex release through the new holder's acquire to
+    /// the subsequent `pthread_cond_broadcast` on weak-ordered ARM64.
     pub fn owner(&self) -> usize {
-        self.owner.load(RELAXED)
+        self.owner.load(Ordering::Acquire)
     }
 
     /// Record the holder. Called by the thread that has just taken the lock,
-    /// and with 0 by the one about to release it.
+    /// and with 0 by the one about to release it. `Release` pairs with
+    /// [`Self::owner`].
     pub fn set_owner(&self, thread: usize) {
-        self.owner.store(thread, RELAXED);
+        self.owner.store(thread, Ordering::Release);
     }
 
     /// The `-DLOCK_DEBUG=1` bookkeeping.

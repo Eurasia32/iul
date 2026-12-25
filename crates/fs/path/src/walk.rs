@@ -34,7 +34,7 @@ use crate::ffi;
 pub const MAX_PATH: usize = ffi::MAX_PATH as usize;
 pub const MAX_NAME: usize = ffi::MAX_NAME as usize;
 
-pub use guest_errno::c_int_::{EAGAIN, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EXDEV};
+pub use guest_errno::c_int_::{EAGAIN, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, EXDEV};
 use guest_errno::c_int_::EINVAL;
 
 /// What a caller asked the walk to refuse: `openat2`'s `RESOLVE_*` flags.
@@ -135,6 +135,21 @@ pub enum ParentWrite {
     IfPresent,
 }
 
+/// What becomes of a symlink in the last place. Everything before it is always
+/// followed, because the path continues through it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AtLast {
+    /// Followed: the file the path leads to is meant.
+    Follow,
+    /// Kept: `lstat`, `O_NOFOLLOW`. A trailing slash still follows it, because
+    /// it asks for the directory there -- `lstat("l/")` reports what `l` points
+    /// at.
+    Keep,
+    /// Kept, slash or no slash, and not looked at: the call is about the name.
+    /// See `crates/fs/generic`'s `entry`.
+    Name,
+}
+
 /// The resolved path, and whether the last component existed *if the walk had
 /// to find out*. It does for a create or a delete, to decide whether the parent
 /// check applies — and `generic_openat` wants the same answer, because a file
@@ -154,7 +169,7 @@ pub fn resolve(
     at: Option<&[u8]>,
     root: &[u8],
     input: &[u8],
-    follow: bool,
+    last: AtLast,
     parent_dir_write: ParentWrite,
     scope: Scope,
 ) -> Result<Resolved> {
@@ -218,7 +233,7 @@ pub fn resolve(
     // passes. `path_probe` measured a chain of forty being ELOOP here and
     // opening there.
     for _ in 0..=SYMLOOP_MAX {
-        match walk.pass(base.as_deref(), &remaining, follow)? {
+        match walk.pass(base.as_deref(), &remaining, last)? {
             Pass::Done(out, magic) => {
                 let last_existed = check_parent_writable(&out, parent_dir_write)?;
                 return Ok(Resolved {
@@ -334,7 +349,7 @@ impl Walk<'_> {
         if self.root == b"/" { b"" } else { self.root }
     }
 
-    fn pass(&mut self, base: Option<&[u8]>, input: &[u8], follow: bool) -> Result<Pass> {
+    fn pass(&mut self, base: Option<&[u8]>, input: &[u8], last: AtLast) -> Result<Pass> {
         let root = self.root;
         let root_floor = self.floor;
         let mut out: Vec<u8> = base.map(|b| b.to_vec()).unwrap_or_default();
@@ -399,9 +414,10 @@ impl Walk<'_> {
 
             // The last component is only followed when asked; everything before
             // it always is, because a path continues through it. A trailing
-            // slash makes the last one continue too.
+            // slash makes the last one continue too, unless the call is about
+            // the name.
             let is_last = rest.is_empty();
-            if !follow && is_last && !trailing_slash {
+            if is_last && (last == AtLast::Name || last == AtLast::Keep && !trailing_slash) {
                 continue;
             }
 
@@ -660,22 +676,15 @@ fn readlink(path: &[u8], known_link: bool) -> Result<Option<Link>> {
 
 /// The directory that holds `path`, which the caller is about to change.
 ///
+/// [`resolve`] asks it for a call with one name. A rename has two, and asks
+/// once it knows they are on one mount: `EXDEV` comes before either answer.
+///
 /// A parent that does not exist is not an error here, for the same reason a
 /// missing component is not in `check_traversable`: the operation itself
 /// reports `ENOENT`, and answering `EACCES` would mask it.
-fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bool>> {
+pub fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bool>> {
     if when == ParentWrite::No {
         return Ok(None);
-    }
-    // The existence question comes first, because Linux answers it first and
-    // the ordering is observable -- see [`ParentWrite`].
-    let mut existed = None;
-    if when != ParentWrite::Always {
-        let exists = stat_of(path).is_some();
-        existed = Some(exists);
-        if exists != (when == ParentWrite::IfPresent) {
-            return Ok(existed);
-        }
     }
     // The root is the **empty** path here -- the walk builds its result by
     // pushing "/component", so a path that resolves to "/" has nothing in it.
@@ -687,6 +696,28 @@ fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bool>>
         Some(0) | None => b"",
         Some(i) => &path[..i],
     };
+    // A read-only mount refuses whoever asks. A removal and a rename are told
+    // before the name is looked for; a create is told that the name is taken
+    // first, if it is. Linux's `mnt_want_write`, measured by `mount_rules`.
+    let writable = || {
+        with_mount(parent, |mount, _| if mount.read_only() { Err(EROFS) } else { Ok(()) })
+    };
+    if when != ParentWrite::IfMissing {
+        writable()?;
+    }
+    // The existence question comes before the permission one, because Linux
+    // answers it first and the ordering is observable -- see [`ParentWrite`].
+    let mut existed = None;
+    if when != ParentWrite::Always {
+        let exists = stat_of(path).is_some();
+        existed = Some(exists);
+        if exists != (when == ParentWrite::IfPresent) {
+            return Ok(existed);
+        }
+    }
+    if when == ParentWrite::IfMissing {
+        writable()?;
+    }
     let Some(stat) = stat_of(parent) else {
         // A parent that is not there is not an error here, for the same reason
         // a missing component is not in `check_traversable`: the operation
@@ -705,9 +736,6 @@ fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bool>>
 /// The mount's `stat` for an already-normalised absolute path, or `None` if
 /// there is no such name or the mount cannot answer.
 fn stat_of(path: &[u8]) -> Option<ffi::statbuf> {
-    // The root, which the walk spells as the empty path. Every mount wants a
-    // real one.
-    let path: &[u8] = if path.is_empty() { b"/" } else { path };
     with_mount(path, |mount, trimmed| {
         // As `lstat_component`: neither way of not answering is an error.
         let answer = mount.fs.and_then(|fs| fs.stat(mount, trimmed));
@@ -748,7 +776,6 @@ fn check_traversable(path: &[u8]) -> Result<()> {
 /// cannot be honoured by one syscall and missed by the next.
 pub fn access(path: &[u8], stat: &ffi::statbuf, want: c_int) -> Result<()> {
     fs_perm::access_check(stat, want).or_else(|e| {
-        let path: &[u8] = if path.is_empty() { b"/" } else { path };
         let granted = with_mount(path, |mount, trimmed| Ok(permits_despite_mode(mount, trimmed, want)));
         if granted == Ok(true) { Ok(()) } else { Err(e) }
     })
