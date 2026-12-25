@@ -94,16 +94,20 @@ fn pipe_fd_read(fd: &ffi::fd, buf: &mut [u8]) -> isize {
 }
 
 fn pipe_fd_write(fd: &ffi::fd, buf: &[u8]) -> isize {
-    let res = end_of(fd).map_or(pipe::EBADF, |end| end.write(buf, nonblocking(fd)));
-    // The one thing the crate cannot do for itself: a write to a pipe with no
-    // readers raises SIGPIPE as well as answering EPIPE, and which task to
-    // raise it in is `current`. `errno_map` used to do this from the host's
-    // EPIPE, and there is no host errno on this path any more. Through the
-    // same door as that one, so `RWF_NOSIGNAL` silences both.
-    if res == guest_errno::isize_::EPIPE {
+    written(end_of(fd).map_or(pipe::EBADF.into(), |end| end.write(buf, nonblocking(fd))))
+}
+
+/// The count, having raised the `SIGPIPE` that goes with writing to nobody.
+///
+/// The one thing the crate cannot do for itself, since which task to raise it
+/// in is `current`. `errno_map` used to do this from the host's `EPIPE`, and
+/// there is no host errno on this path any more. Through the same door as that
+/// one, so `RWF_NOSIGNAL` silences both.
+fn written(w: pipe::Written) -> isize {
+    if w.broken {
         kernel_errno::raise_sigpipe();
     }
-    res
+    w.count
 }
 
 fn pipe_fd_poll(fd: &ffi::fd) -> c_int {
@@ -302,14 +306,9 @@ pub fn pipe_fcntl_set_size(fd: &ffi::fd, size: u32, privileged: bool) -> c_int {
 ///
 /// `nonblock` is the call's `SPLICE_F_NONBLOCK` and nothing else: Linux's
 /// `vmsplice_to_pipe` waits in `wait_for_space` whatever the description's
-/// `O_NONBLOCK` says (measured by `rarecalls_probe`). One `End::write`, which
-/// waits for room once and then puts in what fits, is that function's shape.
+/// `O_NONBLOCK` says (measured by `rarecalls_probe`).
 pub fn vmsplice_write(fd: &ffi::fd, buf: &[u8], nonblock: bool) -> Option<isize> {
-    let res = end_of(fd)?.write(buf, nonblock);
-    if res == guest_errno::isize_::EPIPE {
-        kernel_errno::raise_sigpipe();
-    }
-    Some(res)
+    Some(written(end_of(fd)?.splice_in(buf, nonblock)))
 }
 
 /// `vmsplice`'s read out of this kernel's pipe, or `None` for a description

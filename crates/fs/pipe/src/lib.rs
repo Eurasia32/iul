@@ -113,6 +113,27 @@ impl Inner {
         self.capacity.saturating_sub(self.buf.len())
     }
 
+    /// How much of `rest` may go in now; 0 is a reason to wait.
+    ///
+    /// Up to `PIPE_BUF` goes in whole or not at all, so that two writers cannot
+    /// interleave a record, and a longer write goes in a page or more at a
+    /// time. Only a non-blocking write longer than `PIPE_BUF` -- `split` --
+    /// takes whatever room there is, being about to give up on the rest.
+    ///
+    /// A packet is at most `PIPE_BUF` bytes, and a longer write in packet mode
+    /// is several: `pipe_write` puts each page of it in a buffer of its own.
+    /// This refused one longer than the pipe and made one record of the rest.
+    fn fits(&self, rest: &[u8], packet: bool, split: bool) -> usize {
+        let (room, unit) = (self.room(), rest.len().min(PIPE_BUF));
+        if room < unit {
+            if split && !packet { room } else { 0 }
+        } else if packet {
+            unit
+        } else {
+            rest.len().min(room)
+        }
+    }
+
     /// Queues `bytes` as one packet, or as plain bytes merged into the plain
     /// run before them.
     fn push(&mut self, bytes: &[u8], packet: bool) {
@@ -194,6 +215,26 @@ pub struct End {
     pipe: Arc<Pipe>,
     reading: bool,
     writing: bool,
+}
+
+/// What a write did.
+///
+/// Two facts and not one number, because the second does not follow from the
+/// first: a write whose reader leaves half-way answers the bytes that went in
+/// *and* raises `SIGPIPE`, which is the descriptor layer's to raise.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The byte count, or a negative errno if nothing went in.
+    pub count: isize,
+    /// Nobody is left to read.
+    pub broken: bool,
+}
+
+impl From<isize> for Written {
+    fn from(count: isize) -> Written {
+        Written { count, broken: false }
+    }
 }
 
 /// Creates a pipe and both its ends.
