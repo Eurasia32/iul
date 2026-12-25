@@ -554,3 +554,131 @@ mod busy_poll {
         }
     }
 }
+
+/// The host half, over real sockets.
+#[cfg(test)]
+mod host {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    /// A socket whose readiness is what the host says of it, as
+    /// `crates/fs/poll`'s is.
+    struct Socket(UnixStream);
+
+    impl Members for Socket {
+        type Member = Socket;
+
+        fn poll(member: &Socket) -> c_int {
+            let all = libc::POLLIN | libc::POLLOUT;
+            let mut p = libc::pollfd { fd: member.0.as_raw_fd(), events: all, revents: 0 };
+            // SAFETY: one live `pollfd`.
+            unsafe { libc::poll(&mut p, 1, 0) };
+            let hup = if p.revents & libc::POLLHUP != 0 { HUP | RDHUP } else { 0 };
+            let ready = p.revents as u32 & (READ | WRITE | ERR) | hup;
+            (ready | (ready & READ) << 6 | (ready & WRITE) << 6) as c_int
+        }
+        fn host_fd(member: &Socket) -> c_int {
+            member.0.as_raw_fd()
+        }
+        fn is_socket(_: &Socket) -> bool {
+            true
+        }
+    }
+
+    struct Set {
+        epoll: Arc<Epoll>,
+        member: Arc<Socket>,
+        list: Arc<Watchers>,
+    }
+
+    impl Set {
+        /// `events` on a socket that takes no more output and has a byte of
+        /// input nobody has read, and the other end.
+        fn new(events: u32) -> (Set, UnixStream) {
+            let (mine, mut theirs) = UnixStream::pair().unwrap();
+            mine.set_nonblocking(true).unwrap();
+            while (&mine).write(&[0; 4096]).is_ok() {}
+            theirs.write_all(b"x").unwrap();
+            let set = Set { epoll: epoll_state_new().unwrap(), member: Arc::new(Socket(mine)), list: Arc::default() };
+            set.add(3, events);
+            (set, theirs)
+        }
+
+        fn add(&self, number: c_int, events: u32) {
+            let added = epoll_add::<Socket>(&self.epoll, None, &Arc::downgrade(&self.member), &self.list, number, events, number as u64);
+            assert!(added >= 0, "{added}");
+        }
+
+        /// `epoll_wait`'s loop, which looks once without waiting: what was
+        /// delivered, and how often it looked.
+        fn wait(&self, ms: u64) -> (Vec<u32>, u32) {
+            let end = Instant::now() + Duration::from_millis(ms);
+            let mut out = [Event { events: 0, _pad: 0, data: 0 }; 4];
+            let mut passes = 0;
+            loop {
+                passes += 1;
+                let left = end.saturating_duration_since(Instant::now());
+                let wait = if passes == 1 { Duration::ZERO } else { left };
+                let n = epoll_take_ready::<Socket>(&self.epoll, &mut out, wait);
+                assert!(n >= 0, "{n}");
+                if n > 0 || left.is_zero() {
+                    return (out[..n as usize].iter().map(|e| e.events).collect(), passes);
+                }
+            }
+        }
+    }
+
+    /// The host was asked about input whatever the set wanted, and told for as
+    /// long as there was some: 1.8 million passes in a second of this wait.
+    #[test]
+    fn input_nobody_wants_does_not_keep_a_set_awake() {
+        for events in [WRITE, WRNORM, RDHUP, 0] {
+            let (set, mut theirs) = Set::new(events);
+            for _ in 0..2 {
+                let (ready, passes) = set.wait(200);
+                assert_eq!(ready, [], "wanting {events:#x}");
+                assert!(passes < 20, "wanting {events:#x}: {passes} passes in 0.2 s");
+                theirs.write_all(b"y").unwrap();
+            }
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(theirs);
+            });
+            for pass in 1..=3 {
+                let (ready, passes) = set.wait(5000);
+                assert!(matches!(ready[..], [got] if got & HUP != 0), "wanting {events:#x}, pass {pass}: {ready:x?}");
+                assert!(passes < 20, "{passes}");
+            }
+            closer.join().unwrap();
+        }
+    }
+
+    /// What it goes back to wanting, it is told about for as long as it holds.
+    #[test]
+    fn wanting_input_again_finds_it() {
+        for wants in [READ, RDNORM] {
+            let (set, _theirs) = Set::new(WRITE);
+            assert_eq!(set.wait(50).0, []);
+            for _ in 0..2 {
+                assert_eq!(epoll_modify::<Socket>(&set.epoll, &set.member, 3, wants, 3), 0);
+                for _ in 0..3 {
+                    assert_eq!(set.wait(5000).0, [wants]);
+                }
+                assert_eq!(epoll_modify::<Socket>(&set.epoll, &set.member, 3, WRITE, 3), 0);
+                assert_eq!(set.wait(50).0, []);
+            }
+            // And as a second registration of the same socket.
+            set.add(4, wants);
+            for _ in 0..3 {
+                assert_eq!(set.wait(5000).0, [wants]);
+            }
+            assert_eq!(epoll_delete::<Socket>(&set.epoll, None, &set.member, &set.list, 4), 0);
+            let (ready, passes) = set.wait(200);
+            assert_eq!(ready, []);
+            assert!(passes < 20, "{passes}");
+        }
+    }
+}

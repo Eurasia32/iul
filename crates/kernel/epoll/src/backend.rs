@@ -4,7 +4,7 @@ use std::ptr;
 
 use libc::{c_int, c_void};
 
-use crate::{DescriptionId, ERR, HUP, HostInterest, PRI, RDHUP, READ, WRITE};
+use crate::{DescriptionId, ERR, HUP, HostInterest, PRI, RDHUP, RDNORM, READ, WRITE, WRNORM};
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
@@ -71,6 +71,26 @@ const NO_EVENT: libc::kevent = libc::kevent {
     udata: ptr::null_mut(),
 };
 
+/// The host filters `interest` comes to, and for each whether it is told once
+/// (`EV_CLEAR`) or for as long as it holds.
+///
+/// A level-triggered registration has to be told for as long as what it *wants*
+/// holds. The rest is there to hear about what epoll reports unasked, and that
+/// goes with conditions nobody wants: a hangup comes through the read filter,
+/// which unread input satisfies too. Told of that for as long as it held, a set
+/// watching a connection it had stopped reading from never slept -- every wait
+/// ended at once with nothing to deliver. Once is enough for those: the hangup
+/// itself is the next transition, and `Core`'s queue is what remembers it.
+fn filters(interest: HostInterest) -> [(i16, Option<bool>); 3] {
+    let HostInterest { events, edge } = interest;
+    [
+        (libc::EVFILT_READ, (events != 0).then_some(edge || events & (READ | RDNORM) == 0)),
+        (libc::EVFILT_WRITE, (events & (WRITE | WRNORM) != 0).then_some(edge)),
+        // Which ends of a connection it also reports is the host's business.
+        (libc::EVFILT_EXCEPT, (events & PRI != 0).then_some(true)),
+    ]
+}
+
 impl Backend {
     pub(crate) fn new() -> Result<Self, c_int> {
         let fd = rustix::event::kqueue::kqueue().map_err(guest)?;
@@ -114,63 +134,50 @@ impl Backend {
         }
     }
 
+    /// Change what is watched on `host_fd` from `had` to `want`.
     pub(crate) fn update(
         &self,
         host_fd: RawFd,
-        interest: HostInterest,
+        had: HostInterest,
+        want: HostInterest,
         token: DescriptionId,
     ) -> c_int {
-        if interest.events == 0 {
+        if want.events == 0 {
             self.remove(host_fd);
             return 0;
         }
-        let edge = if interest.edge { libc::EV_CLEAR } else { 0 };
-        let changes = [
-            Self::change(
-                libc::EVFILT_READ,
-                if interest.events & (READ | HUP) != 0 {
-                    libc::EV_ADD | libc::EV_RECEIPT | edge
-                } else {
-                    libc::EV_DELETE | libc::EV_RECEIPT
-                },
-                host_fd,
-                token,
-            ),
-            Self::change(
-                libc::EVFILT_WRITE,
-                if interest.events & WRITE != 0 {
-                    libc::EV_ADD | libc::EV_RECEIPT | edge
-                } else {
-                    libc::EV_DELETE | libc::EV_RECEIPT
-                },
-                host_fd,
-                token,
-            ),
-            Self::change(
-                libc::EVFILT_EXCEPT,
-                if interest.events & PRI != 0 {
-                    libc::EV_ADD | libc::EV_RECEIPT | edge
-                } else {
-                    libc::EV_DELETE | libc::EV_RECEIPT
-                },
-                host_fd,
-                token,
-            ),
-        ];
-        let mut receipts = [NO_EVENT; 3];
+        let (had, want) = (filters(had), filters(want));
+        let mut changes = [NO_EVENT; 6];
+        let mut len = 0;
+        for ((filter, had), (_, want)) in had.into_iter().zip(want) {
+            let ends = match want {
+                None => true,
+                // `EV_ADD` of a filter that is there keeps its `EV_CLEAR` as it
+                // was, so changing that is taking it out and putting it in.
+                Some(edge) => had.is_some_and(|had| had != edge),
+            };
+            let begins = want.map(|edge| libc::EV_ADD | if edge { libc::EV_CLEAR } else { 0 });
+            for flags in [ends.then_some(libc::EV_DELETE), begins].into_iter().flatten() {
+                changes[len] = Self::change(filter, flags | libc::EV_RECEIPT, host_fd, token);
+                len += 1;
+            }
+        }
+        let mut receipts = [NO_EVENT; 6];
+        // SAFETY: `len` changes and room for as many receipts, all locals.
         let count = unsafe {
             libc::kevent(
                 self.fd.as_raw_fd(),
                 changes.as_ptr(),
-                changes.len() as c_int,
+                len as c_int,
                 receipts.as_mut_ptr(),
-                receipts.len() as c_int,
+                len as c_int,
                 ptr::null(),
             )
         };
         if count < 0 {
-            return kernel_errno::map(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-                .guest;
+            let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            self.remove(host_fd);
+            return kernel_errno::map(error).guest;
         }
         for index in 0..count as usize {
             let receipt = receipts[index];
@@ -246,7 +253,9 @@ impl Backend {
             }
             let eof = event.flags & libc::EV_EOF != 0;
             let types = if event.filter == libc::EVFILT_READ {
-                (if event.data > 0 { READ } else { 0 }) | if eof { HUP | RDHUP } else { 0 }
+                // No bytes and no end is an error to collect or an empty
+                // datagram, and either is something to read.
+                (if event.data > 0 || !eof { READ } else { 0 }) | if eof { HUP | RDHUP } else { 0 }
             } else if event.filter == libc::EVFILT_WRITE {
                 // On Darwin, EV_EOF on a pipe read end is HUP; on its write
                 // end it is ERR. Registering both filters gives one event of

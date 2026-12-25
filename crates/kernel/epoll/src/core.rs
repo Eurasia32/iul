@@ -58,6 +58,7 @@ pub(crate) struct Delivery {
     pub(crate) refresh_backend: bool,
 }
 
+/// What the host is to say about a description. Nothing, by default.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HostInterest {
     pub events: u32,
@@ -105,6 +106,8 @@ struct Description {
     registrations: Option<RegistrationId>,
     is_socket: bool,
     graph_target: Option<GraphNode>,
+    /// What the backend was last told, which is what it has to change from.
+    watched: HostInterest,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +189,7 @@ impl Core {
                     registrations: None,
                     is_socket,
                     graph_target,
+                    watched: HostInterest::default(),
                 });
                 self.description_by_key.insert(key, id);
                 if is_socket {
@@ -407,6 +411,16 @@ impl Core {
         Some(interest)
     }
 
+    /// Have the host watch `description` for what its registrations want now.
+    /// A host that refuses is left watching nothing.
+    pub(crate) fn watch(&mut self, backend: &Backend, host_fd: c_int, description: DescriptionId) -> c_int {
+        let want = self.host_interest(description).expect("a watched description must be live");
+        let entry = self.descriptions.get_mut(description).expect("just asked");
+        let error = backend.update(host_fd, entry.watched, want, description);
+        entry.watched = if error < 0 { HostInterest::default() } else { want };
+        error
+    }
+
     pub fn queue_registration(&mut self, registration: RegistrationId) -> bool {
         let Some(entry) = self.registrations.get(registration) else {
             return false;
@@ -436,6 +450,12 @@ impl Core {
     }
 
     pub fn notify(&mut self, description: DescriptionId, events: u32) -> bool {
+        // The two names Linux's own poll methods always raise with these. Who
+        // wakes a set says only the first of each, so a registration for
+        // `EPOLLRDNORM` alone was never told.
+        let events = events
+            | if events & READ != 0 { RDNORM } else { 0 }
+            | if events & WRITE != 0 { WRNORM } else { 0 };
         let was_empty = self.ready_head.is_none();
         let Some(mut next) = self
             .descriptions

@@ -29,19 +29,24 @@ fn member_host_events(fd: &ffi::fd) -> c_short {
     }
 }
 
+/// `EPOLLRDHUP` is asked for with the input it is the end of.
+fn host_wanted(types: c_int) -> c_short {
+    let any = |of: c_int, host: c_short| if types & of != 0 { host } else { 0 };
+    any(bits::READ | bits::RDNORM | bits::RDHUP, libc::POLLIN)
+        | any(bits::WRITE | bits::WRNORM, libc::POLLOUT)
+        | any(bits::PRI, libc::POLLPRI)
+}
+
 fn member_host_fixup(fd: &ffi::fd, revents: c_short) -> c_int {
     if is_realfs(fd) {
         return poll_add_aliases(realfs::map::realfs_poll_fixup(fd, revents as c_int));
     }
-    // An epoll set. The backend answers for host transitions, but a ready queue
-    // filled by a member with no host descriptor -- an eventfd, a timerfd, a
-    // tty -- produces none, so a quiet backend is not an answer. -1 asks the
-    // description itself, which is a mutex and a queue check.
-    if revents & libc::POLLIN != 0 {
-        bits::READ
-    } else {
-        -1
-    }
+    // An epoll set, and the host's word is not an answer either way. A quiet
+    // backend: a ready queue filled by a member with no host descriptor -- an
+    // eventfd, a timerfd, a tty -- moves nothing on the host. A readable one:
+    // what moved may be nothing the set was asked about, and a program told
+    // that the set is ready asks it, is told nothing is, and comes back.
+    epoll_member_poll(fd)
 }
 
 fn member_is_socket(fd: &ffi::fd) -> bool {
@@ -90,6 +95,9 @@ impl pollset::Members for Fd {
     }
     fn host_events(fd: &Member) -> c_short {
         member_host_events(fd.get())
+    }
+    fn host_wanted(types: c_int) -> c_short {
+        host_wanted(types)
     }
     fn host_fixup(fd: &Member, revents: c_short) -> c_int {
         member_host_fixup(fd.get(), revents)

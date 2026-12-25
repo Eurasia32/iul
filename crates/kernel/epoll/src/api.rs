@@ -156,17 +156,12 @@ pub fn epoll_add<M: Members>(
         if let Some(host_fd) = Some(M::host_fd(fd))
             && host_fd >= 0
         {
-            let interest = core
-                .host_interest(added.description)
-                .expect("an added description must be live");
-            let error = epoll.backend.update(host_fd, interest, added.description);
+            let error = core.watch(&epoll.backend, host_fd, added.description);
             if error < 0 {
                 core.remove(DescriptionKey::of(fd), fd_number)
                     .expect("the just-added registration must roll back");
-                if added.new_description {
-                    epoll.backend.remove(host_fd);
-                } else if let Some(previous) = core.host_interest(added.description) {
-                    epoll.backend.update(host_fd, previous, added.description);
+                if !added.new_description {
+                    core.watch(&epoll.backend, host_fd, added.description);
                 }
                 return Ok(error);
             }
@@ -204,16 +199,10 @@ pub fn epoll_modify<M: Members>(
         if let Some(host_fd) = Some(M::host_fd(fd))
             && host_fd >= 0
         {
-            let interest = core
-                .host_interest(description)
-                .expect("the modified description must be live");
-            let error = epoll.backend.update(host_fd, interest, description);
+            let error = core.watch(&epoll.backend, host_fd, description);
             if error < 0 {
                 core.restore_registration(id, old);
-                let old_interest = core
-                    .host_interest(description)
-                    .expect("the restored description must be live");
-                epoll.backend.update(host_fd, old_interest, description);
+                core.watch(&epoll.backend, host_fd, description);
                 return Ok(error);
             }
         }
@@ -256,14 +245,10 @@ pub fn epoll_delete<M: Members>(
         if let Some(host_fd) = Some(M::host_fd(fd))
             && host_fd >= 0
         {
-            if let Some(interest) = interest {
-                let error = epoll.backend.update(host_fd, interest, description);
-                if error < 0 {
-                    // DEL has already removed the guest registration and Linux
-                    // offers no rollback result. A stale host watch can only
-                    // cause a discarded wakeup; remove it when no registrations
-                    // remain and otherwise log at the C boundary if desired.
-                }
+            if interest.is_some() {
+                // The answer has nowhere to go: DEL has already removed the
+                // guest registration and Linux offers no rollback result.
+                core.watch(&epoll.backend, host_fd, description);
             } else {
                 epoll.backend.remove(host_fd);
             }
@@ -372,12 +357,7 @@ pub fn epoll_take_ready<M: Members>(
             let host_fd = M::host_fd(&fd);
             asked.push(fd);
             if host_fd >= 0 {
-                let interest = core
-                    .host_interest(delivery.description)
-                    .expect("a delivered registration's description must be live");
-                epoll
-                    .backend
-                    .update(host_fd, interest, delivery.description);
+                core.watch(&epoll.backend, host_fd, delivery.description);
             }
         }
         if was_ready && !core.is_ready() {

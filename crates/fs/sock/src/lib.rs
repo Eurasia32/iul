@@ -349,6 +349,9 @@ pub fn sys_shutdown(sock_fd: c_int, how: c_uint) -> Result<(), Errno> {
         sock.state().read_shut.store(true, Ordering::Relaxed);
         sockrestart::sockrestart_wake_accepting(&sock);
     }
+    // A thread waiting for a hangup may have been waiting for this half of it,
+    // and Darwin says nothing about a shutdown to the end that made it.
+    fs_poll::poll_wakeup(&sock, fs_poll::bits::READ | fs_poll::bits::WRITE | fs_poll::bits::HUP | fs_poll::bits::RDHUP);
     if let Err(e) = shut {
         // Linux's unix_shutdown sets the flag and answers 0 whatever state the
         // socket is in -- it does not consult the peer, and a socket with no
