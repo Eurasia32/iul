@@ -31,10 +31,9 @@
 //! `CLZ`/`CLS`/`RBIT`/`REV`, and the multiplies including the widening ones.
 
 use crate::gadgets::*;
-use crate::{DECODED, Gadget, Gen, ffi, fuse};
+use crate::{DECODED, Gadget, Gen, fuse, slot};
 use asbestos_crypto::slow;
 use std::ffi::c_int;
-use std::mem::offset_of;
 
 pub fn decode(g: &mut Gen, insn: u32) -> c_int {
     let op0 = (insn >> 30) & 1;
@@ -417,19 +416,9 @@ fn cond_select(g: &mut Gen, insn: u32) -> c_int {
         return DECODED;
     }
     g.gadget(SELECT[((op << 1) | op2) as usize][cond as usize]);
-    g.emit(operand(rd) | operand(rn) << 16 | operand(rm) << 32);
+    g.emit(slot::source(rd) | slot::source(rn) << 16 | slot::source(rm) << 32);
     g.emit(if sf != 0 { u64::MAX } else { 0xffff_ffff });
     DECODED
-}
-
-/// Where a gadget that takes offsets finds register `r`, or for 31 the zero it
-/// reads instead. As a destination it is one of the thirty-one.
-fn operand(r: u32) -> u64 {
-    let at = match r {
-        31 => offset_of!(ffi::fiber_frame, zero),
-        r => offset_of!(ffi::fiber_frame, cpu) + offset_of!(ffi::cpu_state, regs) + 8 * r as usize,
-    };
-    at as u64
 }
 
 /// Two-source: the divides, the register shifts and the eight CRC32

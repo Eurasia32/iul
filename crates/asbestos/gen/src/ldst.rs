@@ -47,7 +47,7 @@
 //! and stores are wrong does not run at all.
 
 use crate::gadgets::*;
-use crate::{DECODED, Gadget, Gen, decode};
+use crate::{DECODED, Gadget, Gen, decode, slot};
 use std::ffi::c_int;
 
 #[path = "addressed.rs"]

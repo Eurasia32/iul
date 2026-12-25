@@ -2,6 +2,7 @@
 
 use super::addressed::{literal, pair, reg_offset, unscaled_or_indexed, unsigned_imm};
 use super::simd_access::struct_regs;
+use crate::gadgets::*;
 use crate::harness::Decoder;
 
 /// `CASP` has to be matched before `CAS`, and the `sz` bit has to be in
@@ -58,20 +59,86 @@ fn the_structure_opcodes_separate_count_from_interleaving() {
     assert_eq!(struct_regs(0xf), None);
 }
 
+/// The words `insn` compiles to.
+fn words(f: fn(&mut crate::Gen<'_>, u32) -> std::ffi::c_int, insn: u32) -> Vec<u64> {
+    let mut b = crate::Builder::start(0);
+    f(&mut b.decoder(), insn);
+    b.code().to_vec()
+}
+
+fn at(g: crate::Gadget) -> u64 {
+    g as usize as u64
+}
+
 /// A post-indexed load into its own base register is CONSTRAINED
 /// UNPREDICTABLE: the writeback and the loaded value both want the
 /// register. It takes the generic chain rather than a fast gadget that
-/// would pick an order.
+/// would pick an order. The base of number 31 is another register than the
+/// value of number 31.
 #[test]
 fn an_indexed_load_into_its_own_base_is_not_fused() {
-    let fusable = |rn: u32, rt: u32, opc: u32| rt != 31 && rn != rt && opc & 2 == 0;
-    assert!(fusable(1, 2, 1), "different registers");
-    assert!(!fusable(1, 1, 1), "the same register");
-    assert!(!fusable(1, 31, 1), "into XZR");
-    assert!(
-        !fusable(1, 2, 2),
-        "and a sign-extending load has no fused form"
-    );
+    // ldr x<rt>, [x<rn>], #8 and ldp x<rt>, x<rt2>, [x<rn>], #16.
+    let ldr = |rn: u32, rt: u32| words(unscaled_or_indexed, 0xf840_8400 | rn << 5 | rt);
+    let ldp = |rn: u32, rt: u32, rt2: u32| words(pair, 0xa8c1_0000 | rt2 << 10 | rn << 5 | rt);
+    assert_eq!(ldr(1, 2)[0], at(gadget_ldr64_post));
+    assert_eq!(ldr(31, 31)[0], at(gadget_ldr64_post));
+    assert_eq!(ldr(1, 1)[0], at(gadget_calc_addr_base));
+    assert_eq!(ldp(1, 2, 3)[0], at(gadget_ldp64_post));
+    assert_eq!(ldp(31, 29, 30)[0], at(gadget_ldp64_post));
+    assert_eq!(ldp(1, 1, 3)[0], at(gadget_calc_addr_base));
+    assert_eq!(ldp(1, 3, 1)[0], at(gadget_calc_addr_base));
+}
+
+/// Register 31 is the stack pointer as a base, zero as something stored or as
+/// an index, and nowhere as something loaded. A gadget is told where, so telling
+/// it wrong is a store of the stack pointer or a load over it.
+#[test]
+fn register_31_is_told_apart_by_what_it_is_for() {
+    use crate::ffi::{cpu_state, fiber_frame};
+    use std::mem::offset_of;
+    let (sp, zero, sink) =
+        (offset_of!(cpu_state, sp) as u64, offset_of!(fiber_frame, zero) as u64, offset_of!(fiber_frame, sink) as u64);
+    let x = |n: u64| offset_of!(cpu_state, regs) as u64 + 8 * n;
+    let minus = |n: i32| (n as u32 as u64) << 32;
+    // str xzr, [sp, #8]; ldr xzr, [sp, #8]; ldr x3, [x4, #8]
+    assert_eq!(words(unsigned_imm, 0xf900_07ff), [at(gadget_str64_imm), zero | sp << 16 | 8 << 32]);
+    assert_eq!(words(unsigned_imm, 0xf940_07ff), [at(gadget_ldr64_imm), sink | sp << 16 | 8 << 32]);
+    assert_eq!(words(unsigned_imm, 0xf940_0483), [at(gadget_ldr64_imm), x(3) | x(4) << 16 | 8 << 32]);
+    // ldur w3, [x4, #-4]; strb w3, [x4, #-1]!; ldrb w3, [x4], #1
+    assert_eq!(words(unscaled_or_indexed, 0xb85f_c083), [at(gadget_ldr32_imm), x(3) | x(4) << 16 | minus(-4)]);
+    assert_eq!(words(unscaled_or_indexed, 0x381f_fc83), [at(gadget_str8_pre), x(3) | x(4) << 16 | minus(-1)]);
+    assert_eq!(words(unscaled_or_indexed, 0x3840_1483), [at(gadget_ldr8_post), x(3) | x(4) << 16 | 1 << 32]);
+    // ldr x3, [x4, x5, lsl #3]; ldr w3, [sp, w5, uxtw #2]; str x3, [x4, w5, sxtw]; ldrb w3, [x4, xzr]
+    assert_eq!(words(reg_offset, 0xf865_7883), [at(gadget_ldr64_lsl), x(3) | x(4) << 16 | x(5) << 32 | 3 << 48]);
+    assert_eq!(words(reg_offset, 0xb865_5be3), [at(gadget_ldr32_uxtw), x(3) | sp << 16 | x(5) << 32 | 2 << 48]);
+    assert_eq!(words(reg_offset, 0xf825_c883), [at(gadget_str64_sxtw), x(3) | x(4) << 16 | x(5) << 32]);
+    assert_eq!(words(reg_offset, 0x387f_6883), [at(gadget_ldr8_lsl), x(3) | x(4) << 16 | zero << 32]);
+    // stp x29, x30, [sp, #-16]!; ldp x29, x30, [sp], #16; stp xzr, xzr, [x4, #-8]; ldpsw x3, xzr, [x4]
+    let pair_of = |a: u64, b: u64, n: u64, off: i16| a | b << 16 | n << 32 | (off as u16 as u64) << 48;
+    assert_eq!(words(pair, 0xa9bf_7bfd), [at(gadget_stp64_pre), pair_of(x(29), x(30), sp, -16)]);
+    assert_eq!(words(pair, 0xa8c1_7bfd), [at(gadget_ldp64_post), pair_of(x(29), x(30), sp, 16)]);
+    assert_eq!(words(pair, 0xa93f_fc9f), [at(gadget_stp64_imm), pair_of(zero, zero, x(4), -8)]);
+    assert_eq!(words(pair, 0x6940_7c83), [at(gadget_ldpsw_imm), pair_of(x(3), sink, x(4), 0)]);
+}
+
+/// Every integer form with an immediate is one gadget, and so is every one with
+/// a register but for a sign-extended byte or halfword.
+#[test]
+fn an_integer_access_is_one_gadget() {
+    let allocated = |size: u32, opc: u32| !(size == 3 && opc >= 2 || size == 2 && opc == 3);
+    for size in 0..4u32 {
+        for opc in (0..4u32).filter(|&opc| allocated(size, opc)) {
+            let base = size << 30 | opc << 22 | 4 << 5 | 3;
+            assert_eq!(words(unsigned_imm, 0x3900_0000 | base).len(), 2, "unsigned {size} {opc}");
+            assert_eq!(words(unscaled_or_indexed, 0x3800_0000 | base).len(), 2, "unscaled {size} {opc}");
+            let indexed = words(unscaled_or_indexed, 0x3800_0400 | base).len();
+            assert_eq!(indexed == 2, opc < 2, "indexed {size} {opc}: {indexed}");
+            for option in [2, 3, 6, 7] {
+                let reg = words(reg_offset, 0x3820_0800 | 5 << 16 | option << 13 | base).len();
+                assert_eq!(reg == 2, opc < 2 || size == 2, "register {size} {opc} {option}: {reg}");
+            }
+        }
+    }
 }
 
 /// The lane number of a single-element access is assembled from three

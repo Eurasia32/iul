@@ -347,6 +347,8 @@ pub struct fiber_frame {
     /// Zero, always: what a gadget that takes its operands as offsets reads for
     /// `XZR`. Nothing writes it.
     pub zero: u64,
+    /// Where such a gadget puts what is loaded into `XZR`. Nothing reads it.
+    pub sink: u64,
     /// The address space's count of invalidations, which the indirect branches
     /// compare with [`tlb::block_cache_gen`] before they take a block out of
     /// [`tlb::block_cache`]. Or a count that never matches, which sends every one
@@ -367,7 +369,7 @@ impl fiber_frame {
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_frame>() == 33744,
+        std::mem::size_of::<fiber_frame>() == 33760,
         "Size of fiber_frame"
     );
     assert!(
@@ -403,11 +405,11 @@ const _: () = {
         "Offset of field: fiber_frame::zero"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, invalidate_gen) == 968,
+        std::mem::offset_of!(fiber_frame, invalidate_gen) == 976,
         "Offset of field: fiber_frame::invalidate_gen"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, ret_cache) == 976,
+        std::mem::offset_of!(fiber_frame, ret_cache) == 984,
         "Offset of field: fiber_frame::ret_cache"
     );
 };

@@ -79,6 +79,33 @@ pub type Gadget = unsafe extern "C" fn();
 /// A separate type would have to be converted at the boundary and there is one
 /// boundary, so it is the same two integers with names.
 pub const DECODED: c_int = 1;
+
+/// Where a gadget finds a guest register when it takes its operands as places:
+/// byte offsets from `_cpu`, which is the frame. See `memory.S`.
+///
+/// Register 31 is three things, and which one is known here, so no gadget asks.
+pub(crate) mod slot {
+    use crate::ffi::{cpu_state, fiber_frame};
+    use std::mem::offset_of;
+
+    const REGS: usize = offset_of!(fiber_frame, cpu) + offset_of!(cpu_state, regs);
+
+    /// As the base of an address, where 31 is `SP`: it follows the thirty-one.
+    pub fn base(r: u32) -> u64 {
+        const { assert!(offset_of!(fiber_frame, cpu) + offset_of!(cpu_state, sp) == REGS + 31 * 8) };
+        (REGS + 8 * r as usize) as u64
+    }
+
+    /// As something read, where 31 is zero.
+    pub fn source(r: u32) -> u64 {
+        if r == 31 { offset_of!(fiber_frame, zero) as u64 } else { base(r) }
+    }
+
+    /// As something written, where 31 is nowhere.
+    pub fn dest(r: u32) -> u64 {
+        if r == 31 { offset_of!(fiber_frame, sink) as u64 } else { base(r) }
+    }
+}
 pub const BLOCK_ENDS: c_int = 0;
 
 /// A block being compiled: the decoder's state and the code emitted so far.
