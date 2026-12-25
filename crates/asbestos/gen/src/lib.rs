@@ -349,7 +349,8 @@ impl Gen<'_> {
     /// There is a gadget at `gadget`.
     pub(crate) unsafe fn start_at(&mut self, gadget: u64, word: u64) {
         // SAFETY: the caller's contract.
-        let there = self.is_in_value(word & 0xffff_ffff) && unsafe { loads_first(gadget) };
+        let place = word & 0xffff_ffff;
+        let there = self.is_in_value(place) && unsafe { loads_first(gadget, place) };
         self.emit(gadget + if there { INSTRUCTION } else { 0 });
         self.emit(word);
         self.left_in_value(None);
@@ -501,8 +502,9 @@ impl Gen<'_> {
 /// The size of an instruction of the host.
 const INSTRUCTION: u64 = 4;
 
-/// Whether a gadget begins with the load of its first source into `_value`, `first` in
-/// `gadgets.h`, and can so be entered after it.
+/// Whether a gadget whose operands name `place` first begins with the load of it into
+/// `_value`, and can so be entered after it: `first` in `gadgets.h`, or a load from a
+/// place that is always the same, which has to be this one.
 ///
 /// Its first instruction is what says so, and not a list here: a gadget that is changed
 /// to begin otherwise is then entered at its beginning, and not after something else.
@@ -510,15 +512,18 @@ const INSTRUCTION: u64 = 4;
 /// # Safety
 /// There is a gadget at `gadget`, which is code, so an instruction can be read there.
 #[cfg(not(test))]
-unsafe fn loads_first(gadget: u64) -> bool {
+unsafe fn loads_first(gadget: u64, place: u64) -> bool {
     // LDR X10, [X1, W22, UXTW]
     const FIRST: u32 = 0xf876_482a;
-    unsafe { (gadget as *const u32).read() == FIRST }
+    // LDR X10, [X1, #0]: the offset is in eights, from bit 10 on.
+    const FIXED: u32 = 0xf940_002a;
+    let begins = unsafe { (gadget as *const u32).read() };
+    begins == FIRST || begins == FIXED | ((place / 8) as u32) << 10
 }
 
 /// The stand-ins for the gadgets have no such instruction, so here they all do.
 #[cfg(test)]
-unsafe fn loads_first(_gadget: u64) -> bool {
+unsafe fn loads_first(_gadget: u64, _place: u64) -> bool {
     true
 }
 

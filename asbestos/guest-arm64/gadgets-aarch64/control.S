@@ -295,9 +295,14 @@ to_address:
  *
  * To the call this thread made from there, if it remembers one. A return is not
  * counted: whatever returns for ever also branches.
+ *
+ * x30 is loaded from where it always is, and not from where the operand says, which is
+ * the same place. What is loaded here is where _pc goes, so with `first` each return
+ * would wait for the operand, which waits for _pc: a load more in the one chain that
+ * nothing can be done ahead of. It was 2.5 ns a call on a Neoverse-N2.
  */
 .gadget ret
-    first
+    ldr _value, [_cpu, #(CPU_x0 + 30*8)]
     ubfx x12, x10, #4, #12
     add x13, _cpu, x12, lsl #3
     ldr x14, [x13, #LOCAL_ret_cache]
