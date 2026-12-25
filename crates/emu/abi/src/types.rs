@@ -348,6 +348,9 @@ pub struct fiber_frame {
     pub value: [u64; 4usize],
     pub last_block: *mut fiber_block,
     pub jit_exit_sp: u64,
+    /// Zero, always: what a gadget that takes its operands as offsets reads for
+    /// `XZR`. Nothing writes it.
+    pub zero: u64,
     pub ret_cache: [std::ffi::c_long; 4096usize],
 }
 
@@ -363,7 +366,7 @@ impl fiber_frame {
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_frame>() == 33728,
+        std::mem::size_of::<fiber_frame>() == 33744,
         "Size of fiber_frame"
     );
     assert!(
@@ -395,7 +398,11 @@ const _: () = {
         "Offset of field: fiber_frame::jit_exit_sp"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, ret_cache) == 960,
+        std::mem::offset_of!(fiber_frame, zero) == 960,
+        "Offset of field: fiber_frame::zero"
+    );
+    assert!(
+        std::mem::offset_of!(fiber_frame, ret_cache) == 968,
         "Offset of field: fiber_frame::ret_cache"
     );
 };
