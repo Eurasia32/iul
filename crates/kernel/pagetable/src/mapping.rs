@@ -476,7 +476,7 @@ impl SpaceMut<'_> {
             // mutably -- which the borrow checker insists on: the two entries are
             // in one address space and may share a leaf.
             let data = from.duplicate();
-            let (offset, flags) = (from.offset, from.flags());
+            let (offset, flags) = (from.offset(), from.flags());
             // P_CODE is not inherited: the destination pages have no compiled
             // blocks yet and asbestos re-marks on the first compile. Copying it
             // would leave pages marked as code that nothing has translated.
@@ -560,7 +560,7 @@ impl SpaceMut<'_> {
             // Not P_CODE: the child's asbestos has no blocks for this page yet
             // and re-marks on its own first compile. Not P_LOCKED: a lock is
             // the process's, and Linux clears VM_LOCKED in the child.
-            let was = dst.put(page, data, entry.offset, entry.flags() & !(ffi::P_CODE | ffi::P_LOCKED));
+            let was = dst.put(page, data, entry.offset(), entry.flags() & !(ffi::P_CODE | ffi::P_LOCKED));
             debug_assert!(was.is_none(), "cleared above");
             // `charged()`, not `P_ANONYMOUS`. They are different questions -- the
             // budget counts *accessible* anonymous pages, because a PROT_NONE one

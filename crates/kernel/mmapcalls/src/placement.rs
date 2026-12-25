@@ -307,7 +307,7 @@ pub mod share {
             return None;
         }
         let fd = data.fd()?.clone();
-        let first = data.file_offset() as u64 + entry.offset as u64;
+        let first = data.file_offset() as u64 + entry.offset() as u64;
         Some((fd, first))
     }
 

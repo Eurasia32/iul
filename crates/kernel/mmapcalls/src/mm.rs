@@ -429,7 +429,7 @@ pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Ex
     // A private copy grows the file mapping it was copied from.
     let (data, offset_in_data) = entry
         .file_page()
-        .unwrap_or_else(|| (entry.data().expect("a mapped page has a mapping"), entry.offset));
+        .unwrap_or_else(|| (entry.data().expect("a mapped page has a mapping"), entry.offset()));
     let (file_offset, offset_in_data, fd) = (data.file_offset() as u64, offset_in_data as u64, data.fd().cloned());
     let backing = remap::backing(flags, file_offset, offset_in_data);
     if matches!(backing, remap::Backing::File { .. }) && fd.is_none() {

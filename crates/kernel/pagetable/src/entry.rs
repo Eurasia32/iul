@@ -417,9 +417,12 @@ pub struct FilePlace {
 pub struct PtEntry {
     /// `None` is an unmapped page, which is what the C's null pointer was.
     data: Option<Arc<Data>>,
-    pub offset: usize,
+    /// Which page of the mapping's memory it is: see [`PtEntry::offset`].
+    index: u32,
     pub(crate) flags: AtomicU32,
 }
+
+const _: () = assert!(size_of::<PtEntry>() == 16, "16 bytes a page, mapped or beside one that is");
 
 impl PtEntry {
     /// The mapping this page points at, or `None` when nothing is mapped.
@@ -431,13 +434,20 @@ impl PtEntry {
         self.data.as_ref()
     }
 
+    /// How far into the mapping's memory this page is.
+    #[inline]
+    pub fn offset(&self) -> usize {
+        (self.index as usize) << ffi::PAGE_BITS
+    }
+
     /// Points this page at `data` from `offset` into it, with `flags`, and
     /// answers what it pointed at. [`crate::tree::put`] is the caller, which
     /// counts what is mapped.
     pub(crate) fn put(&mut self, data: Arc<Data>, offset: usize, flags: u32) -> Option<Arc<Data>> {
         let was = self.take_data();
         self.data = Some(data);
-        self.offset = offset;
+        debug_assert!(offset.is_multiple_of(ffi::PAGE_SIZE as usize), "a page begins where one begins: {offset:#x}");
+        self.index = u32::try_from(offset >> ffi::PAGE_BITS).expect("a mapping of less than sixteen terabytes");
         self.set_flags(flags);
         was
     }
@@ -446,7 +456,7 @@ impl PtEntry {
     /// dropping it is what can run [`Data::drop`].
     pub(crate) fn take_data(&mut self) -> Option<Arc<Data>> {
         let data = self.data.take()?;
-        data.unshare(self.offset);
+        data.unshare(self.offset());
         Some(data)
     }
 
@@ -465,7 +475,7 @@ impl PtEntry {
     pub(crate) fn duplicate(&self) -> Arc<Data> {
         let data = self.data.as_ref().expect("a mapped page has a mapping");
         if self.private_memory() {
-            data.share(self.offset);
+            data.share(self.offset());
         }
         Arc::clone(data)
     }
@@ -482,7 +492,7 @@ impl PtEntry {
     /// **`false` holds for no time at all**: the others let go under their own
     /// locks. So ask once, and do what the answer was.
     pub(crate) fn only_owner(&self) -> bool {
-        self.private_memory() && self.data.as_ref().is_some_and(|d| d.single(self.offset))
+        self.private_memory() && self.data.as_ref().is_some_and(|d| d.single(self.offset()))
     }
 
     /// The host address of this page: the mapping's base plus the entry's
@@ -491,21 +501,21 @@ impl PtEntry {
     /// `wrapping_add` because this only computes an address; whoever
     /// dereferences it holds the lock that keeps the mapping alive.
     pub fn host(&self) -> Option<*mut u8> {
-        self.data.as_ref().map(|d| d.host().cast::<u8>().wrapping_add(self.offset))
+        self.data.as_ref().map(|d| d.host().cast::<u8>().wrapping_add(self.offset()))
     }
 
     /// The page is about to be written; see [`Data::take_back`].
     #[inline]
     pub(crate) fn take_back(&self) {
         if let Some(data) = &self.data {
-            data.take_back(self.offset, ffi::PAGE_SIZE as usize);
+            data.take_back(self.offset(), ffi::PAGE_SIZE as usize);
         }
     }
 
     /// [`Data::is_given_back`], of the host page this one is in.
     #[inline]
     pub(crate) fn is_given_back(&self) -> bool {
-        self.data.as_ref().is_some_and(|data| data.is_given_back(self.offset))
+        self.data.as_ref().is_some_and(|data| data.is_given_back(self.offset()))
     }
 
     /// The file page this entry shows, or for a private copy the one it was
@@ -515,7 +525,7 @@ impl PtEntry {
         let data = self.data.as_ref()?;
         match data.origin() {
             Some(origin) => Some(origin.page()),
-            None => data.fd().is_some().then_some((data, self.offset)),
+            None => data.fd().is_some().then_some((data, self.offset())),
         }
     }
 
@@ -531,7 +541,7 @@ impl PtEntry {
     pub fn file_place(&self) -> Option<FilePlace> {
         let data = self.data.as_ref()?;
         let (dev, ino) = data.eof()?.id();
-        Some(FilePlace { dev, ino, offset: (data.file_offset() + self.offset) as u64 })
+        Some(FilePlace { dev, ino, offset: (data.file_offset() + self.offset()) as u64 })
     }
 
     /// A page of a file mapping wholly past the end of its file.

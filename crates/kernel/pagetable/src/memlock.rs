@@ -533,8 +533,8 @@ impl WriteGuard<'_> {
     ) {
         let entry = self.pt(page).expect("the filesystem's mmap just mapped this page");
         let data = entry.data().expect("a mapped page has a mapping");
-        debug_assert!(entry.offset <= file_offset, "a mapping starts after the file offset it maps");
-        data.set_file_backing(fd, file_offset.saturating_sub(entry.offset), shared);
+        debug_assert!(entry.offset() <= file_offset, "a mapping starts after the file offset it maps");
+        data.set_file_backing(fd, file_offset.saturating_sub(entry.offset()), shared);
     }
 
     /// Give `child` the same mappings as this address space, marked
