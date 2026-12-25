@@ -16,11 +16,12 @@
 //! reach `mmu.changes` only through its atomic view.
 
 use std::ffi::c_int;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use taskview::ffi;
 
-use crate::PtEntry;
+use crate::{Data, PtEntry};
 use crate::tree::{self, Extents, L0, Mapped};
 
 /// The tree and the reservations, for a thread holding `mem->lock` on either
@@ -301,9 +302,11 @@ impl<'a> SpaceMut<'a> {
         }
     }
 
-    /// The entry for `page`, creating the levels above it.
-    pub(crate) fn entry_new(&mut self, page: u64) -> &mut PtEntry {
-        tree::entry_new(self.root, self.pgdir_used, page)
+    /// Point `page` at `data`, answering what it pointed at; see
+    /// [`tree::put`].
+    #[must_use = "what was mapped there; dropping it is the unmap"]
+    pub(crate) fn put(&mut self, page: u64, data: Arc<Data>, offset: usize, flags: u32) -> Option<Arc<Data>> {
+        tree::put(self.root, self.pgdir_used, page, data, offset, flags)
     }
 }
 

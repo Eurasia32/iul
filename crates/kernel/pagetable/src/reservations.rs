@@ -6,7 +6,7 @@ use guest_errno::Errno;
 use taskview::ffi;
 
 use crate::space::{Space, SpaceMut};
-use crate::tree::{PT_BITS, index};
+use crate::tree::{self, PT_BITS, index};
 
 // ---------------------------------------------------------------------------
 // Reservations
@@ -148,87 +148,9 @@ impl SpaceMut<'_> {
 // Finding somewhere to put a mapping
 // ---------------------------------------------------------------------------
 
-/// The largest page a subtree at `level` covers, and the base of the one `page`
-/// is in.
-fn subtree_base(page: u64, level: u32) -> u64 {
-    let bits = PT_BITS * (3 - level);
-    (page >> bits) << bits
-}
-
 /// The search reads the tree and the reservations and answers the new hint
 /// rather than storing it; [`SpaceMut::find_hole`] stores it.
 impl Space<'_> {
-    fn is_mapped(&self, page: u64) -> bool {
-        self.pt(page).is_some()
-    }
-
-    /// The first level, 0 to 2, with no node for `page`, or `None` when the
-    /// leaf exists.
-    fn first_empty_level(&self, page: u64) -> Option<u32> {
-        let Some(l0) = self.root else {
-            return Some(0);
-        };
-        let Some(l1) = &l0.children[index(page, 0)] else {
-            return Some(0);
-        };
-        let Some(l2) = &l1.children[index(page, 1)] else {
-            return Some(1);
-        };
-        if l2.children[index(page, 2)].is_none() {
-            return Some(2);
-        }
-        None
-    }
-
-    /// Scan **downward** from `start` for `size` free pages, skipping whole
-    /// unallocated subtrees — an L0 child covers 2^27 pages, an L1 child
-    /// 2^18, an L2 child 512.
-    fn find_hole_from(&self, size: u64, start: u64) -> u64 {
-        let hole_end_floor = ffi::MMAP_HOLE_END as u64;
-        let mut hole_end = 0u64;
-        let mut in_hole = false;
-        let mut page = start;
-
-        while page > hole_end_floor {
-            // Which level, if any, has no node for this page.
-            if let Some(level) = self.first_empty_level(page) {
-                let base = subtree_base(page, level);
-                if !in_hole {
-                    in_hole = true;
-                    hole_end = page + 1;
-                }
-                // The search never goes below MMAP_HOLE_END, so a subtree that
-                // starts under it is only free from there up.
-                let effective = base.max(hole_end_floor + 1);
-                if hole_end.saturating_sub(effective) >= size {
-                    return hole_end - size;
-                }
-                if base == 0 {
-                    break;
-                }
-                page = base - 1;
-                continue;
-            }
-            // A populated leaf: ask page by page.
-            if self.is_mapped(page) {
-                in_hole = false;
-            } else {
-                if !in_hole {
-                    in_hole = true;
-                    hole_end = page + 1;
-                }
-                if hole_end - page >= size {
-                    return page;
-                }
-            }
-            if page == 0 {
-                break;
-            }
-            page -= 1;
-        }
-        ffi::BAD_PAGE
-    }
-
     /// Scan **upward** above 4 GB, for an allocation too large to fit below.
     ///
     /// A subtree with no page-table nodes can still be covered by a lazy
@@ -245,7 +167,7 @@ impl Space<'_> {
         let mut hole_size = 0u64;
 
         while page < max {
-            let base = subtree_base(page, 0);
+            let base = page & !(l0_size - 1);
             let end = (base + l0_size).min(max);
             let mapped = self
                 .root
@@ -305,10 +227,9 @@ impl Space<'_> {
                 start = hole_start;
             }
             for _ in 0..10 {
-                let result = self.find_hole_from(size, start);
-                if result == bad {
+                let Some(result) = tree::find_hole_below(self.root, start, size, hole_end) else {
                     break;
-                }
+                };
                 // Skip below the reservation that got in the way, or take it.
                 match self.reservations.iter().find(|r| r.overlaps(result, size)) {
                     None => return (result, Some(result.saturating_sub(1))),

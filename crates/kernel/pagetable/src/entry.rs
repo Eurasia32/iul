@@ -336,9 +336,14 @@ impl PtEntry {
         self.data.as_ref()
     }
 
-    /// Points this page at `data`, taking a reference.
-    pub(crate) fn set_data(&mut self, data: &Arc<Data>) {
-        self.data = Some(Arc::clone(data));
+    /// Points this page at `data` from `offset` into it, with `flags`, and
+    /// answers what it pointed at. [`crate::tree::put`] is the caller, which
+    /// counts what is mapped.
+    pub(crate) fn put(&mut self, data: Arc<Data>, offset: usize, flags: u32) -> Option<Arc<Data>> {
+        let was = self.data.replace(data);
+        self.offset = offset;
+        self.set_flags(flags);
+        was
     }
 
     /// Unmaps this page. The returned handle is the reference the entry held;

@@ -63,6 +63,8 @@ fn a_fork_starts_where_its_parent_had_got_to() {
     let (parent, child) = (fresh_mem(), fresh_mem());
     // SAFETY: as above.
     let (mut from, mut to) = unsafe { (WriteGuard::new(parent), WriteGuard::new(child)) };
+    // The stack, which every process has and which is above where it looks.
+    from.map_nothing(ffi::STACK_TOP_PAGE as u64, 1, RW).unwrap();
     let (hole, next) = hole_above_the_hint(&mut from);
     from.copy_on_write_into(&mut to, 0, ffi::MEM_PAGES);
     assert_eq!(to.find_hole(1), next, "the child searched from the top and found {hole:#x}");
