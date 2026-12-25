@@ -107,7 +107,7 @@ pub fn text() -> String {
         "LOCAL",
         "fiber_frame",
         &[
-            ("bp", offset_of!(ffi::fiber_frame, bp)),
+            ("indexed_addr", offset_of!(ffi::fiber_frame, indexed_addr)),
             ("value", offset_of!(ffi::fiber_frame, value)),
             ("value_addr", offset_of!(ffi::fiber_frame, value_addr)),
             ("last_block", offset_of!(ffi::fiber_frame, last_block)),

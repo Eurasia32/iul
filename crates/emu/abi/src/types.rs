@@ -339,7 +339,11 @@ impl fiber_block {
 #[repr(align(16))]
 pub struct fiber_frame {
     pub cpu: cpu_state,
-    pub bp: *mut std::ffi::c_void,
+    /// What a pre-indexed access writes back to its base register: the address
+    /// the gadgets computed, before the top byte is dropped for the access.
+    /// `value_addr` cannot be it, because an access that crosses a page keeps
+    /// the address it translates there.
+    pub indexed_addr: addr_t,
     pub value_addr: addr_t,
     pub value: [u64; 4usize],
     pub last_block: *mut fiber_block,
@@ -371,8 +375,8 @@ const _: () = {
         "Offset of field: fiber_frame::cpu"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, bp) == 896,
-        "Offset of field: fiber_frame::bp"
+        std::mem::offset_of!(fiber_frame, indexed_addr) == 896,
+        "Offset of field: fiber_frame::indexed_addr"
     );
     assert!(
         std::mem::offset_of!(fiber_frame, value_addr) == 904,

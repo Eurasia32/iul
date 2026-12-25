@@ -38,19 +38,18 @@
     b 2f
 1:  ldr x12, [_cpu, #CPU_sp]
 2:
+    add _addr, x12, x10
+    // For writeback_addr, which gives the base register the whole of it. Saved
+    // before the tag goes: it was saved after until 2026-12-25, so a pre-indexed
+    // access through a tagged pointer untagged the pointer.
+    str _addr, [_cpu, #LOCAL_indexed_addr]
     // The address, with its top byte dropped: a data access ignores it (TBI),
     // so a tagged pointer reaches its target. Bits 55:48 are kept, and the
     // page table refuses them, as a real kernel faults on them. Every address
     // computation below masks the same way; they masked to 48 bits until
     // 2026-10-18, so a load from 0x0001_xxxx read the page at 0x0000_xxxx
     // (tests/guest bad_pc_addr).
-    add _addr, x12, x10
     and _addr, _addr, #0x00ffffffffffffff
-
-    // Save guest address for writeback_addr (read_prep will clobber _addr
-    // with a host pointer, but pre-indexed LDP/STP need the guest address)
-    str _addr, [_cpu, #LOCAL_value_addr]
-
     gret
 
 // Fast path: calculate address from base reg + immediate, no SP, no writeback save.
@@ -65,11 +64,10 @@
 //
 // It is kept rather than deleted because it is not superseded. What it saves
 // against `calc_addr_imm` above is a compare-and-branch for the SP case and
-// the `str _addr, [_cpu, #LOCAL_value_addr]` -- and the only consumer of that
-// store is `writeback_addr`, for a *pre-indexed* access. The cross-page path
-// in entry.S saves its own copy. So the condition the comment calls a property
-// of the consumer is decidable at the decode site: `rn != 31` and no
-// `writeback_addr` follows.
+// the `str _addr, [_cpu, #LOCAL_indexed_addr]` -- and the only consumer of that
+// store is `writeback_addr`, for a *pre-indexed* access. So the condition the
+// comment calls a property of the consumer is decidable at the decode site:
+// `rn != 31` and no `writeback_addr` follows.
 //
 // **Wiring it up was declined on 2026-09-06, on a measurement.**
 // `tests/guest/src/bin/mem_bench.rs`'s `resident` case is the tightest thing
@@ -1402,15 +1400,15 @@
  * Writeback address to base register (for pre-indexed)
  * Code stream: [gadget addr][rn]
  *
- * Uses the guest address saved in LOCAL_value_addr by calc_addr_imm,
- * NOT _addr which has been transformed to a host pointer by read_prep.
+ * Uses the address saved in LOCAL_indexed_addr by calc_addr_imm, tag and
+ * all, NOT _addr which has been transformed to a host pointer by read_prep.
  */
 .gadget writeback_addr
     ldr x8, [_pc]
     add _pc, _pc, #8
 
     and x9, x8, #0x1f       // rn
-    ldr x10, [_cpu, #LOCAL_value_addr]  // guest address from calc_addr_imm
+    ldr x10, [_cpu, #LOCAL_indexed_addr]
 
     // Store guest address to register
     add x11, _cpu, #CPU_x0
@@ -1432,13 +1430,16 @@
 
     and x9, x8, #0x1f       // rn
 
-    // Load base register (or SP if rn == 31)
+    // Load base register (or SP if rn == 31), and drop its top byte as every
+    // other address computation does. This one did not until 2026-12-25, so a
+    // post-indexed access through a tagged pointer faulted.
     add x11, _cpu, #CPU_x0
     cmp x9, #31
     b.eq 1f
     ldr _addr, [x11, x9, lsl #3]
-    gret
+    b 2f
 1:  ldr _addr, [_cpu, #CPU_sp]
+2:  and _addr, _addr, #0x00ffffffffffffff
     gret
 
 /*
