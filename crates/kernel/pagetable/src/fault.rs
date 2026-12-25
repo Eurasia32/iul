@@ -236,6 +236,7 @@ fn break_cow(held: &mut ReadHeld, page: u64) -> bool {
     if let Some(entry) = held.space().pt(page)
         && entry.only_owner()
     {
+        entry.take_back();
         entry.flags.fetch_and(!ffi::P_COW, Ordering::AcqRel);
         return false;
     }
@@ -333,9 +334,10 @@ fn forced_write_can_land(entry: &PtEntry) -> bool {
         // is always writable.
         return true;
     }
-    let Some(host) = entry.host() else {
+    let (Some(host), Some(data)) = (entry.host(), entry.data()) else {
         return false;
     };
+    data.set_opened(true);
     crate::mapping::protect_host_run(host as usize, PAGE_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE) == 0
 }
 
@@ -451,6 +453,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         }
 
         if entry.flags() & ffi::P_COW == 0 {
+            entry.take_back();
             break;
         }
         cow_retries += 1;
@@ -477,14 +480,15 @@ unsafe fn translate(mmu: *mut ffi::mmu, addr: u64, kind: c_int) -> *mut c_void {
 ///
 /// W^X: never stamp a writable entry for a page holding compiled code. Stores
 /// have to take the miss path above, which invalidates the page's blocks and
-/// clears `P_CODE` before the store is allowed to land.
+/// clears `P_CODE` before the store is allowed to land. The same goes for a
+/// page that was given back to the host, which has to be told of the store.
 unsafe fn translate_write_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
     // SAFETY: as `translate`.
     let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
     let space = held.space();
     if space
         .pt(addr >> ffi::PAGE_BITS)
-        .is_some_and(|entry| entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0)
+        .is_some_and(|entry| entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 || entry.is_given_back())
     {
         return std::ptr::null_mut();
     }

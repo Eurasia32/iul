@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering:
 use std::sync::Arc;
 
 use crate::ffi;
+use crate::memlock::host_page_size;
 
 
 /// How many host mappings are alive.
@@ -114,6 +115,16 @@ pub struct Data {
     ///
     /// The strong count cannot say it: it counts every page of the mapping.
     shares: std::sync::OnceLock<Box<[AtomicU32]>>,
+    /// Some page of it has been open to the guest, and so to the host. An
+    /// anonymous `PROT_NONE` mapping starts closed, and until it is not there
+    /// is nothing in it: the host page is `PROT_NONE` too.
+    opened: AtomicBool,
+    /// Which of its *host* pages have been given back to the host and not
+    /// written since; see `crate::discard`. Made by the first that is.
+    ///
+    /// Of the mapping and not of the entries, because it is the host's page
+    /// that is one or the other, whichever address space shows it.
+    given_back: std::sync::OnceLock<Box<[AtomicBool]>>,
 }
 
 /// The file page a private copy was made from.
@@ -188,6 +199,8 @@ impl Data {
             origin: std::sync::OnceLock::new(),
             chunk,
             shares: std::sync::OnceLock::new(),
+            opened: AtomicBool::new(true),
+            given_back: std::sync::OnceLock::new(),
         })
     }
 
@@ -195,6 +208,56 @@ impl Data {
     /// not change: a slot, or the vDSO, which is in this binary's own image.
     pub(crate) fn in_shared_host_page(&self) -> bool {
         self.chunk.is_some() || self.host == crate::vdso_data()
+    }
+
+    pub(crate) fn opened(&self) -> bool {
+        self.opened.load(Relaxed)
+    }
+
+    /// Whether any page of it is open to the host; see the field.
+    pub(crate) fn set_opened(&self, opened: bool) {
+        self.opened.store(opened, Relaxed);
+    }
+
+    /// The host has been told these bytes, whole host pages, need not be kept.
+    /// The caller holds the lock of the one space that can store to them, for
+    /// writing, and has every cached translation of them dropped.
+    pub(crate) fn gave_back(&self, offset: usize, len: usize) {
+        let page = host_page_size();
+        let given = self.given_back.get_or_init(|| (0..self.size.div_ceil(page)).map(|_| AtomicBool::new(false)).collect());
+        for g in &given[offset / page..(offset + len).div_ceil(page)] {
+            g.store(true, Release);
+        }
+    }
+
+    /// Whether the host page `offset` is in has been given back and not
+    /// written since.
+    #[inline]
+    pub(crate) fn is_given_back(&self, offset: usize) -> bool {
+        self.given_back.get().is_some_and(|given| given[offset / host_page_size()].load(Acquire))
+    }
+
+    /// `len` bytes at `offset` are about to be written. Every host page of them
+    /// that was given back is asked for again, before it stops being marked:
+    /// two threads may both ask, which changes nothing, and neither goes ahead
+    /// of the first answer.
+    #[inline]
+    pub(crate) fn take_back(&self, offset: usize, len: usize) {
+        if let Some(given) = self.given_back.get() {
+            self.take_back_pages(given, offset, len);
+        }
+    }
+
+    #[inline(never)]
+    fn take_back_pages(&self, given: &[AtomicBool], offset: usize, len: usize) {
+        let page = host_page_size();
+        let pages = offset / page..(offset + len).div_ceil(page);
+        for (i, given) in pages.clone().zip(&given[pages]) {
+            if given.load(Acquire) {
+                crate::discard::take_back_from_host(self.host.cast::<u8>().wrapping_add(i * page), page);
+                given.store(false, Release);
+            }
+        }
     }
 
     /// One more entry shows the page `offset` bytes in: a `fork`'s child, or a
@@ -426,6 +489,20 @@ impl PtEntry {
     /// dereferences it holds the lock that keeps the mapping alive.
     pub fn host(&self) -> Option<*mut u8> {
         self.data.as_ref().map(|d| d.host().cast::<u8>().wrapping_add(self.offset))
+    }
+
+    /// The page is about to be written; see [`Data::take_back`].
+    #[inline]
+    pub(crate) fn take_back(&self) {
+        if let Some(data) = &self.data {
+            data.take_back(self.offset, ffi::PAGE_SIZE as usize);
+        }
+    }
+
+    /// [`Data::is_given_back`], of the host page this one is in.
+    #[inline]
+    pub(crate) fn is_given_back(&self) -> bool {
+        self.data.as_ref().is_some_and(|data| data.is_given_back(self.offset))
     }
 
     /// The file page this entry shows, or for a private copy the one it was

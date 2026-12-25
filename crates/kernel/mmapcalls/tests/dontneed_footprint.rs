@@ -54,11 +54,21 @@ fn dontneed_gives_memory_back_and_takes_none() {
     let after = footprint();
     assert!(after < before + slack, "written pages were kept: {before}, {full} -> {after}");
 
-    // And they come back as memory, charged for again.
-    for at in (used..used + LEN).step_by(MB as usize) {
+    // And they come back as memory, what is written of it charged for again:
+    // a number that stayed low would have an embedder think there is room.
+    let half = used + LEN / 2;
+    for at in (used..half).step_by(MB as usize) {
         assert_eq!(usercopy::usermem::write_current(at, &block), 0);
     }
-    let mut last = [0u8; 2];
+    let mut last = [0xffu8; 2];
+    assert_eq!(usercopy::usermem::read_current(used + LEN - 2, &mut last), 0);
+    assert_eq!(last, [0; 2]);
+    let now = footprint();
+    let expected = before + LEN / 2;
+    assert!(now > expected - slack && now < expected + slack, "half written again: {before} -> {now}");
+    for at in (half..used + LEN).step_by(MB as usize) {
+        assert_eq!(usercopy::usermem::write_current(at, &block), 0);
+    }
     assert_eq!(usercopy::usermem::read_current(used + LEN - 2, &mut last), 0);
     assert_eq!(last, [0x5a; 2]);
     let full = footprint();

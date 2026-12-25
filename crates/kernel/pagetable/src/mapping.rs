@@ -75,8 +75,13 @@ impl SpaceMut<'_> {
     /// relocations, which are copies since private file mappings became
     /// copy-on-write, moved where its later `mmap`s were placed.
     pub(crate) fn map_copy(&mut self, page: u64, slot: crate::copies::Slot, flags: c_uint) {
+        let data = Data::in_slot(slot);
+        // `[heap]` in `/proc/<pid>/maps` is its first page's mapping's name.
+        if let Some(name) = self.space().pt(page).and_then(|entry| entry.data()?.name()) {
+            data.set_name(name);
+        }
         self.invalidate(page);
-        drop(self.put(page, Data::in_slot(slot), 0, flags));
+        drop(self.put(page, data, 0, flags));
         self.changed();
     }
 
@@ -210,7 +215,11 @@ impl SpaceMut<'_> {
             anonbudget::anon_pages_add(pages);
         }
         // SAFETY: `memory` is the `size` bytes just mapped, handed over whole.
-        unsafe { self.map(start, pages, memory, 0, flags) }
+        unsafe { self.map(start, pages, memory, 0, flags) }?;
+        if !readable && let Some(data) = self.space().pt(start).and_then(|entry| entry.data()) {
+            data.set_opened(false);
+        }
+        Ok(())
     }
 }
 
@@ -363,6 +372,9 @@ impl SpaceMut<'_> {
                         || (new & ffi::P_COW == 0 && (flags & ffi::P_WRITE != 0 || file_writable))
                     {
                         prot |= libc::PROT_WRITE;
+                    }
+                    if let Some(data) = data {
+                        data.set_opened(true);
                     }
                     run.push(host, prot)
                 } else {

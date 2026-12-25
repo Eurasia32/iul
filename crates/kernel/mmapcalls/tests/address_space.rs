@@ -25,6 +25,7 @@ const SHARED: u32 = ffi::MMAP_SHARED | ffi::MMAP_ANONYMOUS;
 const LAZY: u32 = ffi::MMAP_NORESERVE;
 const DONTNEED: u32 = 4;
 const DONTNEED_LOCKED: u32 = 24;
+const REMOVE: u32 = 9;
 
 /// Bind this thread to a task whose address space is `mm`. Leaked: a test's
 /// task lives as long as its thread.
@@ -232,4 +233,21 @@ fn dontneed_after_a_fork_is_one_sides_own() {
     });
     let now: Vec<_> = (0..8).map(|i| load(p + i * PAGE).unwrap()).collect();
     assert_eq!(now, [1, 2, 3, 4, 5, 6, 7, 8], "in the parent");
+}
+
+/// Shared memory keeps its bytes across `MADV_DONTNEED`, and loses them to
+/// `MADV_REMOVE` for everybody, whatever this side may do with it.
+#[test]
+fn shared_memory_is_the_objects() {
+    fresh();
+    let p = map(0, 4 * PAGE, RW, SHARED);
+    assert!((0..4).all(|i| store(p + i * PAGE, i as u8 + 1)));
+    assert_eq!(sys_madvise(p, 4 * PAGE, DONTNEED), Ok(()));
+    assert_eq!(load(p), Some(1));
+    in_a_child(move || {
+        sys_mprotect(p, 4 * PAGE, READ as i32).unwrap();
+        assert_eq!(sys_madvise(p + PAGE, 2 * PAGE, REMOVE), Ok(()));
+    });
+    let now: Vec<_> = (0..4).map(|i| load(p + i * PAGE).unwrap()).collect();
+    assert_eq!(now, [1, 0, 0, 4]);
 }
