@@ -147,6 +147,35 @@ count={count} n={n} errno={e}");
     check!(h, r == -1 && e == libc::EINVAL, "vmsplice of 2^32 + 1 vectors: {r} errno {e}");
     unsafe { (libc::close(pipe[0]), libc::close(pipe[1])) };
 
+    h.group("process_vm across a page that is not there");
+    // Three pages, the last without access. What comes before it is moved and
+    // is the answer, in either direction and whichever side has the hole.
+    unsafe {
+        let hole = libc::mmap(std::ptr::null_mut(), 3 * 4096, libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).cast::<u8>();
+        libc::munmap(hole.add(2 * 4096).cast(), 4096);
+        hole.write_bytes(0x11, 2 * 4096);
+        let mut whole = vec![0u8; 3 * 4096];
+        let me = libc::getpid();
+        let vec = |base: *mut u8| libc::iovec { iov_base: base.cast(), iov_len: 3 * 4096 - 100 };
+        // From 100 bytes in, so that neither side is on a page's boundary.
+        let (theirs, ours) = (vec(hole.add(100)), vec(whole.as_mut_ptr().add(7)));
+        let r = libc::process_vm_readv(me, &ours, 1, &theirs, 1, 0);
+        check!(h, r == 2 * 4096 - 100, "readv from it: {r}");
+        check!(h, whole[7..7 + 2 * 4096 - 100].iter().all(|&b| b == 0x11), "with what was there");
+        let r = libc::process_vm_readv(me, &theirs, 1, &ours, 1, 0);
+        check!(h, r == 2 * 4096 - 100, "readv into it: {r}");
+        whole.fill(0x22);
+        let r = libc::process_vm_writev(me, &ours, 1, &theirs, 1, 0);
+        check!(h, r == 2 * 4096 - 100, "writev into it: {r}");
+        check!(h, *hole.add(2 * 4096 - 1) == 0x22 && *hole.add(99) != 0x22, "with what was given");
+        let gone = vec(hole.add(2 * 4096));
+        let r = libc::process_vm_readv(me, &ours, 1, &gone, 1, 0);
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        check!(h, r == -1 && e == libc::EFAULT, "nothing before it is EFAULT: {r} errno {e}");
+        libc::munmap(hole.cast(), 2 * 4096);
+    }
+
     h.group("ordinary-io-still-works");
     // The controls. None of the above may be satisfied by an io layer that
     // refuses everything.
