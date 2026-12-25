@@ -275,12 +275,15 @@ fn move_wide(g: &mut Gen, insn: u32) -> c_int {
         _ => return g.undefined(), // opc 1 is unallocated
     };
     // The rest of a constant that needs more than sixteen bits: each `MOVK` of the
-    // same register at the same width.
+    // same register at the same width. Three of them, for there are four halfwords. A
+    // guest may write any number, and the length of a block is looked at between one
+    // instruction and the next.
     let movk = 0x7280_0000 | (sf << 31) | rd;
-    while let Some(next) = g.peek()
-        && next & 0xff80_001f == movk
-        && (sf != 0 || next & (1 << 22) == 0)
-    {
+    for _ in 0..3 {
+        let Some(next) = g.peek() else { break };
+        if next & 0xff80_001f != movk || (sf == 0 && next & (1 << 22) != 0) {
+            break;
+        }
         g.consume(1);
         value = value & keep(next) | set(next);
     }
@@ -523,6 +526,8 @@ mod tests {
         assert_eq!(words(&pieces), (vec![x7, 0x1234_ffff_1234_edcb], 3));
         assert_eq!(words(&[mov(1, 2, 0, 7), mov(0, 3, 1, 7)]), (vec![x7, 0x1234], 1), "a movk of w7 clears the rest");
         assert_eq!(words(&[mov(0, 2, 0, 7), mov(0, 3, 2, 7)]).1, 1, "and one past the end of w7 is no instruction");
+        // As many as a constant has, or a program of nothing else is one instruction.
+        assert_eq!(words(&[[mov(1, 2, 0, 7)].as_slice(), &[mov(1, 3, 1, 7); 5000]].concat()).1, 4);
     }
 
     /// `N` selects the width for a bitfield and must agree with `sf`, and a
