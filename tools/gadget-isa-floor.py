@@ -6,9 +6,9 @@ AdvSIMD + AES/SHA1/SHA256; no CRC32, LSE, SHA3 or SHA512). The assembler enforce
 that floor only as long as no source file bypasses it with `.inst` (raw opcodes),
 `.arch_extension`, `.cpu`, or a wider `.arch` directive.
 
-Both bypasses shipped real bugs before 2026-12-02: `crypto.S` used `.inst` for
-SHA-512 (SIGILL on Apple A9-A12, e.g. iPad mini 5) and `math.S` used
-`.arch_extension crc` for CRC32 (SIGILL on Apple A9).
+Both bypasses shipped real bugs before 2026-12-02: `.inst` for SHA-512 (SIGILL on
+Apple A9-A12, e.g. iPad mini 5) and `.arch_extension crc` for CRC32 (SIGILL on Apple
+A9).
 """
 
 import pathlib
@@ -18,6 +18,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GADGET_DIR = ROOT / "asbestos/guest-arm64/gadgets-aarch64"
 BUILD_RS = ROOT / "crates/asbestos/gadgets/build.rs"
+VECTOR_LIST = ROOT / "crates/asbestos/vector/src/lib.rs"
 
 BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 LINE_COMMENT_RE = re.compile(r"//[^\n]*")
@@ -69,6 +70,15 @@ def main() -> int:
                     f"{rel}:{lineno}: forbidden directive '.{directive}{suffix}' "
                     "bypasses the armv8-a+crypto host ISA floor"
                 )
+
+    # The vector gadgets are written from a list, by its text, which the assembler checks
+    # like any other -- unless the text is not a mnemonic.
+    listed = VECTOR_LIST.read_text(encoding="utf-8")
+    texts = re.findall(r'"((?:[^"\\]|\\.)*)"', LINE_COMMENT_RE.sub("", listed))
+    assert any(t.startswith("fmaxnm") for t in texts), f"no instructions found in {VECTOR_LIST}"
+    for text in texts:
+        if DIRECTIVE_RE.search(text) and "vector.S" not in text and "#include" not in text:
+            findings.append(f"{VECTOR_LIST.relative_to(ROOT)}: forbidden directive in {text!r}")
 
     if findings:
         for f in findings:

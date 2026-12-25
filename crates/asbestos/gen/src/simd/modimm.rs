@@ -13,8 +13,9 @@
 //! bits by expanding each to a byte. Every one of those is a separate rule and
 //! they are separate here.
 
+use super::VECTORS;
 use crate::gadgets::*;
-use crate::{DECODED, Gen};
+use crate::{DECODED, Gen, slot};
 use std::ffi::c_int;
 
 /// Spread `imm8` over 64 bits the way `cmode` says.
@@ -42,13 +43,19 @@ fn pattern(cmode: u32, imm8: u8) -> Option<u64> {
 }
 
 pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
+    // `FMOV` of a constant into a scalar.
+    if insn & 0xffa0_1fe0 == 0x1e20_1000 {
+        let (single, double) = super::vfp_expand((insn >> 13) as u8);
+        set(g, slot::vector(insn & 0x1f), if insn & 1 << 22 != 0 { double } else { single as u64 }, 0);
+        return Some(DECODED);
+    }
     if insn & 0x9ff8_0c00 != 0x0f00_0400 {
         return None;
     }
     let q = (insn >> 30) & 1;
     let op = (insn >> 29) & 1;
     let cmode = (insn >> 12) & 0xf;
-    let rd = (insn & 0x1f) as u64;
+    let rd = slot::vector(insn & 0x1f);
 
     // `abc` at 18:16 and `defgh` at 9:5 are one byte split by the encoding.
     let imm8 = ((((insn >> 16) & 7) << 5) | ((insn >> 5) & 0x1f)) as u8;
@@ -105,14 +112,11 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
     let hi = if q != 0 { pat } else { 0 };
 
     Some(if is_orr_bic {
-        g.gadget(if op != 0 {
-            gadget_bic_imm_vec
-        } else {
-            gadget_orr_imm_vec
-        });
-        g.emit(rd | ((q as u64) << 8));
-        g.emit(lo);
-        g.emit(hi);
+        // The operation on a register that has the constant.
+        set(g, slot::VECTOR_TEMP, lo, hi);
+        let word = if op != 0 { 0x0e60_1c00 } else { 0x0ea0_1c00 };
+        let gadget = VECTORS.index.find(word | q << 30)?;
+        VECTORS.run(g, gadget, rd, slot::VECTOR_TEMP, rd, 0);
         DECODED
     } else if op != 0 {
         // MVNI is MOVI of the complement, worked out here so that there is one
@@ -123,10 +127,10 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
     })
 }
 
-/// Write a 128-bit constant into a vector register.
-fn set(g: &mut Gen, rd: u64, lo: u64, hi: u64) -> c_int {
-    g.gadget(gadget_set_vec_imm);
-    g.emit(rd);
+/// Both halves of the register at `place`.
+fn set(g: &mut Gen, place: u64, lo: u64, hi: u64) -> c_int {
+    g.gadget(gadget_vector_constant);
+    g.emit(place);
     g.emit(lo);
     g.emit(hi);
     DECODED

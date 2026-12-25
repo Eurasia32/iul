@@ -1,19 +1,17 @@
-//! Table lookup, `EXT`, and the cryptographic extensions.
-//!
-//! Grouped together because they share nothing with the rest of the class:
-//! each is a fixed encoding with register numbers in it and no `size` field to
-//! decide anything, so what they need is a table of exact patterns.
+//! The cryptographic extensions beyond the oldest host's, and table lookup over several
+//! registers.
 //!
 //! # What is implemented, and why that decides `AT_HWCAP`
 //!
-//! AES, PMULL, SHA-1, SHA-256, SHA-512, SM3, SM4 and the four SHA-3
-//! instructions are all here. Every crypto library branches on `AT_HWCAP`
+//! AES, PMULL, SHA-1 and SHA-256 are the host's own instructions, in
+//! `crates/asbestos/vector`; SHA-512, the four SHA-3 instructions and some of SM3 and
+//! SM4 are here. Every crypto library branches on `AT_HWCAP`
 //! before using any of them, so an extension that is decoded and *not*
 //! advertised is one that never runs — which is how four of these went
 //! untested for as long as they existed. See `crates/kernel/initstack`.
 
 use crate::gadgets::*;
-use crate::{DECODED, Gadget, Gen};
+use crate::{DECODED, Gadget, Gen, slot};
 use asbestos_crypto::slow;
 use emu_tlb::access::SlowFn;
 use std::ffi::c_int;
@@ -37,93 +35,41 @@ static SLOW_OPS: &[(u32, u32, SlowFn)] = &[
     (0xffff_fc00, 0xcec0_8400, slow::slow_sm4e),
 ];
 
-/// The SHA-1 and SHA-256 three-register instructions, by the opcode at 13:12.
-/// Bit 14 separates the two families.
-static SHA1: [Option<Gadget>; 4] = [
-    Some(gadget_sha1c),
-    Some(gadget_sha1p),
-    Some(gadget_sha1m),
-    Some(gadget_sha1su0),
-];
-static SHA256: [Option<Gadget>; 4] = [
-    Some(gadget_sha256h),
-    Some(gadget_sha256h2),
-    Some(gadget_sha256su1),
-    None,
+/// `TBL` and `TBX` over two to four registers: by which, how many and `Q`.
+static TABLE: [[[Gadget; 2]; 3]; 2] = [
+    [
+        [gadget_vector_tbl_2_8b, gadget_vector_tbl_2_16b],
+        [gadget_vector_tbl_3_8b, gadget_vector_tbl_3_16b],
+        [gadget_vector_tbl_4_8b, gadget_vector_tbl_4_16b],
+    ],
+    [
+        [gadget_vector_tbx_2_8b, gadget_vector_tbx_2_16b],
+        [gadget_vector_tbx_3_8b, gadget_vector_tbx_3_16b],
+        [gadget_vector_tbx_4_8b, gadget_vector_tbx_4_16b],
+    ],
 ];
 
 pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
     let rd = (insn & 0x1f) as u64;
     let rn = ((insn >> 5) & 0x1f) as u64;
     let rm = ((insn >> 16) & 0x1f) as u64;
-    let q = ((insn >> 30) & 1) as u64;
+    let q = (insn >> 30) & 1;
 
-    // TBL/TBX: use one to four consecutive registers as a table of bytes and
-    // index it with a vector. `TBX` leaves the destination alone where an
-    // index is out of range; `TBL` writes zero.
+    // `0 Q 001110000 Rm 0 len op 00 Rn Rd`: a table lookup over one to four
+    // registers, with `op` choosing whether an out-of-range index gives zero
+    // (`TBL`) or leaves the destination byte alone (`TBX`). A table of one is on the
+    // list, and one that goes on at v0 is not in one piece in the frame.
     if insn & 0xbfe0_8c00 == 0x0e00_0000 {
         let op = (insn >> 12) & 1;
-        let len = ((insn >> 13) & 3) as u64;
-        let f: SlowFn = if op != 0 { slow::slow_tbx } else { slow::slow_tbl };
-        g.slow_call(f, rd | (rn << 8) | (rm << 16) | (len << 24) | (q << 28));
-        return Some(DECODED);
-    }
-
-    // EXT: a window of bytes spanning the join between two registers.
-    if insn & 0xbfe0_8400 == 0x2e00_0000 {
-        let imm4 = ((insn >> 11) & 0xf) as u64;
-        // A 64-bit EXT has eight bytes to start from: imm4 >= 8 is UNDEFINED.
-        // The gadget indexes an eight-entry jump table with this field, so an
-        // encoding let through jumped past the table (imm4 = 11 lands on a
-        // `br` to itself and hangs the host thread, beyond any signal).
-        if q == 0 && imm4 >= 8 {
-            return Some(g.undefined());
-        }
-        g.gadget(gadget_ext_vec);
-        g.emit(rd | (rn << 8) | (rm << 16) | (imm4 << 24) | (q << 28));
-        return Some(DECODED);
-    }
-
-    // AES: one round of the cipher, split into the two halves a round is made
-    // of so that a chain of them pipelines.
-    // `size` (23:22) is fixed at 00: the mask left it free, so `4ee8592d` (size
-    // 11) ran as AESD.
-    if insn & 0xffff_0c00 == 0x4e28_0800 {
-        let gadget: Gadget = match (insn >> 12) & 0xf {
-            4 => gadget_aese,
-            5 => gadget_aesd,
-            6 => gadget_aesmc,
-            7 => gadget_aesimc,
-            _ => return None,
-        };
-        g.gadget(gadget);
-        g.emit(rd | (rn << 8));
-        return Some(DECODED);
-    }
-
-    // SHA-1 and SHA-256, two registers.
-    if insn & 0xffff_cc00 == 0x5e28_0800 {
-        let gadget: Gadget = match (insn >> 12) & 3 {
-            0 => gadget_sha1h,
-            1 => gadget_sha1su1,
-            2 => gadget_sha256su0,
-            _ => return None,
-        };
-        g.gadget(gadget);
-        g.emit(rd | (rn << 8));
-        return Some(DECODED);
-    }
-
-    // SHA-1 and SHA-256, three registers. Bit 14 is which family.
-    for (value, table) in [(0x5e00_0000u32, &SHA1), (0x5e00_4000u32, &SHA256)] {
-        // Bit 15 is fixed at zero as well: leaving it out ran `5e0e80b1` (bits
-        // 15:12 = 1000), which no SHA instruction has, as SHA-1 choose.
-        if insn & 0xffe0_cc00 == value {
-            let gadget = table[((insn >> 12) & 3) as usize]?;
-            g.gadget(gadget);
-            g.emit(rd | (rn << 8) | (rm << 16));
+        let len = (insn >> 13) & 3;
+        if rn as u32 + len > 31 {
+            let f: SlowFn = if op != 0 { slow::slow_tbx } else { slow::slow_tbl };
+            g.slow_call(f, rd | (rn << 8) | (rm << 16) | ((len as u64) << 24) | ((q as u64) << 28));
             return Some(DECODED);
         }
+        let gadget = TABLE[op as usize][len as usize - 1][q as usize];
+        g.op(gadget, slot::vector(rn as u32), slot::vector(rm as u32) / 2, slot::vector(rd as u32) / 2, 0);
+        return Some(DECODED);
     }
 
     if let Some(&(_, _, f)) = SLOW_OPS.iter().find(|(mask, v, _)| *v == insn & *mask) {
@@ -156,16 +102,6 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
             g.slow_call(f, rd | (rn << 8) | (rm << 16) | (ra << 24));
             return Some(DECODED);
         }
-    }
-
-    // PMULL/PMULL2: polynomial multiply, which is a carry-less multiply and is
-    // what GHASH and CRC are built out of. `size` is 0 or 3 and the gadget is
-    // told which — the 64-bit form makes a 128-bit result, which is why it is
-    // the one encoding in the widening group that allows `size = 3`.
-    if insn & 0xbf20_fc00 == 0x0e20_e000 {
-        let size = ((insn >> 22) & 3) as u64;
-        g.slow_call(slow::slow_pmull, rd | (rn << 8) | (rm << 16) | (q << 24) | (size << 26));
-        return Some(DECODED);
     }
 
     None

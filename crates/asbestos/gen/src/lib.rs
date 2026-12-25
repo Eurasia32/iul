@@ -117,6 +117,12 @@ pub(crate) mod slot {
     /// Between two gadgets of one instruction.
     pub const TEMP: u64 = offset_of!(fiber_frame, temp) as u64;
 
+    /// The same for a vector.
+    pub const VECTOR_TEMP: u64 = {
+        assert!(offset_of!(fiber_frame, vector_temp).is_multiple_of(16));
+        offset_of!(fiber_frame, vector_temp) as u64
+    };
+
     /// The word a gadget with up to three places and an immediate takes; the
     /// layout is at the top of `control.S`. The first source is a whole offset,
     /// so that the load of it is also what takes it out of the word.

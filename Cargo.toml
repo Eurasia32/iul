@@ -17,6 +17,7 @@ resolver = "3"
 members = [
     "crates/iul",
     "crates/asbestos/jitstate",
+    "crates/asbestos/vector",
     "crates/kernel/offloadtest",
     "crates/kernel/offloadtestprebuilt",
     "crates/tools/cpuoffsets",

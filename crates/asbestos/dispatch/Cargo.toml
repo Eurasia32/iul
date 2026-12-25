@@ -29,3 +29,8 @@ asbestos-diag = { path = "../diag" }
 asbestos-gen = { path = "../gen" }
 emu-tlb = { path = "../../emu/tlb" }
 asbestos-offloadsym = { path = "../offloadsym" }
+
+[dev-dependencies]
+# The gadgets as they are linked, and the list some of them were written from.
+iul = { path = "../../iul" }
+asbestos-vector = { path = "../vector" }

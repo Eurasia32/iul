@@ -62,6 +62,7 @@ dependencies = [
 name = "asbestos-gadgets"
 version = "0.1.2"
 dependencies = [
+ "asbestos-vector",
  "cc",
  "cpuoffsets",
  "iul-buildcfg",
@@ -76,6 +77,7 @@ dependencies = [
  "asbestos-diag",
  "asbestos-features",
  "asbestos-offloadprebuilt",
+ "asbestos-vector",
  "emu-abi",
  "emu-tlb",
  "libc",
@@ -110,6 +112,10 @@ dependencies = [
  "util-appendonly",
  "util-iulenv",
 ]
+
+[[package]]
+name = "asbestos-vector"
+version = "0.1.2"
 
 [[package]]
 name = "bindpath"
