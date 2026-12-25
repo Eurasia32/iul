@@ -430,7 +430,11 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
 struct cpu_state;
 struct tlb;
 typedef void (*prebuilt_fn)(struct cpu_state *cpu, struct tlb *tlb);
-typedef void (*native_abort_func)(const char *reason);
+/* Asks a running handler to stop; see `native_offload_set_abort_handler`. `sig`
+ * is the guest signal that wants it gone, and the answer is whether it will go.
+ * This said `void (*)(const char *reason)` until 2026-12-25 while the engine
+ * called what is here, so `reason` was never a string: 9 for a SIGKILL. */
+typedef bool (*native_abort_func)(int sig);
 typedef int (*native_handler_func)(int argc, char **argv,
         int stdin_fd, int stdout_fd, int stderr_fd);
 
@@ -515,8 +519,10 @@ int native_offload_add_prebuilt(const char *binary, const char *symbol,
  *
  * The callback is invoked from the **signalling** thread while the handler is
  * still running, so it must be async-safe with respect to the handler body:
- * signal an event, do not take a lock the handler holds. Before it existed,
- * `kill` on a wedged handler queued a signal nobody would ever read. */
+ * signal an event, do not take a lock the handler holds. Nor call anything in
+ * this header from it: the signalling thread holds the engine's process lock.
+ * Before it existed, `kill` on a wedged handler queued a signal nobody would ever
+ * read. */
 int native_offload_set_abort_handler(const char *guest_name, native_abort_func abort_fn);
 
 /* ---- /proc/iul ---------------------------------------------------------- */
