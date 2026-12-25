@@ -14,7 +14,11 @@
 
 use crate::ffi;
 
-/// Compile the block starting at `ip`, or `None` if the allocation failed.
+/// Compile the block starting at `ip`, or `None` if the allocation failed or nothing
+/// can be read there.
+///
+/// Which is not a block that faults: nothing would throw one away when something is
+/// mapped at `ip`.
 ///
 /// # Safety
 /// `tlb` is this thread's, and the caller holds `asbestos->lock` — the W^X
@@ -56,6 +60,9 @@ pub unsafe fn compile(ip: u64, tlb: *mut ffi::tlb) -> Option<*mut ffi::fiber_blo
     loop {
         // SAFETY: the caller's contract.
         if unsafe { crate::step::gen_step(&mut b, tlb) } == crate::BLOCK_ENDS {
+            if b.ip() == ip {
+                return None;
+            }
             break;
         }
         // No block may span two pages: the invalidation index records one page
