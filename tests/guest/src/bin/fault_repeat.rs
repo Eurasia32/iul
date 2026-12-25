@@ -58,11 +58,52 @@ fn breakpoint() {
     unsafe { asm!("brk #0") };
 }
 
+fn trigger_bus() {
+    unsafe {
+        let fd = libc::memfd_create(c"bus".as_ptr(), 0);
+        if fd >= 0 {
+            let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+            if p != libc::MAP_FAILED {
+                load(p as usize);
+            }
+        }
+    }
+}
+
+fn trigger_seccomp_trap() {
+    #[repr(C)]
+    struct Insn {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+    #[repr(C)]
+    struct Fprog {
+        len: u16,
+        filter: *const Insn,
+    }
+    // Trap getppid (173 on aarch64) with SECCOMP_RET_TRAP (0x0003_0000).
+    let prog = [
+        Insn { code: 0x20, jt: 0, jf: 0, k: 0 },
+        Insn { code: 0x15, jt: 0, jf: 1, k: 173 },
+        Insn { code: 0x06, jt: 0, jf: 0, k: 0x0003_0000 },
+        Insn { code: 0x06, jt: 0, jf: 0, k: 0x7fff_0000 },
+    ];
+    let fp = Fprog { len: prog.len() as u16, filter: prog.as_ptr() };
+    unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        libc::prctl(libc::PR_SET_SECCOMP, 2, &fp as *const Fprog, 0, 0);
+        libc::getppid();
+    }
+}
+
 /// Runs `f` in a child and answers `(exit status, signal)`, -1 or 0 for the
 /// one that does not apply. A child still going after five seconds is ended
 /// with `SIGALRM`, so a loop is an answer rather than a hang.
 fn child(f: impl FnOnce()) -> (i32, i32) {
     let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
     if pid == 0 {
         install(libc::SIGALRM, libc::SIG_DFL, 0);
         unsafe { libc::alarm(5) };
@@ -70,7 +111,16 @@ fn child(f: impl FnOnce()) -> (i32, i32) {
         unsafe { libc::_exit(0) };
     }
     let mut st = 0;
-    unsafe { libc::waitpid(pid, &mut st, 0) };
+    loop {
+        let r = unsafe { libc::waitpid(pid, &mut st, 0) };
+        if r == pid {
+            break;
+        }
+        if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        panic!("waitpid({pid}) returned {r}");
+    }
     if libc::WIFSIGNALED(st) { (-1, libc::WTERMSIG(st)) } else { (libc::WEXITSTATUS(st), 0) }
 }
 
@@ -95,7 +145,7 @@ fn main() {
 
     h.group("a-fault-cannot-be-declined");
     let ignore = libc::SIG_IGN;
-    let cases: [(&str, i32, &dyn Fn(), &dyn Fn()); 6] = [
+    let cases: [(&str, i32, &dyn Fn(), &dyn Fn()); 11] = [
         ("SIGSEGV ignored", libc::SIGSEGV, &|| install(libc::SIGSEGV, ignore, 0), &|| load(8)),
         ("SIGSEGV blocked", libc::SIGSEGV, &|| block(libc::SIGSEGV), &|| load(8)),
         (
@@ -115,6 +165,16 @@ fn main() {
             &|| install(libc::SIGILL, ignore, 0),
             &|| unsafe { asm!(".inst 0x00000000") },
         ),
+        (
+            "udf with SIGILL blocked",
+            libc::SIGILL,
+            &|| block(libc::SIGILL),
+            &|| unsafe { asm!(".inst 0x00000000") },
+        ),
+        ("SIGBUS ignored", libc::SIGBUS, &|| install(libc::SIGBUS, ignore, 0), &trigger_bus),
+        ("SIGBUS blocked", libc::SIGBUS, &|| block(libc::SIGBUS), &trigger_bus),
+        ("SECCOMP_RET_TRAP with SIGSYS ignored", libc::SIGSYS, &|| install(libc::SIGSYS, ignore, 0), &trigger_seccomp_trap),
+        ("SECCOMP_RET_TRAP with SIGSYS blocked", libc::SIGSYS, &|| block(libc::SIGSYS), &trigger_seccomp_trap),
     ];
     for (name, want, prepare, fault) in cases {
         let (status, sig) = child(|| {

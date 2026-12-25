@@ -141,15 +141,18 @@ impl<K: Copy + Eq + Hash, V> Refs<K, V> {
     /// Returns whether it was new; when it was not, `value` is not called.
     pub fn hold_with(&mut self, key: K, value: impl FnOnce() -> V) -> bool {
         if !self.seen.is_empty() {
-            if !self.seen.insert(key) {
+            if self.seen.contains(&key) {
                 return false;
             }
-            self.rest.push(value());
+            let v = value();
+            self.seen.insert(key);
+            self.rest.push(v);
             return true;
         }
         if self.keys.contains(&key) {
             return false;
         }
+        let v = value();
         if self.keys.len() < SCAN {
             self.keys.push(key);
         } else {
@@ -158,9 +161,9 @@ impl<K: Copy + Eq + Hash, V> Refs<K, V> {
             self.seen.insert(key);
         }
         if self.first.is_none() {
-            self.first = Some(value());
+            self.first = Some(v);
         } else {
-            self.rest.push(value());
+            self.rest.push(v);
         }
         true
     }

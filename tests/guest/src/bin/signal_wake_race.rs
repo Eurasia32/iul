@@ -24,6 +24,7 @@ const ENOUGH: u32 = 3;
 static HANDLED: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
+static NEXT: AtomicU32 = AtomicU32::new(0);
 static READER: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_usr1(_sig: i32) {
@@ -46,6 +47,16 @@ fn reached(word: &AtomicU32, want: u32, limit: Duration) -> bool {
     true
 }
 
+fn drain_pipe(read_end: i32) {
+    let mut pfd = libc::pollfd { fd: read_end, events: libc::POLLIN, revents: 0 };
+    while unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let mut b = 0u8;
+        if unsafe { libc::read(read_end, (&raw mut b).cast(), 1) } <= 0 {
+            break;
+        }
+    }
+}
+
 fn main() {
     let mut h = Harness::new();
     h.group("signal-against-a-blocking-read");
@@ -64,6 +75,9 @@ fn main() {
             let mut b = 0u8;
             unsafe { libc::read(read_end, (&raw mut b).cast(), 1) };
             DONE.store(i, SeqCst);
+            while NEXT.load(SeqCst) < i {
+                std::hint::spin_loop();
+            }
         }
     });
 
@@ -84,13 +98,18 @@ fn main() {
         if !reached(&HANDLED, before + 1, Duration::from_secs(1)) {
             lost += 1;
         }
-        // Handled before the `read` was entered, or lost: let it go on. A byte
-        // the reader did not need only makes its next `read` return at once.
-        if !reached(&DONE, i, Duration::from_micros(50)) {
+        // Handled before the `read` was entered, or lost: unblock it with a
+        // rescue byte, wait until the reader parks at `NEXT`, and drain any
+        // unused rescue byte before releasing it for the next round.
+        if !reached(&DONE, i, Duration::from_micros(500)) {
             unsafe { libc::write(write_end, b"x".as_ptr().cast(), 1) };
+            let _ = reached(&DONE, i, Duration::from_secs(10));
+            drain_pipe(read_end);
         }
+        NEXT.store(i, SeqCst);
         ran = i;
         if lost == ENOUGH {
+            NEXT.store(ROUNDS, SeqCst);
             break;
         }
     }

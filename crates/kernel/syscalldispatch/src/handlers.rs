@@ -4,7 +4,7 @@ use std::ffi::c_int;
 
 use crate::{current, ffi};
 
-use super::{cannot_be_declined, dump_stack, insn_at, u64_at};
+use super::{dump_stack, insn_at, u64_at};
 
 /// `TRAP_BRKPT` and `ILL_ILLOPC`, the `si_code`s for a breakpoint and for an
 /// opcode that does not exist. Both are 1, both are the same on every Linux
@@ -139,8 +139,7 @@ pub unsafe fn handle_int_breakpoint() {
     // `SI_KERNEL` (128), which says only "the kernel sent it".
     info.code = TRAP_BRKPT;
     info.__bindgen_anon_1.fault.addr = pc;
-    cannot_be_declined(ffi::SIGTRAP_ as c_int);
-    signaldeliver::send_signal(signaldeliver::Target::Me, ffi::SIGTRAP_ as c_int, info);
+    signaldeliver::force_deliver_signal(ffi::SIGTRAP_ as c_int, info);
 }
 
 /// An encoding with no gadget.
@@ -171,6 +170,5 @@ pub unsafe fn handle_int_undefined() {
         ..Default::default()
     };
     info.__bindgen_anon_1.fault.addr = pc;
-    cannot_be_declined(ffi::SIGILL_ as c_int);
-    signaldeliver::deliver_signal(signaldeliver::Target::Me, ffi::SIGILL_ as c_int, info);
+    signaldeliver::force_deliver_signal(ffi::SIGILL_ as c_int, info);
 }

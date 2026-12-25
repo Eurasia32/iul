@@ -191,7 +191,7 @@ pub unsafe fn handle_interrupt(interrupt: c_int) {
                 code: ffi::TRAP_TRACE_ as c_int,
                 ..Default::default()
             };
-            signaldeliver::send_signal(signaldeliver::Target::Me, ffi::SIGTRAP_ as c_int, info);
+            signaldeliver::force_deliver_signal(ffi::SIGTRAP_ as c_int, info);
         }
         ffi::INT_TIMER => {
             let hook = *TIMER_TICK_HOOK.read().unwrap_or_else(|e| e.into_inner());

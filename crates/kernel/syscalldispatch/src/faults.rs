@@ -339,8 +339,7 @@ pub unsafe fn handle_int_gpf() {
     } else {
         ffi::SIGSEGV_ as c_int
     };
-    cannot_be_declined(sig);
-    signaldeliver::deliver_signal(signaldeliver::Target::Me, sig, info);
+    signaldeliver::force_deliver_signal(sig, info);
 }
 
 /// Whether a recovery may be tried for `f`: one of the switches is on, and this
@@ -349,27 +348,6 @@ pub unsafe fn handle_int_gpf() {
 fn may_recover(f: Fault) -> bool {
     let env = util_iulenv::env();
     (env.read_fault_recovery || env.v8_fault_recovery) && STUCK.with(|s| s.borrow_mut().saw(f)) <= stuck_limit(f.pc)
-}
-
-/// Linux's `force_sig_fault`, for a signal the calling thread's own instruction
-/// raised: blocked or ignored, it goes back to the default and is unblocked,
-/// because resuming would only raise it again. One that is handled and
-/// unblocked is delivered like any other.
-///
-/// Every synchronous fault asks this before it sends. The faults did not until
-/// 2026-12-25: a declined `SIGSEGV` ran the same instruction until
-/// [`stuck_limit`] ended the process, and a `brk` with `SIGTRAP` ignored ran it
-/// for ever (`fault_repeat`; Linux ends both at the first).
-///
-/// The question and the change are two acquisitions of sighand's lock. The mask
-/// is this thread's own, and a handler another thread installs in between is
-/// one installed after the fault.
-pub(crate) fn cannot_be_declined(sig: c_int) {
-    taskview::with_current_queue(|queue| {
-        if queue.is_ignored_or_blocked(sig) {
-            queue.force_default(sig);
-        }
-    });
 }
 
 /// `SIGBUS`, and the `si_code`s that say why: the address was not aligned, or

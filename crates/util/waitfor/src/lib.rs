@@ -210,7 +210,7 @@ fn park(cond: &ffi::cond_t, lock: &ffi::lock_t, timeout: Option<&libc::timespec>
 
     // Whoever held it meanwhile left its own name, or none. This thread has it
     // again, and both `held_by_this_thread` and `Parked::try_wake` read that.
-    lock.set_owner(this_thread());
+    lock.set_owner(locks::mutex::this_thread());
     unsafe { locks::mutex::debug_restore(lock, saved) };
 
     if rc == libc::ETIMEDOUT { ETIMEDOUT } else { 0 }
@@ -298,7 +298,7 @@ impl Published {
     fn new(cond: &ffi::cond_t, lock: &ffi::lock_t) -> Published {
         // `try_wake` tells this thread from another holder by the owner word.
         debug_assert!(locks::mutex::held_by_this_thread(lock), "waiting on a lock whose owner word is not this thread's");
-        publish(Some(Parked { cond: cond.into(), lock: lock.into(), thread: this_thread() }));
+        publish(Some(Parked { cond: cond.into(), lock: lock.into(), thread: locks::mutex::this_thread() }));
         Published
     }
 }
@@ -313,12 +313,6 @@ fn publish(parked: Option<Parked>) {
     if let Some(f) = PARKED.get() {
         f(parked);
     }
-}
-
-/// This thread, as [`ffi::lock_t::owner`] spells one.
-fn this_thread() -> usize {
-    // SAFETY: `pthread_self` reads this thread's own identity and takes nothing.
-    unsafe { libc::pthread_self() as usize }
 }
 
 // ---------------------------------------------------------------------------

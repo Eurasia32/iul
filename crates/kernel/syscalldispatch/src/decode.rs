@@ -140,7 +140,7 @@ impl Stuck {
     /// a row, counting this one.
     pub(crate) fn saw(&mut self, f: Fault) -> u32 {
         if self.at == Some(f) {
-            self.count += 1;
+            self.count = self.count.saturating_add(1);
         } else {
             self.at = Some(f);
             self.count = 1;
