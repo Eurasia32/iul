@@ -24,6 +24,11 @@
 //! 3. Verify. If `mmu->changes` moved, or `P_CODE` is gone, a store may have
 //!    landed inside the read: throw the block away and try again.
 //!
+//! A store that finds the mark waits for the compile since 2026-12-26 (see
+//! `crates/asbestos/blockcache`), so what is left for the third step is a compile that
+//! runs on into a page which is mapped by its being read. The lock on the address space
+//! is given up for that, and any mapping may have changed when it is held again.
+//!
 //! The whole of that is [`compile_protected`], and it is written against a
 //! [`CodePages`] trait rather than against `struct mmu` so that the
 //! interleaving can be *tested* — a fake whose compile stores to its own page
@@ -48,9 +53,11 @@
 //! which matters: a hot loop straddling a boundary would otherwise recompile
 //! on every entry.
 //!
-//! **An unmapped page is not protected at all.** `mark` answers negative and
-//! the block is compiled without a seqlock, because there is nothing to tear:
-//! the compile is about to fault instead.
+//! **An unmapped page has no block.** `mark` answers negative, and what the guest
+//! gets is a fault. Until 2026-12-26 it got it from a block, which was then in the
+//! index like any other: a program that maps its code from a `SIGSEGV` handler got
+//! the same signal again with the code there, for a page without the mark is not one
+//! that a store asks the index about.
 //!
 //! # Giving up
 //!
@@ -103,7 +110,7 @@ const MAX_ATTEMPTS: u32 = 16;
 
 /// Compile the block at `page`, retrying until what was read is what the guest
 /// had. `compile` returns `None` if the decoder refused, which is not a race
-/// and is passed straight back.
+/// and is passed straight back. `None` as well if the page is not mapped.
 ///
 /// `free` is called on a block that is thrown away. It has to be a parameter
 /// rather than a `Drop`: the block is a C allocation the caller owns on the way
@@ -122,8 +129,7 @@ where
     for attempt in 0.. {
         let marked = pages.mark(page);
         if marked < 0 {
-            // Not mapped, so there is nothing to protect and nothing to tear.
-            return compile();
+            return None;
         }
         if marked > 0 {
             counters.marks.fetch_add(1, Relaxed);
@@ -327,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unmapped_page_is_compiled_without_protection() {
+    fn an_unmapped_page_has_no_block() {
         let c = Counted::new();
         let pages = Fake {
             unmapped: vec![7],
@@ -344,10 +350,9 @@ mod tests {
             },
             |_| unreachable!("nothing to throw away"),
         );
-        assert!(b.is_some());
-        assert_eq!(calls.get(), 1);
+        assert!(b.is_none());
+        assert_eq!(calls.get(), 0, "or it would be in the index of a page without a mark");
         assert_eq!(c.marks(), 0, "an unmapped page is not marked");
-        assert!(!pages.intact(7));
     }
 
     /// A block whose last instruction is on the next page: the tail was read

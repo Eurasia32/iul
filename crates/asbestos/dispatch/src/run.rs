@@ -327,6 +327,12 @@ impl<'a> Run<'a> {
         unsafe { quantum_over((*self.cpu).mmu, self.cycle(), since) }
     }
 
+    /// Whether there is an instruction to read at `ip`.
+    fn fetchable(&self, ip: u64) -> bool {
+        // SAFETY: this thread's TLB, and it is in the address space: `new`'s contract.
+        unsafe { emu_tlb::access::Tlb::new(self.tlb) }.read_array::<4>(ip).is_some()
+    }
+
     /// A fault with no address, recorded in the frame for `handle_interrupt`.
     fn fault_at_nothing(&self) {
         // SAFETY: `new`'s contract.
@@ -414,7 +420,8 @@ impl<'a> Run<'a> {
 
 /// The block to run at `ip`, compiling one if there is none.
 ///
-/// Null means the compile failed, which the caller turns into `INT_GPF`.
+/// Null means that there is nothing to read there, or that the compile failed, and the
+/// caller turns both into `INT_GPF`.
 fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     let env = *util_iulenv::env();
 
@@ -424,34 +431,31 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     // invalidation takes them.
     let fresh =
         env.no_block_cache >= 2 || (env.no_jit_reuse && (0xc000_0000..0xe000_0000).contains(&ip));
-    if fresh {
-        let mut cache = run.asbestos.cache();
-        let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
-        // SAFETY: the TLB is this thread's (`Run::new`).
-        let block = unsafe { asbestos_gen::compile::compile_raw(ip, run.tlb) };
-        if !block.is_null() {
-            // SAFETY: just compiled, owned by nothing else.
-            unsafe { cache.insert(block) };
+    if !fresh {
+        let cached = run.cached(ip);
+        // SAFETY: a slot holds null or a block of this address space, and nothing
+        // frees one while this thread holds `jetsam_lock` for reading.
+        if !cached.is_null() && unsafe { (*cached).addr } == ip {
+            return cached;
         }
-        return block;
+        run.count(&ST_BLOCK_CACHE_MISS);
     }
 
-    let cached = run.cached(ip);
-    // SAFETY: a slot holds null or a block of this address space, and nothing
-    // frees one while this thread holds `jetsam_lock` for reading.
-    if !cached.is_null() && unsafe { (*cached).addr } == ip {
-        return cached;
+    // Before the lock, because a page that is only promised is mapped here: that
+    // takes the address space's lock for writing, which waits for every other thread
+    // in it, and one of those may be waiting for this one.
+    if !run.fetchable(ip) {
+        return std::ptr::null_mut();
     }
-    run.count(&ST_BLOCK_CACHE_MISS);
 
     // One release however many ways out: the compile failure below used to
     // write its own, four lines from the other.
     let mut cache = run.asbestos.cache();
-    let mut block = cache.lookup(ip);
+    let mut block = if fresh { std::ptr::null_mut() } else { cache.lookup(ip) };
     if block.is_null() {
         // Until the block is in the index, or there is not going to be one.
         let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
-        // SAFETY: as above.
+        // SAFETY: the TLB is this thread's (`Run::new`).
         block = unsafe { compile_protected(run.asbestos, &mut cache, ip, run.tlb) };
         if block.is_null() {
             return std::ptr::null_mut();
@@ -460,7 +464,9 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
         unsafe { cache.insert(block) };
         run.count(&ST_BLOCK_COMPILE);
     }
-    run.set_cached(ip, block);
+    if !fresh {
+        run.set_cached(ip, block);
+    }
     block
 }
 

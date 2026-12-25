@@ -296,8 +296,9 @@ impl<'a> SpaceMut<'a> {
 
     /// Any compiled blocks for `page` are about to be wrong. `flags` are its entry's,
     /// and say whether there can be any: a block is compiled from pages that
-    /// [`crate::mmu_mark_code_page`] has marked, and nothing takes the mark away but
-    /// what throws the blocks away first.
+    /// [`crate::mmu_mark_code_page`] has marked, and what takes the mark away throws the
+    /// blocks away with it, one that is still being compiled as well: see
+    /// `asbestos_blockcache`.
     ///
     /// The block cache was asked for every page until 2026-12-26. It has a list for
     /// each of 1024 numbers a page can have, and a program with as many pages of code
@@ -362,13 +363,14 @@ impl ReadHeld {
         emu_tlb::space_changed(unsafe { &(*self.0).mmu.changes });
     }
 
-    /// As [`SpaceMut::invalidate`], which the read lock also permits: the
-    /// cache has its own lock.
-    pub(crate) fn invalidate(&self, page: u64) {
+    /// Throw away the compiled blocks of a page that is about to be stored to, and
+    /// take its mark off with `unmark`. The read lock permits it: the cache has its own.
+    pub(crate) fn page_written(&self, page: u64, unmark: impl FnOnce()) {
         // SAFETY: as `SpaceMut::from_raw`; the read lock also excludes
         // `mem_destroy`.
-        if let Some(asbestos) = unsafe { asbestos_blockcache::Asbestos::of((*self.0).mmu.asbestos) } {
-            asbestos.invalidate_page(page);
+        match unsafe { asbestos_blockcache::Asbestos::of((*self.0).mmu.asbestos) } {
+            Some(asbestos) => asbestos.page_written(page, unmark),
+            None => unmark(),
         }
     }
 }

@@ -389,18 +389,17 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // W^X: the page holds compiled guest code, and its blocks are about to be
         // wrong. Throw them away, unprotect it and bump the change generation, so
         // every thread's cached writable TLB entry for it goes stale -- stores keep
-        // coming back through here while blocks exist. The invalidate happens first,
-        // so a compile racing with this store either finished inserting (and its
-        // block was just invalidated) or is still reading bytes (and will see the
-        // bump, or the cleared flag, and discard its possibly-torn block).
+        // coming back through here while blocks exist. It waits for a compile that has
+        // started, whose block is then one of them.
         //
         // The flag as it is now, and once for both: a page that was marked in
         // between would lose the mark and keep its blocks.
         if entry.flags() & ffi::P_CODE != 0 {
-            held.invalidate(page);
-            entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
-            ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
-            held.changed();
+            held.page_written(page, || {
+                entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
+                ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
+                held.changed();
+            });
             // Order the bump before the caller's store: a compiling thread that
             // observes the torn bytes must also observe the bump when it
             // verifies.
