@@ -246,8 +246,21 @@ rest_\id:
 .endm
 
 /*
- * Context save/restore for calling C functions
- * Must save all caller-saved registers (x0-x18) + LR
+ * Around a call from a gadget that has nothing of its own in x0-x18 any more: what all
+ * of them have there is kept in two registers that the function keeps. x30 is free,
+ * since no gadget returns.
+ */
+.macro leave_gadgets
+    mov x19, _cpu
+    mov x20, _tlb
+.endm
+.macro enter_gadgets
+    mov _cpu, x19
+    mov _tlb, x20
+.endm
+
+/*
+ * And from the middle of one: all of x0-x18, and x30 for the way back into it.
  */
 .macro save_c
     stp x0, x1, [sp, -0xa0]!

@@ -323,22 +323,18 @@ make_lane 64, ldr,  str,  x, 2d
  * fault with `tlb->segfault_addr` set. So this is the one exit those paths
  * share, and a family moved here keeps no assembly of its own: the LSE atomics,
  * CASP, LDXP and STXP, LD2-4 and ST2-4, IC IVAU.
- *
- * x19 carries the answer across `restore_c`.
  */
 .gadget slow_call
-    ldr x9, [_pc], #8
-    save_c
+    leave_gadgets
+    ldr x3, [_pc], #8
     mov x0, _cpu
     sub x1, _tlb, #TLB_entries
     mov x2, _addr
-    mov x3, x9
     blr _ops
-    mov w19, w0
-    restore_c
-    cbnz w19, 1f
+    enter_gadgets
+    cbnz w0, 1f
     gret
-1:  cmp w19, #1
+1:  cmp w0, #1
     b.eq load_fault
     b store_fault
 
@@ -412,15 +408,14 @@ ldxr_misaligned:
     lsr x23, _ops, #48          // log2 of the size
     ldr x8, [_cpu, #CPU_excl_addr]
     ldr x14, [_cpu, #CPU_excl_val]
-    second x13
-    save_c
+    second x3
+    leave_gadgets
     sub x0, _tlb, #TLB_entries
-    mov x1, _addr
     cmp x8, _addr
+    mov x1, _addr
     b.ne 1f
     // c_stxr_cas(tlb, addr, expected, new, size): 0 done, 1 not, -1 a fault
     mov x2, x14
-    mov x3, x13
     mov w4, w23
     bl NAME(c_stxr_cas)
     b 2f
@@ -430,12 +425,11 @@ ldxr_misaligned:
     // 0 unless it faults, and then the store has failed.
     cbnz w0, 2f
     mov w0, #1
-2:  mov w19, w0
-    restore_c
+2:  enter_gadgets
     movn x8, #0
     str x8, [_cpu, #CPU_excl_addr]
-    tbnz w19, #31, store_fault
-    mov w10, w19
+    tbnz w0, #31, store_fault
+    mov w10, w0
     result
 
 /*

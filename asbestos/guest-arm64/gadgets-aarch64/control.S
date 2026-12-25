@@ -375,11 +375,11 @@ make_select csneg
  * spec_fn is called with C ABI args (cpu, tlb-original-ptr).
  */
 .gadget prebuilt_entry
-    save_c                      // preserve host caller-saved regs (x0-x18,lr)
+    leave_gadgets
     mov x0, _cpu                // arg0 = cpu_state*
     sub x1, _tlb, #TLB_entries  // arg1 = original tlb* (undo the +TLB_entries)
     blr _ops                    // spec_fn(cpu, tlb)
-    restore_c
+    enter_gadgets
     ldr x8, [_cpu, #(CPU_x0 + 30*8)]  // guest x30 (LR) = return address
     str x8, [_cpu, #CPU_pc]     // guest PC = LR (emulate ret)
     mvn w0, wzr                 // INT_NONE
