@@ -63,6 +63,8 @@ pub(super) fn construct_task(parent: *mut ffi::task) -> Result<taskcalls::Unstar
         // Nor init's signal state: a new process starts with nothing
         // blocked, pending or waited for.
         t.signals.get_mut().clear();
+        // Nor that init's own thread is on its way out, with others behind it.
+        t.exiting.set(false);
 
         // `None` to inherit nothing: this is a process with no parent as far
         // as its group is concerned, even when become_new_init_child passes
@@ -128,6 +130,13 @@ pub(super) fn construct_task(parent: *mut ffi::task) -> Result<taskcalls::Unstar
     let new = partial.0.take().expect("an unpublished task");
     // SAFETY: the caller's parent, live or null, under the lock.
     let parent = unsafe { kernel_pids::Task::from_raw(pids.held(), parent) };
+    // init went while this was being built. The kill that ends every other
+    // process goes by what is published, so it would miss this one.
+    if parent.is_some_and(|p| p.is_zombie()) {
+        drop(pids);
+        partial.0 = Some(new);
+        return Err(Errno::ESRCH);
+    }
     let task = match new.publish(pids.held(), parent) {
         Ok(task) => task,
         Err(new) => {

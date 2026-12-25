@@ -269,20 +269,27 @@ pub extern "C" fn become_first_process() -> c_int {
     0
 }
 
+/// Build a task under init and make it `current`, for a session of its own.
+///
+/// `_ESRCH` when init has exited, or never was: the guest is over, or has not
+/// begun. It was an assertion until 2026-12-25, so an app that opened a session
+/// at either moment was gone.
 #[unsafe(no_mangle)]
 pub extern "C" fn become_new_init_child() -> c_int {
     // Held for the lookup only, which is narrower than `PidsGuard`'s contract
     // ("across the lookup *and* the use") and is safe for exactly one pid:
-    // init's exit ends the guest, and `halt_system` ends the host process with
-    // it, so there is no interleaving in which this pointer is freed and this
-    // thread runs on. `construct_task` takes `pids_lock` itself -- through
-    // `task_create_` and `task_setsid` -- so the guard cannot be held across
-    // it. It said "locking? who needs locking?!" until 2026-09-16.
+    // init is never freed. `crates/kernel/exitcalls` leaves it a zombie when
+    // it exits. `construct_task` takes `pids_lock` itself -- through
+    // `task_create_` and `group_setsid` -- so the guard cannot be held across
+    // it, and asks again once it has it. It said "locking? who needs locking?!"
+    // until 2026-09-16.
     let init = {
         let pids = kernel_pids::PidsGuard::take();
-        taskcalls::pid_get_task(pids.held(), 1)
+        pids.find_live(1).map(|t| t.raw())
     };
-    assert!(!init.is_null(), "there is no init to be a child of");
+    let Some(init) = init else {
+        return guest_errno::c_int_::ESRCH;
+    };
 
     let task = match construct_task(init) {
         Ok(task) => task,

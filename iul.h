@@ -327,7 +327,9 @@ int fdtable_replace_range(struct fdtable *table, void *source, int first,
  * also participate; files the host application creates after this are
  * unmasked. Nothing else in the engine changes process-wide state. */
 int become_first_process(void);
-/* A second init, for a session that is not the first. */
+/* A child of init, for a session of its own, and `current` on this thread until
+ * `task_start`. `_ESRCH` once init has ended, or before there is one; it aborted
+ * the application until 2026-12-25. */
 int become_new_init_child(void);
 /* Open `file` on the calling task's descriptors 0, 1 and 2. */
 int create_stdio(const char *file, int major, int minor);
@@ -343,7 +345,22 @@ void task_start(struct task *task);
 
 /* Called as a guest process ends, with its pid and the raw wait(2) status it
  * ended with. An embedder installs one to learn that the command it started
- * has finished. Install it before booting; a second call is ignored. */
+ * has finished. Install it before booting; a second call is ignored.
+ *
+ * It runs on the thread that ended, with none of the engine's locks held, so it
+ * may close the session from there: `iul_leave_terminal`, `iul_kill_session`,
+ * `tty_hangup`. `current` is NULL in it, and the process may already have been
+ * waited for by its parent. Until 2026-12-25 it ran under the engine's process
+ * lock, where any of those three stopped every session for good, and was given
+ * the last thread's status, which is not `wait`'s for every process.
+ *
+ * **Pid 1 is the guest.** When it ends, whatever is still running is killed once
+ * the hook has returned, and the hook hears of each. The application goes on:
+ * its mounts are there for `do_umount`, `become_new_init_child` answers
+ * `_ESRCH`, and there is no second boot in one process. The engine was to end
+ * the application itself with `_exit(0)` until 2026-12-25, and hung instead. So
+ * give the first process a program that does not end while there are sessions,
+ * and a hook that wants the application gone with it has to say so. */
 void set_exit_hook(void (*hook)(int pid, int code));
 
 int do_execve(const char *file, size_t argc, const char *argv, const char *envp);

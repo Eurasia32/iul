@@ -1201,7 +1201,6 @@ dependencies = [
  "asbestos-dispatch",
  "fdtable",
  "fs-fdobj",
- "fs-mount",
  "fs-mounttable",
  "fs-tty",
  "kernel-creds",
