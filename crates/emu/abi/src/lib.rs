@@ -186,8 +186,6 @@ pub const TLB_BITS: u32 = 13;
 
 pub const TLB_SIZE: u32 = 8192;
 
-pub const TLB_PAGE_EMPTY: u32 = 1;
-
 pub type addr_t = u64;
 
 /// A page number: the bits of an address above `PAGE_BITS`. AArch64's address

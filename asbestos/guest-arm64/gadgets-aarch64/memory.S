@@ -20,8 +20,8 @@
  * The offset is signed and in bytes. One that does not fit, and an address that is
  * known when the block is compiled, go through `fiber_frame.temp`.
  *
- * x7 is the guest address, tag and all, and stays that. x11 is where it is in the
- * host. _ops and _value outlive a miss.
+ * x7 is the guest address, tag and all, and stays that. _ops and _value outlive a
+ * miss.
  */
 
 #include "gadgets.h"
@@ -93,23 +93,23 @@
 
 .macro load_value id, bits, insn, reg
     load_prep \bits, \id
-    \insn \reg, [_host]
+    \insn \reg, [_host, _offset]
     put_value
 .endm
 .macro store_value id, bits, insn, reg
     store_prep \bits, \id
-    \insn \reg, [_host]
+    \insn \reg, [_host, _offset]
     store_done \bits, \id
 .endm
 .macro load_vector id, bits, insn, reg
     load_prep \bits, \id
-    \insn \reg, [_host]
+    \insn \reg, [_host, _offset]
     put_vector
 .endm
 .macro store_vector id, bits, insn, reg
     store_prep \bits, \id
     take_vector
-    \insn \reg, [_host]
+    \insn \reg, [_host, _offset]
     store_done \bits, \id
 .endm
 
@@ -208,6 +208,7 @@ make_access store, vector, x10, str_b,       8, str,   b0, 0
     sources x10
     address \mode, x10
     load_prep \bits, \name\()_\mode
+    whole_host
     \insn \a, \b, [_host]
     put_pair \kind
     writeback \mode, x10
@@ -222,6 +223,7 @@ make_access store, vector, x10, str_b,       8, str,   b0, 0
     address \mode, x10
     store_prep \bits, \name\()_\mode
     take_pair \kind
+    whole_host
     stp \a, \b, [_host]
     store_done \bits, \name\()_\mode
     writeback \mode, x10
@@ -254,7 +256,7 @@ make_store_pair stp_s,  64, s0, s1, v
 .gadget ld1_lane_\bits
     address_element
     load_prep \bits, ld1_lane_\bits
-    \load \w\()14, [_host]
+    \load \w\()14, [_host, _offset]
     lsr x12, _ops, #48
     \store \w\()14, [_cpu, x12]
     gret
@@ -264,13 +266,14 @@ make_store_pair stp_s,  64, s0, s1, v
     store_prep \bits, st1_lane_\bits
     lsr x12, _ops, #48
     \load \w\()14, [_cpu, x12]
-    \store \w\()14, [_host]
+    \store \w\()14, [_host, _offset]
     store_done \bits, st1_lane_\bits
     gret
     store_slow \bits, st1_lane_\bits
 .gadget ld1r_\bits
     address_element
     load_prep \bits, ld1r_\bits
+    whole_host
     ld1r {v0.\arrangement}, [_host]
     lsr x12, _ops, #48
     add x12, _cpu, x12
@@ -373,7 +376,7 @@ make_lane 64, ldr,  str,  x, 2d
     b.hi ldxr_misaligned
 .endif
     load_prep \bits, ldxr\bits
-    \load \w\()10, [_host]
+    \load \w\()10, [_host, _offset]
     str _addr, [_cpu, #CPU_excl_addr]
     str _value, [_cpu, #CPU_excl_val]
     result
@@ -455,8 +458,8 @@ ldxr_misaligned:
 
 /*
  * What a lookup that missed calls, from \id's own `miss_`: x7 the address, and
- * back with _host. An access that straddles two pages has missed too (`tlb_lookup`),
- * and is made into or out of `fiber_frame.value`.
+ * back with _host, and _offset 0. An access that straddles two pages has missed too
+ * (`tlb_lookup`), and is made into or out of `fiber_frame.value`.
  *
  * Everything a gadget may have in x0-x18 is kept.
  */
@@ -508,6 +511,7 @@ load_miss:
     bl NAME(tlb_handle_miss)
     str x0, [sp, #SAVED_host]
     restore_c
+    mov _offset, #0
     cbz _host, load_fault
     ret
 
@@ -520,6 +524,7 @@ store_miss:
     mov x8, #1                      // not straddling: see store_done
     str x8, [sp, #SAVED_x16]
     restore_c
+    mov _offset, #0
     cbz _host, store_fault
     ret
 
@@ -531,12 +536,14 @@ load_straddling:                    // w8 bytes
     and x0, x0, #0xff
     str x0, [sp, #SAVED_host]
     restore_c
+    mov _offset, #0
     cbz _host, load_fault
     add _host, _cpu, #LOCAL_value
     ret
 
 store_straddling:                   // the store goes to the buffer, and from there
     add _host, _cpu, #LOCAL_value
+    mov _offset, #0
     mov x16, #0                     // see store_done
     ret
 

@@ -112,16 +112,23 @@ fn translator() -> &'static Translator {
 ///
 /// **This is a contract with the gadgets**, which compute the same index in
 /// assembly (`tlb_lookup` in `gadgets.h`). The two halves of a page number are
-/// added so that a stride of exactly `TLB_SIZE` pages — which a page-table walk
-/// or a large `memset` produces — does not hit one entry over and over.
-///
-/// Added and not exclusive-ored, as they were until 2026-12-26, because a page
-/// and the next may never share an entry: the gadgets find out that an access
-/// straddles the two by the entry its start hashes to not being the page it ends
-/// on. Thirty-two bits of the page number are as many as the sum needs.
+/// mixed so that a stride of exactly `TLB_SIZE` pages — the blocks of an allocator
+/// that aligns them, each with its header at the start — does not hit one entry
+/// over and over.
 pub(crate) fn index(addr: u64) -> usize {
-    let page = (addr >> ffi::PAGE_BITS) as u32;
-    (page.wrapping_add(page >> ffi::TLB_BITS) & (ffi::TLB_SIZE - 1)) as usize
+    let page = addr >> ffi::PAGE_BITS;
+    ((page ^ page >> ffi::TLB_BITS) & (ffi::TLB_SIZE as u64 - 1)) as usize
+}
+
+/// What `page_if_writable` is in the entry of a page that must not be stored through:
+/// one that no address which hashes to that entry is in, since its neighbour hashes to
+/// another.
+///
+/// The gadgets do not compare pages. They ask how far an address is from the one in the
+/// entry, so a value that is merely no page's, as 1 was here until 2026-12-26, is near
+/// to some addresses.
+fn not_writable(page: u64) -> u64 {
+    page ^ ffi::PAGE_SIZE as u64
 }
 
 /// The page an address is in, as an entry's `page` field holds it: the address
@@ -152,10 +159,6 @@ const _: () = assert!(
     !(ffi::PAGE_SIZE as u64 - 1) == 0xffff_ffff_ffff_f000,
     "page_base's mask stopped being the one the gadgets compute"
 );
-
-/// What `page` and `page_if_writable` hold for an entry that matches nothing.
-/// 1 is not a page-aligned address, so no real page can collide with it.
-const EMPTY: u64 = ffi::TLB_PAGE_EMPTY as u64;
 
 /// The address space's change counter.
 ///
@@ -232,7 +235,7 @@ pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
     }
 }
 
-/// An entry that matches nothing.
+/// An entry that matches nothing: generation 0 is no address space's.
 ///
 /// **Written whole**, which is what makes the flush below a vectorised fill
 /// rather than 8192 pairs of strided stores. Setting only the two page fields
@@ -241,8 +244,8 @@ pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
 /// to 23.6 us. The C this replaces assigned the whole 32-byte struct and got
 /// the good shape by accident.
 const CLEAR: ffi::tlb_entry = ffi::tlb_entry {
-    page: EMPTY,
-    page_if_writable: EMPTY,
+    page: 0,
+    page_if_writable: 0,
     host: 0,
     gen_: 0,
 };
@@ -432,7 +435,7 @@ pub unsafe extern "C" fn tlb_handle_miss(
             // again. It must not *fault*: this is the no-fault entry point, and
             // a copy-on-write break here would do the copy for a read.
             if (translator().translate_write_nofault)(mmu, page).is_null() {
-                EMPTY
+                not_writable(page)
             } else {
                 page
             }
@@ -448,7 +451,7 @@ mod tests {
     #[test]
     fn the_index_is_what_the_gadgets_compute() {
         // Written out as the assembly has it, which computes it on its own:
-        // `lsr x9, x7, #12; add w9, w9, w9, lsr #13; ubfiz x9, x9, #5, #13`.
+        // `eor x9, x7, x7, lsr #13; ubfx x9, x9, #12, #13`.
         assert_eq!(ffi::TLB_BITS, 13);
         assert_eq!(ffi::TLB_SIZE, 8192);
         for addr in [
@@ -461,20 +464,23 @@ mod tests {
             0xc0_0000_0000,
             0xffff_ffff_f000,
         ] {
-            let page = (addr >> 12) & 0xffff_ffff;
-            let want = ((page + (page >> 13)) & 8191) as usize;
+            let want = ((addr ^ addr >> 13) >> 12 & 8191) as usize;
             assert_eq!(index(addr), want, "{addr:#x}");
         }
     }
 
-    /// Or an access that straddles the two would find the second page where it
-    /// looks for the first, and take it for a hit.
+    /// The gadgets take an address for being in the page of the entry it hashes to if
+    /// it is less than a page above it. So nothing that hashes to an entry may be that
+    /// near to what it says instead of the page, when that may not be stored through.
     #[test]
-    fn a_page_and_the_next_never_share_an_entry() {
-        // Everything the index sees of a page number is its low 26 bits, but for
-        // the wrap at 32, which is the last of these.
-        for page in (0..1u64 << 26).chain([(1 << 32) - 1, (1 << 36) - 1]) {
-            assert_ne!(index(page << 12), index((page + 1) << 12), "{page:#x}");
+    fn what_is_not_writable_is_near_to_nothing_that_looks_there() {
+        for page in (0..1u64 << 14).chain([(1 << 25) - 1, 1 << 25, (1 << 36) - 1]) {
+            let page = page << 12;
+            let instead = not_writable(page);
+            assert_eq!(instead & WITHIN_PAGE, 0);
+            for near in [instead, instead + WITHIN_PAGE] {
+                assert_ne!(index(near), index(page), "{page:#x}");
+            }
         }
     }
 
@@ -490,19 +496,6 @@ mod tests {
             hits.len() > 1,
             "a TLB_SIZE stride must not alias to one entry"
         );
-    }
-
-    #[test]
-    fn an_empty_entry_cannot_be_confused_with_a_page() {
-        // `page` holds an address with its offset cleared, so the sentinel just
-        // has to be unaligned. 1 is, and 0 would not be -- address zero is a
-        // page a guest can map.
-        assert_eq!(EMPTY, 1);
-        assert_ne!(EMPTY, page_base(0));
-        for addr in [0u64, 0x1000, 0xffff_ffff_ffff_ffff] {
-            assert_ne!(page_base(addr), EMPTY);
-            assert_eq!(page_base(addr) & 0xfff, 0);
-        }
     }
 
     fn new_space() -> ffi::mmu {
@@ -636,9 +629,8 @@ mod tests {
 
     #[test]
     fn the_page_is_an_address_and_not_a_page_number() {
-        // The entry compares against `addr & ~0xfff`, not `addr >> 12`, because
-        // the gadgets take the page out of the address with a mask, and one
-        // shift more would be one instruction more.
+        // The entry has `addr & ~0xfff`, not `addr >> 12`, because the gadgets
+        // subtract it from the address, and what is left is where in the page.
         assert_eq!(page_base(0x1234_5678), 0x1234_5000);
     }
 }

@@ -68,22 +68,22 @@ _left   .req x26
 #define BLOCKS_PER_ENTRY 1024
 
 _addr   .req x7     // the guest's, and stays that through a lookup
-_host   .req x11    // the host's, out of one
+_host   .req x11    // out of one, where the page is in the host,
+_offset .req x8     // and how far into it
 
 /*
- * The TLB lookup: _addr is the guest address, tag and all, and _host comes out as
- * where it is in the host. Clobbers x8, x9, x16, x17 and the flags.
+ * The TLB lookup: _addr is the guest address, and it is at _offset from _host in the
+ * host. Clobbers x9, x16, x17 and the flags.
  *
- * - The top byte is ignored, as the CPU ignores it on a data access (TBI), so a
- *   tagged pointer reaches its target. Bits 55:48 are kept: no page has any, and
- *   the page table refuses them, as a real kernel faults on them
- *   (tests/guest bad_pc_addr).
- * - The page looked for is the one the access *ends* on and the entry the one
- *   its start hashes to, so an access that straddles two pages misses, and the
- *   miss sees that it straddles. That needs two neighbouring pages never to
- *   share an entry, which is why the halves of the page number are added:
- *   exclusive-ored, the pages either side of every 128 GB did, and Go's heap
- *   begins on one.
+ * - One comparison is for the page and for the end of the access: how far _addr is
+ *   from the page the entry has is less than a page, by the size of the access. So an
+ *   access that straddles two pages misses, and the miss sees that it straddles.
+ * - A tagged pointer is far from every page, so it misses, and the miss ignores its
+ *   top byte, as the CPU does on a data access (TBI). It takes that long each time.
+ *   Bits 55:48 are not ignored: no page has any, and the page table refuses them, as
+ *   a real kernel faults on them (tests/guest bad_pc_addr).
+ * - An entry that must not be stored through has, for the page that may be, one that
+ *   nothing which hashes to the entry is in: see `not_writable` in crates/emu/tlb.
  * - The entry's generation is compared because another thread may have changed
  *   the mapping since it was filled: the host pointer is then to memory the
  *   page no longer has. (JavaScriptCore read a stale Structure that way.)
@@ -91,34 +91,27 @@ _host   .req x11    // the host's, out of one
  * The index is `crates/emu/tlb`'s `index` and must stay the same formula.
  */
 .macro tlb_lookup type, bits, id
-    .if \bits > 8
-        add x8, _addr, #(\bits/8-1)
-        and x8, x8, #0x00fffffffffff000
-    .else
-        and x8, _addr, #0x00fffffffffff000
-    .endif
-    lsr x9, _addr, #12
-    add w9, w9, w9, lsr #13
-    ubfiz x9, x9, #5, #13           // TLB_BITS, and 32 bytes an entry
-    add x9, x9, _tlb
+    eor x9, _addr, _addr, lsr #13
+    ubfx x9, x9, #12, #13           // PAGE_BITS and TLB_BITS
+    add x9, _tlb, x9, lsl #5        // 32 bytes an entry
     .ifc \type,load
         ldp _host, x16, [x9, #TLB_ENTRY_page]  // page, gen
     .else
         ldp x16, _host, [x9, #TLB_ENTRY_gen]   // gen, page_if_writable
     .endif
     ldr x17, [_changes]
-    cmp x8, _host
-    ccmp x16, x17, #0, eq
+    sub _offset, _addr, _host
+    cmp _offset, #(0x1000 - \bits/8)
+    ccmp x16, x17, #0, ls
     b.ne miss_\id
     ldr _host, [x9, #TLB_ENTRY_host]
-    bfxil _host, _addr, #0, #12
 .endm
 
 /*
  * Around an access of \bits, in memory.S:
  *
  *     load_prep 64, name           store_prep 64, name
- *     ldr x10, [_host]             str x10, [_host]
+ *     ldr x10, [_host, _offset]    str x10, [_host, _offset]
  *     ...                          store_done 64, name
  *     jump                         ...
  *     load_slow 64, name           jump
@@ -127,6 +120,10 @@ _host   .req x11    // the host's, out of one
 .macro load_prep bits, id
     tlb_lookup load, \bits, \id
 found_\id:
+.endm
+// For an instruction that has no address with an offset in a register.
+.macro whole_host
+    add _host, _host, _offset
 .endm
 .macro load_slow bits, id
 miss_\id:
