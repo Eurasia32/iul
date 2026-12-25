@@ -4,7 +4,7 @@ use std::ffi::c_int;
 
 use crate::{current, ffi};
 
-use super::{dump_stack, insn_at, u64_at};
+use super::{cannot_be_declined, dump_stack, insn_at, u64_at};
 
 /// `TRAP_BRKPT` and `ILL_ILLOPC`, the `si_code`s for a breakpoint and for an
 /// opcode that does not exist. Both are 1, both are the same on every Linux
@@ -139,6 +139,7 @@ pub unsafe fn handle_int_breakpoint() {
     // `SI_KERNEL` (128), which says only "the kernel sent it".
     info.code = TRAP_BRKPT;
     info.__bindgen_anon_1.fault.addr = pc;
+    cannot_be_declined(ffi::SIGTRAP_ as c_int);
     signaldeliver::send_signal(signaldeliver::Target::Me, ffi::SIGTRAP_ as c_int, info);
 }
 
@@ -155,8 +156,8 @@ pub unsafe fn handle_int_undefined() {
     eprintln!("{pid} illegal instruction at {pc:#x}: insn={insn:#010x}");
     // The word is the whole of the evidence and on its own is not something a
     // person can act on. Naming the tool is the difference between a bug report
-    // that says "it crashed" and one that says which instruction has no gadget
-    // -- see issue #7.
+    // that says "it crashed" and one that says which instruction has no
+    // gadget.
     eprintln!("  decode it with: tools/decode-insn.sh {insn:#010x}");
     eprintln!();
     dump_stack(8);
@@ -170,5 +171,6 @@ pub unsafe fn handle_int_undefined() {
         ..Default::default()
     };
     info.__bindgen_anon_1.fault.addr = pc;
+    cannot_be_declined(ffi::SIGILL_ as c_int);
     signaldeliver::deliver_signal(signaldeliver::Target::Me, ffi::SIGILL_ as c_int, info);
 }

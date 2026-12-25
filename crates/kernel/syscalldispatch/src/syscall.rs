@@ -222,6 +222,8 @@ unsafe fn seccomp_permits(
             b[24..28].copy_from_slice(&data.nr.to_le_bytes());
             b[28..32].copy_from_slice(&AUDIT_ARCH_AARCH64.to_le_bytes());
             let info = kernel_sigqueue::SigInfo::from_le_bytes(&b);
+            // Linux's `force_sig_seccomp`: declined, it ends the process.
+            faults::cannot_be_declined(SIGSYS);
             signaldeliver::deliver_signal(signaldeliver::Target::Me, SIGSYS, info);
             false
         }
