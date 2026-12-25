@@ -6,16 +6,18 @@ use std::ffi::{OsStr, OsString};
 /// The guest's environment, minus what must not cross, plus what the redirect
 /// dylib needs -- for a `program` that can load it; see `slices.rs`.
 ///
-/// Every prefix ends with `=`, which is what makes a prefix compare a **name**
-/// compare: `PATH=` must not match `PATHEXT=`.
+/// Every prefix but the linker's ends with `=`, which is what makes a prefix
+/// compare a **name** compare: `PATH=` must not match `PATHEXT=`.
 #[cfg(target_os = "macos")]
 pub(super) fn build_native_env(program: &Path, envp: &[Vec<u8>]) -> Vec<(OsString, OsString)> {
     const SKIP: &[&[u8]] = &[
         b"OPENSSL_armcap=",
         b"PYTHONMALLOC=",
         b"PYTHONDONTWRITEBYTECODE=",
-        // Never the guest's values: these are this kernel's to set.
-        b"DYLD_INSERT_LIBRARIES=",
+        // Never the guest's values: these are this kernel's to set. All of the
+        // linker's, since each names a file, and what the guest names is not in
+        // the guest's tree by the time the host's linker opens it.
+        b"DYLD_",
         b"FAKEFS_ROOT=",
     ];
     // An entry with no `=`, or an empty name, is not a variable; `execve`

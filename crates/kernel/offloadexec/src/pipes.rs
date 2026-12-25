@@ -91,6 +91,15 @@ pub(super) fn outputs(
     Ok((output(&stdio.stdout)?, output(&stdio.stderr)?))
 }
 
+/// Held where a host process is made, and where a descriptor is not
+/// close-on-exec yet: Darwin has no `pipe2`, so a pipe is made and then marked,
+/// and a program started in between took the write end of another's output with
+/// it. That one's end was not seen until this one ended too.
+pub(super) fn nothing_inherits() -> std::sync::MutexGuard<'static, ()> {
+    static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SPAWNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A pipe, read end then write end, or nothing if the host refused one.
 ///
 /// `OwnedFd`s since 2026-09-29. The two ends were `c_int`s closed by hand in
@@ -101,6 +110,7 @@ pub(super) fn outputs(
 /// must not inherit the read end, which would keep the pipe open past its
 /// own exit.
 pub(super) fn make_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let _unmarked = nothing_inherits();
     let (rd, wr) = rustix::pipe::pipe().ok()?;
     for end in [&rd, &wr] {
         rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC).ok()?;

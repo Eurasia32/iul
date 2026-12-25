@@ -11,22 +11,32 @@ fn a_url_is_not_a_path() {
     assert!(!contains(b"", b"://"));
 }
 
+/// The guest's own settings cross, except what would mean something else on this
+/// side. A prefix compare is only a *name* compare if it includes the `=`:
+/// without it, `PYTHONMALLOC=` would also drop `PYTHONMALLOCSTATS`.
+///
+/// `DYLD_LIBRARY_PATH` crossed until 2026-12-26, and the rest of the linker's
+/// but one: a guest chose which libraries a host program loaded.
+#[cfg(target_os = "macos")]
 #[test]
-fn every_skipped_environment_prefix_ends_at_the_equals() {
-    // A prefix compare is only a *name* compare if it includes the `=`:
-    // without it, PYTHONMALLOC= would also drop PYTHONMALLOCSTATS.
-    #[cfg(target_os = "macos")]
-    for p in [
-        &b"OPENSSL_armcap="[..],
-        b"PYTHONMALLOC=",
-        b"PYTHONDONTWRITEBYTECODE=",
-        b"DYLD_INSERT_LIBRARIES=",
-        b"FAKEFS_ROOT=",
-    ] {
-        assert_eq!(p.last(), Some(&b'='), "{}", String::from_utf8_lossy(p));
-        assert!(!p[..p.len() - 1].contains(&b'='));
-    }
+fn the_host_linker_is_not_the_guests_to_configure() {
+    let env = [
+        "PATH=/bin",
+        "DYLD_INSERT_LIBRARIES=/tmp/a.dylib",
+        "DYLD_LIBRARY_PATH=/tmp",
+        "DYLD_FRAMEWORK_PATH=/tmp",
+        "FAKEFS_ROOT=/",
+        "PYTHONMALLOC=malloc",
+        "PYTHONMALLOCSTATS=1",
+        "no equals sign",
+    ];
+    let env: Vec<Vec<u8>> = env.iter().map(|e| e.as_bytes().to_vec()).collect();
+    // No task here, so no root and nothing to add for one.
+    let got = build_native_env(Path::new("/bin/echo"), &env);
+    let pair = |k: &str, v: &str| (k.into(), v.into());
+    assert_eq!(got, vec![pair("PATH", "/bin"), pair("PYTHONMALLOCSTATS", "1")]);
 }
+
 /// Registering an offload binary arms signal forwarding, and nothing else
 /// can catch it if it stops.
 ///

@@ -82,7 +82,11 @@ pub(super) fn exec_posix_spawn(
     // The write ends belong to the child once it is spawned, and `Command`
     // closes this side's copies when it drops -- on a failed spawn too, which
     // is what ends the two threads then.
-    let mut child = match command.spawn() {
+    let spawned = {
+        let _all_marked = pipes::nothing_inherits();
+        command.spawn()
+    };
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             printk(&format!("native_offload: posix_spawn failed: {e}"));
@@ -130,7 +134,8 @@ pub(super) fn exec_posix_spawn(
         printk(&format!(
             "native_offload: host pid {native_pid} killed by signal {sig}"
         ));
-        sig
+        // The guest's number for it, by name: Darwin's 30 is Linux's 10.
+        hostsignal::to_guest(sig).unwrap_or(sig)
     } else {
         1 << 8
     };
