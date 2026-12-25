@@ -21,10 +21,10 @@ use std::io::IoSliceMut;
 use std::os::fd::BorrowedFd;
 use std::time::Duration;
 
-use rustix::event::PollFlags;
 use rustix::io::Errno as HostErrno;
 use rustix::net::sockopt::Timeout;
 use sockabi::guest;
+use util_hostsig::For;
 
 use crate::wait::Wait;
 use crate::{Errno, Sock, host, rights, rx_err};
@@ -148,7 +148,7 @@ fn collect(
             }
             Err(HostErrno::INTR) => {}
             Err(HostErrno::AGAIN) if blocking => {
-                if let Err(e) = wait.until(PollFlags::IN) {
+                if let Err(e) = wait.until(For::Reading) {
                     // What had arrived is the answer, and a timeout or a signal
                     // is an error only when nothing had.
                     return got.ok_or(e);
@@ -164,7 +164,7 @@ fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{IoSlice, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
@@ -241,7 +241,7 @@ mod tests {
     /// A message sent beside table entry `id`, if it has one.
     fn pass(to: &UnixStream, data: &[u8], id: Option<u64>) {
         let ticket = id.map(|n| rights::ticket(ScmId::from_number(n)).unwrap());
-        let n = host::send_msg(to.as_fd(), &[data.to_vec()], None, ticket.as_ref().map(AsFd::as_fd), 0);
+        let n = host::send_msg(to.as_fd(), &[IoSlice::new(data)], None, ticket.as_ref().map(AsFd::as_fd), 0);
         assert_eq!(n, Ok(data.len()));
     }
 

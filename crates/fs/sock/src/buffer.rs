@@ -1,7 +1,7 @@
 //! Buffered send and receive syscall handling.
 
 use std::ffi::{c_int, c_uint};
-use std::io::IoSliceMut;
+use std::io::{IoSlice, IoSliceMut};
 
 use sockabi::guest;
 use strace::strace;
@@ -10,8 +10,9 @@ use usercopy::GuestMem;
 use rustix::io::Errno as HostErrno;
 
 use crate::receive::{Ask, receive};
+use crate::send::{With, send};
 use crate::{
-    AddrFor, Errno, HostAddr, Sock, get_u32, host, netlink_send, put_addr, put_u32, read_addr_for, rx_err,
+    AddrFor, Errno, HostAddr, Sock, get_u32, netlink_send, put_addr, put_u32, read_addr_for, rx_err,
     write_host_addr,
 };
 
@@ -117,18 +118,13 @@ pub fn sys_sendto(
         // driver's `write`, so it keeps that convention.
         return Errno::split(netlink_send(sock, &buffer) as i64);
     }
-    let real_flags = send_flags(&sock, flags);
     let addr = if sockaddr_addr != 0 {
         Some(read_addr(sockaddr_addr, sockaddr_len)?)
     } else {
         None
     };
-
-    let to = addr.as_ref().map(|a| &a.bytes[..]);
-    match host::send_to(sock.real()?, &buffer, real_flags, to) {
-        Ok(n) => Ok(n as i64),
-        Err(e) => Err(send_err(e, flags)),
-    }
+    let with = With { name: addr.as_ref().map(|a| &a.bytes[..]), ticket: None };
+    send(&sock, &mut [IoSlice::new(&buffer)], with, flags).map(|n| n as i64)
 }
 
 pub fn sys_recvfrom(

@@ -73,7 +73,9 @@ impl ffi::FdOps for SocketFd {
         sock_close(fd)
     }
     fn setflags(&self, fd: &ffi::fd, flags: u32) -> c_int {
-        realfs::REALFS_FDOPS.setflags(fd, flags)
+        // See `sys_listen`.
+        let listening = state_of(fd).is_some_and(|s| s.listening.load(Ordering::Relaxed));
+        realfs::REALFS_FDOPS.setflags(fd, if listening { flags | O_NONBLOCK_GUEST } else { flags })
     }
     /// `unix_show_fdinfo`, for a unix socket: the descriptors queued for it
     /// to receive. Linux counts a *listening* socket's pending connections

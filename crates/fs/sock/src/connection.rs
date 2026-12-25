@@ -1,6 +1,11 @@
 //! Socket bind and connect operations.
 
+use rustix::io::Errno as HostErrno;
+use rustix::net::sockopt::Timeout;
+use util_hostsig::For;
+
 use super::*;
+use crate::wait::Wait;
 
 // ---------------------------------------------------------------------------
 // Reading an address, and the two calls that resolve one
@@ -85,8 +90,32 @@ pub fn sys_connect(sock_fd: c_int, addr: u64, len: c_uint) -> Result<(), Errno> 
     }
     let name = read_addr_for(addr, len, AddrFor::Connect(&sock))?;
 
-    if let Err(e) = host::connect(sock.real()?, &name.bytes) {
-        let ce = e.raw_os_error();
+    let real = sock.real()?;
+    // Only an internet stream has an answer to wait for, and that wait is this
+    // side's like every other: see `crate::wait`.
+    let waits = !sock.nonblocking()
+        && sock.ty() == guest::SOCK_STREAM
+        && matches!(sock.domain(), guest::PF_INET | guest::PF_INET6);
+    let started = if waits { host::connect_now(real, &name.bytes) } else { host::connect(real, &name.bytes) };
+    let in_progress = &sock.state().connect_in_progress;
+    let connected = match started {
+        // `ALREADY` is a connect that a signal interrupted and that is being
+        // restarted, or one started before the socket was made blocking.
+        Err(e @ (HostErrno::INPROGRESS | HostErrno::ALREADY)) if waits => {
+            in_progress.store(true, Ordering::Relaxed);
+            match Wait::new(real, Timeout::Send).until(For::Writing) {
+                Ok(()) => rustix::net::sockopt::socket_error(real).and_then(|answer| answer),
+                // Out of time, and the connect goes on without the caller:
+                // Linux says so with the error a non-blocking one gets.
+                Err(Errno::EAGAIN) => return Err(rx_err(e)),
+                Err(signal) => return Err(signal),
+            }
+        }
+        answer => answer,
+    };
+    match connected {
+        // Nothing is left to collect.
+        Ok(()) => in_progress.store(false, Ordering::Relaxed),
         // The connect that reports a *completed* non-blocking connect.
         //
         // Linux's inet_stream_connect moves the socket from SS_CONNECTING to
@@ -104,21 +133,15 @@ pub fn sys_connect(sock_fd: c_int, addr: u64, len: c_uint) -> Result<(), Errno> 
         // A `swap` rather than a read and a store: a second `connect` on the
         // same socket is exactly how this bit is collected, so the two calls
         // that race for it must not both see it set.
-        if ce == libc::EISCONN
-            && sock.state().connect_in_progress.swap(false, Ordering::Relaxed)
-        {
-            return Ok(());
+        Err(HostErrno::ISCONN) if in_progress.swap(false, Ordering::Relaxed) => return Ok(()),
+        Err(e) => {
+            if !matches!(e, HostErrno::INPROGRESS | HostErrno::ALREADY) {
+                strace!("connect({sock_fd}) failed: {e}");
+            }
+            in_progress.store(e == HostErrno::INPROGRESS || e == HostErrno::ALREADY, Ordering::Relaxed);
+            return Err(rx_err(e));
         }
-        if ce == libc::EINPROGRESS {
-            sock.state().connect_in_progress.store(true, Ordering::Relaxed);
-        }
-        if ce != libc::EINPROGRESS && ce != libc::EALREADY {
-            strace!("connect({sock_fd}) failed, errno={ce}");
-        }
-        return Err(rx_err(e));
     }
-    // A connect that completed outright leaves nothing to collect.
-    sock.state().connect_in_progress.store(false, Ordering::Relaxed);
 
     // A stream's two ends find each other by what the connecting one sends and
     // `accept` takes out again. A datagram socket is never accepted, and what it

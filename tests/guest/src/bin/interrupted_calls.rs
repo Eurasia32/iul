@@ -92,6 +92,9 @@ fn t_send(h: &mut Harness) {
     for (name, one) in senders() {
         let (tx, rx) = pair();
         fill(tx);
+        // The host has a flag of this name and reads it only when receiving, so
+        // this was a send that never returned.
+        check!(h, sys::errno() == libc::EAGAIN, "MSG_DONTWAIT and no room is EAGAIN: errno {}", sys::errno());
         install(true);
         let t = poke(move || empty(rx));
         let n = one(tx);
@@ -240,6 +243,41 @@ fn t_connect(h: &mut Harness) {
     sys::close(fd);
 }
 
+/// Whether a call waits is its own description's to say. The host's `accept`
+/// hands the listener's flag on, and Linux's does not.
+fn t_an_accepted_socket_waits(h: &mut Harness) {
+    h.group("accepted");
+    let mut name: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    name.sin_family = libc::AF_INET as _;
+    name.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    let (listener, client, served) = unsafe {
+        let l = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0);
+        libc::bind(l, (&raw const name).cast(), len);
+        libc::listen(l, 1);
+        libc::getsockname(l, (&raw mut name).cast(), &mut len);
+        let c = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        libc::connect(c, (&raw const name).cast(), len);
+        let mut p = libc::pollfd { fd: l, events: libc::POLLIN, revents: 0 };
+        libc::poll(&mut p, 1, 2000);
+        (l, c, libc::accept(l, std::ptr::null_mut(), std::ptr::null_mut()))
+    };
+    check!(h, served >= 0, "accept: errno {}", sys::errno());
+    let flags = unsafe { libc::fcntl(served, libc::F_GETFL) };
+    check!(h, flags & libc::O_NONBLOCK == 0, "from a non-blocking listener, a blocking one: {flags:#o}");
+    let tv = libc::timeval { tv_sec: 0, tv_usec: 200_000 };
+    unsafe { libc::setsockopt(served, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const tv).cast(), size_of_val(&tv) as _) };
+    let t = Instant::now();
+    let n = sys::read(served, &mut [0u8; 1]);
+    let took = t.elapsed();
+    check!(h, n == -1 && took > Duration::from_millis(150), "and it waits as one: {n} after {took:?}");
+    let n = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
+    check!(h, n == -1 && sys::errno() == libc::EAGAIN, "while the listener does not: {n} errno {}", sys::errno());
+    for fd in [listener, client, served] {
+        sys::close(fd);
+    }
+}
+
 /// The caller is about to block: 0 for not yet, then a new number each time.
 static ENTERING: AtomicU32 = AtomicU32::new(0);
 
@@ -319,6 +357,7 @@ fn main() {
     unsafe { libc::alarm(100) };
     t_send(&mut h);
     t_connect(&mut h);
+    t_an_accepted_socket_waits(&mut h);
     t_a_signal_as_the_call_begins(&mut h);
     std::process::exit(h.finish());
 }

@@ -1,7 +1,7 @@
 //! `sendmsg` and `recvmsg` with guest iovec and control-message translation.
 
 use std::ffi::c_int;
-use std::io::IoSliceMut;
+use std::io::{IoSlice, IoSliceMut};
 use std::os::fd::AsFd;
 
 use sockabi::guest;
@@ -9,9 +9,10 @@ use strace::strace;
 use usercopy::GuestMem;
 
 use crate::receive::{Ask, receive};
+use crate::send::{With, send};
 use crate::{
-    Errno, SOCKADDR_MAX, Sock, host, netlink_send, put_u32, read_addr, rights, rx_err, send_err,
-    send_flags, to_real_flags, write_host_addr,
+    Errno, SOCKADDR_MAX, Sock, netlink_send, put_u32, read_addr, rights, rx_err, to_real_flags,
+    write_host_addr,
 };
 
 // Descriptors in flight over a unix socket wait in `crates/fs/unixpeer`'s
@@ -81,7 +82,7 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
     // with a 16-byte name tried to connect somewhere and reported ECONNREFUSED,
     // and with a 128-byte one reported EINVAL. Both are EISCONN.
     if sock.is_unix() && sock.ty() == guest::SOCK_STREAM && hdr.namelen != 0 {
-        let connected = sock.real().is_ok_and(|h| host::peername(h).is_ok());
+        let connected = sock.real().is_ok_and(|h| crate::host::peername(h).is_ok());
         return Err(if connected {
             Errno::EISCONN
         } else {
@@ -184,14 +185,15 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
         }
     }
 
-    let real_flags = send_flags(&sock, flags);
-
     // msg_flags in the guest's struct is an output field. Linux never reads it
     // on a send, and this did: a guest that left junk there had its message
     // refused, because a flag with no host equivalent came back negative.
-    let to = name.as_ref().map(|name| &name.bytes[..]);
-    let ticket = passed.as_ref().map(|(_, ticket)| ticket.as_fd());
-    match sock.real().and_then(|h| host::send_msg(h, &bufs, to, ticket, real_flags).map_err(|e| send_err(e, flags))) {
+    let with = With {
+        name: name.as_ref().map(|name| &name.bytes[..]),
+        ticket: passed.as_ref().map(|(_, ticket)| ticket.as_fd()),
+    };
+    let mut iov: Vec<IoSlice<'_>> = bufs.iter().map(|b| IoSlice::new(b)).collect();
+    match send(&sock, &mut iov, with, flags) {
         Ok(n) => Ok((n as i64, n == bufs.iter().map(Vec::len).sum())),
         Err(e) => {
             if let Some((id, _)) = passed {

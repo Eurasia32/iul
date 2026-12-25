@@ -19,7 +19,7 @@
 //! that knows where the family is in them.
 
 use std::ffi::c_int;
-use std::io::IoSliceMut;
+use std::io::{IoSlice, IoSliceMut};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use rustix::io::Errno as HostErrno;
@@ -164,6 +164,18 @@ pub(crate) fn disconnect(fd: BorrowedFd<'_>) -> HostResult<()> {
     }
 }
 
+/// `connect` without waiting for the answer, on a socket whose own calls wait:
+/// `EINPROGRESS` for one that has to. The flag is put back, since the
+/// description's is what a host program given this descriptor goes by.
+pub(crate) fn connect_now(fd: BorrowedFd<'_>, addr: &[u8]) -> HostResult<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let flags = fcntl_getfl(fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    let answer = connect(fd, addr);
+    fcntl_setfl(fd, flags)?;
+    answer
+}
+
 /// This end's name.
 pub(crate) fn sockname(fd: BorrowedFd<'_>) -> HostResult<AddrBuf> {
     let mut out = AddrBuf::new();
@@ -183,27 +195,23 @@ pub(crate) fn peername(fd: BorrowedFd<'_>) -> HostResult<AddrBuf> {
 }
 
 /// Accept one connection, and its peer's address as the host wrote it.
+///
+/// Blocking, whatever the listener is: Darwin's hands its own flag on, and
+/// Linux's does not.
 pub(crate) fn accept(fd: BorrowedFd<'_>) -> HostResult<(OwnedFd, AddrBuf)> {
     let mut peer = AddrBuf::new();
     let (addr, len) = peer.parts();
     // SAFETY: as `sockname`.
     let n = check(unsafe { libc::accept(fd.as_raw_fd(), addr, len) } as isize)?;
     // SAFETY: `accept` just made it, and nothing else has the number.
-    Ok((unsafe { OwnedFd::from_raw_fd(n as c_int) }, peer))
+    let client = unsafe { OwnedFd::from_raw_fd(n as c_int) };
+    rustix::fs::fcntl_setfl(&client, rustix::fs::OFlags::empty())?;
+    Ok((client, peer))
 }
 
 // ---------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------
-
-/// `flags` is the host's `MSG_*`, already translated.
-pub(crate) fn send_to(fd: BorrowedFd<'_>, buf: &[u8], flags: c_int, addr: Option<&[u8]>) -> HostResult<usize> {
-    let flags = SendFlags::from_bits_retain(flags as u32);
-    match addr {
-        Some(addr) => rustix::net::sendto(fd, buf, flags, &Addr(addr)),
-        None => rustix::net::send(fd, buf, flags),
-    }
-}
 
 /// Bytes received into `buf`, and nothing about them.
 pub(crate) fn recv(fd: BorrowedFd<'_>, buf: &mut [u8], flags: c_int) -> HostResult<usize> {
@@ -252,26 +260,33 @@ pub(crate) fn setsockopt_int(fd: BorrowedFd<'_>, level: c_int, name: c_int, valu
 // Messages
 // ---------------------------------------------------------------------------
 
-/// `sendmsg`: `bufs` to `name` if one is given, carrying `rights` as the one
-/// descriptor of an `SCM_RIGHTS` message if one is given.
+/// `MSG_NBIO`, which is a send's `MSG_DONTWAIT`.
+///
+/// **Darwin reads `MSG_DONTWAIT` only when receiving.** `sosendcheck` asks the
+/// socket's own flag and this one before it sleeps for room, so a send that said
+/// not to wait waited, for as long as the reader took. From the kernel's half of
+/// `sys/socket.h`, where it has been since before iOS 13 (xnu-6153), and passed
+/// through by `sendto` and `sendmsg` as every flag is. The alternative is two
+/// `fcntl`s around each send.
+const SEND_NOW: c_int = 0x20000;
+
+/// `sendmsg`, without waiting for room: `bufs` to `name` if one is given,
+/// carrying `rights` as the one descriptor of an `SCM_RIGHTS` message if one is
+/// given.
 ///
 /// A message with no vectors is legal and sends no bytes, but the host
 /// refuses `msg_iovlen == 0` -- Darwin's `sendit` answers `EMSGSIZE` -- so
 /// that case goes as a single vector of length zero.
 pub(crate) fn send_msg(
     fd: BorrowedFd<'_>,
-    bufs: &[Vec<u8>],
+    bufs: &[IoSlice<'_>],
     name: Option<&[u8]>,
     rights: Option<BorrowedFd<'_>>,
     flags: c_int,
 ) -> HostResult<usize> {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage};
-    use std::io::IoSlice;
 
-    let mut iov: Vec<IoSlice<'_>> = bufs.iter().map(|b| IoSlice::new(b)).collect();
-    if iov.is_empty() {
-        iov.push(IoSlice::new(&[]));
-    }
+    let bufs = if bufs.is_empty() { &[IoSlice::new(&[])] } else { bufs };
     let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let passed = rights.map(|r| [r]);
@@ -280,10 +295,10 @@ pub(crate) fn send_msg(
         let pushed = control.push(SendAncillaryMessage::ScmRights(passed));
         debug_assert!(pushed);
     }
-    let flags = SendFlags::from_bits_retain(flags as u32);
+    let flags = SendFlags::from_bits_retain((flags | SEND_NOW) as u32);
     match name {
-        Some(name) => rustix::net::sendmsg_addr(fd, &Addr(name), &iov, &mut control, flags),
-        None => rustix::net::sendmsg(fd, &iov, &mut control, flags),
+        Some(name) => rustix::net::sendmsg_addr(fd, &Addr(name), bufs, &mut control, flags),
+        None => rustix::net::sendmsg(fd, bufs, &mut control, flags),
     }
 }
 

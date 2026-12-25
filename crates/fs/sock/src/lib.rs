@@ -63,6 +63,8 @@ pub use buffer::{sys_recvfrom, sys_sendto};
 
 mod receive;
 
+mod send;
+
 mod rights;
 
 mod message;
@@ -81,7 +83,6 @@ mod batch;
 pub use batch::{sys_recvmmsg, sys_sendmmsg};
 
 mod wait;
-pub(crate) use wait::interrupted_accept;
 
 mod create;
 pub use create::*;
@@ -201,17 +202,10 @@ impl<'a> Sock<'a> {
         host_of(self)
     }
 
-    /// Whether the *host* socket is nonblocking, which it can be without the
-    /// guest's flag -- `fcntl` on the host descriptor sets only that one.
-    fn host_nonblocking(&self) -> bool {
-        self.host()
-            .and_then(|h| rustix::fs::fcntl_getfl(h).ok())
-            .is_some_and(|f| f.contains(rustix::fs::OFlags::NONBLOCK))
-    }
-
-    /// Whether a call on this description never waits.
+    /// Whether a call on this description never waits. The guest's flag, which
+    /// a listening socket's host descriptor does not follow: see [`sys_listen`].
     fn nonblocking(&self) -> bool {
-        self.flags() & O_NONBLOCK_GUEST != 0 || self.host_nonblocking()
+        self.flags() & O_NONBLOCK_GUEST != 0
     }
 
     /// This socket's state, **shared**.
@@ -324,6 +318,10 @@ pub fn sys_listen(sock_fd: c_int, backlog: c_int) -> Result<(), Errno> {
     let host = sock.host().ok_or(Errno::EBADF)?;
     rustix::net::listen(host, backlog).map_err(rx_err)?;
     sock.state().listening.store(true, Ordering::Relaxed);
+    // From here the host's side never blocks, whatever the guest's flag says.
+    // `accept` waits for a connection and then takes it, and another thread may
+    // take it in between. `SocketFd::setflags` keeps it so.
+    ffi::FdOps::setflags(&lifecycle::SocketFd, &sock, sock.flags());
     if let Some(owned) = sock.retain() {
         sockrestart::sockrestart_begin_listen(&owned, backlog, sock.protocol());
     }

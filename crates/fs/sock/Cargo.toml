@@ -13,6 +13,8 @@ crate-type = ["rlib"]
 [dependencies]
 util-timeabi = { path = "../../util/timeabi" }
 util-errno = { path = "../../util/errno" }
+# The wait a guest signal cannot slip past.
+util-hostsig = { path = "../../util/hostsig" }
 # AF_NETLINK, which the host does not have: see crates/fs/netlink.
 fs-netlink = { path = "../netlink" }
 util-logchan = { path = "../../util/logchan" }

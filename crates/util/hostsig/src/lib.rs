@@ -13,6 +13,8 @@
 //! [`Handler`] keeps the type, and [`install`] derives `SA_SIGINFO` from it.
 
 use std::ffi::{c_int, c_void};
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::time::Duration;
 
 /// The set holding exactly `signals`.
 pub fn set_of(signals: &[c_int]) -> libc::sigset_t {
@@ -47,6 +49,107 @@ pub fn unblock(signals: &[c_int]) {
 /// Put back a mask [`block`] answered.
 pub fn restore(old: &libc::sigset_t) {
     change(libc::SIG_SETMASK, old);
+}
+
+/// What a wait on a descriptor is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum For {
+    /// Something to read, or the end of it.
+    Reading,
+    /// Room to write, or nobody to write to.
+    Writing,
+}
+
+/// How [`park`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parked {
+    /// The descriptor is ready -- or is not one, which the next call on it says
+    /// better than this can.
+    Ready,
+    /// `wake` arrived, or `stop` said so.
+    Interrupted,
+    TimedOut,
+}
+
+/// Sleep for `timeout`, or until the descriptor `on` names is ready, unless the
+/// signal `wake` is on its way.
+///
+/// **There is no window.** A thread that asks "is anything pending?" and then
+/// blocks in a host call can be told between the two, and what tells it is one
+/// `pthread_kill`: it interrupts nothing, and the call sleeps through the
+/// signal it was sent for. Here `wake` is blocked before `stop` is asked, so
+/// one sent from then on stays pending, and `pselect` lets it in and goes to
+/// sleep as one step. `wake`'s handler must have been installed without
+/// `SA_RESTART`.
+///
+/// `None` waits for ever.
+pub fn park(on: Option<(BorrowedFd<'_>, For)>, timeout: Option<Duration>, wake: c_int, stop: impl FnOnce() -> bool) -> Parked {
+    let old = block(&[wake]);
+    let ended = if stop() {
+        Parked::Interrupted
+    } else {
+        let mut during = old;
+        // SAFETY: a local set.
+        unsafe { libc::sigdelset(&mut during, wake) };
+        select(on, timeout, &during)
+    };
+    restore(&old);
+    ended
+}
+
+fn select(on: Option<(BorrowedFd<'_>, For)>, timeout: Option<Duration>, mask: &libc::sigset_t) -> Parked {
+    unsafe extern "C" {
+        // The one without a limit at `FD_SETSIZE`, which an app with a thousand
+        // descriptors open is past.
+        #[cfg_attr(target_vendor = "apple", link_name = "pselect$DARWIN_EXTSN")]
+        fn pselect(
+            n: c_int,
+            read: *mut c_void,
+            write: *mut c_void,
+            except: *mut c_void,
+            timeout: *const libc::timespec,
+            mask: *const libc::sigset_t,
+        ) -> c_int;
+    }
+    // An `fd_set` is an array of words, one bit a descriptor. 64-bit ones, the
+    // larger of the two hosts'; both number bits from the least significant.
+    const BITS: usize = u64::BITS as usize;
+    let mut near = [0u64; 1024 / BITS];
+    let mut far = Vec::new();
+    let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let mut count = 0;
+    if let Some((fd, want)) = on {
+        let at = fd.as_raw_fd() as usize;
+        let set = if at < 1024 {
+            &mut near[..]
+        } else {
+            far.resize(at / BITS + 1, 0u64);
+            &mut far[..]
+        };
+        set[at / BITS] |= 1 << (at % BITS);
+        *match want {
+            For::Reading => &mut read,
+            For::Writing => &mut write,
+        } = set.as_mut_ptr().cast::<c_void>();
+        count = at as c_int + 1;
+    }
+    // Up to the whole microsecond the host counts in, so that it is never short.
+    // A length past what the host's fields hold is as good as for ever; Darwin
+    // refuses one above a hundred million seconds.
+    let ts = timeout.map(|t| {
+        let t = t.min(Duration::from_secs(99_999_999)) + Duration::from_nanos(999);
+        let nanos = t.subsec_nanos();
+        libc::timespec { tv_sec: t.as_secs() as _, tv_nsec: (nanos - nanos % 1000) as _ }
+    });
+    // SAFETY: each set covers the `count` descriptors named, or is null; the
+    // timeout and the mask are locals the call only reads.
+    let n = unsafe { pselect(count, read, write, std::ptr::null_mut(), ts.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), mask) };
+    match n {
+        0 => Parked::TimedOut,
+        n if n > 0 => Parked::Ready,
+        _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => Parked::Interrupted,
+        _ => Parked::Ready,
+    }
 }
 
 /// A host signal handler, typed so the convention and arity are checked.
@@ -112,6 +215,65 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    fn pair() -> (std::os::unix::net::UnixStream, std::os::unix::net::UnixStream) {
+        std::os::unix::net::UnixStream::pair().unwrap()
+    }
+
+    /// The signal that arrives between the question and the sleep, made to
+    /// arrive exactly there: `stop` sends it and answers no.
+    #[test]
+    fn a_signal_sent_after_the_last_look_still_ends_the_wait() {
+        use std::os::fd::AsFd;
+        std::thread::spawn(|| {
+            // SAFETY: the handler stores to an atomic.
+            unsafe { install(&[libc::SIGWINCH], Handler::Plain(plain), &[], false) };
+            let (a, _b) = pair();
+            let long = Some(Duration::from_secs(20));
+            let start = std::time::Instant::now();
+            let ended = park(Some((a.as_fd(), For::Reading)), long, libc::SIGWINCH, || {
+                // SAFETY: this thread, and a handler is installed.
+                unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGWINCH) };
+                false
+            });
+            assert_eq!(ended, Parked::Interrupted);
+            assert!(start.elapsed() < Duration::from_secs(10), "it slept: {:?}", start.elapsed());
+            assert!(!blocked(libc::SIGWINCH), "and the mask is what it was");
+            assert_eq!(park(None, long, libc::SIGWINCH, || true), Parked::Interrupted);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_wait_ends_when_the_descriptor_is_ready_or_the_time_is_up() {
+        use std::io::Write;
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+        let (a, mut b) = pair();
+        let wait = |on, ms| park(on, Some(Duration::from_millis(ms)), libc::SIGWINCH, || false);
+        for on in [None, Some((a.as_fd(), For::Reading))] {
+            let start = std::time::Instant::now();
+            assert_eq!(wait(on, 50), Parked::TimedOut);
+            assert!(start.elapsed() >= Duration::from_millis(50), "{:?}", start.elapsed());
+        }
+        assert_eq!(wait(Some((a.as_fd(), For::Writing)), 5000), Parked::Ready, "there is room");
+        b.write_all(b"x").unwrap();
+        assert_eq!(wait(Some((a.as_fd(), For::Reading)), 5000), Parked::Ready);
+        // A number `fd_set` has no bit for.
+        // SAFETY: raises this process's own limit, and owns what it duplicates.
+        let high = unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+            limit.rlim_cur = limit.rlim_max.min(4096);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            libc::fcntl(a.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 2000)
+        };
+        assert!(high >= 2000, "a high descriptor: {}", std::io::Error::last_os_error());
+        // SAFETY: just made.
+        let high = unsafe { OwnedFd::from_raw_fd(high) };
+        assert_eq!(wait(Some((high.as_fd(), For::Reading)), 5000), Parked::Ready);
+        drop(b);
     }
 
     static SEEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

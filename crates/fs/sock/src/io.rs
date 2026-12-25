@@ -1,12 +1,10 @@
-//! Blocking descriptor I/O and host error translation.
+//! `read` and `write`, and host error translation.
 
-use std::ffi::c_int;
-use std::io::IoSliceMut;
-
-use strace::strace;
+use std::io::{IoSlice, IoSliceMut};
 
 use crate::receive::{Ask, receive};
-use crate::{Errno, Sock, ffi, host, host_of, netlink_send, rx_err};
+use crate::send::{With, send};
+use crate::{Errno, Sock, ffi, host, host_of, netlink_send};
 
 // ---------------------------------------------------------------------------
 // The descriptor operations
@@ -46,51 +44,6 @@ pub(super) fn sock_read(fd: &ffi::fd, buf: &mut [u8]) -> isize {
     }
 }
 
-/// A single host write, with no poll and no flag change.
-///
-/// The `EINTR` rule is the current task's signal hook rather than two copies of
-/// `pending & ~blocked`. It was written for sockets first: retrying past
-/// `EINTR` swallows the `SIGUSR1` wake the emulator uses to deliver a guest
-/// signal into a blocked host syscall, and on iOS — where signal delivery is
-/// sometimes deferred by thread suspension on backgrounding — that hung git
-/// over HTTPS, `nc` and `telnet` indefinitely.
-///
-/// The same fix was not made to realfs, so a guest blocked reading a *pipe* had
-/// the same hang until 2026-08-23. One rule, one place to read it. Neither
-/// covered the signal that arrives *before* the host call, which is what
-/// `realfs_interrupted_before_blocking` asks and both now ask first.
-fn write(fd: &ffi::fd, buf: &[u8]) -> isize {
-    if realfs::realfs_interrupted_before_blocking(fd, libc::POLLOUT as c_int) {
-        return Errno::EINTR.as_c_int() as isize;
-    }
-    let Ok(real) = host_of(fd) else {
-        return guest_errno::isize_::EBADF;
-    };
-    let mut eintr = 0;
-    let res = loop {
-        let e = match rustix::io::write(real, buf) {
-            Ok(n) => break Ok(n),
-            Err(e) => e,
-        };
-        if e != rustix::io::Errno::INTR {
-            break Err(rx_err(e));
-        }
-        eintr += 1;
-        // Only surface it when a guest signal is actually waiting; anything
-        // else is the emulator's own business and the call is retried.
-        if taskview::current_signal_pending() {
-            break Err(Errno::EINTR);
-        }
-    };
-    if eintr >= 3 {
-        strace!("sock write interrupted {eintr} times");
-    }
-    match res {
-        Ok(n) => n as isize,
-        Err(e) => translate_err(fd, e).as_c_int() as isize,
-    }
-}
-
 pub(super) fn sock_write(fd: &ffi::fd, buf: &[u8]) -> isize {
     // `write` on a netlink socket is `send` with no flags, and a caller that
     // uses it -- `ip` does not, but a shell redirect would -- must get the same
@@ -101,5 +54,8 @@ pub(super) fn sock_write(fd: &ffi::fd, buf: &[u8]) -> isize {
     if sock.is_netlink() {
         return netlink_send(sock, buf) as isize;
     }
-    write(fd, buf)
+    match send(&sock, &mut [IoSlice::new(buf)], With::default(), 0) {
+        Ok(n) => n as isize,
+        Err(e) => translate_err(fd, e).as_c_int() as isize,
+    }
 }
