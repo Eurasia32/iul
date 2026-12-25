@@ -112,6 +112,7 @@ pub fn text() -> String {
             ("value_addr", offset_of!(ffi::fiber_frame, value_addr)),
             ("last_block", offset_of!(ffi::fiber_frame, last_block)),
             ("jit_exit_sp", offset_of!(ffi::fiber_frame, jit_exit_sp)),
+            ("invalidate_gen", offset_of!(ffi::fiber_frame, invalidate_gen)),
             ("ret_cache", offset_of!(ffi::fiber_frame, ret_cache)),
         ],
     );
@@ -170,6 +171,7 @@ pub fn text() -> String {
     let _ = writeln!(out, "#define MEM_READ {}", taskview::ffi::MEM_READ);
     let _ = writeln!(out, "#define MEM_WRITE {}", taskview::ffi::MEM_WRITE);
     let _ = writeln!(out, "#define FPCR_GUEST_BITS {}", ffi::FPCR_GUEST_BITS);
+    let _ = writeln!(out, "#define FIBER_CACHE_SIZE {}", ffi::FIBER_CACHE_SIZE);
 
     out
 }

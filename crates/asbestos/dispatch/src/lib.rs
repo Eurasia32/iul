@@ -29,7 +29,7 @@
 use asbestos_diag::stage_trace_on;
 use std::ffi::c_int;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub mod compile;
 mod prebuilt;

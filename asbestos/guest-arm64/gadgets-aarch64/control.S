@@ -60,6 +60,50 @@
 .endm
 
 /*
+ * Macro: indirect_branch miss
+ * Runs the block for the guest pc in x10, which is already in CPU_pc, or goes
+ * to \miss, which returns to the dispatch loop.
+ *
+ * BR, BLR and a RET whose call was not a BL used to go back to the loop always,
+ * and what the loop does for them, nearly every time, is find the block in the
+ * per-thread cache. This is that lookup and the two questions the loop asks
+ * before trusting it, in the same terms:
+ *
+ *   - the block in the slot is the one for this pc (`cache_slot`, `block_for`);
+ *   - nothing has been invalidated since the cache was filled
+ *     (`block_cache_stale`). So a block the loop would not run is not run here,
+ *     and a guest that rewrote its code sees the new code at the next branch.
+ *
+ * Why the pointer may be followed at all, retired or not: it was put in the
+ * cache by this thread, and a block is freed only by whoever holds the write
+ * side of `jetsam_lock`, which this thread holds for reading for its whole
+ * quantum. What was retired and freed between two quanta moved
+ * `invalidate_gen` first, and the loop empties the cache on that before the
+ * first gadget of the next. See `Run::new`.
+ *
+ * The poke, the 1024-block exit and `last_block` are inline_chain's, as for a
+ * chained branch: a thread that only ever branches indirectly still leaves.
+ */
+.macro indirect_branch miss
+    eor x11, x10, x10, lsr #12
+    and x11, x11, #(FIBER_CACHE_SIZE - 1)
+    add x12, _tlb, #(TLB_block_cache - TLB_entries)
+    ldr x9, [x12, x11, lsl #3]
+    cbz x9, \miss
+    ldr x11, [x9, #FIBER_BLOCK_addr]
+    cmp x11, x10
+    b.ne \miss
+    add x12, x12, #(TLB_block_cache_gen - TLB_block_cache)
+    ldr w11, [x12]
+    ldr x12, [_cpu, #LOCAL_invalidate_gen]
+    ldr w12, [x12]
+    cmp w11, w12
+    b.ne \miss
+    add x9, x9, #FIBER_BLOCK_code
+    inline_chain x9, \miss
+.endm
+
+/*
  * Unconditional branch (B)
  * Code stream: [gadget addr][fake_target (64-bit)]
  *
@@ -112,7 +156,8 @@
  * Branch to register (BR)
  * Code stream: [gadget addr][rn (64-bit)]
  *
- * Indirect branch - always returns to main loop since we don't know the target.
+ * The target is not known until it runs, so there is no slot to chain: the
+ * block comes from the per-thread cache. See indirect_branch.
  */
 .gadget branch_reg
     ldr x8, [_pc]           // rn
@@ -129,7 +174,8 @@
     // (tests/guest bad_pc_addr).
     and x10, x10, #0x00ffffffffffffff
     str x10, [_cpu, #CPU_pc]
-    // Indirect branch: always return to main loop
+    indirect_branch branch_reg_miss
+branch_reg_miss:
     b fiber_ret
 
 /*
@@ -151,7 +197,8 @@
     // The top byte only; see branch_reg.
     and x10, x10, #0x00ffffffffffffff
     str x10, [_cpu, #CPU_pc]
-    // Indirect branch: always return to main loop
+    indirect_branch branch_link_reg_miss
+branch_link_reg_miss:
     b fiber_ret
 
 /*
@@ -200,6 +247,10 @@ ret_unchained:
     b fiber_ret
 ret_no_cache:
 #endif
+    // Not a call this thread made with a BL it remembers: a BLR's, or a return
+    // address the slot has been reused over. x10 is still the target.
+    indirect_branch ret_miss
+ret_miss:
     b fiber_ret
 
 /*

@@ -106,8 +106,30 @@ unsafe fn quantum_over(mmu: *mut ffi::mmu, cycle: i64, since: i64) -> bool {
 }
 
 /// Which of the 4096 per-thread cache slots a pc uses.
+///
+/// **A contract with `control.S`'s `indirect_branch`**, which computes the same
+/// slot in assembly.
 fn cache_slot(ip: u64) -> usize {
     ((ip ^ (ip >> 12)) & (ffi::FIBER_CACHE_SIZE as u64 - 1)) as usize
+}
+
+/// A generation no block cache is ever filled at, for a thread whose indirect
+/// branches must all come through the loop. `invalidate_gen` would have to count
+/// to it.
+static NEVER: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Whether an indirect branch may go straight to its block, or something wants
+/// the dispatch loop to see every one: a handler for a guest function, which is
+/// asked each time the function is called, and the switches and traces that are
+/// about the loop.
+fn branches_go_direct() -> bool {
+    let env = util_iulenv::env();
+    !(offloadsym::native_offload_sym_active()
+        || env.no_chain
+        || env.no_retcache
+        || env.pc_hist
+        || env.pc_trace_file.is_some()
+        || env.block_prof_file.is_some())
 }
 
 /// Everything a thread needs while it is in the JIT.
@@ -141,13 +163,23 @@ struct Run<'a> {
 impl<'a> Run<'a> {
     /// Take the quantum's state, holding `jetsam_lock` for reading until
     /// [`Run::leave`]: that is what stops jetsam cleanup freeing a block this
-    /// thread is executing.
+    /// thread is executing, or has in its block cache. The gadgets follow what is
+    /// in there without asking the loop, so the two orders that matter are here:
+    ///
+    /// - a block is retired, and `invalidate_gen` moved, before it can be freed,
+    ///   and freeing takes the write side of `jetsam_lock`. So a thread that has
+    ///   the read side either sees the move or is what the free is waiting for;
+    /// - the caller looks at `block_cache_stale` after this and before the first
+    ///   gadget, which is what empties a cache filled in an earlier quantum.
     ///
     /// # Safety
     /// `cpu` and `tlb` are this guest thread's own and `frame` a frame it owns,
     /// all live until the `Run` is left.
     unsafe fn new(cpu: *mut Cpu, tlb: *mut Tlb, asbestos: &'a Asbestos, frame: *mut Frame) -> Run<'a> {
         locks::wrlock::read_lock(&asbestos.jetsam_lock);
+        let gen_ = if branches_go_direct() { &asbestos.invalidate_gen } else { &NEVER };
+        // SAFETY: the caller's contract; no gadget is running on the frame yet.
+        unsafe { (*frame).invalidate_gen = gen_ };
         Run {
             cpu,
             tlb,
@@ -512,7 +544,8 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
         // `blr`/`ret` landed on a `fake_ip` tag, or a sentinel pointer leaked
         // through guest memory -- a zero-initialised V8 heap slot plus pointer
         // tagging does it. Report it as a fault at the tagged address rather
-        // than compiling from it, which would read unmapped memory for ever.
+        // than compiling from it, which would read unmapped memory for ever. No
+        // block starts at one, so the indirect branches bring every one here.
         //
         // The pc stays as it is, as Linux leaves it in the signal frame: it
         // was masked to 48 bits here, and the fault handler then rewrote the
@@ -733,6 +766,19 @@ mod tests {
     #[test]
     fn a_generation_past_thirty_two_bits_can_still_be_current() {
         with_run((1 << 32) + 5, |run, _| assert!(!run.mappings_moved()));
+    }
+
+    /// The gadgets compare with the address space's own count, unless something
+    /// wants every branch in the loop -- and then with one that never matches.
+    #[test]
+    fn an_indirect_branch_asks_about_this_address_space() {
+        with_run(0, |run, _| {
+            // SAFETY: the quantum's frame, with no gadget running.
+            let asked = unsafe { (*run.frame).invalidate_gen };
+            assert!(std::ptr::eq(asked, &run.asbestos.invalidate_gen));
+            // SAFETY: as above.
+            assert_ne!(unsafe { (*run.tlb).block_cache_gen }, NEVER.load(Ordering::Relaxed));
+        });
     }
 
     #[test]

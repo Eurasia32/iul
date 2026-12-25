@@ -92,7 +92,8 @@ pub struct tlb {
     pub entries: [tlb_entry; 8192usize],
     /// A block cache that survives a syscall, so the dispatch loop does not
     /// look a block up again after every interrupt. Its size must match
-    /// `FIBER_CACHE_SIZE`.
+    /// `FIBER_CACHE_SIZE`. The indirect branches in `control.S` read it too, by
+    /// the same slot; `crates/asbestos/dispatch`'s `cache_slot` is the formula.
     pub block_cache: [*mut fiber_block; 4096usize],
     /// Tracks `asbestos.invalidate_gen`, which is how [`tlb::block_cache`] is
     /// invalidated.
@@ -351,6 +352,11 @@ pub struct fiber_frame {
     /// Zero, always: what a gadget that takes its operands as offsets reads for
     /// `XZR`. Nothing writes it.
     pub zero: u64,
+    /// The address space's count of invalidations, which the indirect branches
+    /// compare with [`tlb::block_cache_gen`] before they take a block out of
+    /// [`tlb::block_cache`]. Or a count that never matches, which sends every one
+    /// of them through the dispatch loop. Set for each quantum, never null in one.
+    pub invalidate_gen: *const std::sync::atomic::AtomicU32,
     pub ret_cache: [std::ffi::c_long; 4096usize],
 }
 
@@ -402,7 +408,11 @@ const _: () = {
         "Offset of field: fiber_frame::zero"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, ret_cache) == 968,
+        std::mem::offset_of!(fiber_frame, invalidate_gen) == 968,
+        "Offset of field: fiber_frame::invalidate_gen"
+    );
+    assert!(
+        std::mem::offset_of!(fiber_frame, ret_cache) == 976,
         "Offset of field: fiber_frame::ret_cache"
     );
 };
