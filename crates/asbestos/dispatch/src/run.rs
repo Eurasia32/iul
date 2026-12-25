@@ -113,11 +113,6 @@ fn cache_slot(ip: u64) -> usize {
     ((ip ^ (ip >> 12)) & (ffi::FIBER_CACHE_SIZE as u64 - 1)) as usize
 }
 
-/// A generation no block cache is ever filled at, for a thread whose indirect
-/// branches must all come through the loop. `invalidate_gen` would have to count
-/// to it.
-static NEVER: AtomicU32 = AtomicU32::new(u32::MAX);
-
 /// Whether an indirect branch may go straight to its block, or something wants
 /// the dispatch loop to see every one: a handler for a guest function, which is
 /// asked each time the function is called, and the switches and traces that are
@@ -177,7 +172,11 @@ impl<'a> Run<'a> {
     /// all live until the `Run` is left.
     unsafe fn new(cpu: *mut Cpu, tlb: *mut Tlb, asbestos: &'a Asbestos, frame: *mut Frame) -> Run<'a> {
         locks::wrlock::read_lock(&asbestos.jetsam_lock);
-        let gen_ = if branches_go_direct() { &asbestos.invalidate_gen } else { &NEVER };
+        let gen_: *const AtomicU32 = if branches_go_direct() {
+            &asbestos.invalidate_gen
+        } else {
+            std::ptr::null()
+        };
         // SAFETY: the caller's contract; no gadget is running on the frame yet.
         unsafe { (*frame).invalidate_gen = gen_ };
         Run {
@@ -194,7 +193,7 @@ impl<'a> Run<'a> {
     #[inline]
     fn block_cache_stale(&self) -> bool {
         // SAFETY: `new`'s contract.
-        unsafe { (*self.tlb).block_cache_gen != self.asbestos.invalidate_gen.load(Ordering::Relaxed) }
+        unsafe { (*self.tlb).block_cache_gen != self.asbestos.invalidate_gen.load(Ordering::Acquire) }
     }
 
     /// Throw away everything that describes blocks: the per-thread cache and
@@ -203,7 +202,7 @@ impl<'a> Run<'a> {
         // SAFETY: `new`'s contract.
         unsafe {
             (*self.tlb).block_cache.fill(std::ptr::null_mut());
-            (*self.tlb).block_cache_gen = self.asbestos.invalidate_gen.load(Ordering::Relaxed);
+            (*self.tlb).block_cache_gen = self.asbestos.invalidate_gen.load(Ordering::Acquire);
             (*self.frame).ret_cache.fill(0);
         }
     }
@@ -770,15 +769,15 @@ mod tests {
     }
 
     /// The gadgets compare with the address space's own count, unless something
-    /// wants every branch in the loop -- and then with one that never matches.
+    /// wants every branch in the loop -- and then `invalidate_gen` is null so
+    /// `indirect_branch` always misses into the dispatch loop.
     #[test]
     fn an_indirect_branch_asks_about_this_address_space() {
         with_run(0, |run, _| {
             // SAFETY: the quantum's frame, with no gadget running.
             let asked = unsafe { (*run.frame).invalidate_gen };
+            assert!(!asked.is_null());
             assert!(std::ptr::eq(asked, &run.asbestos.invalidate_gen));
-            // SAFETY: as above.
-            assert_ne!(unsafe { (*run.tlb).block_cache_gen }, NEVER.load(Ordering::Relaxed));
         });
     }
 

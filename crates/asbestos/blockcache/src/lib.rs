@@ -201,7 +201,7 @@ impl Asbestos {
             cache.retire(block);
         }
         if !doomed.is_empty() {
-            self.invalidate_gen.fetch_add(1, Ordering::Relaxed);
+            self.invalidate_gen.fetch_add(1, Ordering::Release);
         }
     }
 

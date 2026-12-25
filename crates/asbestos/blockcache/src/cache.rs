@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The page a guest address is in. Blocks are indexed by page so that
 /// invalidating a mapping does not walk every block there is.
@@ -542,10 +542,15 @@ impl Cache {
             }
             for i in 0..2 {
                 let slot = (*from).jump_ip[i];
-                if slot.is_null() || *slot & chain::FAKE_IP_PC_MASK != (*to).addr {
+                if slot.is_null() {
                     continue;
                 }
-                *slot = (*to).code.as_ptr() as usize as u64;
+                let atomic_slot = AtomicU64::from_ptr(slot);
+                let cur = atomic_slot.load(Ordering::Relaxed);
+                if cur != (*from).old_jump_ip[i] || cur & chain::FAKE_IP_PC_MASK != (*to).addr {
+                    continue;
+                }
+                atomic_slot.store((*to).code.as_ptr() as usize as u64, Ordering::Release);
                 self.preds.entry(to as usize).or_default().push((from as usize, i));
             }
         }
@@ -568,13 +573,18 @@ impl Cache {
         unsafe {
             for i in 0..2 {
                 let slot = (*block).jump_ip[i];
-                // Chained exactly when the slot no longer holds what the
-                // compiler wrote, which is then the target's code.
-                if slot.is_null() || *slot == (*block).old_jump_ip[i] {
+                if slot.is_null() {
                     continue;
                 }
-                let target = chain::block_of_code(*slot);
-                *slot = (*block).old_jump_ip[i];
+                let atomic_slot = AtomicU64::from_ptr(slot);
+                let cur = atomic_slot.load(Ordering::Relaxed);
+                // Chained exactly when the slot no longer holds what the
+                // compiler wrote, which is then the target's code.
+                if cur == (*block).old_jump_ip[i] {
+                    continue;
+                }
+                let target = chain::block_of_code(cur);
+                atomic_slot.store((*block).old_jump_ip[i], Ordering::Release);
                 if let Some(list) = self.preds.get_mut(&target) {
                     list.remove((block as usize, i));
                     if list.len() == 0 {
@@ -585,7 +595,8 @@ impl Cache {
             if let Some(list) = self.preds.remove(&(block as usize)) {
                 for (from, i) in list.iter() {
                     let from = from as *mut Block;
-                    *(*from).jump_ip[i] = (*from).old_jump_ip[i];
+                    AtomicU64::from_ptr((*from).jump_ip[i])
+                        .store((*from).old_jump_ip[i], Ordering::Release);
                 }
             }
         }
