@@ -217,6 +217,10 @@ fn symlinks(dir: &str) {
         "  open(a dangling symlink, O_CREAT)",
         open_flags(&format!("{dir}/dangling"), libc::O_CREAT | libc::O_WRONLY, 0o644),
     );
+    // Its own link, and one that exists: the open above made what `dangling`
+    // names. This opened a `dangling2` nothing had made until 2026-12-25, so
+    // the recorded answer was about a free name.
+    unsafe { libc::symlink(c("nowhere2").as_ptr(), c(&format!("{dir}/dangling2")).as_ptr()) };
     line(
         "  open(a dangling symlink, O_CREAT|O_EXCL)",
         open_flags(

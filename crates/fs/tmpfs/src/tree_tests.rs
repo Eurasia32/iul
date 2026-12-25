@@ -254,3 +254,81 @@ fn indices_are_monotonic_so_seekdir_keeps_meaning_the_same_entry() {
     let d = link_into(&root, b"d", file_inode()).unwrap();
     assert!(d.index() > b_index, "an index must not be reused");
 }
+
+fn nlink(e: &Arc<Dirent>) -> u32 {
+    e.inode.lock().nlink
+}
+
+/// Linux's `may_delete`: only a directory replaces a directory, and nothing
+/// but a directory is replaced by one. Neither was asked, so each of these
+/// answered 0 and the entry it named was gone.
+#[test]
+fn a_directory_and_a_file_do_not_replace_each_other() {
+    let root = root();
+    link_into(&root, b"file", file_inode()).unwrap();
+    link_into(&root, b"dir", dir_inode()).unwrap();
+
+    assert_eq!(rename(&root, b"dir", &root, b"file", 0), Err(ENOTDIR));
+    assert_eq!(rename(&root, b"file", &root, b"dir", 0), Err(crate::errno::EISDIR));
+    assert!(!root.children().lookup(b"file").unwrap().is_dir());
+    assert!(root.children().lookup(b"dir").unwrap().is_dir());
+
+    // An empty directory does replace an empty directory.
+    let other = link_into(&root, b"other", dir_inode()).unwrap();
+    rename(&root, b"other", &root, b"dir", 0).unwrap();
+    assert!(Arc::ptr_eq(&root.children().lookup(b"dir").unwrap(), &other));
+    assert!(root.children().lookup(b"other").is_none());
+}
+
+/// Two names of one file, or one name twice: rename does nothing, says 0, and
+/// leaves both. Unlinking the destination first took a link away and put the
+/// source in its place, so `rename(a, a)` left a file with no links -- whose
+/// `unlink` then took the count below zero.
+#[test]
+fn renaming_a_file_onto_itself_changes_nothing() {
+    let root = root();
+    let a = link_into(&root, b"a", file_inode()).unwrap();
+    rename(&root, b"a", &root, b"a", 0).unwrap();
+    assert_eq!(nlink(&a), 1);
+
+    let b = link_into(&root, b"b", Arc::clone(&a.inode)).unwrap();
+    rename(&root, b"a", &root, b"b", 0).unwrap();
+    assert!(Arc::ptr_eq(&root.children().lookup(b"a").unwrap(), &a));
+    assert!(Arc::ptr_eq(&root.children().lookup(b"b").unwrap(), &b));
+    assert_eq!(nlink(&a), 2);
+    unlink_from(&root, b"a", false).unwrap();
+    unlink_from(&root, b"b", false).unwrap();
+    assert_eq!(nlink(&a), 0);
+
+    // A directory with something in it, too: it is not replacing itself.
+    let dir = link_into(&root, b"dir", dir_inode()).unwrap();
+    link_into(&dir, b"x", file_inode()).unwrap();
+    rename(&root, b"dir", &root, b"dir", 0).unwrap();
+    assert!(dir.children().lookup(b"x").is_some());
+}
+
+/// A rename over a name replaces it in one step: whoever looks finds the old
+/// file or the new one. The old one was unlinked before the new one was put
+/// in, so a reader of a file being replaced -- the point of writing a
+/// temporary file and renaming it -- could be told there was none.
+#[test]
+fn a_replaced_name_is_never_missing() {
+    let root = root();
+    link_into(&root, b"config", file_inode()).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let mut missing = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                missing += usize::from(root.children().lookup(b"config").is_none());
+            }
+            missing
+        });
+        for _ in 0..200_000 {
+            link_into(&root, b"tmp", file_inode()).unwrap();
+            rename(&root, b"tmp", &root, b"config", 0).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reader.join().unwrap(), 0, "times `config` was not there");
+    });
+}

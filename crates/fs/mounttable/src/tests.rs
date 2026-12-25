@@ -300,3 +300,25 @@ fn a_detached_mount_reports_its_own_device() {
     assert_eq!(m.sb.dev, id);
     assert_ne!(m.dev(), 0);
 }
+
+/// A mount's own root is the empty path to the mount, however the caller wrote
+/// it.
+///
+/// The path walk spells the machine's root as the empty path and its callers
+/// spell it `/`. `/` used to reach the root mount as `/`, which is no name
+/// there: fakefs keys its root row on the empty blob, and realfs strips the
+/// slash and asks the host for `""`. So a question about the directory `/` had
+/// no answer, and the write permission asked of it was not enforced.
+#[test]
+fn the_root_trims_to_nothing_however_it_was_written() {
+    let _g = fresh();
+    insert("");
+    insert("/mnt");
+    for (path, want) in [("/", ""), ("", ""), ("/a", "/a"), ("/mnt", ""), ("/mnt/", "/"), ("/mnt/b", "/b")] {
+        let mut buf = path.as_bytes().to_vec();
+        buf.push(0);
+        let _m = find_mount_and_trim_path(&mut buf);
+        let got = CStr::from_bytes_until_nul(&buf).unwrap().to_str().unwrap();
+        assert_eq!(got, want, "{path:?}");
+    }
+}

@@ -159,6 +159,86 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Every cookie of a listing answers what followed it, for as long as the
+    /// stream is open, whatever happens to the directory meanwhile.
+    #[test]
+    fn a_cookie_outlives_what_happens_to_the_directory() {
+        let all: Vec<String> = (0..500).map(|i| format!("n{i:03}")).collect();
+        let (root, dir) = dir_with(&["positions"]);
+        for n in &all {
+            fs::write(root.join(n), b"").unwrap();
+        }
+        let mut seen = Vec::new();
+        while let Some(name) = dir.read(|e| e.name.to_vec()).unwrap() {
+            seen.push((name, dir.tell()));
+        }
+        assert_eq!(seen.len(), all.len() + 3, "and the three that are there anyway");
+
+        for (i, n) in all.iter().enumerate() {
+            if i % 3 == 0 {
+                fs::remove_file(root.join(n)).unwrap();
+            }
+            fs::write(root.join(format!("new{i}")), b"").unwrap();
+        }
+        let still = |n: &[u8]| root.join(std::str::from_utf8(n).unwrap()).exists();
+        for i in [0, 1, 250, 251, seen.len() - 1] {
+            dir.seek(seen[i].1);
+            assert_eq!(dir.tell(), seen[i].1);
+            let mut rest = Vec::new();
+            while let Some(name) = dir.read(|e| e.name.to_vec()).unwrap() {
+                // POSIX leaves both open: a name made since may be listed, and
+                // so may one removed since.
+                if still(&name) && !name.starts_with(b"new") {
+                    rest.push(name);
+                }
+            }
+            let mut want: Vec<_> = seen[i + 1..].iter().map(|s| s.0.clone()).filter(|n| still(n)).collect();
+            rest.sort();
+            want.sort();
+            assert_eq!(rest, want, "from position {i}");
+        }
+
+        dir.seek(0);
+        let from_the_start = names(&dir);
+        assert!(from_the_start.contains(&b"new499".to_vec()), "a rewind sees what is there now");
+        assert!(!from_the_start.contains(&b"n000".to_vec()), "and not what is gone");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A listing costs what its length says, and not its square.
+    ///
+    /// `sys_getdents64` asks for a position after every entry, and Darwin's
+    /// `telldir` keeps each one it gives out in a list and searches that list
+    /// for the next. At 24,000 entries that was most of the time.
+    #[test]
+    fn a_listing_costs_the_same_per_entry_however_long_it_is() {
+        let per_entry = |n: usize| {
+            let (root, _) = dir_with(&[&format!("cost{n}")]);
+            for i in 0..n {
+                fs::write(root.join(format!("{i}")), b"").unwrap();
+            }
+            let best = (0..3)
+                .map(|_| {
+                    let dir = HostDir::open(fs::File::open(&root).unwrap().into()).unwrap();
+                    let start = std::time::Instant::now();
+                    let mut count = 0usize;
+                    let mut cookies = 0;
+                    while dir.read(|_| ()).unwrap().is_some() {
+                        cookies += dir.tell();
+                        count += 1;
+                    }
+                    assert_eq!(count, n + 3);
+                    assert_ne!(cookies, 0);
+                    start.elapsed().as_nanos() as f64 / count as f64
+                })
+                .fold(f64::MAX, f64::min);
+            fs::remove_dir_all(root).unwrap();
+            best
+        };
+        let (short, long) = (per_entry(1_500), per_entry(24_000));
+        assert!(long < short * 4.0, "{short:.0} ns an entry in a short listing, {long:.0} in a long one");
+    }
+
     #[test]
     fn a_file_is_not_a_directory_and_its_descriptor_is_not_leaked() {
         let path = std::env::temp_dir().join(format!("hostdir-file-{}", std::process::id()));
