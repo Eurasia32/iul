@@ -123,6 +123,30 @@ count={count} n={n} errno={e}");
         unsafe { libc::munmap(guard, 4096) };
     }
 
+    h.group("a vector count is a register");
+    // Cut to 32 bits this is one vector. `vlen` is an unsigned long.
+    let mut byte = 0u8;
+    let one = libc::iovec { iov_base: (&raw mut byte).cast(), iov_len: 1 };
+    let count = (1u64 << 32) + 1;
+    for (name, nr) in [
+        ("readv", libc::SYS_readv),
+        ("writev", libc::SYS_writev),
+        ("preadv", libc::SYS_preadv),
+        ("pwritev", libc::SYS_pwritev),
+        ("preadv2", libc::SYS_preadv2),
+        ("pwritev2", libc::SYS_pwritev2),
+    ] {
+        let r = unsafe { libc::syscall(nr, fd, &raw const one, count, 0u64, 0u64, 0) };
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        check!(h, r == -1 && e == libc::EINVAL, "{name} of 2^32 + 1 vectors: {r} errno {e}");
+    }
+    let mut pipe = [0i32; 2];
+    unsafe { libc::pipe(pipe.as_mut_ptr()) };
+    let r = unsafe { libc::syscall(libc::SYS_vmsplice, pipe[1], &raw const one, count, 0) };
+    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    check!(h, r == -1 && e == libc::EINVAL, "vmsplice of 2^32 + 1 vectors: {r} errno {e}");
+    unsafe { (libc::close(pipe[0]), libc::close(pipe[1])) };
+
     h.group("ordinary-io-still-works");
     // The controls. None of the above may be satisfied by an io layer that
     // refuses everything.

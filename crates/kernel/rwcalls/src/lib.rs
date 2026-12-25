@@ -55,11 +55,8 @@ pub use syscalls::{
 ///
 /// For a caller that has to refuse a bad array *before* it does anything else
 /// and run the transfer later: `IOCB_CMD_PREADV` is refused at `io_submit`,
-/// while the transfer's own errors are the completion's. `count` is 64-bit
-/// because `aio_nbytes` is, and a count past `u32` is `EINVAL` rather than
-/// truncated into range.
+/// while the transfer's own errors are the completion's.
 pub fn iovec_size(addr: u64, count: u64) -> Result<usize, Errno> {
-    let count = c_uint::try_from(count).map_err(|_| Errno::EINVAL)?;
     read_iovec(addr, count).map(|(_, total)| total)
 }
 

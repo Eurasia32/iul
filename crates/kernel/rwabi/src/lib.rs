@@ -164,7 +164,7 @@ pub fn copy_file_range_len(len: u64) -> u64 {
 /// of the guest's chosen size, so an uncapped count is an allocation the guest
 /// picks — `writev(fd, v, -1)` arrived as 0xffffffff vectors and asked for 68
 /// gigabytes.
-pub const UIO_MAXIOV: u32 = 1024;
+pub const UIO_MAXIOV: u64 = 1024;
 
 /// One vector's length, accumulated into `total`. Returns the length to
 /// actually use, which may be **shorter than asked for**.

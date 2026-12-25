@@ -1,7 +1,5 @@
 //! Guest iovec parsing and scatter/gather operations.
 
-use std::os::raw::c_uint;
-
 use usercopy::GuestMem;
 
 use guest_errno::Errno;
@@ -23,9 +21,10 @@ pub(crate) struct Vector {
 ///
 /// Both bounds matter and neither used to be here:
 ///
-/// - the count arrives as an unsigned 32-bit word, so `writev(fd, v, -1)` asked
-///   for `0xffffffff` vectors, and the 68-gigabyte allocation that followed
-///   failed with `EFAULT` instead of the `EINVAL` Linux answers;
+/// - the count was an unsigned 32-bit word, so `writev(fd, v, -1)` asked for
+///   `0xffffffff` vectors, and the 68-gigabyte allocation that followed failed
+///   with `EFAULT` instead of the `EINVAL` Linux answers. It is the register
+///   since 2026-12-26: cut to 32 bits, `0x1_0000_0001` was one vector;
 /// - `iov_len` is 64 bits on this ABI and was assigned into a `uint_t`, so a
 ///   length of `0x1_0000_0000` became a length of zero and the call moved no
 ///   data while reporting success.
@@ -36,7 +35,7 @@ pub(crate) struct Vector {
 /// because a buffer that big is not mapped — and not from a rule here. This
 /// answered `EINVAL`, for both a single huge vector and a total that added up
 /// to one.
-pub(crate) fn read_iovec(addr: u64, count: c_uint) -> Result<(Vec<Vector>, usize), Errno> {
+pub(crate) fn read_iovec(addr: u64, count: u64) -> Result<(Vec<Vector>, usize), Errno> {
     if count > rwabi::UIO_MAXIOV {
         return Err(Errno::EINVAL);
     }

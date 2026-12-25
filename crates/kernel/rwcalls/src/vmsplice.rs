@@ -44,7 +44,7 @@ pub fn sys_vmsplice(fd_no: c_int, iov_addr: u64, nr_segs: u64, flags: c_uint) ->
         m if m == ffi::O_RDONLY_ => false,
         _ => return Err(Errno::EBADF),
     };
-    let (vectors, total) = read_iovec(iov_addr, nr_segs as c_uint)?;
+    let (vectors, total) = read_iovec(iov_addr, nr_segs)?;
     if total == 0 {
         return Ok(0);
     }
