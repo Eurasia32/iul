@@ -3393,6 +3393,9 @@ msub_store:
     b 2f
 1:  mov x10, #0
 2:
+    // The four flags and nothing else: bits 27:0 are RES0, and what is stored
+    // here is what `mrs` and a signal frame's pstate read back.
+    and w10, w10, #0xf0000000
     str w10, [_cpu, #CPU_nzcv]
     gret
 
