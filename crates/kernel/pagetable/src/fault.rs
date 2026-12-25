@@ -20,7 +20,8 @@
 //! - **A reservation is committed.** A `MAP_NORESERVE` range — V8's heap cage,
 //!   JSC's gigacage — has no page-table entries until something touches it.
 //! - **A copy-on-write is broken.** The page is there and readable; the write
-//!   is what needs a private copy.
+//!   is what needs a private copy -- unless every other address space that had
+//!   the page has let it go, and then it needs nothing but the mark gone.
 //!
 //! # The lock is upgraded, and returning `NULL` instead is not an option
 //!
@@ -221,8 +222,24 @@ fn resolve_absent(held: &mut ReadHeld, page: u64) -> bool {
 /// still copy-on-write, which a concurrent `fork` can do while the lock is
 /// down. See the module comment.
 ///
-/// The read lock is held on entry and on return.
+/// The read lock is held on entry and on return. Out of line: `mem_ptr` is on
+/// every TLB miss, and this is on the first store to a page after a fork.
+#[inline(never)]
 fn break_cow(held: &mut ReadHeld, page: u64) -> bool {
+    // Nobody left to keep it from: a fork whose other side has exited or
+    // called `execve`, which is most of them. The page is this space's as it
+    // stands, and only the mark goes. Under the read lock, since the flags are
+    // atomic and the one thing that could share the page again, a fork of this
+    // space, takes the write side. Every translation of it another thread has
+    // cached is still right -- the page has not moved, and none of them allows
+    // a store.
+    if let Some(entry) = held.space().pt(page)
+        && entry.only_owner()
+    {
+        entry.flags.fetch_and(!ffi::P_COW, Ordering::AcqRel);
+        return false;
+    }
+
     // Allocated before the lock is dropped, so the window is as short as it
     // can be and the failure is reported before anything is changed. A
     // refusal is counted, so a copy-on-write fault the host refused is

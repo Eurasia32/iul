@@ -40,7 +40,7 @@
 //! one in `mmapcalls` and one in this crate's `pt_unmap_always`.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::Arc;
 
 use crate::ffi;
@@ -107,6 +107,13 @@ pub struct Data {
     /// points into and which is not this mapping's to unmap. See
     /// `crate::copies`.
     chunk: Option<Arc<crate::copies::Chunk>>,
+    /// How many entries show each page of private memory, across every address
+    /// space; see [`PtEntry::only_owner`]. Made when an entry is first given a
+    /// second page-table slot, which is the first `fork` for nearly all of it:
+    /// until then each page has one, and there is nothing to keep.
+    ///
+    /// The strong count cannot say it: it counts every page of the mapping.
+    shares: std::sync::OnceLock<Box<[AtomicU32]>>,
 }
 
 /// The file page a private copy was made from.
@@ -180,6 +187,7 @@ impl Data {
             eof: std::sync::OnceLock::new(),
             origin: std::sync::OnceLock::new(),
             chunk,
+            shares: std::sync::OnceLock::new(),
         })
     }
 
@@ -187,6 +195,30 @@ impl Data {
     /// not change: a slot, or the vDSO, which is in this binary's own image.
     pub(crate) fn in_shared_host_page(&self) -> bool {
         self.chunk.is_some() || self.host == crate::vdso_data()
+    }
+
+    /// One more entry shows the page `offset` bytes in: a `fork`'s child, or a
+    /// mapping `mremap` duplicates.
+    ///
+    /// The caller holds the lock of the space it copies the entry from, for
+    /// writing. That is what makes the first call's "one each" true: until it
+    /// returns, no other space has an entry here.
+    fn share(&self, offset: usize) {
+        let pages = self.size.div_ceil(ffi::PAGE_SIZE as usize);
+        let shares = self.shares.get_or_init(|| (0..pages).map(|_| AtomicU32::new(1)).collect());
+        shares[offset >> ffi::PAGE_BITS].fetch_add(1, Relaxed);
+    }
+
+    /// An entry has stopped showing it. `Release`, against [`Data::single`]:
+    /// whatever its address space read through it was read before this.
+    fn unshare(&self, offset: usize) {
+        if let Some(shares) = self.shares.get() {
+            shares[offset >> ffi::PAGE_BITS].fetch_sub(1, Release);
+        }
+    }
+
+    fn single(&self, offset: usize) -> bool {
+        self.shares.get().is_none_or(|shares| shares[offset >> ffi::PAGE_BITS].load(Acquire) == 1)
     }
 
     pub fn host(&self) -> *mut c_void {
@@ -340,7 +372,8 @@ impl PtEntry {
     /// answers what it pointed at. [`crate::tree::put`] is the caller, which
     /// counts what is mapped.
     pub(crate) fn put(&mut self, data: Arc<Data>, offset: usize, flags: u32) -> Option<Arc<Data>> {
-        let was = self.data.replace(data);
+        let was = self.take_data();
+        self.data = Some(data);
         self.offset = offset;
         self.set_flags(flags);
         was
@@ -349,7 +382,41 @@ impl PtEntry {
     /// Unmaps this page. The returned handle is the reference the entry held;
     /// dropping it is what can run [`Data::drop`].
     pub(crate) fn take_data(&mut self) -> Option<Arc<Data>> {
-        self.data.take()
+        let data = self.data.take()?;
+        data.unshare(self.offset);
+        Some(data)
+    }
+
+    /// Private memory this kernel made: anonymous, or a copy of a file's page.
+    /// Not a page of a file, which is the file's however few map it, and not
+    /// the vDSO.
+    fn private_memory(&self) -> bool {
+        let flags = self.flags();
+        flags & ffi::P_SHARED == 0
+            && (flags & ffi::P_ANONYMOUS != 0 || self.data.as_ref().is_some_and(|d| d.chunk.is_some()))
+    }
+
+    /// The mapping, for a second entry that is to show the same page, which is
+    /// counted. The caller holds this entry's space for writing; see
+    /// [`Data::share`].
+    pub(crate) fn duplicate(&self) -> Arc<Data> {
+        let data = self.data.as_ref().expect("a mapped page has a mapping");
+        if self.private_memory() {
+            data.share(self.offset);
+        }
+        Arc::clone(data)
+    }
+
+    /// Whether this is the only entry, in any address space, showing a page of
+    /// private memory: a store may go where it is, copy-on-write or not.
+    ///
+    /// True under either side of this space's lock and until it is let go,
+    /// because the only way to a second entry is copying this one, which takes
+    /// the write side. What the others did with the page is over: each let its
+    /// entry go under its own space's write lock, with no thread of that space
+    /// inside it, and the count carries that here.
+    pub(crate) fn only_owner(&self) -> bool {
+        self.private_memory() && self.data.as_ref().is_some_and(|d| d.single(self.offset))
     }
 
     /// The host address of this page: the mapping's base plus the entry's

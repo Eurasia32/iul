@@ -331,10 +331,13 @@ impl SpaceMut<'_> {
                 // until 2026-12-25, and a `write(2)` from such a page was a
                 // SIGSEGV in the emulator.
                 //
-                // A copy-on-write page is never written where it is: a store
-                // breaks the copy first. Asking the host for write there is
-                // refused outright for a private file page, which is a shared
-                // read-only host mapping of the file (realfs's `map`).
+                // A private file page is never written where it is: a store
+                // breaks the copy first, and asking the host for write there
+                // is refused outright, since it is a shared read-only host
+                // mapping of the file (realfs's `map`). It is the one kind
+                // that is copy-on-write and not anonymous. A copy-on-write
+                // page of anonymous memory is written where it is once nobody
+                // else has it, by which time nobody asks the host again.
                 //
                 // And a copy's host page is never changed at all: it holds
                 // other mappings' copies too (`crate::copies`).
@@ -356,8 +359,8 @@ impl SpaceMut<'_> {
                         .and_then(|d| d.fd())
                         .is_some_and(|fd| fd.flags() & ffi::O_ACCMODE_ != ffi::O_RDONLY_);
                     let mut prot = libc::PROT_READ;
-                    if new & ffi::P_COW == 0
-                        && (flags & ffi::P_WRITE != 0 || new & ffi::P_ANONYMOUS != 0 || file_writable)
+                    if new & ffi::P_ANONYMOUS != 0
+                        || (new & ffi::P_COW == 0 && (flags & ffi::P_WRITE != 0 || file_writable))
                     {
                         prot |= libc::PROT_WRITE;
                     }
@@ -460,7 +463,7 @@ impl SpaceMut<'_> {
             // Everything read out of `from` before `put` takes the tree
             // mutably -- which the borrow checker insists on: the two entries are
             // in one address space and may share a leaf.
-            let data = Arc::clone(from.data().expect("a mapped page has a mapping"));
+            let data = from.duplicate();
             let (offset, flags) = (from.offset, from.flags());
             // P_CODE is not inherited: the destination pages have no compiled
             // blocks yet and asbestos re-marks on the first compile. Copying it
@@ -541,7 +544,7 @@ impl SpaceMut<'_> {
             if entry.flags() & ffi::P_SHARED == 0 {
                 entry.add_flags(ffi::P_COW);
             }
-            let data = Arc::clone(entry.data().expect("a mapped page has a mapping"));
+            let data = entry.duplicate();
             // Not P_CODE: the child's asbestos has no blocks for this page yet
             // and re-marks on its own first compile. Not P_LOCKED: a lock is
             // the process's, and Linux clears VM_LOCKED in the child.
