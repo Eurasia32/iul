@@ -20,8 +20,10 @@ pub fn generic_renameat(
     let (src_full, dst_full) = (src.path.clone_buf(), dst.path.clone_buf());
     let mount = Mount::of(&mut src.path);
     let dst_mount = Mount::of(&mut dst.path);
-    if let Err(e) = may_rename(&mount, &src, &src_full, &dst_mount, &dst, &dst_full, flags) {
-        return e;
+    match may_rename(&mount, &src, &src_full, &dst_mount, &dst, &dst_full, flags) {
+        Ok(true) => {}
+        Ok(false) => return 0,
+        Err(e) => return e,
     }
     let err = mount
             .fs()
@@ -49,7 +51,7 @@ mount.get(), src.path.as_cstr(), dst.path.as_cstr(), flags);
 
 /// Whether the two names may be renamed, in the order Linux's `do_renameat2`
 /// asks. `src` and `dst` are relative to their mounts and the two `_full` paths
-/// are the guest's.
+/// are the guest's. `Ok(false)` is a rename that has nothing to do.
 ///
 /// Measured by `fs_conformance`'s `last-component` and `rename-kinds`, and by
 /// `path_probe`.
@@ -61,7 +63,7 @@ fn may_rename(
     dst: &Entry,
     dst_full: &PathBuf,
     flags: c_uint,
-) -> Result<(), c_int> {
+) -> Result<bool, c_int> {
     if mount.as_ptr() != dst_mount.as_ptr() {
         return Err(errno::EXDEV);
     }
@@ -75,11 +77,6 @@ fn may_rename(
     if dst.last != path::Last::Name {
         return Err(if noreplace { errno::EEXIST } else { errno::EBUSY });
     }
-    // The source leaves its directory and a name goes into the destination's,
-    // so **both** parents need write permission -- the destination either way,
-    // because replacing an existing name changes that directory too.
-    path::check_parent_writable(src_full.bytes(), path::ParentWrite::IfPresent)?;
-    path::check_parent_writable(dst_full.bytes(), path::ParentWrite::Always)?;
     if fs_mounttable::contains_mount_point(src_full.as_cstr()) {
         return Err(errno::EBUSY);
     }
@@ -91,22 +88,44 @@ fn may_rename(
     // A trailing slash is a claim that the name is a directory: what is moved
     // has to be one, whichever of the two it was written on. An exchange moves
     // both, so there each name answers for itself.
-    let not_a_directory = |st: &ffi::statbuf| st.mode & S_IFMT != S_IFDIR;
-    if exchange {
-        if dst.slash && not_a_directory(&dst_stat?) {
-            return Err(errno::ENOTDIR);
-        }
-    } else if dst.slash && not_a_directory(&src_stat) {
+    let is_dir = |st: &ffi::statbuf| is(st.mode, S_IFDIR);
+    let slash_on_the_source = src.slash || dst.slash && !exchange;
+    if slash_on_the_source && !is_dir(&src_stat) || exchange && dst.slash && !is_dir(&dst_stat?) {
         return Err(errno::ENOTDIR);
     }
-    if src.slash && not_a_directory(&src_stat) {
-        return Err(errno::ENOTDIR);
+    // One name twice, or two names of one file: POSIX has rename do nothing
+    // and say it did, so both names stay and no watcher hears of a move. The
+    // filesystems know it too, under their own locks, but only this can say so
+    // for a host whose rename does otherwise.
+    //
+    // Two names need two links, and a directory has no second one. The same
+    // file at another spelling without that is `readme` found by asking for
+    // `README`, on a host volume that ignores case, and renaming it is how the
+    // spelling is changed.
+    let one_file = dst_stat.is_ok_and(|st| (st.dev, st.inode) == (src_stat.dev, src_stat.inode));
+    let linked_twice = !is_dir(&src_stat) && src_stat.nlink > 1;
+    if one_file && (src.path.bytes() == dst.path.bytes() || linked_twice) {
+        return Ok(false);
+    }
+    // The source leaves its directory and a name goes into the destination's,
+    // so **both** parents need write permission -- the destination either way,
+    // because replacing an existing name changes that directory too.
+    for name in [src_full, dst_full] {
+        path::check_parent_writable(name.bytes(), path::ParentWrite::Always)?;
     }
     // Both ends: the source leaves its directory, and an existing destination is
     // removed from its own. sticky_check answers Ok for a destination that does
     // not exist yet, which is the common case.
     sticky_check(src_full)?;
-    sticky_check(dst_full)
+    sticky_check(dst_full)?;
+    // Linux's `may_delete`: only a directory replaces a directory, and only an
+    // empty one is replaced, which the filesystem knows.
+    match dst_stat {
+        Ok(_) if exchange => Ok(true),
+        Ok(st) if is_dir(&src_stat) && !is_dir(&st) => Err(errno::ENOTDIR),
+        Ok(st) if !is_dir(&src_stat) && is_dir(&st) => Err(errno::EISDIR),
+        _ => Ok(true),
+    }
 }
 
 pub fn symlink_at(

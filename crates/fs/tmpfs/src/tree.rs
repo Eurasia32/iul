@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::contents::Contents;
-use crate::errno::{EEXIST, EINVAL, ENOENT, ENOTDIR, ENOTEMPTY, Result};
+use crate::errno::{EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY, Result};
 
 /// Longest single path component, matching `MAX_NAME` in `kernel/fs.h`.
 pub const MAX_NAME: usize = 256;
@@ -420,7 +420,7 @@ pub(crate) fn unlink_from(parent: &Arc<Dirent>, name: &[u8], want_dir: bool) -> 
     } else if is_dir {
         // Linux reports EISDIR here on most filesystems; the VFS above turns
         // an unlink of a directory away before it reaches us, but be explicit.
-        return Err(crate::errno::EISDIR);
+        return Err(EISDIR);
     }
     children.remove_named(name);
     drop(children);
@@ -431,11 +431,6 @@ pub(crate) fn unlink_from(parent: &Arc<Dirent>, name: &[u8], want_dir: bool) -> 
     Ok(())
 }
 
-/// Move `old_name` in `old_parent` to `new_name` in `new_parent`.
-///
-/// A new entry is created rather than the old one being mutated, because a
-/// `Dirent`'s parent and name are immutable. The inode is shared, so an fd open
-/// across the rename keeps reading the same file.
 /// Whether `node` is `start` or any directory above it.
 ///
 /// Moving a directory under itself detaches the subtree, and both a rename and
@@ -452,10 +447,52 @@ fn is_ancestor(node: &Arc<Dirent>, start: &Arc<Dirent>) -> bool {
     false
 }
 
-/// `renameat2`'s flags, as the guest spells them (`kernel/fs.h`).
+/// `renameat2`'s flags, as the guest spells them.
 pub const RENAME_NOREPLACE: u32 = 1 << 0;
 pub const RENAME_EXCHANGE: u32 = 1 << 1;
 
+/// One rename at a time, over every tmpfs: Linux's `s_vfs_rename_mutex`.
+///
+/// A rename decides from where things are -- is the source above the
+/// destination, are the two directories one -- and another one moving them
+/// makes the decision about a tree that is gone. It is also what lets [`Both`]
+/// hold two directories: the order it takes them in depends on which is above
+/// the other, and only a rename changes that.
+static RENAMES: Mutex<()> = Mutex::new(());
+
+/// The children of the two directories a rename works on, held together, so
+/// that nobody sees the entry in neither or a replaced name missing.
+///
+/// Taken from the top of the tree down, which is the order [`unlink_from`]
+/// takes a directory and the one it removes. Two directories neither of which
+/// is above the other are never both held by anything else.
+struct Both<'a> {
+    old: MutexGuard<'a, Children>,
+    /// `None` when it is the same directory.
+    new: Option<MutexGuard<'a, Children>>,
+}
+
+impl<'a> Both<'a> {
+    fn hold(_one: &MutexGuard<'_, ()>, old: &'a Arc<Dirent>, new: &'a Arc<Dirent>) -> Both<'a> {
+        if Arc::ptr_eq(old, new) {
+            return Both { old: old.children(), new: None };
+        }
+        if is_ancestor(new, old) {
+            let new = new.children();
+            return Both { old: old.children(), new: Some(new) };
+        }
+        let old = old.children();
+        Both { old, new: Some(new.children()) }
+    }
+
+    /// The destination's.
+    fn dest(&mut self) -> &mut Children {
+        self.new.as_deref_mut().unwrap_or(&mut self.old)
+    }
+}
+
+/// Move `old_name` in `old_parent` to `new_name` in `new_parent`, or swap the
+/// two. Nothing observes a step in between.
 pub fn rename(
     old_parent: &Arc<Dirent>,
     old_name: &[u8],
@@ -466,76 +503,75 @@ pub fn rename(
     if !old_parent.is_dir() || !new_parent.is_dir() {
         return Err(ENOTDIR);
     }
-    let source = old_parent.children().lookup(old_name).ok_or(ENOENT)?;
+    let one = RENAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut both = Both::hold(&one, old_parent, new_parent);
+    let source = both.old.lookup(old_name).ok_or(ENOENT)?;
+    let target = both.dest().lookup(new_name);
+    let exchange = flags & RENAME_EXCHANGE != 0;
 
-    // RENAME_EXCHANGE swaps two names that both already exist, and its whole
-    // value is that nothing observes an intermediate state -- so it is done
-    // here, under the same locks, rather than as two renames.
-    if flags & RENAME_EXCHANGE != 0 {
-        let target = new_parent.children().lookup(new_name).ok_or(ENOENT)?;
-        // Exchanging a directory with something inside it would detach a
-        // subtree just as a rename into it would, and in both directions.
-        if (source.is_dir() && is_ancestor(&source, new_parent))
-            || (target.is_dir() && is_ancestor(&target, old_parent))
-        {
-            return Err(EINVAL);
-        }
-        if Arc::ptr_eq(&source, &target) {
-            return Ok(());
-        }
-        // Swap where each one sits. The children maps keep pointing at the
-        // same two Dirents, so an open descriptor -- which holds an Arc to the
-        // directory rather than to its name -- follows the entry it opened.
-        let (src_index, dst_index) = (source.index(), target.index());
-        {
-            let mut a = source.place();
-            let mut b = target.place();
-            std::mem::swap(&mut a.name, &mut b.name);
-            std::mem::swap(&mut a.index, &mut b.index);
-            std::mem::swap(&mut a.parent, &mut b.parent);
-        }
-        if Arc::ptr_eq(old_parent, new_parent) {
-            let mut children = old_parent.children();
-            children.by_index.insert(src_index, Arc::clone(&target));
-            children.by_index.insert(dst_index, Arc::clone(&source));
-        } else {
-            old_parent
-                .children()
-                .by_index
-                .insert(src_index, Arc::clone(&target));
-            new_parent
-                .children()
-                .by_index
-                .insert(dst_index, Arc::clone(&source));
-        }
-        return Ok(());
-    }
-
-    // Renaming a directory into its own subtree would detach that subtree.
-    if source.is_dir() && is_ancestor(&source, new_parent) {
-        return Err(EINVAL);
-    }
-
-    // Replacing an existing destination is allowed.
-    //
-    // The lookup is bound to its own statement on purpose: as the tail of an
-    // `if let` scrutinee, the temporary MutexGuard would live until the end of
-    // the block, and unlink_from below locks the same children — a deadlock
-    // against ourselves.
-    let existing = new_parent.children().lookup(new_name);
-    if let Some(existing) = existing {
+    match &target {
+        None if exchange => return Err(ENOENT),
         // RENAME_NOREPLACE is the atomic create-if-absent a lock file uses.
         // The check has to be here, holding what the move below holds: done by
         // the caller it would be a lookup and then a rename, which is the race
         // the flag exists to remove.
-        if flags & RENAME_NOREPLACE != 0 {
-            return Err(EEXIST);
+        Some(_) if flags & RENAME_NOREPLACE != 0 => return Err(EEXIST),
+        _ => {}
+    }
+    // Moving a directory to somewhere inside itself would detach the subtree,
+    // and an exchange moves both.
+    let above = |node: &Arc<Dirent>, dir: &Arc<Dirent>| node.is_dir() && is_ancestor(node, dir);
+    if above(&source, new_parent) {
+        return Err(EINVAL);
+    }
+    if let Some(target) = &target {
+        if above(target, old_parent) {
+            // What it would replace has the source somewhere in it.
+            return Err(if exchange { EINVAL } else { ENOTEMPTY });
         }
-        let want_dir = existing.is_dir();
-        if want_dir && !existing.children().is_empty() {
-            return Err(ENOTEMPTY);
+        // Two names of one file, or one name twice: nothing to do, and both
+        // stay. This went on to unlink the destination and put the source
+        // there, which left a file renamed onto itself with no links.
+        if Arc::ptr_eq(&source.inode, &target.inode) {
+            return Ok(());
         }
-        unlink_from(new_parent, new_name, want_dir)?;
+    }
+
+    // Read before anything moves: an entry is taken out by the index it has
+    // and not by its name, which is about to change.
+    let old_index = source.index();
+    match target {
+        // RENAME_EXCHANGE: swap where each one sits. The children maps keep
+        // pointing at the same two Dirents, so an open descriptor -- which
+        // holds an Arc to the directory rather than to its name -- follows the
+        // entry it opened.
+        Some(target) if exchange => {
+            let new_index = target.index();
+            {
+                let mut a = source.place();
+                let mut b = target.place();
+                std::mem::swap(&mut a.name, &mut b.name);
+                std::mem::swap(&mut a.index, &mut b.index);
+                std::mem::swap(&mut a.parent, &mut b.parent);
+            }
+            both.old.by_index.insert(old_index, target);
+            both.dest().by_index.insert(new_index, source);
+            return Ok(());
+        }
+        // A directory replaces an empty directory, and anything else replaces
+        // anything else: Linux's `may_delete`. Neither was asked, so a file
+        // was replaced by a directory and an empty directory by a file.
+        Some(target) => {
+            match (source.is_dir(), target.is_dir()) {
+                (true, false) => return Err(ENOTDIR),
+                (false, true) => return Err(EISDIR),
+                (true, true) if !target.children().is_empty() => return Err(ENOTEMPTY),
+                _ => {}
+            }
+            both.dest().by_index.remove(&target.index());
+            target.inode.lock().nlink -= 1;
+        }
+        None => {}
     }
 
     // Move the entry rather than replace it.
@@ -546,33 +582,19 @@ pub fn rename(
     // while something was reading it stopped returning entries, and anything
     // resolved relative to that descriptor stopped finding them. A descriptor
     // refers to the directory, not to its name.
-    // Out of the old parent by the index it has there, read before the place
-    // below overwrites it. By index and not by name: the two parents may be
-    // the same directory, in which case the name is about to be taken.
-    let old_index = source.index();
-    {
-        let mut old_children = old_parent.children();
-        old_children.by_index.remove(&old_index);
-    }
-    let index = {
-        // Taken after the guard above is dropped: a rename within one
-        // directory has old_parent and new_parent as the same Dirent, and
-        // holding its children twice is a deadlock against ourselves.
-        let mut children = new_parent.children();
-        let index = children.next_index;
-        children.next_index += 1;
-        children.by_index.insert(index, Arc::clone(&source));
-        index
-    };
+    both.old.by_index.remove(&old_index);
+    let children = both.dest();
+    let index = children.next_index;
+    children.next_index += 1;
     {
         let mut place = source.place();
         place.name = new_name.to_vec();
         place.index = index;
         place.parent = Arc::downgrade(new_parent);
     }
+    children.by_index.insert(index, source);
+    drop(both);
     // nlink is untouched: the entry moved, it was not unlinked and relinked.
-    // The old code's link_into/unlink_from pair cancelled out to the same
-    // thing, by a longer route.
     old_parent.inode.lock().touch_mtime();
     if !Arc::ptr_eq(old_parent, new_parent) {
         new_parent.inode.lock().touch_mtime();

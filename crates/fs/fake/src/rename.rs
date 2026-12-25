@@ -84,6 +84,14 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
 
     let db = mount_db(mount);
     let mut tx = db.write();
+    // Two names of one file: the host's rename does nothing and answers 0, and
+    // moving the row all the same left the source a host file with no row --
+    // not there to the guest, and in the way of making it again.
+    let inode = tx.path_inode(src_c.to_bytes());
+    if inode != 0 && inode == tx.path_inode(dst_c.to_bytes()) {
+        tx.rollback();
+        return 0;
+    }
     if exchange {
         tx.exchange(src_c.to_bytes(), dst_c.to_bytes());
     } else {

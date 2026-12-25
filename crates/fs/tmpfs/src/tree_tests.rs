@@ -255,6 +255,59 @@ fn indices_are_monotonic_so_seekdir_keeps_meaning_the_same_entry() {
     assert!(d.index() > b_index, "an index must not be reused");
 }
 
+/// Replacing the directory the source is in, which the source keeps from being
+/// empty. Asked before the destination's children are locked to see: they are
+/// what the source was found in.
+#[test]
+fn an_entry_does_not_replace_the_directory_it_is_in() {
+    let root = root();
+    let a = link_into(&root, b"a", dir_inode()).unwrap();
+    let b = link_into(&a, b"b", dir_inode()).unwrap();
+    link_into(&b, b"c", dir_inode()).unwrap();
+    assert_eq!(rename(&a, b"b", &root, b"a", 0), Err(ENOTEMPTY));
+    assert_eq!(rename(&b, b"c", &root, b"a", 0), Err(ENOTEMPTY));
+    assert_eq!(rename(&b, b"c", &root, b"a", RENAME_EXCHANGE), Err(EINVAL));
+    // Out of it and up is an ordinary move.
+    rename(&b, b"c", &root, b"c", 0).unwrap();
+    assert!(b.children().is_empty() && root.children().lookup(b"c").is_some());
+}
+
+/// Renames against each other and against removals of the same names, in two
+/// directories one inside the other: every file made is in one place or in
+/// none, and nothing waits for ever.
+#[test]
+fn renames_and_removals_do_not_lose_an_entry_or_each_other() {
+    let root = root();
+    let sub = link_into(&root, b"sub", dir_inode()).unwrap();
+    let inode = file_inode();
+    link_into(&root, b"f", Arc::clone(&inode)).unwrap();
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let (root, sub, inode) = (&root, &sub, &inode);
+            s.spawn(move || {
+                for i in 0..20_000 {
+                    let (from, to) = if (i + t) % 2 == 0 { (root, sub) } else { (sub, root) };
+                    let _ = rename(from, b"f", to, b"f", 0);
+                    match t {
+                        // Holds `root` and then a directory in it.
+                        0 => {
+                            if unlink_from(root, b"other", true).is_err() {
+                                let _ = link_into(root, b"other", dir_inode());
+                            }
+                        }
+                        1 if i % 64 == 0 && unlink_from(root, b"f", false).is_ok() => {
+                            link_into(sub, b"f", Arc::clone(inode)).expect("nobody else has it");
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    let found = [&root, &sub].iter().filter(|d| d.children().lookup(b"f").is_some()).count();
+    assert_eq!((found, inode.lock().nlink), (1, 1));
+}
+
 fn nlink(e: &Arc<Dirent>) -> u32 {
     e.inode.lock().nlink
 }
@@ -269,7 +322,7 @@ fn a_directory_and_a_file_do_not_replace_each_other() {
     link_into(&root, b"dir", dir_inode()).unwrap();
 
     assert_eq!(rename(&root, b"dir", &root, b"file", 0), Err(ENOTDIR));
-    assert_eq!(rename(&root, b"file", &root, b"dir", 0), Err(crate::errno::EISDIR));
+    assert_eq!(rename(&root, b"file", &root, b"dir", 0), Err(EISDIR));
     assert!(!root.children().lookup(b"file").unwrap().is_dir());
     assert!(root.children().lookup(b"dir").unwrap().is_dir());
 
