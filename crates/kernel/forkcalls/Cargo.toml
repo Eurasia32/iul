@@ -60,3 +60,5 @@ kernel-boot = { path = "../boot" }
 realfs = { path = "../../fs/realfs" }
 asbestos-gadgets = { path = "../../asbestos/gadgets" }
 kernel-pidfd = { path = "../pidfd" }
+kernel-exitcalls = { path = "../exitcalls" }
+kernel-waitcalls = { path = "../waitcalls" }

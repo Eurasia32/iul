@@ -80,8 +80,8 @@ pub use pids::{
 /// assembled and before which no guest thread exists.
 static RUN_HOOKS: OnceLock<RunHooks> = OnceLock::new();
 
-/// What [`RUN_HOOKS`] holds. A struct rather than two `OnceLock`s: both are
-/// installed by the same line, and one missing would be as quiet as the other.
+/// What [`RUN_HOOKS`] holds. A struct rather than a `OnceLock` each: all are
+/// installed by the same line, and one missing would be as quiet as the others.
 #[derive(Clone, Copy)]
 pub struct RunHooks {
     /// This thread has to leave -- its group is exiting, or another
@@ -92,6 +92,12 @@ pub struct RunHooks {
     /// # Safety
     /// Called on a guest thread with `current` set.
     pub handle_interrupt: unsafe fn(std::ffi::c_int),
+    /// End the process of a task the host had no thread for; see
+    /// [`task_start`].
+    ///
+    /// # Safety
+    /// The task is published, complete and was never started.
+    pub never_ran: unsafe fn(*mut ffi::task),
 }
 
 /// Install them. See [`RUN_HOOKS`].
@@ -184,12 +190,13 @@ impl Starting {
     }
 }
 
-/// Start a task on a host thread of its own.
+/// Start a task on a host thread of its own. `false` when the host will not
+/// make one -- a process may have only so many, 4096 on a Mac -- with the task
+/// as it was.
 ///
 /// # Safety
 /// `task` is a fully built task that has not been started.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn task_start(task: *mut ffi::task) {
+pub(crate) unsafe fn start(task: *mut ffi::task) -> bool {
     use std::os::unix::thread::JoinHandleExt;
     // The new thread inherits this mask and unblocks the wake signal itself
     // once its thread-locals exist. Restored here whatever happens: a caller
@@ -201,11 +208,39 @@ pub unsafe extern "C" fn task_start(task: *mut ffi::task) {
     // Detached by dropping the handle: nothing joins a guest thread. What a
     // group exit waits for is crates/kernel/hostthreads' count, notified by
     // the cleanup handler.
-    match spawned {
-        // SAFETY: the caller's contract; the thread may already be running it,
-        // and `thread` is a cell for exactly that.
-        Ok(handle) => unsafe { (*task).thread.set(handle.as_pthread_t()) },
-        Err(_) => die("could not create thread"),
+    let Ok(handle) = spawned else {
+        return false;
+    };
+    // SAFETY: the caller's contract; the thread may already be running it,
+    // and `thread` is a cell for exactly that.
+    unsafe { (*task).thread.set(handle.as_pthread_t()) };
+    true
+}
+
+/// Start a task an embedder built, on a host thread of its own.
+///
+/// **It cannot say that it failed**, so the process it was given does: when the
+/// host has no thread for it the process ends as if killed by `SIGKILL`, on
+/// this thread and before this returns -- the exit hook is called with its pid
+/// and status 9, and its descriptors, its terminal and its memory go the way
+/// an exit's do. It aborted the application, with every other session in it,
+/// until 2026-12-25; that is still the answer for init, which there is no
+/// guest without.
+///
+/// # Safety
+/// `task` is a fully built task that has not been started.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn task_start(task: *mut ffi::task) {
+    // SAFETY: the caller's contract.
+    if !unsafe { start(task) } {
+        // SAFETY: as above, and still nothing else's to run.
+        if unsafe { (*task).pid() } == 1 {
+            die("could not create a thread for init");
+        }
+        // SAFETY: as above; an embedder's task is published by the call that
+        // made it.
+        unsafe { (run_hooks().never_ran)(task) };
+        return;
     }
     // The task runs on that thread now, not this one. An embedder starts a
     // session with `task_start(current)` -- `become_new_init_child` bound it

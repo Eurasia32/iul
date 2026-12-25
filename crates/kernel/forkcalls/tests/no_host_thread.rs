@@ -137,6 +137,33 @@ fn a_clone_with_no_host_thread_is_eagain_and_leaves_nothing() {
     assert_eq!(forkcalls::sys_clone3(page + 64, 64), Err(Errno::EAGAIN), "clone3");
     assert_eq!(kernel(), before, "clone3: what it left behind");
 
+    // An embedder's session, which `task_start` cannot answer an error for:
+    // the process ends as if killed, and the exit hook and its parent hear it.
+    exitcalls::set_exit_hook(exited);
+    let init = taskview::current();
+    assert_eq!(kernel_boot::become_new_init_child(), 0);
+    let pid = taskview::current_pid();
+    // SAFETY: the task just made, bound to this thread and never started.
+    unsafe { taskcalls::task_start(taskview::current()) };
+    assert_eq!(*EXITED.lock().unwrap(), [(pid, 9)], "the exit hook, before task_start returned");
+    assert!(taskview::current().is_null(), "this thread is not the dead process");
+    // SAFETY: init, which has been here all along.
+    unsafe { taskview::bind_current(init) };
+    let status = page + 128;
+    assert_eq!(waitcalls::sys_wait4(pid, status, 0, 0), Ok(pid));
+    let mut word = [0u8; 4];
+    assert_eq!(usercopy::usermem::read_current(status, &mut word), 0);
+    assert_eq!(i32::from_le_bytes(word), 9, "killed by SIGKILL");
+    fs_fdobj::syscall_refs_drain();
+    assert_eq!(kernel(), before, "a session that never ran: what it left behind");
+
     drop(crowd);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What the exit hook was told: each pid and status.
+static EXITED: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+
+extern "C" fn exited(pid: i32, status: i32) {
+    EXITED.lock().unwrap().push((pid, status));
 }

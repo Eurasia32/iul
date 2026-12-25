@@ -314,12 +314,18 @@ impl Unstarted {
         unsafe { kernel_pids::Task::from_raw(pids, self.as_ptr()) }.expect("an owned task is not null")
     }
 
-    /// Run it on a host thread of its own, which owns it from then on.
-    pub fn start(self) {
-        let task = self.into_raw();
+    /// Run it on a host thread of its own, which owns it from then on. Given
+    /// back when the host will not make one, for the caller to undo; `clone`
+    /// answers `EAGAIN`, as Linux does for a thread it cannot make.
+    pub fn start(self) -> Result<(), Unstarted> {
         // SAFETY: published and complete, and never started: that is this
         // type.
-        unsafe { task_start(task) };
+        if unsafe { crate::start(self.as_ptr()) } {
+            self.into_raw();
+            Ok(())
+        } else {
+            Err(self)
+        }
     }
 
     /// Give up ownership to a caller that runs the task itself -- the boot
