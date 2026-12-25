@@ -83,8 +83,8 @@ fn the_whole_low_four_gigabytes_is_one_l0_child_and_four_l1_children() {
 #[test]
 fn the_nodes_near_the_leaves_are_small() {
     assert_eq!((size_of::<L0>(), size_of::<L1>()), (4096, 4096));
-    assert_eq!((size_of::<L2>(), size_of::<L3>()), (512, 512));
-    assert_eq!(size_of::<Leaf>(), 64 * size_of::<PtEntry>() + 8);
+    assert_eq!((size_of::<L2>(), size_of::<L3>()), (512, 576));
+    assert_eq!(size_of::<Leaf>(), 1024, "the allocator has nothing between this and 1536");
     assert_eq!(size_of::<Option<Box<Leaf>>>(), size_of::<*mut ()>());
 }
 

@@ -48,7 +48,7 @@ pub(crate) const fn index(page: u64, level: usize) -> usize {
 // The tree
 // ---------------------------------------------------------------------------
 
-/// An interior node: L0 to L3. An `Option<Box<_>>` that is `None` is a null pointer, so an
+/// An interior node: L0 to L2. An `Option<Box<_>>` that is `None` is a null pointer, so an
 /// empty one is zeroes.
 pub(crate) struct Interior<T, const N: usize> {
     pub(crate) children: [Option<Box<T>>; N],
@@ -60,17 +60,21 @@ impl<T, const N: usize> Interior<T, N> {
     }
 }
 
-/// The leaves: 64 entries, allocated together.
-pub(crate) struct Leaf {
-    entries: [PtEntry; LEAF_PAGES],
-    /// How many of them are mapped, so that a walk can pass over a leaf that
+/// The entries of 64 pages, allocated together: a kilobyte, and nothing beside them, for
+/// the host's allocator has the next size at one and a half.
+pub(crate) type Leaf = [PtEntry; LEAF_PAGES];
+
+/// The node that has the leaves.
+pub(crate) struct L3 {
+    leaves: [Option<Box<Leaf>>; 1 << BITS[3]],
+    /// How many pages of each are mapped, so that a walk can pass over a leaf that
     /// is empty -- one stays allocated once its pages are unmapped -- and the
     /// search for a hole over one that is full. [`put`] and [`entry_del`] keep
     /// it, and are the only two that fill or empty an entry.
-    mapped: usize,
+    mapped: [u8; 1 << BITS[3]],
 }
+const _: () = assert!(LEAF_PAGES <= u8::MAX as usize);
 
-pub(crate) type L3 = Interior<Leaf, { 1 << BITS[3] }>;
 pub(crate) type L2 = Interior<L3, { 1 << BITS[2] }>;
 pub(crate) type L1 = Interior<L2, { 1 << BITS[1] }>;
 pub(crate) type L0 = Interior<L1, { 1 << BITS[0] }>;
@@ -89,19 +93,18 @@ fn slot(l0: &L0, page: u64) -> Option<&PtEntry> {
     let l1 = l0.children[index(page, 0)].as_deref()?;
     let l2 = l1.children[index(page, 1)].as_deref()?;
     let l3 = l2.children[index(page, 2)].as_deref()?;
-    let leaf = l3.children[index(page, 3)].as_deref()?;
-    Some(&leaf.entries[index(page, LEAF)])
+    let leaf = l3.leaves[index(page, 3)].as_deref()?;
+    Some(&leaf[index(page, LEAF)])
 }
 
-/// The leaf `page` is in, for writing; `None` as [`slot`].
-fn leaf_mut(l0: &mut L0, page: u64) -> Option<&mut Leaf> {
+/// The node over the leaf `page` is in, for writing; `None` as [`slot`].
+fn l3_mut(l0: &mut L0, page: u64) -> Option<&mut L3> {
     if page >= ffi::MEM_PAGES {
         return None;
     }
     let l1 = l0.children[index(page, 0)].as_deref_mut()?;
     let l2 = l1.children[index(page, 1)].as_deref_mut()?;
-    let l3 = l2.children[index(page, 2)].as_deref_mut()?;
-    l3.children[index(page, 3)].as_deref_mut()
+    l2.children[index(page, 2)].as_deref_mut()
 }
 
 /// The entry for `page`, or `None` when nothing is mapped there.
@@ -135,15 +138,12 @@ pub(crate) fn put(
     // produced, while keeping the leaf allocation typed and safe. `from_fn`
     // rather than a repeated `Default`: an entry holds an atomic and so is not
     // `Copy`.
-    let l3 = l2.children[index(page, 2)].get_or_insert_with(Interior::new);
-    let leaf = l3.children[index(page, 3)].get_or_insert_with(|| {
-        Box::new(Leaf {
-            entries: std::array::from_fn(|_| PtEntry::default()),
-            mapped: 0,
-        })
-    });
-    let was = leaf.entries[index(page, LEAF)].put(data, offset, flags);
-    leaf.mapped += usize::from(was.is_none());
+    let l3 = l2.children[index(page, 2)]
+        .get_or_insert_with(|| Box::new(L3 { leaves: [const { None }; _], mapped: [0; _] }));
+    let at = index(page, 3);
+    let leaf = l3.leaves[at].get_or_insert_with(|| Box::new(std::array::from_fn(|_| PtEntry::default())));
+    let was = leaf[index(page, LEAF)].put(data, offset, flags);
+    l3.mapped[at] += u8::from(was.is_none());
     was
 }
 
@@ -155,9 +155,10 @@ pub(crate) fn put(
 /// can run [`crate::Data::drop`].
 #[must_use = "this is the entry's reference; dropping it is the unmap"]
 pub(crate) fn entry_del(l0: &mut L0, page: u64) -> Option<Arc<crate::Data>> {
-    let leaf = leaf_mut(l0, page)?;
-    let was = leaf.entries[index(page, LEAF)].take_data();
-    leaf.mapped -= usize::from(was.is_some());
+    let l3 = l3_mut(l0, page)?;
+    let at = index(page, 3);
+    let was = l3.leaves[at].as_deref_mut()?[index(page, LEAF)].take_data();
+    l3.mapped[at] -= u8::from(was.is_some());
     was
 }
 
@@ -165,15 +166,17 @@ pub(crate) fn entry_del(l0: &mut L0, page: u64) -> Option<Arc<crate::Data>> {
 /// first page past the empty subtree it is in: 512 GB of addresses for a child of
 /// the root, 1 GB, 16 MB, 256 KB.
 fn leaf_of(l0: &L0, page: u64) -> Result<&Leaf, u64> {
-    leaf_at(l0, page).map_err(|level| ((page >> below(level)) + 1) << below(level))
+    leaf_at(l0, page).map(|(leaf, _)| leaf).map_err(|level| ((page >> below(level)) + 1) << below(level))
 }
 
-/// [`leaf_of`], answering the level the subtree hangs from: 0 to 3.
-fn leaf_at(l0: &L0, page: u64) -> Result<&Leaf, usize> {
+/// [`leaf_of`] with how many pages of it are mapped, or the level the empty subtree hangs
+/// from: 0 to 3.
+fn leaf_at(l0: &L0, page: u64) -> Result<(&Leaf, usize), usize> {
     let l1 = l0.children[index(page, 0)].as_deref().ok_or(0usize)?;
     let l2 = l1.children[index(page, 1)].as_deref().ok_or(1usize)?;
     let l3 = l2.children[index(page, 2)].as_deref().ok_or(2usize)?;
-    l3.children[index(page, 3)].as_deref().filter(|leaf| leaf.mapped != 0).ok_or(3)
+    let at = index(page, 3);
+    l3.leaves[at].as_deref().map(|leaf| (leaf, l3.mapped[at] as usize)).filter(|&(_, mapped)| mapped != 0).ok_or(3)
 }
 
 /// Scan **downward** from `start` for `size` free pages above `floor`,
@@ -191,12 +194,12 @@ pub(crate) fn find_hole_below(root: Option<&L0>, start: u64, size: u64, floor: u
         // What is free from `page` down, or full: the lowest page of it.
         let (from, free) = match root.map_or(Err(0), |l0| leaf_at(l0, page)) {
             Err(level) => ((page >> below(level)) << below(level), true),
-            Ok(leaf) => {
-                let slots = &leaf.entries[..=index(page, LEAF)];
+            Ok((leaf, pages)) => {
+                let slots = &leaf[..=index(page, LEAF)];
                 let base = page - (slots.len() as u64 - 1);
                 let mapped = slots[slots.len() - 1].data().is_some();
                 // The run of slots like this one, unless the leaf is full.
-                let run = if leaf.mapped == LEAF_PAGES {
+                let run = if pages == LEAF_PAGES {
                     slots.len()
                 } else {
                     slots.iter().rev().take_while(|e| e.data().is_some() == mapped).count()
@@ -272,7 +275,7 @@ impl Mapped<'_> {
                 Ok(leaf) => {
                     let at = index(self.page, LEAF);
                     let len = (LEAF_PAGES - at).min((self.end - self.page) as usize);
-                    self.slots = leaf.entries[at..at + len].iter();
+                    self.slots = leaf[at..at + len].iter();
                     return true;
                 }
                 Err(past) => self.page = past,

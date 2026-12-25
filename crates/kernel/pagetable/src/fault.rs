@@ -169,48 +169,43 @@ const MAX_GROW: u64 = 256;
 fn resolve_absent(held: &mut ReadHeld, page: u64) -> bool {
     // Under the read lock: decide what kind of absence this is.
     let grow_to = growsdown_to(held.space(), page);
-    let reservation_flags = if grow_to.is_none() {
-        let Some(res) = held.space().find_reservation(page) else {
-            return false; // not the guest's page, and never was
-        };
-        // A copy, so the lock being dropped below takes nothing from under it.
-        Some(res.flags & !ffi::P_GROWSDOWN)
-    } else {
-        None
-    };
+    if grow_to.is_none() && held.space().find_reservation(page).is_none() {
+        return false; // not the guest's page, and never was
+    }
 
     held.upgraded(|space| {
+        // Asked under this lock and not carried over: an `mprotect` may have come
+        // between, and what it said is what holds.
+        let Some(above) = grow_to else {
+            return space.commit_reserved(page);
+        };
         // Another thread may have mapped it while the lock was down. A
         // host refusal leaves the page absent, which the caller's lookup
         // then reports.
         if space.space().pt(page).is_none() {
-            let _ = match grow_to {
-                // Both charge what they map, inside `map_nothing`.
-                Some(above) => {
-                    let end = above.min(page + MAX_GROW);
-                    let count = end - page;
-                    // `P_READ` too, and the *same* flags the initial stack page
-                    // has -- `crates/kernel/execcalls` maps that one
-                    // `P_READ | P_WRITE | P_GROWSDOWN`.
-                    //
-                    // Two things went wrong without it, and the second is why
-                    // it was worth finding. A grown stack page read as `-w-p`
-                    // in `/proc/<pid>/maps`, which is a combination no kernel
-                    // produces on the one region every program reads from
-                    // constantly -- the same defect `brk` had. And because the
-                    // flags differed from the top page's, the maps walk
-                    // **split the stack in two**: glibc's
-                    // `pthread_getattr_np` finds the mapping holding
-                    // `__libc_stack_end`, takes the previous mapping's end as
-                    // the floor, and so computed a stack of exactly one page.
-                    // Python 3.14 asks it at startup and aborts with
-                    // "Unrecoverable stack overflow (used 4 kB)" before
-                    // running a line, which is every `python3` on Ubuntu and
-                    // every `apt install` that pulls one in.
-                    space.map_nothing(page, count, ffi::P_READ | ffi::P_WRITE | ffi::P_GROWSDOWN)
-                }
-                None => space.map_nothing(page, 1, reservation_flags.unwrap_or(0)),
-            };
+            // Up to what is there now, which may be more than there was.
+            let above = space.space().next_mapped(page).map_or(above, |now| now.min(above));
+            let end = above.min(page + MAX_GROW);
+            let count = end - page;
+            // `P_READ` too, and the *same* flags the initial stack page
+            // has -- `crates/kernel/execcalls` maps that one
+            // `P_READ | P_WRITE | P_GROWSDOWN`.
+            //
+            // Two things went wrong without it, and the second is why
+            // it was worth finding. A grown stack page read as `-w-p`
+            // in `/proc/<pid>/maps`, which is a combination no kernel
+            // produces on the one region every program reads from
+            // constantly -- the same defect `brk` had. And because the
+            // flags differed from the top page's, the maps walk
+            // **split the stack in two**: glibc's
+            // `pthread_getattr_np` finds the mapping holding
+            // `__libc_stack_end`, takes the previous mapping's end as
+            // the floor, and so computed a stack of exactly one page.
+            // Python 3.14 asks it at startup and aborts with
+            // "Unrecoverable stack overflow (used 4 kB)" before
+            // running a line, which is every `python3` on Ubuntu and
+            // every `apt install` that pulls one in.
+            let _ = space.map_nothing(page, count, ffi::P_READ | ffi::P_WRITE | ffi::P_GROWSDOWN);
         }
     });
     true

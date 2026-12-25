@@ -6,11 +6,17 @@ use guest_errno::Errno;
 use taskview::ffi;
 
 use crate::space::{Space, SpaceMut};
-use crate::tree::{self, below, index};
+use crate::tree::{self, LEAF_PAGES, below, index};
 
 // ---------------------------------------------------------------------------
 // Reservations
 // ---------------------------------------------------------------------------
+
+/// How many reserved pages an `mprotect` that lets them be used makes at once: 16 MB. A
+/// program that opens less is about to use it. V8 opens the 256 MB it reserves for code, all
+/// of it, and has a few there; each page had an entry until 2026-12-26, 65472 of the 74000
+/// that node had when it started, copied for each `fork`.
+pub(crate) const OPENED_AT_ONCE: u64 = 4096;
 
 impl SpaceMut<'_> {
     /// An address range promised but not yet backed -- V8's heap cage,
@@ -57,11 +63,10 @@ impl SpaceMut<'_> {
         self.reservations.push(new);
     }
 
-    /// `mprotect` of a range that is all reserved and nowhere mapped, to no
-    /// access at all: there is still nothing to back, and what the first touch
-    /// is answered with changes. Opening one commits it instead
-    /// (`SpaceMut::change_protection`).
-    pub(crate) fn close_reserved(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
+    /// `mprotect` of a range that is all reserved and nowhere mapped: there is still
+    /// nothing to back, and what the first touch is answered with changes. For no access at
+    /// all, or for more than is worth making at once: see [`OPENED_AT_ONCE`].
+    pub(crate) fn protect_reserved(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
         let flags = flags | ffi::P_ANONYMOUS;
         if self.reservations.iter().all(|r| r.flags == flags || !r.overlaps(start, pages)) {
             return Ok(());
@@ -72,6 +77,32 @@ impl SpaceMut<'_> {
         self.remove_reservations(start, pages);
         self.reserve(start, pages, flags);
         Ok(())
+    }
+
+    /// Make the reserved page `page`, which something has touched, and what is reserved and
+    /// not yet made of the 256 KB around it: a leaf of the page table, for one fault and
+    /// one mapping of the host's. Page by page each took 16 KB of the host's for its four.
+    /// Of a range with no access only the page: whoever touches that is refused.
+    ///
+    /// Nothing if the page is not reserved any more, or has been made: the lock was down on
+    /// the way here.
+    pub(crate) fn commit_reserved(&mut self, page: u64) {
+        let space = self.space();
+        let Some(ffi::Reservation { start, pages, flags }) = space.find_reservation(page).filter(|_| space.pt(page).is_none()) else {
+            return;
+        };
+        let around = LEAF_PAGES as u64;
+        let first = page - page % around;
+        let (low, high) = (first.max(start), (first + around).min(start + pages));
+        let (from, end) = if flags & ffi::P_NOACCESS != 0 {
+            (page, page + 1)
+        } else {
+            let free = |p: &u64| space.pt(*p).is_none();
+            ((low..page).rev().take_while(free).last().unwrap_or(page), (page + 1..high).take_while(free).last().map_or(page + 1, |p| p + 1))
+        };
+        // A refusal of the host's leaves the page absent, which the caller's lookup
+        // then reports.
+        let _ = self.map_nothing(from, end - from, flags & !ffi::P_GROWSDOWN);
     }
 
     /// Drop, or split, every reservation the range touches.

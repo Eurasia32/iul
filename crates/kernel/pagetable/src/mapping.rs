@@ -7,6 +7,7 @@ use guest_errno::Errno;
 use taskview::ffi;
 
 use crate::memlock::{self, NotMapped};
+use crate::reservations::OPENED_AT_ONCE;
 use crate::space::SpaceMut;
 use crate::{Data, P_META, anonbudget, note_host_map_failure, tree, vdso_data};
 
@@ -401,15 +402,17 @@ impl SpaceMut<'_> {
             // one per page: V8 mprotects a whole 128 MB cage in one syscall,
             // and per-page mmap exhausts the iOS vm_map entry limit (about
             // 64k) and answers ENOMEM well before physical memory is tight.
-            // That was the primary npm segfault on iPhone 8.
-            if flags & (ffi::P_READ | ffi::P_WRITE | ffi::P_EXEC) != 0 {
+            // That was the primary npm segfault on iPhone 8. A cage that size is
+            // made 256 KB at a time now, which is 512 regions if all of it is used.
+            if flags & (ffi::P_READ | ffi::P_WRITE | ffi::P_EXEC) != 0 && hole_end - page <= OPENED_AT_ONCE {
                 // `map_nothing` charges what it maps. A refusal leaves the
                 // pages reserved-only, which is what they were.
                 let _ = self.map_nothing(page, hole_end - page, flags | ffi::P_ANONYMOUS);
             } else {
                 // And one taken away. A guard page in a writable reservation
-                // nothing had touched was left writable until 2026-12-25.
-                self.close_reserved(page, hole_end - page, flags)?;
+                // nothing had touched was left writable until 2026-12-25. Or more than
+                // will be used soon, which is made as it is touched.
+                self.protect_reserved(page, hole_end - page, flags)?;
             }
             page = hole_end;
         }
