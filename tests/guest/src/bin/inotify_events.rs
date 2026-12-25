@@ -9,13 +9,7 @@
 //!
 //! So these ask what arrives.
 
-use guest_tests::{Harness, check, check_fails, sys};
-
-fn cstr(s: &str) -> Vec<u8> {
-    let mut v = s.as_bytes().to_vec();
-    v.push(0);
-    v
-}
+use guest_tests::{Harness, check, check_fails, cpath, sys};
 
 const IN_MODIFY: u32 = 0x0000_0002;
 const IN_ATTRIB: u32 = 0x0000_0004;
@@ -46,7 +40,7 @@ fn init() -> i32 {
 }
 
 fn add(fd: i32, path: &str, mask: u32) -> i32 {
-    unsafe { libc::inotify_add_watch(fd, cstr(path).as_ptr(), mask) }
+    unsafe { libc::inotify_add_watch(fd, cpath(path).as_ptr(), mask) }
 }
 
 /// Every event queued, parsed the way a reader parses them: by `len`, which is
@@ -91,7 +85,7 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
     h.group("directory");
     let watched = format!("{dir}/watched");
     let _ = std::fs::remove_dir_all(&watched);
-    unsafe { libc::mkdir(cstr(&watched).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&watched).as_ptr(), 0o755) };
 
     let fd = init();
     if fd < 0 {
@@ -103,7 +97,7 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
 
     // Creating a file.
     let f = unsafe {
-        libc::open(cstr(&format!("{watched}/a")).as_ptr(),
+        libc::open(cpath(&format!("{watched}/a")).as_ptr(),
                    libc::O_CREAT | libc::O_WRONLY, 0o644)
     };
     check!(h, f >= 0, "creating a file in the watched directory");
@@ -132,8 +126,8 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
     // Renaming, which is two halves sharing a cookie.
     unsafe {
         libc::rename(
-            cstr(&format!("{watched}/a")).as_ptr(),
-            cstr(&format!("{watched}/b")).as_ptr(),
+            cpath(&format!("{watched}/a")).as_ptr(),
+            cpath(&format!("{watched}/b")).as_ptr(),
         )
     };
     let events = drain(fd);
@@ -148,14 +142,14 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
     );
 
     // A directory, which carries IN_ISDIR.
-    unsafe { libc::mkdir(cstr(&format!("{watched}/d")).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&format!("{watched}/d")).as_ptr(), 0o755) };
     let events = drain(fd);
     check!(
         h,
         has(&events, IN_CREATE | IN_ISDIR, "d"),
         "IN_CREATE with IN_ISDIR for a directory: {events:?}"
     );
-    unsafe { libc::rmdir(cstr(&format!("{watched}/d")).as_ptr()) };
+    unsafe { libc::rmdir(cpath(&format!("{watched}/d")).as_ptr()) };
     let events = drain(fd);
     check!(
         h,
@@ -164,7 +158,7 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
     );
 
     // Unlinking.
-    unsafe { libc::unlink(cstr(&format!("{watched}/b")).as_ptr()) };
+    unsafe { libc::unlink(cpath(&format!("{watched}/b")).as_ptr()) };
     let events = drain(fd);
     check!(h, has(&events, IN_DELETE, "b"), "IN_DELETE: {events:?}");
 
@@ -175,7 +169,7 @@ fn t_only_what_was_asked_for(h: &mut Harness, dir: &str) {
     h.group("mask");
     let watched = format!("{dir}/narrow");
     let _ = std::fs::remove_dir_all(&watched);
-    unsafe { libc::mkdir(cstr(&watched).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&watched).as_ptr(), 0o755) };
 
     let fd = init();
     let wd = add(fd, &watched, IN_DELETE);
@@ -183,7 +177,7 @@ fn t_only_what_was_asked_for(h: &mut Harness, dir: &str) {
 
     // Creating is not IN_DELETE.
     let f = unsafe {
-        libc::open(cstr(&format!("{watched}/x")).as_ptr(),
+        libc::open(cpath(&format!("{watched}/x")).as_ptr(),
                    libc::O_CREAT | libc::O_WRONLY, 0o644)
     };
     sys::write(f, b"x");
@@ -191,16 +185,16 @@ fn t_only_what_was_asked_for(h: &mut Harness, dir: &str) {
     let events = drain(fd);
     check!(h, events.is_empty(), "reports nothing for a create: {events:?}");
 
-    unsafe { libc::unlink(cstr(&format!("{watched}/x")).as_ptr()) };
+    unsafe { libc::unlink(cpath(&format!("{watched}/x")).as_ptr()) };
     let events = drain(fd);
     check!(h, has(&events, IN_DELETE, "x"), "and reports the delete: {events:?}");
 
     // Another directory is not this one.
     let other = format!("{dir}/other");
     let _ = std::fs::remove_dir_all(&other);
-    unsafe { libc::mkdir(cstr(&other).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&other).as_ptr(), 0o755) };
     let _ = std::fs::write(format!("{other}/y"), b"y");
-    unsafe { libc::unlink(cstr(&format!("{other}/y")).as_ptr()) };
+    unsafe { libc::unlink(cpath(&format!("{other}/y")).as_ptr()) };
     let events = drain(fd);
     check!(
         h,
@@ -219,7 +213,7 @@ fn t_watch_a_file(h: &mut Harness, dir: &str) {
     let wd = add(fd, &path, IN_MODIFY | IN_ATTRIB);
     check!(h, wd > 0, "watching a file rather than a directory: errno {}", sys::errno());
 
-    let f = unsafe { libc::open(cstr(&path).as_ptr(), libc::O_WRONLY, 0) };
+    let f = unsafe { libc::open(cpath(&path).as_ptr(), libc::O_WRONLY, 0) };
     sys::write(f, b"more");
     sys::close(f);
     let events = drain(fd);
@@ -238,7 +232,7 @@ fn t_watch_management(h: &mut Harness, dir: &str) {
     let b = format!("{dir}/wb");
     for p in [&a, &b] {
         let _ = std::fs::remove_dir_all(p);
-        unsafe { libc::mkdir(cstr(p).as_ptr(), 0o755) };
+        unsafe { libc::mkdir(cpath(p).as_ptr(), 0o755) };
     }
     let fd = init();
 
@@ -252,7 +246,7 @@ fn t_watch_management(h: &mut Harness, dir: &str) {
     // IN_MASK_ADD unions rather than replacing.
     check!(h, add(fd, &a, IN_DELETE | IN_MASK_ADD) == wa, "IN_MASK_ADD keeps the descriptor");
     let _ = std::fs::write(format!("{a}/f"), b"f");
-    unsafe { libc::unlink(cstr(&format!("{a}/f")).as_ptr()) };
+    unsafe { libc::unlink(cpath(&format!("{a}/f")).as_ptr()) };
     let events = drain(fd);
     check!(
         h,
@@ -313,15 +307,15 @@ fn t_errors(h: &mut Harness, dir: &str) {
 
     check_fails!(
         h,
-        unsafe { libc::inotify_add_watch(9999, cstr(dir).as_ptr(), IN_CREATE) },
+        unsafe { libc::inotify_add_watch(9999, cpath(dir).as_ptr(), IN_CREATE) },
         libc::EBADF,
         "a descriptor that is not open"
     );
     // A descriptor that is open but is not an inotify.
-    let notinotify = unsafe { libc::open(cstr(dir).as_ptr(), libc::O_RDONLY, 0) };
+    let notinotify = unsafe { libc::open(cpath(dir).as_ptr(), libc::O_RDONLY, 0) };
     check_fails!(
         h,
-        unsafe { libc::inotify_add_watch(notinotify, cstr(dir).as_ptr(), IN_CREATE) },
+        unsafe { libc::inotify_add_watch(notinotify, cpath(dir).as_ptr(), IN_CREATE) },
         libc::EINVAL,
         "a descriptor that is not an inotify"
     );
@@ -358,7 +352,7 @@ fn t_oneshot(h: &mut Harness, dir: &str) {
     h.group("oneshot");
     let watched = format!("{dir}/once");
     let _ = std::fs::remove_dir_all(&watched);
-    unsafe { libc::mkdir(cstr(&watched).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&watched).as_ptr(), 0o755) };
     let fd = init();
     let wd = add(fd, &watched, IN_CREATE | IN_ONESHOT);
     check!(h, wd > 0, "a one-shot watch");
@@ -422,7 +416,7 @@ fn t_who_hears_what(h: &mut Harness, dir: &str) {
         let want: Vec<(&str, u32, String)> = want.iter().map(|w| (w.0, w.1, w.2.to_string())).collect();
         check!(h, same, "{what}: heard [{}], wanted [{}]", show(&got), show(&want));
     };
-    let c = |name: &str| guest_tests::cpath(&p(name));
+    let c = |name: &str| cpath(&p(name));
     let with_fd = |name: &str, flags: i32, f: &dyn Fn(i32)| {
         let fd = sys::open(&p(name), flags, 0);
         f(fd);
@@ -537,7 +531,7 @@ fn t_poll(h: &mut Harness, dir: &str) {
     h.group("poll");
     let watched = format!("{dir}/polled");
     let _ = std::fs::remove_dir_all(&watched);
-    unsafe { libc::mkdir(cstr(&watched).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&watched).as_ptr(), 0o755) };
     let fd = init();
     add(fd, &watched, IN_CREATE);
 
@@ -562,10 +556,70 @@ fn t_poll(h: &mut Harness, dir: &str) {
     sys::close(fd);
 }
 
+/// A queue that fills says so once, and again when it fills again: the marker
+/// is there or it is not, whether or not the reader ever caught up. An indexer
+/// scans everything again when it sees one, and misses what was lost without.
+fn t_overflow(h: &mut Harness, dir: &str) {
+    h.group("overflow");
+    let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    check!(h, limit > 0, "the queue's limit: {limit}");
+
+    let watched = format!("{dir}/overflow");
+    let _ = std::fs::create_dir(&watched);
+    let files: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|name| {
+            let path = format!("{watched}/{name}");
+            let _ = std::fs::write(&path, b"");
+            cpath(&path)
+        })
+        .collect();
+    let fd = init();
+    add(fd, &watched, libc::IN_ATTRIB);
+    // Turn about, or each would be the same event as the one before it and be
+    // merged with it.
+    let changes = |n: usize| {
+        for i in 0..n {
+            unsafe { libc::chmod(files[i % 2].as_ptr(), 0o644) };
+        }
+    };
+    // Reads `n` records and counts the markers. Each is 32 bytes with a name
+    // and 16 without, which the marker is, and there is no reading half of one.
+    let read = |n: usize| {
+        let mut markers = 0;
+        for i in 0..n {
+            let mut buf = [0u8; 47];
+            let got = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 47) };
+            if got <= 0 {
+                return (i, markers);
+            }
+            let mask = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
+            markers += usize::from(mask & libc::IN_Q_OVERFLOW != 0);
+        }
+        (n, markers)
+    };
+
+    changes(limit + 10);
+    let half = limit / 2;
+    let r = read(half);
+    check!(h, r == (half, 0), "half of a full queue: {r:?}");
+    changes(3);
+    let r = read(limit - half + 1);
+    check!(h, r.1 == 1, "then the marker: {r:?}");
+    // Three are still there, so the queue has not been empty since.
+    changes(limit + 10);
+    let r = read(limit + 10);
+    check!(h, r == (limit + 1, 1), "a second loss has its own: {r:?} of {}", limit + 1);
+    sys::close(fd);
+}
+
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/inoev".into());
     let _ = std::fs::remove_dir_all(&dir);
-    unsafe { libc::mkdir(cstr(&dir).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&dir).as_ptr(), 0o755) };
     let mut h = Harness::new();
     t_directory_events(&mut h, &dir);
     t_only_what_was_asked_for(&mut h, &dir);
@@ -575,5 +629,6 @@ fn main() {
     t_oneshot(&mut h, &dir);
     t_who_hears_what(&mut h, &dir);
     t_poll(&mut h, &dir);
+    t_overflow(&mut h, &dir);
     std::process::exit(h.finish());
 }
