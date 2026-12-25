@@ -1940,10 +1940,13 @@ dependencies = [
  "kernel-vdso",
  "libc",
  "util-errno",
+ "util-hostsig",
  "util-iulenv",
+ "util-locks",
  "util-logline",
  "util-strace",
  "util-timeabi",
+ "util-waitfor",
 ]
 
 [[package]]

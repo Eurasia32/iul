@@ -236,11 +236,15 @@ impl Target<'_> {
         if t.raw() == current() {
             return;
         }
-        // Interrupts a host call that only a signal can end.
-        t.kill_host_thread(libc::SIGUSR1);
         // `task_wake_waiting` takes the task's own lock for the condition it
         // signals.
-        taskcalls::task_wake_waiting(t.task());
+        if taskcalls::task_wake_waiting(t.task()) {
+            return;
+        }
+        // Interrupts a host call that only a signal can end. Not a thread that was
+        // parked, which is in none: a shell is told of every child it waits for, and
+        // the host's signal was a tenth of what a pipeline costs on macOS.
+        t.kill_host_thread(libc::SIGUSR1);
     }
 
     /// Run `f` over the task's thread group; `None` for one with no group.
@@ -699,5 +703,76 @@ mod tests {
         assert!(!sigset_size_valid(4));
         assert!(!sigset_size_valid(16));
         assert!(!sigset_size_valid(128));
+    }
+
+    /// The host's signal is for a thread in a host call. One parked on a guest
+    /// condition is in none, and on macOS taking a signal there was a tenth of what a
+    /// shell pipeline costs. Sent to both until 2026-12-26, when this counted 1 at the
+    /// first assertion.
+    #[test]
+    fn only_a_thread_that_is_not_parked_gets_the_hosts_signal() {
+        use std::os::unix::thread::JoinHandleExt;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        static TAKEN: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count(_: c_int) {
+            TAKEN.fetch_add(1, SeqCst);
+        }
+        // SAFETY: the handler adds to an atomic.
+        unsafe { util_hostsig::install(&[libc::SIGUSR1], util_hostsig::Handler::Plain(count), &[], true) };
+        waitfor::set_parked_hook(|parked| {
+            taskview::with_current_task(|t| *locks::locked!(&t.waiting_cond) = parked);
+        });
+        fn soon(what: &str, f: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !f() {
+                assert!(start.elapsed() < Duration::from_secs(10), "never {what}");
+                std::thread::yield_now();
+            }
+        }
+
+        static SENT: AtomicBool = AtomicBool::new(false);
+        static WOKEN: AtomicBool = AtomicBool::new(false);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let task: &'static ffi::task = Box::leak(Box::new(taskcalls::blank_task()));
+        // As a number, which a closure may carry to its thread; the pointer may not.
+        let at = std::ptr::from_ref(task).expose_provenance();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: a task that is never freed.
+            unsafe { taskview::set_current(std::ptr::with_exposed_provenance_mut(at)) };
+            let (lock, cond) = (ffi::lock_t::new(), ffi::cond_t::default());
+            let held = locks::guard!(&lock);
+            waitfor::wait_for(&cond, &held, None);
+            drop(held);
+            // A signal that has been sent is taken at the end of a system call, if not
+            // before: one more, after whatever `wake` sends.
+            while !SENT.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::yield_now();
+            WOKEN.store(true, SeqCst);
+            while !DONE.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            taskview::clear_current();
+        });
+        task.thread.set(thread.as_pthread_t());
+        soon("parked", || locks::locked!(&task.waiting_cond).is_some());
+
+        let wake = || {
+            let pids = kernel_pids::PidsGuard::take();
+            // SAFETY: live, and only its atomics and its locks are written.
+            let t = unsafe { kernel_pids::Task::from_raw(pids.held(), std::ptr::from_ref(task).cast_mut()) };
+            Target::Task(t.unwrap()).wake();
+        };
+        wake();
+        SENT.store(true, SeqCst);
+        soon("woken", || WOKEN.load(SeqCst));
+        assert_eq!(TAKEN.load(SeqCst), 0, "the condition was enough");
+        wake();
+        soon("signalled", || TAKEN.load(SeqCst) == 1);
+        DONE.store(true, SeqCst);
+        thread.join().unwrap();
     }
 }

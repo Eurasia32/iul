@@ -44,3 +44,6 @@ kernel-signalfdcalls = { path = "../signalfdcalls" }
 # `crates/util/guestlock-teststub`'s parallel one until 2026-09-08.
 kernel-sighand = { path = "../sighand" }
 kernel-sigqueue = { path = "../sigqueue" }
+util-hostsig = { path = "../../util/hostsig" }
+util-locks = { path = "../../util/locks" }
+util-waitfor = { path = "../../util/waitfor" }

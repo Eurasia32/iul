@@ -363,14 +363,17 @@ pub fn take_current_mm() -> Option<std::sync::Arc<ffi::mm>> {
 /// there is nothing to do -- the thread publishes one before it asks whether a
 /// signal is pending, so it has yet to ask and will find this one.
 ///
+/// Answers whether there was one. A thread with a record is in no host call that
+/// needs a host signal to end it: it asks again before it makes one.
+///
 /// Called without sighand's lock, which that question takes.
-pub fn task_wake_waiting(task: &ffi::task) {
+pub fn task_wake_waiting(task: &ffi::task) -> bool {
     loop {
         match &*locks::locked!(&task.waiting_cond) {
-            None => return,
+            None => return false,
             // SAFETY: published, and its thread needs the lock held here to
             // take it back.
-            Some(parked) if unsafe { parked.try_wake() } => return,
+            Some(parked) if unsafe { parked.try_wake() } => return true,
             Some(_) => {}
         }
         std::thread::yield_now();
