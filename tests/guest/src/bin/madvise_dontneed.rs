@@ -138,45 +138,81 @@ fn after_fork(h: &mut Harness) {
     unsafe { libc::close(go[1]) };
 }
 
-/// The line of `/proc/self/maps` that `at` is in.
-fn region(at: usize) -> String {
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    let holds_it = |l: &&str| {
-        let (lo, hi) = l.split_whitespace().next().unwrap().split_once('-').unwrap();
-        let addr = |s| usize::from_str_radix(s, 16).unwrap();
-        (addr(lo)..addr(hi)).contains(&at)
+/// The line of `/proc/self/maps` that `at` is in, into `out`. Allocates
+/// nothing; see [`heap`].
+fn region(at: usize, out: &mut [u8]) {
+    let mut text = [0u8; 1 << 16];
+    let mut len = 0;
+    unsafe {
+        let fd = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY);
+        while len < text.len() {
+            let n = libc::read(fd, text[len..].as_mut_ptr().cast(), text.len() - len);
+            if n <= 0 {
+                break;
+            }
+            len += n as usize;
+        }
+        libc::close(fd);
+    }
+    let holds_it = |line: &str| -> Option<bool> {
+        let (lo, hi) = line.split(' ').next()?.split_once('-')?;
+        let addr = |s| usize::from_str_radix(s, 16).ok();
+        Some((addr(lo)?..addr(hi)?).contains(&at))
     };
-    maps.lines().find(holds_it).unwrap_or("no line").to_string()
+    let lines = std::str::from_utf8(&text[..len]).unwrap_or("").lines();
+    let line = lines.rev().find(|l| holds_it(l) == Some(true)).unwrap_or("no line");
+    let n = line.len().min(out.len());
+    out[..n].copy_from_slice(&line.as_bytes()[..n]);
 }
 
 /// The program break's first page, copied by a store while a child shares it
 /// and then discarded while another does: still the heap, and still named.
+///
+/// In a process of its own, which allocates nothing. The break is malloc's to
+/// move: musl's takes a page of it at the first allocation, wherever in this
+/// program that happens to be, and putting the break back where it was took
+/// that page away again. The program then died in the next `malloc`, which was
+/// the one that printed the result.
 fn heap(h: &mut Harness) {
     h.group("the-heaps-first-page");
-    let brk = |to: usize| unsafe { libc::syscall(libc::SYS_brk, to) } as usize;
-    let start = brk(0).next_multiple_of(PAGE);
-    check!(h, brk(start + 8 * PAGE) == start + 8 * PAGE, "brk: {}", sys::errno());
-    unsafe { std::ptr::write_bytes(start as *mut u8, 1, 8 * PAGE) };
-    let named = |h: &mut Harness, what: &str| {
-        let line = region(start);
-        check!(h, line.ends_with("[heap]"), "{what}: {line}");
-    };
-    named(h, "a new page of it is in [heap]");
-    for step in ["stored to", "discarded"] {
-        let pid = child(|| {
-            unsafe { libc::pause() };
-            true
-        });
-        match step {
-            "discarded" => assert_eq!(dontneed(start, 8), 0),
-            _ => unsafe { std::ptr::write_volatile(start as *mut u8, 2) },
+    const STEPS: [&str; 3] = ["a new page of it", "one stored to with a child sharing it", "one discarded with a child sharing it"];
+    const LINE: usize = 256;
+    let flags = libc::MAP_SHARED | libc::MAP_ANONYMOUS;
+    let seen = unsafe { libc::mmap(std::ptr::null_mut(), PAGE, RW, flags, -1, 0) }.cast::<[u8; LINE]>();
+    assert_ne!(seen.cast(), libc::MAP_FAILED, "mmap: {}", sys::errno());
+    let note = |step: usize, at: usize| region(at, unsafe { &mut *seen.add(step) });
+    let pid = child(|| {
+        let brk = |to: usize| unsafe { libc::syscall(libc::SYS_brk, to) } as usize;
+        let start = brk(0).next_multiple_of(PAGE);
+        if brk(start + 8 * PAGE) != start + 8 * PAGE {
+            return false;
         }
-        named(h, &format!("and is once {step} with a child sharing it"));
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        passed(pid);
+        unsafe { std::ptr::write_bytes(start as *mut u8, 1, 8 * PAGE) };
+        note(0, start);
+        let mut discarded = false;
+        for step in 1..STEPS.len() {
+            let other = child(|| {
+                unsafe { libc::pause() };
+                true
+            });
+            match step {
+                1 => unsafe { std::ptr::write_volatile(start as *mut u8, 2) },
+                _ => discarded = dontneed(start, 8) == 0,
+            }
+            note(step, start);
+            unsafe { libc::kill(other, libc::SIGKILL) };
+            passed(other);
+        }
+        discarded && (0..8).all(|i| holds(start, i, 0))
+    });
+    check!(h, passed(pid), "the break grows, and what is discarded of it reads zero");
+    for (step, what) in STEPS.iter().enumerate() {
+        let line = unsafe { &*seen.add(step) };
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim_end_matches('\0');
+        check!(h, line.ends_with("[heap]"), "{what} is in [heap]: {line}");
     }
-    check!(h, (0..8).all(|i| holds(start, i, 0)), "it reads zero");
-    brk(start);
+    unmap(seen as usize, 1);
 }
 
 /// A counter in the page before the range, stepped by another thread for as
