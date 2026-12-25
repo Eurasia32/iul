@@ -1,6 +1,7 @@
 //! Integration-style tests for the fake filesystem database.
 
 use super::*;
+use crate::cache::CACHE_MAX;
 /// The schema `crates/tools/fakefsify` writes, at the version
 /// `fakefs_migrate` considers current. Written out here rather than shared
 /// so that a change to the real one shows up as a failing migration test
@@ -127,8 +128,8 @@ fn a_write_invalidates_what_the_cache_said() {
     let mut tx = db.write();
     assert!(tx.inode_write_stat(inode, &stat(0o100600)));
     assert!(tx.commit());
-    assert_eq!(db.cache_len(), 0, "the commit emptied it");
     assert_eq!(db.lookup_path(b"/f").expect("found").0.mode, 0o100600);
+    assert_eq!(db.lookup_stat(inode).expect("found").mode, 0o100600);
 }
 
 #[test]
@@ -225,6 +226,218 @@ fn an_answer_is_cached_before_the_connection_is_let_go() {
     tx.path_create(b"/made", &stat(0o100644));
     assert!(tx.commit());
     assert!(db.lookup_path(b"/made").is_some(), "and what is made since is there");
+}
+
+/// What the cache says is what the database says, whatever has been done to it: random
+/// operations of every kind, some taken back, over names that are above, below and beside
+/// each other, and every name and inode asked of both after each.
+#[test]
+fn the_cache_agrees_with_the_database() {
+    let _serial = serial();
+    let t = TempDb::new("cachemodel");
+    let db = t.open();
+    let other = Connection::open(t.dir.join("meta.db")).expect("a second connection");
+    let names: Vec<&[u8]> = vec![b"", b"/a", b"/a/b", b"/a/b/c", b"/a0", b"/a-", b"/b", b"/b/c", b"/b\xff"];
+    let mut random = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random >> 20) as usize % n
+    };
+    let mut asked_nothing = 0;
+    for round in 0..3000 {
+        let (a, b) = (names[below(names.len())], names[below(names.len())]);
+        let mode = 0o100000 | below(0o1000) as u32;
+        // Another connection's change is seen at the next transaction at the latest.
+        if below(20) == 0 {
+            other.execute("update stats set stat = ?", params![stat(mode).encode().as_slice()]).unwrap();
+        }
+        let mut tx = db.write();
+        match below(9) {
+            0 => drop(tx.inode_create(&stat(mode))),
+            1..3 => drop(tx.path_create(a, &stat(mode))),
+            3 => drop(tx.link(a, b)),
+            4 => drop(tx.unlink(a)),
+            5 if !crate::is_under(a, b) => drop(tx.rename(a, b)),
+            6 => drop(tx.delete_tree(a)),
+            7 if !crate::is_under(a, b) && !crate::is_under(b, a) => drop(tx.exchange(a, b)),
+            _ => {
+                let inode = tx.path_inode(a);
+                tx.inode_write_stat(inode, &stat(mode));
+            }
+        }
+        if below(4) == 0 {
+            tx.rollback();
+        } else {
+            assert!(tx.commit());
+        }
+        // Closed, one after another or all that there are: and then no row is left that
+        // nothing names.
+        if below(5) == 0 {
+            db.inode_orphaned(1 + below(40) as InodeT);
+        }
+        if below(5) == 0 {
+            let last: i64 = other.query_row("select ifnull(max(inode), 0) from stats", [], |r| r.get(0)).unwrap();
+            (1..=last).for_each(|inode| db.inode_orphaned(inode as InodeT));
+            let left: i64 = other
+                .query_row("select count(*) from stats where not exists (select 1 from paths where inode = stats.inode)", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "round {round}");
+        }
+        for &name in &names {
+            asked_nothing += usize::from(db.known().path(name).is_some());
+            assert_eq!(db.lookup_path(name), read_path_stat(&other, name).unwrap(), "round {round}: {name:?}");
+        }
+        for inode in 0..40 {
+            assert_eq!(db.lookup_stat(inode), read_inode_stat(&other, inode).unwrap(), "round {round}: inode {inode}");
+        }
+    }
+    assert!(asked_nothing > 3000 * names.len() / 2, "the cache knew {asked_nothing} answers");
+}
+
+/// A write that goes through leaves what it does not touch known: unpacking an archive
+/// asks about the same directories for every file of it.
+#[test]
+fn a_write_forgets_nothing_it_did_not_change() {
+    let _serial = serial();
+    let t = TempDb::new("cachekeeps");
+    let db = t.open();
+    let mut tx = db.write();
+    tx.path_create(b"/d", &stat(0o040755));
+    assert!(tx.commit());
+    assert!(db.known().path(b"/d").is_some_and(|d| d.is_some()), "what was made is known");
+    assert!(db.lookup_path(b"/d/f").is_none());
+
+    let mut tx = db.write();
+    let f = tx.path_create(b"/d/f", &stat(0o100600));
+    assert!(tx.commit());
+    let mut tx = db.write();
+    tx.inode_write_stat(f, &stat(0o100644));
+    assert!(tx.commit());
+    drop(db.read());
+    assert!(db.known().path(b"/d").is_some(), "the directory is still known");
+    assert_eq!(db.known().path(b"/d/f"), Some(Some((stat(0o100644), f))), "and the file, as it is now");
+    // A rename moves what is below the name as well, and only that.
+    let mut tx = db.write();
+    assert!(tx.rename(b"/d", b"/e"));
+    assert!(tx.commit());
+    assert!(db.known().path(b"/d/f").is_none() && db.known().path(b"/e").is_none());
+    assert_eq!(db.lookup_path(b"/e/f"), Some((stat(0o100644), f)));
+}
+
+/// Closing a file writes nothing, and does not ask whether it could: that is a lock
+/// another connection may have, and every program closes files.
+#[test]
+fn the_last_close_of_a_file_with_a_name_does_not_write() {
+    let _serial = serial();
+    let t = TempDb::new("closes");
+    let db = t.open();
+    let mut tx = db.write();
+    let (kept, gone) = (tx.path_create(b"/kept", &stat(0o100644)), tx.path_create(b"/gone", &stat(0o100644)));
+    assert!(tx.commit());
+    let other = Connection::open(t.dir.join("meta.db")).expect("a second connection");
+    other.execute_batch("begin immediate").unwrap();
+    let before = std::time::Instant::now();
+    db.inode_orphaned(kept);
+    assert!(before.elapsed().as_secs() < 3, "it waited for the write lock");
+    other.execute_batch("rollback").unwrap();
+
+    let mut tx = db.write();
+    tx.unlink(b"/gone");
+    assert!(tx.commit());
+    assert!(db.lookup_stat(gone).is_some(), "while it is open");
+    db.inode_orphaned(gone);
+    assert!(db.lookup_stat(gone).is_none() && db.lookup_stat(kept).is_some());
+}
+
+/// A second emulator on the same directory, or a tool. What it has written is seen in a
+/// tenth of a second by one who only reads, and at once by one who would leave a row as it
+/// is: a `chmod` to the mode that a file had before the other changed it is not nothing.
+#[test]
+fn what_another_connection_writes_is_seen() {
+    let _serial = serial();
+    let t = TempDb::new("others");
+    let (db, other) = (t.open(), t.open());
+    let mut tx = db.write();
+    let inode = tx.path_create(b"/f", &stat(0o100600));
+    assert!(tx.commit());
+    assert!(db.lookup_path(b"/new").is_none());
+
+    let mut tx = other.write();
+    tx.inode_write_stat(inode, &stat(0o100644));
+    tx.path_create(b"/new", &stat(0o100644));
+    assert!(tx.commit());
+    assert_eq!(db.path_stat_now(b"/f"), Some((stat(0o100644), inode)));
+    let mut tx = other.write();
+    tx.inode_write_stat(inode, &stat(0o100640));
+    assert!(tx.commit());
+    assert_eq!(db.inode_stat_now(inode), Some(stat(0o100640)));
+
+    let mut tx = other.write();
+    tx.inode_write_stat(inode, &stat(0o100444));
+    tx.unlink(b"/new");
+    assert!(tx.commit());
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(db.lookup_stat(inode), Some(stat(0o100444)));
+    assert_eq!(db.lookup_path(b"/new"), None);
+}
+
+/// A database that could not answer has not said that there is no such file. The volume
+/// being locked for a moment made a directory, and everything in it, not be there until
+/// something changed that name.
+#[test]
+fn an_answer_that_failed_is_not_kept() {
+    let _serial = serial();
+    let t = TempDb::new("failedread");
+    let db = t.open();
+    let mut tx = db.write();
+    let inode = tx.path_create(b"/usr", &stat(0o040755));
+    assert!(tx.commit());
+    let alter = |from: &str, to: &str| {
+        let conn = db.inner.lock().unwrap();
+        conn.execute_batch(&format!("alter table {from} rename to {to}")).unwrap();
+        db.cache.write().unwrap().clear();
+    };
+    alter("stats", "elsewhere");
+    assert_eq!(db.lookup_path(b"/usr"), None);
+    assert_eq!(db.lookup_stat(inode), None);
+    let conn = db.inner.lock().unwrap();
+    conn.execute_batch("alter table elsewhere rename to stats").unwrap();
+    drop(conn);
+    assert_eq!(db.lookup_path(b"/usr"), Some((stat(0o040755), inode)));
+    assert_eq!(db.lookup_stat(inode), Some(stat(0o040755)));
+}
+
+/// A transaction that could not begin does nothing, whatever is asked of it, and says so
+/// before anybody has changed the host's files for it. Its statements took effect one by
+/// one, with nothing to take them back.
+#[test]
+fn a_transaction_that_did_not_begin_does_nothing() {
+    let _serial = serial();
+    let t = TempDb::new("nobegin");
+    let db = t.open();
+    let mut tx = db.write();
+    assert!(tx.sound());
+    let inode = tx.path_create(b"/f", &stat(0o100644));
+    assert!(tx.commit());
+    db.inner.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+    let other = Connection::open(t.dir.join("meta.db")).expect("a second connection");
+    other.execute_batch("begin immediate").unwrap();
+    let mut tx = db.write();
+    assert!(!tx.sound());
+    other.execute_batch("rollback").unwrap();
+    assert_eq!(tx.path_inode(b"/f"), inode, "it may still look");
+    assert_eq!(tx.path_create(b"/g", &stat(0o100644)), 0);
+    assert!(!tx.rename(b"/f", b"/h"));
+    tx.unlink(b"/f");
+    assert!(!tx.commit());
+    assert_eq!(db.lookup_path(b"/f"), Some((stat(0o100644), inode)));
+    assert!(db.lookup_path(b"/g").is_none() && db.lookup_path(b"/h").is_none());
+    let mut tx = db.write();
+    assert!(tx.sound(), "and the next one is not the worse for it");
+    tx.unlink(b"/f");
+    assert!(tx.commit());
 }
 
 #[test]

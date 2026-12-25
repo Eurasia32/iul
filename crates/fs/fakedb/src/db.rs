@@ -59,14 +59,16 @@
 //! tuning pragmas were measured. Both are carried across unchanged and the
 //! comments explaining them come with them.
 
-use std::collections::HashMap;
 use std::os::fd::BorrowedFd;
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, RwLock};
+use std::time::Instant;
 
 use logline::printk;
-use rusqlite::{Connection, OpenFlags, functions::FunctionFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, functions::FunctionFlags, params};
 
+use crate::cache::{Cache, Change};
 use crate::{IulStat, subtree_range};
 
 #[path = "abi.rs"]
@@ -80,17 +82,6 @@ mod guest {
 
 pub type InodeT = u64;
 
-type PathCache = RwLock<HashMap<Vec<u8>, Option<(IulStat, InodeT)>>>;
-
-/// How many rows the lookup cache holds before it is emptied.
-///
-/// A path is its own key, so an entry is the path plus 24 bytes; a few thousand
-/// is well under a megabyte. When it fills it is cleared rather than evicted
-/// one at a time: the working set of a build or an `npm` run is a directory
-/// tree that is walked repeatedly, so the useful entries come straight back,
-/// and an eviction policy is a thing to get wrong for no measured gain.
-const CACHE_MAX: usize = 4096;
-
 /// The database. C holds a `*mut Db` and the mount owns it.
 pub struct Db {
     /// Serialises transactions. SQLite's own mutex made one connection safe to
@@ -98,34 +89,17 @@ pub struct Db {
     /// atomic against another thread's, which is what this is for and what the
     /// C allocated an `sqlite3_mutex` to do.
     inner: Mutex<Connection>,
-    /// What `paths`/`stats` said about a guest path, including that it said
-    /// nothing.
-    ///
-    /// Resolving a path asks the mount about every component, and on fakefs
-    /// each question is a SQLite round trip — measured at 1.5 us, against 0.5
-    /// for the host `lstat` the same question costs on realfs. A tree that is
-    /// walked repeatedly, which is what a build or an `npm` run does, asks the
-    /// same questions over and over.
-    ///
-    /// **Invalidation is: any transaction ending empties it.** That is
-    /// deliberately blunt. A read transaction cannot have changed anything, so
-    /// clearing on one is waste — but the read paths do not open a transaction
-    /// at all ([`Db::lookup`]), opening a file that is there among them, so in
-    /// practice the rule is "cleared on every write", and it needs no analysis
-    /// of which statement touched which row to be right. The C's path cache was removed for being wrong in three ways,
-    /// one of which was that nothing invalidated it; the note in
-    /// `crates/fs/path`'s walk says the thing to cache is the stat behind the
-    /// permission check, which is this.
-    ///
-    /// Negative answers are cached too. The walk asks about components that do
-    /// not exist — an `open` with `O_CREAT` asks about its own target — and a
-    /// miss costs the same round trip as a hit.
+    /// What `paths` and `stats` said, including that they said nothing.
     ///
     /// **Lock order: `inner`, then this**, and never this while waiting for
-    /// `inner`. A transaction empties it before it lets the connection go, and
-    /// [`Db::lookup_path`] fills it before it lets the connection go, so what
-    /// is in it was read after the last change.
-    cache: PathCache,
+    /// `inner`. A transaction puts its changes in before it lets the connection
+    /// go, and [`Db::lookup_path`] its answer, so what is in it was read after
+    /// the last change.
+    cache: RwLock<Cache>,
+    /// When this was opened, and how many milliseconds after that it was last asked
+    /// whether another connection has written. See [`Db::known`].
+    opened: Instant,
+    asked: AtomicU64,
 }
 
 /// An open transaction, and the only thing the statements can be reached
@@ -141,8 +115,9 @@ pub struct Db {
 /// sentence true is the `Drop` below.
 pub struct Tx<'a> {
     conn: MutexGuard<'a, Connection>,
-    /// Emptied when this transaction ends. See [`Db::cache`].
-    cache: &'a PathCache,
+    cache: &'a RwLock<Cache>,
+    /// What to tell the cache when this transaction has committed.
+    changes: Vec<Change>,
     /// Whether a statement in this transaction failed. `commit` rolls back
     /// instead when it is set: a transaction that lost one of its statements
     /// must not be committed without it, and half of a rename is worse than no
@@ -170,10 +145,7 @@ impl Drop for Tx<'_> {
         // covers is the crate's own code and every Rust caller the migration
         // adds, which is the direction that half of `fs/fake.c` is going.
         log("fakefs db: a transaction ended without commit or rollback");
-        let _ = self.conn.execute_batch("rollback");
-        if let Ok(mut cache) = self.cache.write() {
-            cache.clear();
-        }
+        self.go_back();
     }
 }
 
@@ -275,7 +247,9 @@ impl Db {
 
         Ok(Db {
             inner: Mutex::new(conn),
-            cache: RwLock::new(HashMap::new()),
+            cache: RwLock::default(),
+            opened: Instant::now(),
+            asked: AtomicU64::new(0),
         })
     }
 
@@ -284,6 +258,7 @@ impl Db {
         let mut tx = Tx {
             conn,
             cache: &self.cache,
+            changes: Vec::new(),
             failed: false,
             done: false,
         };
@@ -298,28 +273,51 @@ impl Db {
 
     /// A write transaction: `begin immediate`, which takes the write lock now
     /// rather than discovering at the first write that another process has it.
+    ///
+    /// No other connection can write from here on, so this is where to ask whether one
+    /// has: `data_version` moves for the commits of the others and not for this one's.
     pub fn write(&self) -> Tx<'_> {
-        self.begin("begin immediate")
+        let tx = self.begin("begin immediate");
+        self.notice_others(&tx.conn);
+        tx
     }
 
-    /// One statement, with no transaction around it.
-    ///
-    /// A read that is a single `select` does not need one: SQLite gives every
-    /// statement an implicit transaction already, and an explicit `begin
-    /// deferred` / `commit` pair around one `select` is two more statements to
-    /// execute for the same answer. `fakefs_stat` is the most frequent
-    /// operation a fakefs sees — an `npm` run makes millions — and it was
-    /// paying three statement executions per lookup.
-    ///
-    /// The lock is still taken, for as long as the one statement runs. What
-    /// goes away is the pair around it.
-    fn lookup<T>(&self, f: impl FnOnce(&Connection) -> Option<T>) -> Option<T> {
+    /// Forget what is known if another connection has written since the last time.
+    fn notice_others(&self, conn: &Connection) {
+        let version = conn.prepare_cached(sql::DATA_VERSION).and_then(|mut s| s.query_row([], |r| r.get(0)));
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        match version {
+            Ok(version) => cache.at_version(version),
+            Err(_) => cache.clear(),
+        }
+        self.asked.store(self.opened.elapsed().as_millis() as u64, Relaxed);
+    }
+
+    /// The row a path names as it is this moment, whoever wrote it: for one who is going
+    /// to leave it as it is because of what it says.
+    pub fn path_stat_now(&self, path: &[u8]) -> Option<(IulStat, InodeT)> {
+        self.ask_now();
+        self.lookup_path(path)
+    }
+
+    /// The same for an inode.
+    pub fn inode_stat_now(&self, inode: InodeT) -> Option<IulStat> {
+        self.ask_now();
+        self.lookup_stat(inode)
+    }
+
+    fn ask_now(&self) {
         let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        f(&conn)
+        self.notice_others(&conn);
     }
 
     /// [`Tx::path_stat`] without a transaction, answered from [`Db::cache`]
     /// when it can be.
+    ///
+    /// There is no transaction because a read that is a single `select` does not
+    /// need one: SQLite gives every statement an implicit one already, and `begin
+    /// deferred` and `commit` around it are two more statements to execute for the
+    /// same answer.
     ///
     /// The cache is let go before the connection is waited for, and the answer
     /// is put in it **before the connection is let go**. With a gap there, a
@@ -327,20 +325,35 @@ impl Db {
     /// what it had just replaced went in after it, to be answered until the
     /// next write: a file another thread had made was not there.
     pub fn lookup_path(&self, path: &[u8]) -> Option<(IulStat, InodeT)> {
-        if let Ok(cache) = self.cache.read()
-            && let Some(hit) = cache.get(path)
-        {
-            return *hit;
+        if let Some(known) = self.known().path(path) {
+            return known;
         }
         let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let answer = read_path_stat(&conn, path);
-        if let Ok(mut cache) = self.cache.write() {
-            if cache.len() >= CACHE_MAX {
-                cache.clear();
+        match read_path_stat(&conn, path) {
+            Ok(answer) => {
+                self.cache.write().unwrap_or_else(|e| e.into_inner()).learn(path, answer);
+                answer
             }
-            cache.insert(path.to_vec(), answer);
+            // The database did not say that there is nothing, so nobody is told so again.
+            Err(e) => {
+                log(&format!("fakefs db: looking a path up: {e}"));
+                None
+            }
         }
-        answer
+    }
+
+    /// The cache, for an answer out of it. What another connection has written -- a second
+    /// emulator on the same directory, a tool -- is in it a tenth of a second later at
+    /// most.
+    fn known(&self) -> std::sync::RwLockReadGuard<'_, Cache> {
+        const OLD: u64 = 100;
+        // Not if the connection is taken: what is known is for not having to wait for it.
+        if (self.opened.elapsed().as_millis() as u64).saturating_sub(self.asked.load(Relaxed)) > OLD
+            && let Ok(conn) = self.inner.try_lock()
+        {
+            self.notice_others(&conn);
+        }
+        self.cache.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// [`Tx::path_inode`] without a transaction.
@@ -352,18 +365,21 @@ impl Db {
         self.lookup_path(path).map(|(_, inode)| inode).unwrap_or(0)
     }
 
-    /// [`Tx::inode_stat`] without a transaction. See [`Db::lookup`].
-    ///
-    /// Not cached: it is keyed by inode rather than path, and its one caller
-    /// (`fakefs_fstat`) is once per `fstat` rather than once per path
-    /// component.
+    /// [`Tx::inode_stat`] without a transaction, answered as [`Db::lookup_path`] is. An
+    /// inode with no row is one of the host's (`fakefs_fstat`), and is asked for again.
     pub fn lookup_stat(&self, inode: InodeT) -> Option<IulStat> {
-        self.lookup(|conn| read_inode_stat(conn, inode))
+        if let Some(known) = self.known().row(inode) {
+            return Some(known);
+        }
+        let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = read_inode_stat(&conn, inode).inspect_err(|e| log(&format!("fakefs db: looking an inode up: {e}"))).ok()??;
+        self.cache.write().unwrap_or_else(|e| e.into_inner()).learn_row(inode, answer);
+        Some(answer)
     }
 
     /// How many rows the cache holds. For tests and for /proc/iul/objects.
     pub fn cache_len(&self) -> usize {
-        self.cache.read().map(|c| c.len()).unwrap_or(0)
+        self.known().len()
     }
 
     /// Every path that names `inode`.
@@ -389,44 +405,67 @@ impl Db {
     }
 
     /// Drop the `stats` row for `inode` if no path names it any more.
+    ///
+    /// Called when nothing holds the inode, which is at the last close of every file and
+    /// directory there is, and nearly all of them have the name they were opened by. So
+    /// only one that has lost a name since the database was opened is looked at; what was
+    /// left by then, [`Db::open`] has removed. Until 2026-12-26 each of those closes was a
+    /// write transaction.
     pub fn inode_orphaned(&self, inode: InodeT) {
+        if !self.known().may_be_unnamed(inode) {
+            return;
+        }
         let mut tx = self.write();
-        tx.run(sql::ORPHANED, params![inode as i64]);
+        if tx.run(sql::ORPHANED, params![inode as i64]) && tx.conn.changes() != 0 {
+            tx.changes.push(Change::Row(inode, None));
+        }
+        tx.changes.push(Change::Settled(inode));
         tx.commit();
     }
 }
 
 /// The three read statements, shared by [`Tx`] and [`Db::lookup`] so there is
 /// one copy of each and the same SQL constant behind both.
-fn read_path_inode(conn: &Connection, path: &[u8]) -> Option<InodeT> {
-    conn.prepare_cached(sql::PATH_INODE)
-        .and_then(|mut s| s.query_row(params![path], |r| r.get::<_, i64>(0)))
-        .ok()
-        .map(|i| i as InodeT)
+///
+/// Each answers `None` for no row, and an error when the database could not say: a full
+/// or a locked volume is not a file that is gone.
+fn read_path_inode(conn: &Connection, path: &[u8]) -> rusqlite::Result<Option<InodeT>> {
+    let mut stmt = conn.prepare_cached(sql::PATH_INODE)?;
+    let inode = stmt.query_row(params![path], |r| r.get::<_, i64>(0)).optional()?;
+    Ok(inode.map(|i| i as InodeT))
 }
 
-fn read_path_stat(conn: &Connection, path: &[u8]) -> Option<(IulStat, InodeT)> {
-    let mut stmt = conn.prepare_cached(sql::PATH_STAT).ok()?;
-    let row: Option<(i64, Option<Vec<u8>>)> = stmt
-        .query_row(params![path], |r| Ok((r.get(0)?, r.get(1)?)))
-        .ok();
-    let (inode, blob) = row?;
+fn read_path_stat(conn: &Connection, path: &[u8]) -> rusqlite::Result<Option<(IulStat, InodeT)>> {
+    let mut stmt = conn.prepare_cached(sql::PATH_STAT)?;
+    let row: Option<(i64, Option<Vec<u8>>)> = stmt.query_row(params![path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     // Decoded, not cast. The blob is whatever is in the file; a NULL column
     // made this a null dereference in C and a short one read past the end of
     // sqlite's buffer into a guest's st_mode.
-    let stat = IulStat::decode(blob.as_deref().unwrap_or(&[]))?;
-    Some((stat, inode as InodeT))
+    Ok(row.and_then(|(inode, blob)| Some((IulStat::decode(blob.as_deref().unwrap_or(&[]))?, inode as InodeT))))
 }
 
-fn read_inode_stat(conn: &Connection, inode: InodeT) -> Option<IulStat> {
-    let mut stmt = conn.prepare_cached(sql::INODE_STAT).ok()?;
-    let blob: Option<Vec<u8>> = stmt.query_row(params![inode as i64], |r| r.get(0)).ok()?;
-    IulStat::decode(blob.as_deref().unwrap_or(&[]))
+fn read_inode_stat(conn: &Connection, inode: InodeT) -> rusqlite::Result<Option<IulStat>> {
+    let mut stmt = conn.prepare_cached(sql::INODE_STAT)?;
+    let blob: Option<Option<Vec<u8>>> = stmt.query_row(params![inode as i64], |r| r.get(0)).optional()?;
+    Ok(blob.and_then(|blob| IulStat::decode(blob.as_deref().unwrap_or(&[]))))
 }
 
 impl Tx<'_> {
+    /// Whether nothing has failed yet, the `begin` included. One who is about to change
+    /// the host's files asks first: what cannot be written down is better not done.
+    pub fn sound(&self) -> bool {
+        !self.failed
+    }
+
     /// Run a statement, recording a failure on the transaction.
+    ///
+    /// **None runs after one has failed**, or a `begin` that was refused would be followed
+    /// by statements that are each a transaction of their own, and there would be nothing
+    /// to take back: `commit` said it had failed and the row was gone all the same.
     fn run(&mut self, sql: &str, args: &[&dyn rusqlite::ToSql]) -> bool {
+        if self.failed {
+            return false;
+        }
         match self
             .conn
             .prepare_cached(sql)
@@ -445,25 +484,24 @@ impl Tx<'_> {
     /// goes back. Returns whether it committed.
     pub fn commit(mut self) -> bool {
         self.done = true;
-        // Whatever this transaction did, the cache may describe rows it
-        // changed. Emptied here rather than reasoned about statement by
-        // statement: see Db::cache.
-        //
-        // Taken while `conn` is held, which is the only order this pair is
-        // ever taken in.
-        if let Ok(mut cache) = self.cache.write() {
-            cache.clear();
-        }
         if self.failed {
             log("fakefs db: rolling back a transaction that lost a statement");
-            let _ = self.conn.execute_batch("rollback");
+            self.go_back();
             return false;
         }
         match self.conn.execute_batch("commit") {
-            Ok(()) => true,
+            Ok(()) => {
+                // While `conn` is held, which is the only order this pair is ever
+                // taken in: nobody has read a row as it is now and not said so yet.
+                if !self.changes.is_empty() {
+                    let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                    self.changes.drain(..).for_each(|change| cache.apply(change));
+                }
+                true
+            }
             Err(e) => {
                 log(&format!("fakefs db: commit: {e}"));
-                let _ = self.conn.execute_batch("rollback");
+                self.go_back();
                 false
             }
         }
@@ -471,20 +509,25 @@ impl Tx<'_> {
 
     pub fn rollback(mut self) {
         self.done = true;
-        if let Ok(mut cache) = self.cache.write() {
-            cache.clear();
+        self.go_back();
+    }
+
+    /// Undo what this did, which the cache has not heard of. If even that fails nothing is
+    /// known of what the database says now.
+    fn go_back(&self) {
+        if self.conn.execute_batch("rollback").is_err() {
+            self.cache.write().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        let _ = self.conn.execute_batch("rollback");
     }
 
     /// The inode `path` names, or 0.
     pub fn path_inode(&self, path: &[u8]) -> InodeT {
-        read_path_inode(&self.conn, path).unwrap_or(0)
+        read_path_inode(&self.conn, path).unwrap_or_default().unwrap_or(0)
     }
 
     /// The stat and the inode `path` names.
     pub fn path_stat(&self, path: &[u8]) -> Option<(IulStat, InodeT)> {
-        read_path_stat(&self.conn, path)
+        read_path_stat(&self.conn, path).unwrap_or_default()
     }
 
     /// Create `path` with `stat`. The new inode, or 0.
@@ -500,7 +543,8 @@ impl Tx<'_> {
             return 0;
         }
         let inode = self.conn.last_insert_rowid() as InodeT;
-        if !self.run(sql::SET_PATH, params![path, inode as i64]) {
+        self.changes.push(Change::Row(inode, Some(*stat)));
+        if !self.link_inode(path, inode) {
             return 0;
         }
         inode
@@ -512,24 +556,52 @@ impl Tx<'_> {
         if !self.run(sql::CREATE_STAT, params![stat.encode().as_slice()]) {
             return 0;
         }
-        self.conn.last_insert_rowid() as InodeT
+        let inode = self.conn.last_insert_rowid() as InodeT;
+        self.changes.extend([Change::Row(inode, Some(*stat)), Change::Unnamed(inode)]);
+        inode
+    }
+
+    /// The path is about to name another inode than it does, if it does.
+    fn name_is_taken(&mut self, path: &[u8]) {
+        match read_path_inode(&self.conn, path) {
+            Ok(inode) => self.changes.extend(inode.map(Change::Unnamed)),
+            Err(_) => self.failed = true,
+        }
+    }
+
+    /// The same for the path and everything below it.
+    fn names_go(&mut self, path: &[u8]) {
+        let (low, high) = subtree_range(path);
+        let inodes = self.conn.prepare_cached(sql::TREE_INODES).and_then(|mut s| {
+            s.query_map(params![low, high, path], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()
+        });
+        match inodes {
+            Ok(inodes) => self.changes.extend(inodes.into_iter().map(|inode| Change::Unnamed(inode as InodeT))),
+            Err(_) => self.failed = true,
+        }
     }
 
     /// Make `path` name `inode`.
     pub fn link_inode(&mut self, path: &[u8], inode: InodeT) -> bool {
+        self.name_is_taken(path);
+        self.changes.push(Change::Name(path.to_vec(), Some(inode)));
         self.run(sql::SET_PATH, params![path, inode as i64])
     }
 
     /// The stat for `inode`.
     pub fn inode_stat(&self, inode: InodeT) -> Option<IulStat> {
-        read_inode_stat(&self.conn, inode)
+        read_inode_stat(&self.conn, inode).unwrap_or_default()
     }
 
     pub fn inode_write_stat(&mut self, inode: InodeT, stat: &IulStat) -> bool {
-        self.run(
+        let done = self.run(
             sql::WRITE_STAT,
             params![stat.encode().as_slice(), inode as i64],
-        )
+        );
+        if done && self.conn.changes() != 0 {
+            self.changes.push(Change::Row(inode, Some(*stat)));
+        }
+        done
     }
 
     /// Make `dst` name what `src` names.
@@ -544,7 +616,7 @@ impl Tx<'_> {
             log("fakefs db: link: the source has no row");
             return false;
         }
-        self.run(sql::SET_PATH, params![dst, inode as i64])
+        self.link_inode(dst, inode)
     }
 
     /// Remove `path`'s row. The inode it named, or 0 if it had none.
@@ -553,6 +625,7 @@ impl Tx<'_> {
         if inode == 0 {
             return 0; // already gone, or never tracked
         }
+        self.changes.extend([Change::Name(path.to_vec(), None), Change::Unnamed(inode)]);
         self.run(sql::UNLINK, params![path]);
         inode
     }
@@ -563,6 +636,8 @@ impl Tx<'_> {
     /// half-open blob range `[p + "/", p + "0")` — see [`subtree_range`].
     pub fn rename(&mut self, src: &[u8], dst: &[u8]) -> bool {
         let (low, high) = subtree_range(src);
+        self.names_go(dst);
+        self.changes.extend([src, dst].map(|path| Change::Subtree(path.to_vec())));
         self.run(sql::RENAME, params![src.len() as i64, dst, low, high, src])
     }
 
@@ -588,6 +663,8 @@ impl Tx<'_> {
     /// reused for entirely different ones.
     pub fn delete_tree(&mut self, path: &[u8]) -> bool {
         let (low, high) = subtree_range(path);
+        self.names_go(path);
+        self.changes.push(Change::Subtree(path.to_vec()));
         self.run(sql::DELETE_TREE, params![low, high, path])
     }
 }
@@ -627,9 +704,11 @@ mod sql {
     pub const INODE_STAT: &str = "select stat from stats where inode = ?";
     pub const WRITE_STAT: &str = "update stats set stat = ? where inode = ?";
     pub const UNLINK: &str = "delete from paths where path = ?";
+    pub const TREE_INODES: &str = "select inode from paths where (path >= ? and path < ?) or path = ?";
     pub const DELETE_TREE: &str = "delete from paths where (path >= ? and path < ?) or path = ?";
     pub const RENAME: &str = "update or replace paths set path = change_prefix(path, ?, ?) \
                               where (path >= ? and path < ?) or path = ?";
+    pub const DATA_VERSION: &str = "pragma data_version";
     pub const PATHS_FOR_INODE: &str = "select path from paths where inode = ?";
     pub const ORPHANED: &str = "delete from stats where inode = ? and not exists \
                                 (select 1 from paths where inode = stats.inode)";
@@ -643,8 +722,10 @@ const STATEMENTS: &[&str] = &[
     sql::INODE_STAT,
     sql::WRITE_STAT,
     sql::UNLINK,
+    sql::TREE_INODES,
     sql::DELETE_TREE,
     sql::RENAME,
+    sql::DATA_VERSION,
     sql::PATHS_FOR_INODE,
     sql::ORPHANED,
 ];

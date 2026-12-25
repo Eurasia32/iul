@@ -74,20 +74,13 @@
 //! not reentrant. That is the one deadlock this conversion could introduce and
 //! the only place it could.
 //!
-//! It then takes **no other lock**. The filesystem's `inode_orphaned` does
-//! database work, so it runs after the table's lock is dropped — holding a global lock across a call
-//! into an arbitrary mount is how lock-order inversions get made.
-//!
-//! That last sentence is about the *teardown* path, and it is worth being
-//! exact, because two functions here do the opposite **on purpose** and a
-//! reader who takes it as a crate-wide rule will read them as mistakes:
-//! [`generic_attach_inode`] calls the mount's `fstat` under `inodes_lock`
-//! because the stat and the lookup have to be one operation, and
-//! [`inode_check_orphaned`] calls `inode_orphaned` under it. So the order
-//! `inodes_lock → a mount's own lock` exists and is taken deliberately, which
-//! is exactly why the teardown must not add `a mount's own lock →
-//! inodes_lock` — and it is the reason the destructor's unlink is a short
-//! critical section with everything else after it.
+//! **Three functions here call into the mount under it**, on purpose:
+//! [`generic_attach_inode`] its `fstat`, because the stat and the lookup have to
+//! be one operation; and [`inode_check_orphaned`] and [`release`] its
+//! `inode_orphaned`, because whether somebody holds the inode and what is done if
+//! nobody does have to be one, too. So the order is `inodes_lock → a mount's own
+//! lock`, and no filesystem may let a reference to an inode go while it holds a
+//! lock of its own that these take.
 //!
 //! `tools/lock-order.py` sees none of this: `inodes_lock` is a Rust `Mutex`
 //! rather than a `lock_t`, and the teardown is inside a `Drop`.
@@ -232,25 +225,27 @@ fn release(me: &mut ffi::inode_data) {
     };
     let k = (sb.id(), me.number);
     let address: *const ffi::inode_data = me;
+    LIVE.fetch_sub(1, Ordering::Relaxed);
+    // Under the table's lock, as [`inode_check_orphaned`] is and in the same order: a
+    // file that was opened again while this was on its way out is that one's to speak
+    // of. Its row went from under it until 2026-12-26 if it had been unlinked in
+    // between, and its `fstat` answered `ENOENT`.
     with(|t| {
-        if t.0.get(&k).is_some_and(|w| std::ptr::eq(w.as_ptr(), address)) {
-            t.0.remove(&k);
+        match t.0.get(&k) {
+            Some(w) if std::ptr::eq(w.as_ptr(), address) => drop(t.0.remove(&k)),
+            Some(w) if w.strong_count() != 0 => return,
+            _ => {}
+        }
+        if let Some(fs) = sb.fs {
+            fs.inode_orphaned(&sb, me.number);
         }
     });
-    LIVE.fetch_sub(1, Ordering::Relaxed);
-
-    // Outside the table's lock: the filesystem's `inode_orphaned` does
-    // database work, and holding a global lock across a call into an
-    // arbitrary mount is how lock-order inversions get made. The file locks,
-    // the condition variable and the mutex go with `state` after this returns
-    // -- the C leaked the first two.
+    // The file locks, the condition variable and the mutex go with `state` after this
+    // returns -- the C leaked the first two.
     //
-    // `sb` drops after this: if it is the last reference -- every copy of the
-    // mount gone, and this inode the last thing holding the filesystem --
-    // the filesystem is taken down here, after it has heard of the inode.
-    if let Some(fs) = sb.fs {
-        fs.inode_orphaned(&sb, me.number);
-    }
+    // `sb` drops here: if it is the last reference -- every copy of the mount gone, and
+    // this inode the last thing holding the filesystem -- the filesystem is taken down
+    // now, after it has heard of the inode, and with no lock held.
 }
 
 /// The returned `Arc` must not be dropped while the caller still holds the
@@ -567,6 +562,39 @@ mod tests {
             !with(|t| t.0.contains_key(&k)),
             "the owner of the entry left it behind"
         );
+        drop(owned);
+    }
+
+    /// The filesystem hears that nobody has the file only when nobody has: an inode on
+    /// its way out while the file has been opened again leaves that to the one who has
+    /// it now. It took the row of a file that was open, if the name had gone.
+    #[test]
+    fn a_dying_inode_does_not_speak_for_the_one_that_replaced_it() {
+        static HEARD: AtomicUsize = AtomicUsize::new(0);
+        struct Hears;
+        impl ffi::FsOps for Hears {
+            fn name(&self) -> Option<&'static std::ffi::CStr> {
+                None
+            }
+            fn magic(&self) -> u32 {
+                0
+            }
+            fn inode_orphaned(&self, _: &ffi::Superblock, _: ffi::ino_t) {
+                HEARD.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut owned = Box::<ffi::mount>::default();
+        Arc::get_mut(&mut owned.sb).expect("nobody else's yet").fs = Some(&Hears);
+        let mount: &ffi::mount = &owned;
+        let ino = 0xfeed_9abc;
+
+        let first = with(|t| get_locked(t, mount, ino));
+        let second = make(mount, ino);
+        with(|t| t.0.insert(key(mount, ino), Arc::downgrade(&second)));
+        drop(first);
+        assert_eq!(HEARD.load(Ordering::Relaxed), 0);
+        drop(second);
+        assert_eq!(HEARD.load(Ordering::Relaxed), 1);
         drop(owned);
     }
 

@@ -221,5 +221,11 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
     // A device node is *only* its meta.db row -- the host has no way to hold
     // one, which is why the row exists. A commit that went back leaves nothing,
     // so there is nothing to undo and everything to report.
-    if !tx.commit() { EIO } else { 0 }
+    if !tx.commit() {
+        if err == 0 {
+            realfs::realfs_unlink(mount, path);
+        }
+        return EIO;
+    }
+    0
 }

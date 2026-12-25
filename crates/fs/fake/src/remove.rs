@@ -84,6 +84,10 @@ fn remove(mount: &ffi::mount,
 
     let db = mount_db(mount);
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return crate::EIO;
+    }
     // For non-bind paths, require a meta.db row before touching the host so a
     // case-variant spelling on APFS cannot unlink an untracked graft symlink.
     if !via_bind && tx.path_inode(path_c.to_bytes()) == 0 {

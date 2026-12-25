@@ -30,6 +30,16 @@ fn apply(iul: &mut fakedb::IulStat, attr: ffi::Attr) -> bool {
     true
 }
 
+/// Whether the row says already what this attribute would make it say.
+///
+/// `tar`, `cp -p` and `install` tell every file they have made whose it is, one call for
+/// the user and one for the group, and it is theirs. Each was a write transaction that
+/// wrote the row as it was.
+fn says_so_already(iul: fakedb::IulStat, attr: ffi::Attr) -> bool {
+    let mut then = iul;
+    apply(&mut then, attr) && then == iul
+}
+
 /// What a hook-routed path does instead, and what an `fsetattr` with no row
 /// does: apply the change to the host and accept that ownership will not take.
 ///
@@ -106,6 +116,9 @@ pub fn fakefs_rs_setattr(mount: &ffi::mount,
 /// against another writer; `write()` is `begin immediate`, which takes the
 /// write lock up front, so there is no upgrade to wait for.
 fn write_row(db: &fakedb::Db, path: &CStr, attr: ffi::Attr) -> Option<c_int> {
+    if db.path_stat_now(path.to_bytes()).is_some_and(|(iul, _)| says_so_already(iul, attr)) {
+        return Some(0);
+    }
     let mut tx = db.write();
     let (mut iul, inode) = match tx.path_stat(path.to_bytes()) {
         Some(pair) => pair,
@@ -137,6 +150,9 @@ pub fn fakefs_rs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
     }
 
     let (db, inode) = (fd_db(fd), fd.fake_inode);
+    if db.inode_stat_now(inode).is_some_and(|iul| says_so_already(iul, attr)) {
+        return 0;
+    }
     let mut tx = db.write();
     let Some(mut iul) = tx.inode_stat(inode) else {
         // No row: this descriptor was opened on a hook-routed path, whose
