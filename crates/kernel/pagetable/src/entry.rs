@@ -289,6 +289,14 @@ impl Drop for Data {
     }
 }
 
+/// A byte of a host file: which file, and how far into it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FilePlace {
+    pub dev: u64,
+    pub ino: u64,
+    pub offset: u64,
+}
+
 /// One page's mapping: the host memory behind it, an offset into that, and the
 /// flags.
 ///
@@ -357,6 +365,21 @@ impl PtEntry {
             Some(origin) => Some(origin.page()),
             None => data.fd().is_some().then_some((data, self.offset)),
         }
+    }
+
+    /// The place in a host file a page of a file mapping shows, for a caller
+    /// that has to know two mappings show the same one: a host address says so
+    /// only of one mapping and its copies by `fork`, since every `mmap` of a
+    /// file is a host mapping of its own. `None` for anonymous memory, and for
+    /// a file no host file is behind.
+    ///
+    /// Read when the mapping was made and kept with it, so this asks the host
+    /// nothing. It cannot go stale: the mapping holds the file open, so its
+    /// inode number names it for as long as the mapping lasts.
+    pub fn file_place(&self) -> Option<FilePlace> {
+        let data = self.data.as_ref()?;
+        let (dev, ino) = data.eof()?.id();
+        Some(FilePlace { dev, ino, offset: (data.file_offset() + self.offset) as u64 })
     }
 
     /// A page of a file mapping wholly past the end of its file.

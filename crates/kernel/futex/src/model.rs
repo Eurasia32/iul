@@ -69,19 +69,27 @@ use crate::{EAGAIN, EDEADLK, EFAULT, EINTR, EINVAL, ENOMEM, EPERM, ESRCH, ETIMED
 /// `tests/guest/src/bin/futex_shared.rs` is what says so, and a real kernel
 /// answers it.
 ///
-/// So `space` is the address space for a private futex and **zero** for a
-/// shared one, whose `addr` is the *host* address instead: the same host
-/// memory reached from either process is the same number. That is the identity
-/// Linux uses, by a different route — it keys on the inode and offset, or on
-/// the physical page.
+/// So a shared futex is keyed on what the page is a page of, which is Linux's
+/// identity too: the inode and offset for a file, and for shared anonymous
+/// memory -- which has one mapping, handed on by `fork` -- the host address.
+/// Never used to *read* the word: the caller closes over the guest address for
+/// that.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Key {
-    /// The address space, or 0 for a futex keyed on the page.
-    pub space: usize,
-    /// The guest address for a private futex, the host address for a shared
-    /// one. Never used to *read* the word — the caller closes over the guest
-    /// address for that.
-    pub addr: u64,
+pub enum Key {
+    Private { space: usize, addr: u64 },
+    Host(u64),
+    File { dev: u64, ino: u64, offset: u64 },
+}
+
+impl Key {
+    /// The address space of a private futex and 0 for a shared one, for the
+    /// watch's log line.
+    pub(crate) fn space(self) -> usize {
+        match self {
+            Key::Private { space, .. } => space,
+            Key::Host(_) | Key::File { .. } => 0,
+        }
+    }
 }
 
 /// One word a waiter is parked on, and the bits it will be woken for.

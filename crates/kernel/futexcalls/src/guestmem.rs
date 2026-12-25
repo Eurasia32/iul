@@ -14,10 +14,19 @@
 //! or a waker can change the word and wake between them, finding nobody and
 //! leaving the thread asleep on a value that has already moved.
 //!
-//! # A host address identifies a *shared* page and nothing else
+//! # What identifies a page depends on what it is a page of
 //!
-//! [`futex_backing`] answers where a guest address is, as a number two
+//! [`futex_backing`] answers where a guest address is, as something two
 //! address spaces can compare — and only for a page that is genuinely shared.
+//! A page of a **file** is its place in the file: every `mmap` of a file is a
+//! host mapping of its own, so two processes that each opened a semaphore
+//! under `/dev/shm`, mapped one memfd or attached one System V segment have
+//! two host addresses for one word. Keying on the address answered 0 to every
+//! wake between them until 2026-12-25, and the waiter slept for ever. The
+//! place is read when the mapping is made (`pagetable`'s `file_place`), so a
+//! futex call asks the host nothing. A page of **shared anonymous** memory has
+//! no file and only one mapping, copied by `fork`: its host address is it.
+//!
 //! The `P_SHARED` test is not a shortcut, it is the rule: Linux's
 //! `get_futex_key` falls back to the mm-based key when the mapping is not
 //! `VM_MAYSHARE` whatever the flag said, and so must this. **A host address is
@@ -78,8 +87,8 @@ pub(crate) fn futex_read_word(held: &mut ReadGuard<'_>, addr: u64) -> Option<u32
     Some(unsafe { AtomicU32::from_ptr(ptr.cast()).load(Ordering::Relaxed) })
 }
 
-/// What backs this guest address, for a futex key. A host address only for a
-/// shared page; see the module comment.
+/// What backs this guest address, for a futex key: the file's page or the host
+/// address, and only for a shared page. See the module comment.
 pub(crate) fn futex_backing(held: &mut ReadGuard<'_>, addr: u64) -> kernel_futex::Backing {
     let Some(entry) = held.pt(addr >> ffi::PAGE_BITS) else {
         return kernel_futex::Backing::Unmapped;
@@ -87,9 +96,18 @@ pub(crate) fn futex_backing(held: &mut ReadGuard<'_>, addr: u64) -> kernel_futex
     if entry.flags() & ffi::P_SHARED == 0 {
         return kernel_futex::Backing::Private;
     }
-    match held.resolve(addr, ffi::MEM_READ as c_int) {
-        p if p.is_null() => kernel_futex::Backing::Unmapped,
-        p => kernel_futex::Backing::Shared(p as u64),
+    let host = held.resolve(addr, ffi::MEM_READ as c_int);
+    if host.is_null() {
+        return kernel_futex::Backing::Unmapped;
+    }
+    // Looked up again: resolving may have let the lock go.
+    match held.pt(addr >> ffi::PAGE_BITS).and_then(|entry| entry.file_place()) {
+        Some(at) => kernel_futex::Backing::SharedFile {
+            dev: at.dev,
+            ino: at.ino,
+            offset: at.offset + (addr & (ffi::PAGE_SIZE as u64 - 1)),
+        },
+        None => kernel_futex::Backing::Shared(host as u64),
     }
 }
 

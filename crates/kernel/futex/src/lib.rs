@@ -83,8 +83,10 @@ pub enum Backing {
     Unmapped,
     /// A private (copy-on-write) page.
     Private,
-    /// A genuinely shared page, at this host address.
+    /// A genuinely shared page of anonymous memory, at this host address.
     Shared(u64),
+    /// A genuinely shared page of a file, at this byte of it.
+    SharedFile { dev: u64, ino: u64, offset: u64 },
 }
 
 /// What this crate needs of an address space, which it deliberately knows
@@ -117,7 +119,7 @@ pub trait Space {
     /// `old`. What the PI operations need.
     fn cmpxchg_word(&self, addr: u64, old: u32, new: u32) -> Option<Result<(), u32>>;
 
-    /// Where a guest address *is*. A host address only for a page that is
+    /// Where a guest address *is*. An answer only for a page that is
     /// genuinely shared -- a private mapping is copy-on-write, so its host
     /// address moves the first time the word is written, and a futex word is
     /// written by definition.
@@ -138,9 +140,9 @@ pub struct Word {
 
 /// The identity of the futex at `w`.
 ///
-/// A private futex is the address space and the guest address; a shared one
-/// is the host address the two spaces have in common, with the space left at
-/// zero so a private and a shared futex at the same number are never confused.
+/// A private futex is the address space and the guest address; a shared one is
+/// what the two spaces have in common, the byte of the file or the host
+/// address.
 ///
 /// A shared address on a private page falls back to the private key, which is
 /// Linux's rule: `get_futex_key` uses the mm key unless the mapping is
@@ -151,15 +153,13 @@ pub struct Word {
 fn key_of(space: &impl Space, w: Word) -> Result<Key, c_int> {
     if !w.private {
         match space.backing(w.addr) {
-            Backing::Shared(host) => return Ok(Key { space: 0, addr: host }),
+            Backing::Shared(host) => return Ok(Key::Host(host)),
+            Backing::SharedFile { dev, ino, offset } => return Ok(Key::File { dev, ino, offset }),
             Backing::Unmapped => return Err(EFAULT),
             Backing::Private => {}
         }
     }
-    Ok(Key {
-        space: space.id(),
-        addr: w.addr,
-    })
+    Ok(Key::Private { space: space.id(), addr: w.addr })
 }
 
 /// The word at `w`, as a [`PiWord`] for the queue to read and swap under its
@@ -178,7 +178,7 @@ impl<S: Space> PiWord for GuestWord<'_, S> {
 /// Park until woken, `deadline` passes, or a signal. 0, or a negative errno.
 ///
 /// The word is read at a *guest* address, through `space`, rather than derived
-/// from the key: a shared futex's key holds the host address instead.
+/// from the key: a shared futex's key holds something else.
 ///
 /// A guest thread, because the wait is `wait_for`, which reads `current`.
 pub fn wait(space: &impl Space, w: Word, val: u32, bitset: u32, deadline: Option<Instant>) -> c_int {
@@ -228,7 +228,7 @@ pub fn wake(space: &impl Space, w: Word, max: u32, bitset: u32) -> Result<u32, c
     let n = table().wake(key, max, bitset);
     // A no-op unless IUL_FUTEX_WATCH names this address. The key goes with it
     // because "woke nobody" has two causes and they are not the same bug.
-    space.woke(w.addr, n.as_ref().map_or(0, |&n| n as c_int), w.private, key.space as u64);
+    space.woke(w.addr, n.as_ref().map_or(0, |&n| n as c_int), w.private, key.space() as u64);
     n
 }
 
@@ -333,5 +333,5 @@ pub fn owner_exited(tid: u32) {
 pub fn waiters(space: usize, addr: u64) -> usize {
     // The diagnostic only ever asks about a thread of the caller's own group,
     // so the private key is the one it wants.
-    table().waiters_on(Key { space, addr })
+    table().waiters_on(Key::Private { space, addr })
 }
