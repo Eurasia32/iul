@@ -189,7 +189,6 @@ fn a_waiter_is_woken() {
     assert_eq!(waiter.join().unwrap(), 0);
 }
 
-/// The thing a broadcast cannot do on its own.
 #[test]
 fn waking_one_of_three_wakes_exactly_one() {
     let t = table_();
@@ -351,23 +350,20 @@ fn a_timeout_is_etimedout() {
     assert_eq!(t.waiters_on(key(0x1000)), 0, "and it left the queue");
 }
 
-/// A deadline, not a duration: wakeups meant for other waiters are normal here,
-/// and re-arming the timeout on each one would make the call wait for ever
-/// under load.
+/// A deadline, not a duration: a thread can be run with nothing decided about
+/// it, and re-arming the timeout each time would make the call wait for longer
+/// than it was asked to.
 #[test]
-fn other_peoples_wakeups_do_not_extend_the_deadline() {
+fn being_run_for_nothing_does_not_extend_the_deadline() {
     let t = table_();
     let w = TestWord::at(7);
 
-    // A second waiter on another address, woken repeatedly, so the broadcast
-    // reaches the one under test without being for it.
     let noise = {
-        let (t, w) = (Arc::clone(&t), Arc::clone(&w));
+        let t = Arc::clone(&t);
         std::thread::spawn(move || {
             for _ in 0..6 {
                 std::thread::sleep(Duration::from_millis(25));
-                t.wake(key(0x2000), 99, !0).unwrap();
-                let _ = &w;
+                t.run_for_nothing();
             }
         })
     };

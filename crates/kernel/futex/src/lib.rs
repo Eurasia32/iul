@@ -22,29 +22,26 @@
 //! wait in this kernel is built on: a signal, or the `SIGKILL` that group exit
 //! delivers, ends it — so the two flags the C polled for do not need polling.
 //!
-//! ## One lock, and how a waiter knows the wakeup was for it
+//! ## One lock, and a condition per thread
 //!
-//! `FUTEX_WAKE` wakes **n** waiters and a condition variable wakes all of them,
-//! so the waker *chooses*: it gives the ones it picked an outcome, under the
-//! lock, and broadcasts. A waiter that wakes and finds it has **no outcome**
-//! goes back to sleep, having cost one recheck. (It removed them from the queue
-//! until 2026-11-11; an outcome is what lets `futex_waitv` learn which of its
-//! words woke it and a PI waiter learn it was handed the lock. See `model`.)
+//! `FUTEX_WAKE` wakes **n** waiters, and which ones is the waker's to say: it
+//! gives those it picked an outcome, under the lock, and notifies the condition
+//! each of them is parked on. A thread that wakes and finds it has **no
+//! outcome** goes back to sleep. (Waiters were removed from the queue until
+//! 2026-11-11; an outcome is what lets `futex_waitv` learn which of its words
+//! woke it and a PI waiter learn it was handed the lock. See `model`.)
 //!
 //! That is one lock for every futex in the process, which sounds worse than the
 //! C's 4096 hash buckets and is not: those were all under one global
-//! `futex_lock`, so they bought lookup and no concurrency whatsoever. What this
-//! changes is the *waiting*, and against a design where every blocked thread
-//! wakes ten times a second regardless, a broadcast per wake is strictly less
-//! work.
+//! `futex_lock`, so they bought lookup and no concurrency whatsoever.
 //!
-//! Sharding it is the obvious next step and is deliberately **not** taken here,
-//! because `FUTEX_REQUEUE` moves a waiter to another address while it is
-//! parked. With one condition that is a field assignment; with a condition per
-//! shard the waiter is left parked on the shard it no longer belongs to, and
-//! fixing that needs a per-waiter wakeup — which is what the pipe was. If a
-//! measurement ever shows the broadcast costing more than the pipe did, the
-//! answer is a `Waiter` behind an `Arc` with its own state, not a shard.
+//! There was one *condition* too until 2026-12-25, so each wake ran every
+//! parked thread in the process: with 256 of them parked on other words, two
+//! threads handing a value back and forth took eighty times as long. A
+//! condition per shard of the table is not the answer to that, because
+//! `FUTEX_REQUEUE` moves a waiter to another address while it is parked and
+//! would leave it on the condition of the shard it came from. The thread's own
+//! moves with it.
 //!
 //! ## What is not here
 //!

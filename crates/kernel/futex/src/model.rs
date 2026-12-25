@@ -17,10 +17,16 @@
 //! # How a waiter learns what happened to it
 //!
 //! A waker never removes a waiter. It writes an [`Outcome`] into it, under the
-//! lock, and broadcasts; the waiter reads its own outcome and leaves. So "wake
-//! one" means one -- a second waker skips a waiter that already has an outcome
-//! -- and `futex_waitv` learns *which* of its words woke it, which removal
-//! could not tell it.
+//! lock, and notifies the condition variable that waiter is parked on, which is
+//! that thread's own; the waiter reads its outcome and leaves. So "wake one"
+//! means one -- a second waker skips a waiter that already has an outcome --
+//! and `futex_waitv` learns *which* of its words woke it, which removal could
+//! not tell it.
+//!
+//! The condition was one for the whole table until 2026-12-25, so every wake
+//! ran every parked thread in the process to look for an outcome it did not
+//! have. The outcome is still what decides: a notify may arrive late, for a
+//! park that ended by its deadline, and find the thread parked on another word.
 //!
 //! # Priority inheritance is the handoff, not the priority
 //!
@@ -48,10 +54,12 @@
 //! lock, and a waiter that saw a different epoch before its lookup looks again.
 
 use std::ffi::c_int;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use util_guestlock::{GuestGuard, GuestLock, Woke};
+use util_synctypes::cond_t;
 
 use crate::{EAGAIN, EDEADLK, EFAULT, EINTR, EINVAL, ENOMEM, EPERM, ESRCH, ETIMEDOUT};
 
@@ -179,8 +187,10 @@ struct Waiter {
     /// The guest tid, which a PI handoff writes into the word. 0 for a plain
     /// waiter, which never needs it.
     tid: u32,
+    /// What the thread is parked on, and nobody else is.
+    cond: Arc<cond_t>,
     /// Changed by a requeue while this thread is asleep. It goes on waiting on
-    /// the same condition, which is what makes a requeue a field assignment
+    /// its own condition, which is what makes a requeue a field assignment
     /// rather than a wakeup.
     entries: Entries,
     kind: Kind,
@@ -189,9 +199,61 @@ struct Waiter {
     outcome: Option<Outcome>,
 }
 
+thread_local! {
+    /// The condition this thread parks on. A thread is in one futex call at a
+    /// time, so it needs one, and keeps it from call to call.
+    static OWN: Arc<cond_t> = Arc::new(cond_t::new());
+}
+
 impl Waiter {
+    /// The calling thread, about to park.
+    fn new(id: u64, tid: u32, entries: Entries, kind: Kind) -> Waiter {
+        Waiter { id, tid, cond: OWN.with(Arc::clone), entries, kind, outcome: None }
+    }
+
     fn pending(&self) -> bool {
         self.outcome.is_none()
+    }
+
+    /// Give it an outcome, and have `wakes` run it.
+    fn decide(&mut self, outcome: Outcome, wakes: &mut Wakes) {
+        self.outcome = Some(outcome);
+        wakes.add(&self.cond);
+    }
+}
+
+/// The waiters a call gave an outcome, to be run when this is dropped.
+///
+/// **Declared before the queue's guard**, so it goes after it: a thread woken
+/// with the queue still locked only runs into the lock. The other order is
+/// slower and no less right, and an outcome cannot be left unannounced.
+///
+/// Its own references, because a waiter that saw its outcome some other way
+/// -- a deadline, a signal -- may have left, and its thread may be gone.
+#[derive(Default)]
+struct Wakes {
+    /// Nearly every wake is of one thread, and allocates nothing.
+    first: Option<Arc<cond_t>>,
+    rest: Vec<Arc<cond_t>>,
+}
+
+impl Wakes {
+    fn add(&mut self, cond: &Arc<cond_t>) {
+        if self.first.is_none() {
+            self.first = Some(cond.clone());
+        } else if self.rest.try_reserve(1).is_ok() {
+            self.rest.push(cond.clone());
+        } else {
+            waitfor::notify_all(cond);
+        }
+    }
+}
+
+impl Drop for Wakes {
+    fn drop(&mut self) {
+        for cond in self.first.iter().chain(&self.rest) {
+            waitfor::notify_all(cond);
+        }
     }
 }
 
@@ -211,7 +273,7 @@ impl Queue {
     /// `Err` with the number already woken when a PI or requeue-PI waiter is
     /// on the word, which is Linux's `futex_wake`: the check is made per
     /// matching waiter, so those before it stay woken.
-    fn take(&mut self, key: Key, max: u32, bitset: u32) -> (u32, Option<c_int>) {
+    fn take(&mut self, key: Key, max: u32, bitset: u32, wakes: &mut Wakes) -> (u32, Option<c_int>) {
         let mut n = 0;
         for w in self.waiters.iter_mut().filter(|w| w.pending()) {
             if n >= max {
@@ -224,7 +286,7 @@ impl Queue {
                 return (n, Some(EINVAL));
             }
             if let Some(i) = w.entries.matching(key, bitset) {
-                w.outcome = Some(Outcome::Woken(i as u32));
+                w.decide(Outcome::Woken(i as u32), wakes);
                 n += 1;
             }
         }
@@ -308,9 +370,6 @@ impl Queue {
     }
 }
 
-/// The condition index. `GuestLock` numbers them; there is one.
-const READY: u32 = 0;
-
 /// How a park ended.
 enum Parked {
     Done(Outcome),
@@ -357,7 +416,8 @@ impl Default for Table {
 impl Table {
     pub fn new() -> Table {
         Table {
-            queue: GuestLock::new(Queue::default(), 1),
+            // No condition of the lock's own: each waiter brings one.
+            queue: GuestLock::new(Queue::default(), 0),
             next_id: AtomicU64::new(1),
         }
     }
@@ -377,10 +437,12 @@ impl Table {
     /// Sleep until a waker gives `id` an outcome, `deadline` passes, or a
     /// signal. The waiter leaves the queue either way.
     ///
-    /// A deadline rather than a duration: a wakeup that was not this thread's
-    /// is a normal event here, and re-arming a timeout on each one would make
-    /// the call wait arbitrarily longer than it was asked to.
+    /// A deadline rather than a duration: a wait can end for no reason of this
+    /// call's, and re-arming a timeout each time would make the call wait
+    /// arbitrarily longer than it was asked to.
     fn park(q: &mut GuestGuard<'_, Queue>, id: u64, deadline: Option<Instant>) -> Parked {
+        let at = q.position(id);
+        let own = q.waiters[at].cond.clone();
         let err = loop {
             let remaining = match deadline {
                 Some(d) => match d.checked_duration_since(Instant::now()) {
@@ -389,7 +451,7 @@ impl Table {
                 },
                 None => None,
             };
-            let woke = q.wait(READY, remaining);
+            let woke = q.wait_on(&own, remaining);
             // The outcome is asked **first**, whatever the wait said.
             //
             // A waker that gave this waiter an outcome has already counted it
@@ -465,16 +527,7 @@ impl Table {
         let id = self.new_id();
         let mut q = self.queue.lock();
         check()?;
-        Self::enqueue(
-            &mut q,
-            Waiter {
-                id,
-                tid: 0,
-                entries,
-                kind: Kind::Plain,
-                outcome: None,
-            },
-        )?;
+        Self::enqueue(&mut q, Waiter::new(id, 0, entries, Kind::Plain))?;
         match Self::park(&mut q, id, deadline) {
             Parked::Done(Outcome::Woken(i)) => Ok(i as usize),
             // A plain waiter is only ever woken.
@@ -501,13 +554,10 @@ impl Table {
         bitset: u32,
         before_take: impl FnOnce(),
     ) -> Result<u32, c_int> {
+        let mut wakes = Wakes::default();
         let mut q = self.queue.lock();
         before_take();
-        let (n, err) = q.take(key, max, bitset);
-        drop(q);
-        if n > 0 {
-            self.queue.notify(READY);
-        }
+        let (n, err) = q.take(key, max, bitset, &mut wakes);
         match err {
             Some(e) => Err(e),
             None => Ok(n),
@@ -518,6 +568,15 @@ impl Table {
     #[cfg(test)]
     pub fn wake_after_holding(&self, key: Key, max: u32, hold: std::time::Duration) -> u32 {
         self.wake_inner(key, max, !0, || std::thread::sleep(hold)).unwrap()
+    }
+
+    /// Run every parked thread without deciding anything about it, as a notify
+    /// that comes late does.
+    #[cfg(test)]
+    pub fn run_for_nothing(&self) {
+        for w in &self.queue.lock().waiters {
+            waitfor::notify_all(&w.cond);
+        }
     }
 
     /// `FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE` / `futex_requeue`: wake up to
@@ -539,20 +598,16 @@ impl Table {
         requeue_max: u32,
         check: Option<&dyn Fn() -> Result<(), c_int>>,
     ) -> Result<u32, c_int> {
+        let mut wakes = Wakes::default();
         let mut q = self.queue.lock();
         if let Some(check) = check {
             check()?;
         }
-        let (woken, err) = q.take(from, wake_max, !0);
-        let moved = match err {
+        let (woken, err) = q.take(from, wake_max, !0, &mut wakes);
+        match err {
             Some(e) => Err(e),
-            None => q.move_to(from, to, requeue_max),
-        };
-        drop(q);
-        if woken > 0 {
-            self.queue.notify(READY);
+            None => q.move_to(from, to, requeue_max).map(|moved| woken + moved),
         }
-        moved.map(|m| woken + m)
     }
 
     /// How many are parked on `key`.
@@ -635,13 +690,7 @@ impl Table {
                 return ESRCH;
             }
             let id = self.new_id();
-            let parked = Waiter {
-                id,
-                tid,
-                entries: Entries::One(Entry { key, bitset: !0 }),
-                kind: Kind::Pi { owner },
-                outcome: None,
-            };
+            let parked = Waiter::new(id, tid, Entries::One(Entry { key, bitset: !0 }), Kind::Pi { owner });
             if let Err(e) = Self::enqueue(&mut q, parked) {
                 return e;
             }
@@ -656,6 +705,7 @@ impl Table {
 
     /// `FUTEX_UNLOCK_PI`: hand the lock to the oldest waiter, or release it.
     pub fn unlock_pi(&self, key: Key, tid: u32, word: &dyn PiWord) -> c_int {
+        let mut wakes = Wakes::default();
         loop {
             let mut q = self.queue.lock();
             let Some(v) = word.read() else { return EFAULT };
@@ -672,10 +722,8 @@ impl Table {
                 Some(Ok(())) => {}
             }
             if let Some(t) = next {
-                q.first_pi(key).expect("still first").outcome = Some(Outcome::Handoff);
+                q.first_pi(key).expect("still first").decide(Outcome::Handoff, &mut wakes);
                 q.set_pi_owner(key, t);
-                drop(q);
-                self.queue.notify(READY);
             }
             return 0;
         }
@@ -702,13 +750,7 @@ impl Table {
             Some(seen) if seen != val => return EAGAIN,
             Some(_) => {}
         }
-        let parked = Waiter {
-            id,
-            tid,
-            entries: Entries::One(Entry { key, bitset: !0 }),
-            kind: Kind::RequeuePi { target },
-            outcome: None,
-        };
+        let parked = Waiter::new(id, tid, Entries::One(Entry { key, bitset: !0 }), Kind::RequeuePi { target });
         if let Err(e) = Self::enqueue(&mut q, parked) {
             return e;
         }
@@ -747,6 +789,7 @@ impl Table {
         alive: &dyn Fn(u32) -> bool,
     ) -> Result<u32, c_int> {
         let mut live = Liveness { alive, known: None };
+        let mut wakes = Wakes::default();
         loop {
             let mut q = self.queue.lock();
             check()?;
@@ -767,7 +810,7 @@ impl Table {
                     Some(Ok(())) => {}
                 }
                 let at = q.position(top.0);
-                q.waiters[at].outcome = Some(Outcome::Handoff);
+                q.waiters[at].decide(Outcome::Handoff, &mut wakes);
                 q.set_pi_owner(to, top.1);
                 owner = top.1;
                 woken = 1;
@@ -817,10 +860,6 @@ impl Table {
                 }
                 moved += 1;
             }
-            drop(q);
-            if woken > 0 {
-                self.queue.notify(READY);
-            }
             return if refused { Err(EINVAL) } else { Ok(woken + moved) };
         }
     }
@@ -828,6 +867,7 @@ impl Table {
     /// A thread is exiting: whoever is parked behind it on a PI lock has to
     /// be told, or will sleep for ever. See the module comment.
     pub fn owner_exited(&self, tid: u32) {
+        let mut wakes = Wakes::default();
         let mut q = self.queue.lock();
         q.exits += 1;
         // **Every** waiter behind it, not the oldest: one that fails to take
@@ -835,16 +875,10 @@ impl Table {
         // parked behind a tid nobody will ever report again. The first to
         // retry takes it and names itself the owner; the rest find a live
         // owner and park again.
-        let mut told = false;
         for w in q.waiters.iter_mut().filter(|w| w.pending()) {
             if w.kind == (Kind::Pi { owner: tid }) {
-                w.outcome = Some(Outcome::OwnerGone(tid));
-                told = true;
+                w.decide(Outcome::OwnerGone(tid), &mut wakes);
             }
-        }
-        drop(q);
-        if told {
-            self.queue.notify(READY);
         }
     }
 }
