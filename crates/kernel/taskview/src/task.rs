@@ -355,6 +355,11 @@ pub struct task {
     /// An `UnsafeCell`: written under `sighand`'s lock while other threads hold
     /// a `&task`.
     pub signals: std::cell::UnsafeCell<Signals>,
+    /// Whether this thread has a signal to take, or a mask to put back, on its
+    /// way to the guest: what `signals` says, for the thread itself to read
+    /// without the lock. Written only by `kernel_sighand::QueueGuard`, as it
+    /// lets go of it. A new task's is `true`: nothing has looked yet.
+    pub attention: std::sync::atomic::AtomicBool,
     /// please don't signal this
     pub pause: cond_t,
     /// Set when this thread is in a blocking syscall (futex_wait, poll_wait,

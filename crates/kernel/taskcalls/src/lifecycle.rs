@@ -91,6 +91,9 @@ pub fn blank_task() -> ffi::task {
         // queue, which `task_create_` fills with what a child inherits.
         sighand: taskview::ArcSlot::empty(),
         signals: std::cell::UnsafeCell::new(kernel_sigqueue::Signals::default()),
+        // Set, so that whatever is put in the queue before the task runs is
+        // looked at once.
+        attention: std::sync::atomic::AtomicBool::new(true),
         pause: ffi::cond_t::default(),
         blocking: std::sync::atomic::AtomicBool::new(false),
         // Overwritten by `task_create_` with the uptime; 0 would date the
@@ -200,6 +203,8 @@ pub(super) unsafe fn forked_task(parent: &ffi::task) -> ffi::task {
             // Its own, made by `task_create_`, which then inherits the
             // parent's mask into it.
             signals: std::cell::UnsafeCell::new(kernel_sigqueue::Signals::default()),
+            // As `blank_task`'s: what it inherits has not been looked at.
+            attention: std::sync::atomic::AtomicBool::new(true),
             pause: ffi::cond_t::default(),
             blocking: AtomicBool::new(false),
             // `task_create_`'s: the uptime now, not the parent's age.

@@ -270,14 +270,6 @@ pub fn with_current_sighand<R>(f: impl FnOnce(&kernel_sighand::SigHand) -> R) ->
     unsafe { current_sighand().as_ref() }.map(f)
 }
 
-/// As [`with_current_sighand`], for the pending queue and the blocked masks —
-/// `crates/kernel/sigqueue`'s `SigqueueState`, locked by the same
-/// `sighand->lock`.
-#[inline]
-pub fn current_sigqueue() -> *mut kernel_sigqueue::Signals {
-    with_current_task(|t| t.signals.get()).unwrap_or(std::ptr::null_mut())
-}
-
 /// Run `f` with the calling task's signal state -- its group's dispositions
 /// and its own queue -- as one [`kernel_sighand::Queue`]; `None` before a task
 /// exists, or once the group-exit valve has taken the thread's table.
@@ -293,8 +285,10 @@ pub fn with_current_queue<R>(f: impl FnOnce(kernel_sighand::Queue<'_>) -> R) -> 
     // The group's shared set lives as long as the group, which outlives the
     // call for `with_current_group`'s reasons.
     let shared = with_current_group(|g| g.shared_signals.get()).unwrap_or(std::ptr::null_mut());
-    // SAFETY: as above.
-    unsafe { kernel_sighand::Queue::from_raw(current_sighand(), current_sigqueue(), shared) }.map(f)
+    // Not lent the task for the length of `f`, which may be the thread's end.
+    let (signals, attention) = with_current_task(|t| (t.signals.get(), &raw const t.attention))?;
+    // SAFETY: as above, and the flag is the task's as the queue is.
+    unsafe { kernel_sighand::Queue::from_raw(current_sighand(), signals, shared, &*attention) }.map(f)
 }
 
 /// Publish a replacement table, answering the one it replaced.

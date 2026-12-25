@@ -33,6 +33,7 @@
 //! `rt_sigreturn` has to put back.
 
 use std::ffi::{CStr, c_int};
+use std::sync::atomic::Ordering;
 
 use kernel_pids::PidsGuard;
 use kernel_sigdisp::{Action, Disposition, SIG_DFL};
@@ -418,11 +419,54 @@ fn force_sigsegv(guard: &mut QueueGuard<'_>, sig: c_int) {
 // The entry points
 // ---------------------------------------------------------------------------
 
+/// Whether the calling thread can go back to the guest without a delivery
+/// pass and without looking at the group's stop. Takes no lock.
+///
+/// # Nothing is missed
+///
+/// Three words are read, and each is what the state behind it says whenever
+/// that state's lock is free: the task's `attention`, written as the queue's
+/// guard is dropped; the group's `engaged`, written as the stop's is; and
+/// `traced`, which *is* the state. So there is no protocol for clearing them
+/// and no order in which a change can be lost behind a clear. What is left is
+/// a change this read is too early for.
+///
+/// - **One this thread made itself** -- a mask, a signal to itself, a stop it
+///   took -- is sequenced before the read.
+/// - **A signal, from another thread.** The sender writes the queue, then the
+///   flag, then lets go of the lock, and only then pokes: a `SeqCst` store to
+///   the flag [`crate::poke`] names. The interpreter takes that with a `swap`,
+///   which reads the last value written, at the next block it leaves. Either
+///   the poke came before the `swap` that brought this thread here, whose
+///   `Acquire` makes the flag visible to the read; or it is still set when the
+///   guest runs, and brings the thread back after one block. The lock did no
+///   better: a sender could take it as soon as this thread let go.
+/// - **A signal that ended a wait.** `wait_for` asked under the queue's lock,
+///   so the flag was visible before the wait returned. A host call ended by
+///   `SIGUSR1` has only the host's word for that, and the guest would see its
+///   `EINTR` with no handler run and nothing to restart the call; so the
+///   caller does not ask here at all after an `EINTR`.
+/// - **`PTRACE_INTERRUPT`** sets its request and pokes, and a tracer that
+///   attaches sends `SIGSTOP`: as a signal. A traced thread always takes the
+///   long way, since what its tracer wants is in state of its own.
+/// - **A stop another thread took** was never announced: a running thread
+///   finds it on its next way through here, as it did.
+///
+/// A thread nobody has bound to a task, or whose group is gone, has nothing to
+/// take, which is what the long way finds too.
+#[inline]
+pub fn nothing_to_receive() -> bool {
+    let quiet = taskview::with_current_task(|t| {
+        !t.attention.load(Ordering::Acquire) && !t.ptrace.as_deref().is_some_and(|p| p.is_traced())
+    });
+    quiet != Some(false) && taskview::with_current_group(|g| g.stop.engaged()) != Some(true)
+}
+
 /// Take every deliverable signal off the calling thread's queue, one at a time.
 ///
-/// Called by every interrupt on its way back to the guest, from
-/// `crates/kernel/syscalldispatch`. Must be called without `pids_lock` or
-/// sighand's lock held.
+/// Called by an interrupt on its way back to the guest, from
+/// `crates/kernel/syscalldispatch`, unless [`nothing_to_receive`]. Must be
+/// called without `pids_lock` or sighand's lock held.
 ///
 /// One at a time, taken off the queue as it is handled, rather than a list walk
 /// holding the next entry: the ptrace stop *releases* sighand's lock and can

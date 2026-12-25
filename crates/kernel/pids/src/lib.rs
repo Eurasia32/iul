@@ -825,7 +825,8 @@ impl<'a> Task<'a> {
         // SAFETY: the queue lives as long as the task and the set as long as
         // its group, which outlives it under this lock; both are written under
         // `hand`'s lock, which `Queue` takes.
-        self.sighand().map(|hand| unsafe { kernel_sighand::Queue::new(hand, self.task.signals.get(), shared) })
+        self.sighand()
+            .map(|hand| unsafe { kernel_sighand::Queue::new(hand, self.task.signals.get(), shared, &self.task.attention) })
     }
 
     /// The address space, as a pointer: retaining it needs `general_lock`,

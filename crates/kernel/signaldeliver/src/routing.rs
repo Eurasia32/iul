@@ -78,9 +78,10 @@ pub fn retarget_shared(mut which: u64) {
         if t.raw() == me.raw() || t.is_zombie() || t.is_exiting() {
             continue;
         }
-        // Without sighand's lock, as `thread_wants_signal` reads it.
+        // Without sighand's lock, as `thread_wants_signal` reads it, and as
+        // there a thread waiting for a signal takes it though it is blocked.
         // SAFETY: as there.
-        let blocked = unsafe { (*t.task().signals.get()).blocked() };
+        let blocked = unsafe { (*t.task().signals.get()).held() };
         let takes = which & !blocked;
         if takes == 0 {
             continue;

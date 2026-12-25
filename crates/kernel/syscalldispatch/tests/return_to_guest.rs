@@ -19,6 +19,8 @@ use taskview::ffi;
 
 const SIGUSR1: c_int = 10;
 const SIGUSR2: c_int = 12;
+const SIGCONT: c_int = 18;
+const SIGSTOP: u32 = 19;
 
 fn back_to_the_guest() -> Duration {
     let start = Instant::now();
@@ -117,6 +119,25 @@ fn a_return_with_nothing_pending_waits_for_nobody_and_one_with_something_deliver
     back_to_the_guest();
     let now = taskview::with_current_queue(|q| q.lock().queue().blocked()).unwrap();
     assert_eq!(now, bit(SIGUSR1), "sigsuspend's mask was left in place");
+
+    // Stopped by a signal another thread took: sat out until the continue,
+    // which is claimed on the way.
+    blocked(0);
+    back_to_the_guest();
+    let (stopped, is_stopped) = mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let pids = kernel_pids::PidsGuard::take();
+        pids.find(1).unwrap().group().unwrap().stop().stop(SIGSTOP << 8 | 0x7f);
+        drop(pids);
+        stopped.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        kill(SIGCONT);
+    });
+    is_stopped.recv().unwrap();
+    let took = back_to_the_guest();
+    other.join().unwrap();
+    assert!(took > Duration::from_millis(200), "ran on in a stopped group, after {took:?}");
+    assert_eq!(taskview::with_current_group(|g| g.stop.engaged()), Some(false), "the continue was claimed");
 
     let _ = std::fs::remove_dir_all(&root);
 }
