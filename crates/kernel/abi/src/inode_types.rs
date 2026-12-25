@@ -41,6 +41,17 @@ pub struct InodeState {
     pub locks: Option<Box<dyn Any + Send>>,
 }
 
+/// The name a file had, for telling the watch on its directory about it. See
+/// `crates/fs/fdobj`'s `watch`, which makes these and reads them.
+pub struct KnownName {
+    /// `inotify::name_era` from before it was looked up: it is the file's name
+    /// for as long as that number stays.
+    pub era: u64,
+    /// The inode of the directory, and `None` if the file has no name.
+    pub dir: Option<ino_t>,
+    pub name: Box<[u8]>,
+}
+
 /// The condition [`inode_data::state`] carries: a file lock was released.
 pub const INODE_LOCK_RELEASED: u32 = 0;
 
@@ -73,6 +84,8 @@ pub struct inode_data {
     /// add one, so a check that raced such a change cannot set the bit from
     /// what it read before. `crates/fs/inode` owns the transitions.
     pub nosec: std::sync::atomic::AtomicU32,
+    /// Where its name was found last. No other lock is taken under this one.
+    pub known_name: std::sync::Mutex<Option<std::sync::Arc<KnownName>>>,
     /// A `GuestLock` and not a `std::sync::Mutex`: a blocking `fcntl` or
     /// `flock` waits on [`INODE_LOCK_RELEASED`] through `wait_for`, the only
     /// wait a signal can interrupt.
@@ -121,6 +134,7 @@ impl inode_data {
             writers: Default::default(),
             write_hint: Default::default(),
             nosec: Default::default(),
+            known_name: Default::default(),
             state: GuestLock::new(InodeState::default(), 1),
         }
     }
