@@ -70,75 +70,76 @@ fn at(g: crate::Gadget) -> u64 {
     g as usize as u64
 }
 
-/// A post-indexed load into its own base register is CONSTRAINED
-/// UNPREDICTABLE: the writeback and the loaded value both want the
-/// register. It takes the generic chain rather than a fast gadget that
-/// would pick an order. The base of number 31 is another register than the
-/// value of number 31.
-#[test]
-fn an_indexed_load_into_its_own_base_is_not_fused() {
-    // ldr x<rt>, [x<rn>], #8 and ldp x<rt>, x<rt2>, [x<rn>], #16.
-    let ldr = |rn: u32, rt: u32| words(unscaled_or_indexed, 0xf840_8400 | rn << 5 | rt);
-    let ldp = |rn: u32, rt: u32, rt2: u32| words(pair, 0xa8c1_0000 | rt2 << 10 | rn << 5 | rt);
-    assert_eq!(ldr(1, 2)[0], at(gadget_ldr64_post));
-    assert_eq!(ldr(31, 31)[0], at(gadget_ldr64_post));
-    assert_eq!(ldr(1, 1)[0], at(gadget_calc_addr_base));
-    assert_eq!(ldp(1, 2, 3)[0], at(gadget_ldp64_post));
-    assert_eq!(ldp(31, 29, 30)[0], at(gadget_ldp64_post));
-    assert_eq!(ldp(1, 1, 3)[0], at(gadget_calc_addr_base));
-    assert_eq!(ldp(1, 3, 1)[0], at(gadget_calc_addr_base));
-}
-
 /// Register 31 is the stack pointer as a base, zero as something stored or as
 /// an index, and nowhere as something loaded. A gadget is told where, so telling
 /// it wrong is a store of the stack pointer or a load over it.
 #[test]
 fn register_31_is_told_apart_by_what_it_is_for() {
     use crate::ffi::{cpu_state, fiber_frame};
+    use crate::slot::ops;
     use std::mem::offset_of;
     let (sp, zero, sink) =
         (offset_of!(cpu_state, sp) as u64, offset_of!(fiber_frame, zero) as u64, offset_of!(fiber_frame, sink) as u64);
     let x = |n: u64| offset_of!(cpu_state, regs) as u64 + 8 * n;
-    let minus = |n: i32| (n as u32 as u64) << 32;
     // str xzr, [sp, #8]; ldr xzr, [sp, #8]; ldr x3, [x4, #8]
-    assert_eq!(words(unsigned_imm, 0xf900_07ff), [at(gadget_str64_imm), zero | sp << 16 | 8 << 32]);
-    assert_eq!(words(unsigned_imm, 0xf940_07ff), [at(gadget_ldr64_imm), sink | sp << 16 | 8 << 32]);
-    assert_eq!(words(unsigned_imm, 0xf940_0483), [at(gadget_ldr64_imm), x(3) | x(4) << 16 | 8 << 32]);
+    assert_eq!(words(unsigned_imm, 0xf900_07ff), [at(gadget_str64_imm), ops(sp, 0, zero, 8)]);
+    assert_eq!(words(unsigned_imm, 0xf940_07ff), [at(gadget_ldr64_imm), ops(sp, 0, sink, 8)]);
+    assert_eq!(words(unsigned_imm, 0xf940_0483), [at(gadget_ldr64_imm), ops(x(4), 0, x(3), 8)]);
     // ldur w3, [x4, #-4]; strb w3, [x4, #-1]!; ldrb w3, [x4], #1
-    assert_eq!(words(unscaled_or_indexed, 0xb85f_c083), [at(gadget_ldr32_imm), x(3) | x(4) << 16 | minus(-4)]);
-    assert_eq!(words(unscaled_or_indexed, 0x381f_fc83), [at(gadget_str8_pre), x(3) | x(4) << 16 | minus(-1)]);
-    assert_eq!(words(unscaled_or_indexed, 0x3840_1483), [at(gadget_ldr8_post), x(3) | x(4) << 16 | 1 << 32]);
+    assert_eq!(words(unscaled_or_indexed, 0xb85f_c083), [at(gadget_ldr32_imm), ops(x(4), 0, x(3), -4i16 as u16)]);
+    assert_eq!(words(unscaled_or_indexed, 0x381f_fc83), [at(gadget_str8_pre), ops(x(4), 0, x(3), -1i16 as u16)]);
+    assert_eq!(words(unscaled_or_indexed, 0x3840_1483), [at(gadget_ldr8_post), ops(x(4), 0, x(3), 1)]);
     // ldr x3, [x4, x5, lsl #3]; ldr w3, [sp, w5, uxtw #2]; str x3, [x4, w5, sxtw]; ldrb w3, [x4, xzr]
-    assert_eq!(words(reg_offset, 0xf865_7883), [at(gadget_ldr64_lsl), x(3) | x(4) << 16 | x(5) << 32 | 3 << 48]);
-    assert_eq!(words(reg_offset, 0xb865_5be3), [at(gadget_ldr32_uxtw), x(3) | sp << 16 | x(5) << 32 | 2 << 48]);
-    assert_eq!(words(reg_offset, 0xf825_c883), [at(gadget_str64_sxtw), x(3) | x(4) << 16 | x(5) << 32]);
-    assert_eq!(words(reg_offset, 0x387f_6883), [at(gadget_ldr8_lsl), x(3) | x(4) << 16 | zero << 32]);
+    // An index that is a word is loaded as one, and its place is in fours.
+    assert_eq!(words(reg_offset, 0xf865_7883), [at(gadget_ldr64_lsl_scaled), ops(x(4), x(5), x(3), 0)]);
+    assert_eq!(words(reg_offset, 0xb865_5be3), [at(gadget_ldr32_uxtw_scaled), ops(sp, 2 * x(5), x(3), 0)]);
+    assert_eq!(words(reg_offset, 0xf825_c883), [at(gadget_str64_sxtw), ops(x(4), 2 * x(5), x(3), 0)]);
+    assert_eq!(words(reg_offset, 0x387f_6883), [at(gadget_ldr8_lsl), ops(x(4), zero, x(3), 0)]);
     // stp x29, x30, [sp, #-16]!; ldp x29, x30, [sp], #16; stp xzr, xzr, [x4, #-8]; ldpsw x3, xzr, [x4]
-    let pair_of = |a: u64, b: u64, n: u64, off: i16| a | b << 16 | n << 32 | (off as u16 as u64) << 48;
-    assert_eq!(words(pair, 0xa9bf_7bfd), [at(gadget_stp64_pre), pair_of(x(29), x(30), sp, -16)]);
-    assert_eq!(words(pair, 0xa8c1_7bfd), [at(gadget_ldp64_post), pair_of(x(29), x(30), sp, 16)]);
-    assert_eq!(words(pair, 0xa93f_fc9f), [at(gadget_stp64_imm), pair_of(zero, zero, x(4), -8)]);
-    assert_eq!(words(pair, 0x6940_7c83), [at(gadget_ldpsw_imm), pair_of(x(3), sink, x(4), 0)]);
+    assert_eq!(words(pair, 0xa9bf_7bfd), [at(gadget_stp64_pre), ops(sp, x(30), x(29), -16i16 as u16)]);
+    assert_eq!(words(pair, 0xa8c1_7bfd), [at(gadget_ldp64_post), ops(sp, x(30), x(29), 16)]);
+    assert_eq!(words(pair, 0xa93f_fc9f), [at(gadget_stp64_imm), ops(x(4), zero, zero, -8i16 as u16)]);
+    assert_eq!(words(pair, 0x6940_7c83), [at(gadget_ldpsw_imm), ops(x(4), sink, x(3), 0)]);
+    // ldr q31, [x4, #16]; stp q31, q0, [x4, #-32]!: a vector's place is in sixteens.
+    let q = |n: u64| (offset_of!(cpu_state, fp) as u64 + 16 * n) / 2;
+    assert_eq!(words(unsigned_imm, 0x3dc0_049f), [at(gadget_ldr_q_imm), ops(x(4), 0, q(31), 16)]);
+    assert_eq!(words(pair, 0xadbf_009f), [at(gadget_stp_q_pre), ops(x(4), q(0), q(31), -32i16 as u16)]);
 }
 
-/// Every integer form with an immediate is one gadget, and so is every one with
-/// a register but for a sign-extended byte or halfword.
+/// Every form of every access is one gadget and its operand word.
 #[test]
-fn an_integer_access_is_one_gadget() {
-    let allocated = |size: u32, opc: u32| !(size == 3 && opc >= 2 || size == 2 && opc == 3);
-    for size in 0..4u32 {
-        for opc in (0..4u32).filter(|&opc| allocated(size, opc)) {
-            let base = size << 30 | opc << 22 | 4 << 5 | 3;
-            assert_eq!(words(unsigned_imm, 0x3900_0000 | base).len(), 2, "unsigned {size} {opc}");
-            assert_eq!(words(unscaled_or_indexed, 0x3800_0000 | base).len(), 2, "unscaled {size} {opc}");
-            let indexed = words(unscaled_or_indexed, 0x3800_0400 | base).len();
-            assert_eq!(indexed == 2, opc < 2, "indexed {size} {opc}: {indexed}");
-            for option in [2, 3, 6, 7] {
-                let reg = words(reg_offset, 0x3820_0800 | 5 << 16 | option << 13 | base).len();
-                assert_eq!(reg == 2, opc < 2 || size == 2, "register {size} {opc} {option}: {reg}");
+fn an_access_is_one_gadget() {
+    for v in 0..2u32 {
+        for (size, opc) in (0..4u32).flat_map(|size| (0..4u32).map(move |opc| (size, opc))) {
+            let base = size << 30 | v << 26 | opc << 22 | 4 << 5 | 3;
+            if !super::register_form_allocated(size, v, opc, false) {
+                continue;
             }
+            assert_eq!(words(unsigned_imm, 0x3900_0000 | base).len(), 2, "unsigned {size} {v} {opc}");
+            for mode in [0, 1, 3] {
+                assert_eq!(words(unscaled_or_indexed, 0x3800_0000 | mode << 10 | base).len(), 2, "{mode} {size} {v} {opc}");
+            }
+            let mut gadgets = std::collections::BTreeSet::new();
+            for (option, s) in [2, 3, 6, 7].into_iter().flat_map(|option| [(option, 0), (option, 1)]) {
+                let reg = words(reg_offset, 0x3820_0800 | 5 << 16 | option << 13 | s << 12 | base);
+                assert_eq!(reg.len(), 2, "register {size} {v} {opc} {option} {s}");
+                gadgets.insert(reg[0]);
+            }
+            // Three extends, times two but for a byte, whose scale is nothing.
+            let byte = size == 0 && !(v == 1 && opc >= 2);
+            assert_eq!(gadgets.len(), if byte { 3 } else { 6 }, "{size} {v} {opc}");
         }
     }
+}
+
+/// The offset of a quadword goes to 65520, which the operand word does not hold.
+#[test]
+fn an_offset_that_does_not_fit_is_added_first() {
+    // ldr q0, [x4, #32752] and [x4, #32768]
+    let ldr = |units: u32| words(unsigned_imm, 0x3dc0_0080 | units << 10);
+    assert_eq!(ldr(2047).len(), 2);
+    let far = ldr(2048);
+    assert_eq!((far.len(), far[0], far[2], far[3]), (5, at(gadget_add_word_64), 32768, at(gadget_ldr_q_imm)));
 }
 
 /// The lane number of a single-element access is assembled from three

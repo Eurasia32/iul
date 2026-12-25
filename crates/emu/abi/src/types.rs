@@ -54,7 +54,9 @@ pub struct tlb_entry {
     /// was mid-block.
     pub gen_: usize,
     pub page_if_writable: page_t,
-    pub data_minus_addr: usize,
+    /// Where the page is in the host, a multiple of the guest's page size: the
+    /// gadgets put the low twelve bits of the address in it.
+    pub host: usize,
 }
 const _: () = {
     assert!(std::mem::size_of::<tlb_entry>() == 32, "Size of tlb_entry");
@@ -66,8 +68,8 @@ const _: () = {
         "Offset of field: tlb_entry::page_if_writable"
     );
     assert!(
-        std::mem::offset_of!(tlb_entry, data_minus_addr) == 24,
-        "Offset of field: tlb_entry::data_minus_addr"
+        std::mem::offset_of!(tlb_entry, host) == 24,
+        "Offset of field: tlb_entry::host"
     );
 };
 /// No `Copy` since 2026-10-01: it owns its frame, and a 288 KB `Copy` was
@@ -343,12 +345,7 @@ impl fiber_block {
 #[repr(align(16))]
 pub struct fiber_frame {
     pub cpu: cpu_state,
-    /// What a pre-indexed access writes back to its base register: the address
-    /// the gadgets computed, before the top byte is dropped for the access.
-    /// `value_addr` cannot be it, because an access that crosses a page keeps
-    /// the address it translates there.
-    pub indexed_addr: addr_t,
-    pub value_addr: addr_t,
+    /// An access that straddles two pages goes through here.
     pub value: [u64; 4usize],
     /// The code of the block that is running, or ran last: every way into a block
     /// stores it. The only record of which one it is -- `cpu.pc` is not kept up
@@ -383,7 +380,7 @@ impl fiber_frame {
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_frame>() == 33760,
+        std::mem::size_of::<fiber_frame>() == 33744,
         "Size of fiber_frame"
     );
     assert!(
@@ -395,35 +392,27 @@ const _: () = {
         "Offset of field: fiber_frame::cpu"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, indexed_addr) == 896,
-        "Offset of field: fiber_frame::indexed_addr"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_frame, value_addr) == 904,
-        "Offset of field: fiber_frame::value_addr"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_frame, value) == 912,
+        std::mem::offset_of!(fiber_frame, value) == 896,
         "Offset of field: fiber_frame::value"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, last_code) == 944,
+        std::mem::offset_of!(fiber_frame, last_code) == 928,
         "Offset of field: fiber_frame::last_code"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, jit_exit_sp) == 952,
+        std::mem::offset_of!(fiber_frame, jit_exit_sp) == 936,
         "Offset of field: fiber_frame::jit_exit_sp"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, zero) == 960,
+        std::mem::offset_of!(fiber_frame, zero) == 944,
         "Offset of field: fiber_frame::zero"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, invalidate_gen) == 984,
+        std::mem::offset_of!(fiber_frame, invalidate_gen) == 968,
         "Offset of field: fiber_frame::invalidate_gen"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, ret_cache) == 992,
+        std::mem::offset_of!(fiber_frame, ret_cache) == 976,
         "Offset of field: fiber_frame::ret_cache"
     );
 };

@@ -106,6 +106,14 @@ pub(crate) mod slot {
         if r == 31 { offset_of!(fiber_frame, sink) as u64 } else { base(r) }
     }
 
+    /// A vector register, whole. It is a place like the others, but an operand word
+    /// has it in sixteens: see [`ops`].
+    pub fn vector(r: u32) -> u64 {
+        const { assert!(FP.is_multiple_of(16)) };
+        (FP + 16 * r as usize) as u64
+    }
+    const FP: usize = offset_of!(fiber_frame, cpu) + offset_of!(cpu_state, fp);
+
     /// Between two gadgets of one instruction.
     pub const TEMP: u64 = offset_of!(fiber_frame, temp) as u64;
 

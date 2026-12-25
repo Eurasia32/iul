@@ -208,10 +208,10 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
         // `struct fiber_frame`, so an offset into the frame is an offset from
         // it too.
         let cpu = ss.__x[1];
-        // x7 is `_addr`, the host pointer, which is `data_minus_addr + guest`;
-        // x10 holds `data_minus_addr` on the TLB-hit path.
+        // x7 is `_addr`, the guest's address and maybe its tag; x10 is `_host`,
+        // where the lookup said that is.
         let (x7, x10) = (ss.__x[7], ss.__x[10]);
-        let guest_addr = (x7.wrapping_sub(x10)) & 0xffff_ffff_ffff;
+        let guest_addr = x7 & 0xffff_ffff_ffff;
 
         // SAFETY: `info` was checked non-null above; the kernel's contract for
         // an `SA_SIGINFO` handler makes `si_addr` readable.
@@ -267,7 +267,7 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
     emit_reg(b"lr ", ss.__lr);
     emit_reg(b"sp ", ss.__sp);
     // The ones a JIT crash is read from: the guest registers the gadgets keep
-    // things in. `x1` is `_cpu`, `x7` the host address a memory gadget was
+    // things in. `x1` is `_cpu`, `x7` the guest address a memory gadget was
     // using and `x28` the guest sp.
     for (name, r) in [
         (&b"x0 "[..], 0usize),

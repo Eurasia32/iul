@@ -15,18 +15,12 @@
 //! | pair | `LDP`/`STP`, including the prologue and epilogue idioms |
 //! | SIMD structures | `LD1`–`LD4` and their single-lane and replicating forms |
 //!
-//! # The three-gadget shape, and what a fused gadget replaces
+//! # One gadget, and a table of them
 //!
-//! The general form of a memory access here is three gadgets: compute the
-//! address, do the access, write the result back to a register. Most of the
-//! code below is recognising the cases where one gadget can do all three,
-//! because that is three dispatches saved on the single commonest kind of
-//! instruction there is.
-//!
-//! The condition is nearly always the same: **no register 31 and no
-//! sign-extension of a narrow load**. Register 31 is `SP` in the base position
-//! and `XZR` in the data position, and the fused gadgets are the ones that
-//! assume neither.
+//! What an access does to memory -- a width, a direction, a sign -- is a row of
+//! [`ACCESSES`], and how it finds the address is a column. So every form of every
+//! one of them is one gadget, and nothing below chooses between a fast one and
+//! a general one.
 //!
 //! # The three that are not an optimisation
 //!
@@ -108,54 +102,155 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
 }
 
 // ---------------------------------------------------------------------------
-// The address helpers, which every group starts with
+// The table
 // ---------------------------------------------------------------------------
 
+/// How the base register takes part in an access with an offset.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// It is left alone.
+    Offset,
+    /// The sum is the address, and goes back to it.
+    Pre,
+    /// It is the address, and the sum goes back to it.
+    Post,
+}
+
+/// The gadgets of one access: by [`Mode`], and by how the index is extended and
+/// whether it is scaled by the width.
+struct Access {
+    offset: [Gadget; 3],
+    /// `LSL`, `UXTW`, `SXTW`.
+    index: [Gadget; 3],
+    scaled: [Gadget; 3],
+}
+
+macro_rules! access {
+    ($imm:ident $pre:ident $post:ident, $lsl:ident $uxtw:ident $sxtw:ident) => {
+        access!($imm $pre $post, $lsl $uxtw $sxtw, $lsl $uxtw $sxtw)
+    };
+    ($imm:ident $pre:ident $post:ident, $lsl:ident $uxtw:ident $sxtw:ident, $lsls:ident $uxtws:ident $sxtws:ident) => {
+        Access { offset: [$imm, $pre, $post], index: [$lsl, $uxtw, $sxtw], scaled: [$lsls, $uxtws, $sxtws] }
+    };
+}
+
+/// By size and by `opc`: store, load, load with the sign to 64 bits, and to 32.
+///
+/// The last of the words and the last two of the doublewords name nothing, or
+/// `PRFM`, and are answered before anything looks here.
+static INTEGER: [[Access; 4]; 4] = [
+    [
+        access!(gadget_str8_imm gadget_str8_pre gadget_str8_post, gadget_str8_lsl gadget_str8_uxtw gadget_str8_sxtw),
+        access!(gadget_ldr8_imm gadget_ldr8_pre gadget_ldr8_post, gadget_ldr8_lsl gadget_ldr8_uxtw gadget_ldr8_sxtw),
+        access!(gadget_ldrs8to64_imm gadget_ldrs8to64_pre gadget_ldrs8to64_post, gadget_ldrs8to64_lsl gadget_ldrs8to64_uxtw gadget_ldrs8to64_sxtw),
+        access!(gadget_ldrs8to32_imm gadget_ldrs8to32_pre gadget_ldrs8to32_post, gadget_ldrs8to32_lsl gadget_ldrs8to32_uxtw gadget_ldrs8to32_sxtw),
+    ],
+    [
+        access!(gadget_str16_imm gadget_str16_pre gadget_str16_post, gadget_str16_lsl gadget_str16_uxtw gadget_str16_sxtw, gadget_str16_lsl_scaled gadget_str16_uxtw_scaled gadget_str16_sxtw_scaled),
+        access!(gadget_ldr16_imm gadget_ldr16_pre gadget_ldr16_post, gadget_ldr16_lsl gadget_ldr16_uxtw gadget_ldr16_sxtw, gadget_ldr16_lsl_scaled gadget_ldr16_uxtw_scaled gadget_ldr16_sxtw_scaled),
+        access!(gadget_ldrs16to64_imm gadget_ldrs16to64_pre gadget_ldrs16to64_post, gadget_ldrs16to64_lsl gadget_ldrs16to64_uxtw gadget_ldrs16to64_sxtw, gadget_ldrs16to64_lsl_scaled gadget_ldrs16to64_uxtw_scaled gadget_ldrs16to64_sxtw_scaled),
+        access!(gadget_ldrs16to32_imm gadget_ldrs16to32_pre gadget_ldrs16to32_post, gadget_ldrs16to32_lsl gadget_ldrs16to32_uxtw gadget_ldrs16to32_sxtw, gadget_ldrs16to32_lsl_scaled gadget_ldrs16to32_uxtw_scaled gadget_ldrs16to32_sxtw_scaled),
+    ],
+    [
+        access!(gadget_str32_imm gadget_str32_pre gadget_str32_post, gadget_str32_lsl gadget_str32_uxtw gadget_str32_sxtw, gadget_str32_lsl_scaled gadget_str32_uxtw_scaled gadget_str32_sxtw_scaled),
+        access!(gadget_ldr32_imm gadget_ldr32_pre gadget_ldr32_post, gadget_ldr32_lsl gadget_ldr32_uxtw gadget_ldr32_sxtw, gadget_ldr32_lsl_scaled gadget_ldr32_uxtw_scaled gadget_ldr32_sxtw_scaled),
+        access!(gadget_ldrs32to64_imm gadget_ldrs32to64_pre gadget_ldrs32to64_post, gadget_ldrs32to64_lsl gadget_ldrs32to64_uxtw gadget_ldrs32to64_sxtw, gadget_ldrs32to64_lsl_scaled gadget_ldrs32to64_uxtw_scaled gadget_ldrs32to64_sxtw_scaled),
+        access!(gadget_ldrs32to64_imm gadget_ldrs32to64_pre gadget_ldrs32to64_post, gadget_ldrs32to64_lsl gadget_ldrs32to64_uxtw gadget_ldrs32to64_sxtw, gadget_ldrs32to64_lsl_scaled gadget_ldrs32to64_uxtw_scaled gadget_ldrs32to64_sxtw_scaled),
+    ],
+    [
+        access!(gadget_str64_imm gadget_str64_pre gadget_str64_post, gadget_str64_lsl gadget_str64_uxtw gadget_str64_sxtw, gadget_str64_lsl_scaled gadget_str64_uxtw_scaled gadget_str64_sxtw_scaled),
+        access!(gadget_ldr64_imm gadget_ldr64_pre gadget_ldr64_post, gadget_ldr64_lsl gadget_ldr64_uxtw gadget_ldr64_sxtw, gadget_ldr64_lsl_scaled gadget_ldr64_uxtw_scaled gadget_ldr64_sxtw_scaled),
+        access!(gadget_ldr64_imm gadget_ldr64_pre gadget_ldr64_post, gadget_ldr64_lsl gadget_ldr64_uxtw gadget_ldr64_sxtw, gadget_ldr64_lsl_scaled gadget_ldr64_uxtw_scaled gadget_ldr64_sxtw_scaled),
+        access!(gadget_ldr64_imm gadget_ldr64_pre gadget_ldr64_post, gadget_ldr64_lsl gadget_ldr64_uxtw gadget_ldr64_sxtw, gadget_ldr64_lsl_scaled gadget_ldr64_uxtw_scaled gadget_ldr64_sxtw_scaled),
+    ],
+];
+
+/// By width, a byte to sixteen, and store or load.
+static VECTOR: [[Access; 2]; 5] = [
+    [
+        access!(gadget_str_b_imm gadget_str_b_pre gadget_str_b_post, gadget_str_b_lsl gadget_str_b_uxtw gadget_str_b_sxtw),
+        access!(gadget_ldr_b_imm gadget_ldr_b_pre gadget_ldr_b_post, gadget_ldr_b_lsl gadget_ldr_b_uxtw gadget_ldr_b_sxtw),
+    ],
+    [
+        access!(gadget_str_h_imm gadget_str_h_pre gadget_str_h_post, gadget_str_h_lsl gadget_str_h_uxtw gadget_str_h_sxtw, gadget_str_h_lsl_scaled gadget_str_h_uxtw_scaled gadget_str_h_sxtw_scaled),
+        access!(gadget_ldr_h_imm gadget_ldr_h_pre gadget_ldr_h_post, gadget_ldr_h_lsl gadget_ldr_h_uxtw gadget_ldr_h_sxtw, gadget_ldr_h_lsl_scaled gadget_ldr_h_uxtw_scaled gadget_ldr_h_sxtw_scaled),
+    ],
+    [
+        access!(gadget_str_s_imm gadget_str_s_pre gadget_str_s_post, gadget_str_s_lsl gadget_str_s_uxtw gadget_str_s_sxtw, gadget_str_s_lsl_scaled gadget_str_s_uxtw_scaled gadget_str_s_sxtw_scaled),
+        access!(gadget_ldr_s_imm gadget_ldr_s_pre gadget_ldr_s_post, gadget_ldr_s_lsl gadget_ldr_s_uxtw gadget_ldr_s_sxtw, gadget_ldr_s_lsl_scaled gadget_ldr_s_uxtw_scaled gadget_ldr_s_sxtw_scaled),
+    ],
+    [
+        access!(gadget_str_d_imm gadget_str_d_pre gadget_str_d_post, gadget_str_d_lsl gadget_str_d_uxtw gadget_str_d_sxtw, gadget_str_d_lsl_scaled gadget_str_d_uxtw_scaled gadget_str_d_sxtw_scaled),
+        access!(gadget_ldr_d_imm gadget_ldr_d_pre gadget_ldr_d_post, gadget_ldr_d_lsl gadget_ldr_d_uxtw gadget_ldr_d_sxtw, gadget_ldr_d_lsl_scaled gadget_ldr_d_uxtw_scaled gadget_ldr_d_sxtw_scaled),
+    ],
+    [
+        access!(gadget_str_q_imm gadget_str_q_pre gadget_str_q_post, gadget_str_q_lsl gadget_str_q_uxtw gadget_str_q_sxtw, gadget_str_q_lsl_scaled gadget_str_q_uxtw_scaled gadget_str_q_sxtw_scaled),
+        access!(gadget_ldr_q_imm gadget_ldr_q_pre gadget_ldr_q_post, gadget_ldr_q_lsl gadget_ldr_q_uxtw gadget_ldr_q_sxtw, gadget_ldr_q_lsl_scaled gadget_ldr_q_uxtw_scaled gadget_ldr_q_sxtw_scaled),
+    ],
+];
+
+/// The access an encoding names, where `(size, V, opc)` is one that exists: see
+/// [`register_form_allocated`]. The second is how many bytes it moves, as a shift.
+fn access(size: u32, v: u32, opc: u32) -> (&'static Access, u32) {
+    if v == 0 {
+        return (&INTEGER[size as usize][opc as usize], size);
+    }
+    // A 128-bit access is `size == 0` with the high `opc` bit, which is the one
+    // place the size field does not give the width.
+    let log2 = if opc & 2 != 0 { 4 } else { size };
+    (&VECTOR[log2 as usize][opc as usize & 1], log2)
+}
+
+/// Where what is moved goes, or comes from, as [`slot::ops`] has it.
+fn moved(v: u32, load: bool, rt: u32) -> u64 {
+    match (v, load) {
+        // In eights, and a vector register's place is in sixteens.
+        (1, _) => slot::vector(rt) / 2,
+        (_, true) => slot::dest(rt),
+        (_, false) => slot::source(rt),
+    }
+}
+
 impl Gen<'_> {
-    /// Address = `Xn + offset`. The offset is packed above the register and is
-    /// signed, so it goes through `as u64` rather than a shift of a negative.
-    pub(super) fn addr_imm(&mut self, rn: u32, offset: i64) {
-        self.gadget(gadget_calc_addr_imm);
-        self.emit(rn as u64 | ((offset as u64) << 8));
+    /// An access at `rn + offset`. `at` is where it is a base, and what is there
+    /// is written back in the modes that do.
+    fn access_at(&mut self, access: &Access, mode: Mode, at: u64, offset: i64, moved: u64) {
+        let (at, offset) = match i16::try_from(offset) {
+            Ok(offset) => (at, offset),
+            // Sixteen bytes times four thousand. The writeback of a sum is of nine
+            // bits, so it is not one of those.
+            Err(_) => {
+                debug_assert!(mode == Mode::Offset);
+                self.op(gadget_add_word_64, at, 0, slot::TEMP, 0);
+                self.emit(offset as u64);
+                (slot::TEMP, 0)
+            }
+        };
+        self.op(access.offset[mode as usize], at, 0, moved, offset as u16);
     }
 
-    /// Address = `Xn`, for a post-indexed access where the offset applies
-    /// afterwards.
-    pub(super) fn addr_base(&mut self, rn: u32) {
-        self.gadget(gadget_calc_addr_base);
-        self.emit(rn as u64);
+    /// The address `rn` is, for an access that is a call: into `_addr`.
+    pub(super) fn address(&mut self, rn: u32) {
+        self.op(gadget_address, slot::base(rn), 0, 0, 0);
     }
 
-    /// Address = `Xn + extend(Xm) << shift`.
-    pub(super) fn addr_reg(&mut self, rn: u32, rm: u32, option: u32, shift: u32) {
-        self.gadget(gadget_calc_addr_reg);
-        self.emit(
-            rn as u64 | ((rm as u64) << 8) | ((option as u64) << 16) | ((shift as u64) << 24),
-        );
-    }
-
-    /// Move the computed address on by a constant, for the structure loads.
-    pub(super) fn addr_advance(&mut self, by: u64) {
-        self.gadget(gadget_advance_addr);
-        self.emit(by);
-    }
-
-    /// Write the scratch value into a register.
-    pub(super) fn store_reg(&mut self, rt: u32) {
-        self.gadget(gadget_store_reg);
-        self.emit(rt as u64);
-    }
-
-    /// Read a register into the scratch value.
-    pub(super) fn load_reg(&mut self, rt: u32) {
-        self.gadget(gadget_load_reg);
-        self.emit(rt as u64);
+    /// `Xn += bytes`, after an access.
+    fn advance(&mut self, rn: u32, bytes: u64) {
+        let rn = slot::base(rn);
+        self.op(gadget_add_imm_64, rn, 0, rn, bytes as u16);
     }
 
     /// A barrier, for the acquire and release forms.
     pub(super) fn barrier(&mut self) {
         self.gadget(gadget_dmb);
     }
+}
+
+/// A load or a store of a general register at `Xn + offset`, for the ordered forms.
+/// `opc` as in the encodings of the plain ones.
+pub(super) fn plain(g: &mut Gen, size: u32, opc: u32, rn: u32, rt: u32, offset: i64) {
+    let (access, _) = access(size, 0, opc);
+    g.access_at(access, Mode::Offset, slot::base(rn), offset, moved(0, opc != 0, rt));
 }
 
 /// Whether `(size, V, opc)` names a load or store that exists.
@@ -188,59 +283,6 @@ pub(super) fn register_form_allocated(size: u32, v: u32, opc: u32, prefetch: boo
         (3, 2) => prefetch,
         _ => true,
     }
-}
-
-/// The plain load gadget for a width, and whether it sign-extends.
-pub(super) fn load_gadget(size: u32, sign_extend: bool, to64: bool) -> Option<Gadget> {
-    Some(match (size, sign_extend) {
-        (0, false) => gadget_load8,
-        (1, false) => gadget_load16,
-        (2, false) => gadget_load32,
-        (3, _) => gadget_load64,
-        (0, true) => {
-            if to64 {
-                gadget_load8_sx64
-            } else {
-                gadget_load8_sx32
-            }
-        }
-        (1, true) => {
-            if to64 {
-                gadget_load16_sx64
-            } else {
-                gadget_load16_sx32
-            }
-        }
-        (2, true) => gadget_load32_sx,
-        _ => return None,
-    })
-}
-
-pub(super) fn store_gadget(size: u32) -> Option<Gadget> {
-    Some(match size {
-        0 => gadget_store8,
-        1 => gadget_store16,
-        2 => gadget_store32,
-        3 => gadget_store64,
-        _ => return None,
-    })
-}
-
-/// The SIMD load and store for a width in bytes.
-pub(super) fn simd_gadget(bytes: u32, is_load: bool) -> Option<Gadget> {
-    Some(match (bytes, is_load) {
-        (1, true) => gadget_ldr_simd_b,
-        (2, true) => gadget_ldr_simd_h,
-        (4, true) => gadget_ldr_simd_s,
-        (8, true) => gadget_ldr_simd_d,
-        (16, true) => gadget_ldr_simd_q,
-        (1, false) => gadget_str_simd_b,
-        (2, false) => gadget_str_simd_h,
-        (4, false) => gadget_str_simd_s,
-        (8, false) => gadget_str_simd_d,
-        (16, false) => gadget_str_simd_q,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

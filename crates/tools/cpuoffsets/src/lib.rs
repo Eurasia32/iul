@@ -107,9 +107,7 @@ pub fn text() -> String {
         "LOCAL",
         "fiber_frame",
         &[
-            ("indexed_addr", offset_of!(ffi::fiber_frame, indexed_addr)),
             ("value", offset_of!(ffi::fiber_frame, value)),
-            ("value_addr", offset_of!(ffi::fiber_frame, value_addr)),
             ("last_code", offset_of!(ffi::fiber_frame, last_code)),
             ("jit_exit_sp", offset_of!(ffi::fiber_frame, jit_exit_sp)),
             ("invalidate_gen", offset_of!(ffi::fiber_frame, invalidate_gen)),
@@ -152,8 +150,8 @@ pub fn text() -> String {
                 offset_of!(ffi::tlb_entry, page_if_writable),
             ),
             (
-                "data_minus_addr",
-                offset_of!(ffi::tlb_entry, data_minus_addr),
+                "host",
+                offset_of!(ffi::tlb_entry, host),
             ),
             ("gen", offset_of!(ffi::tlb_entry, gen_)),
         ],

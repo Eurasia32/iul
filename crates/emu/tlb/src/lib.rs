@@ -138,8 +138,11 @@ pub(crate) fn index(addr: u64) -> usize {
 /// now, so the two cannot disagree — and `index` says why that matters: it is
 /// a contract with the gadgets, which compute the same thing in assembly.
 pub(crate) fn page_base(addr: u64) -> u64 {
-    addr & !(ffi::PAGE_SIZE as u64 - 1)
+    addr & !WITHIN_PAGE
 }
+
+/// The bits of an address that say where in its page it is.
+pub(crate) const WITHIN_PAGE: u64 = ffi::PAGE_SIZE as u64 - 1;
 
 /// The derived mask is the constant that was written out, to the bit. This is
 /// a contract with the gadgets rather than an internal convenience, so the
@@ -239,7 +242,7 @@ pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
 const CLEAR: ffi::tlb_entry = ffi::tlb_entry {
     page: EMPTY,
     page_if_writable: EMPTY,
-    data_minus_addr: 0,
+    host: 0,
     gen_: 0,
 };
 
@@ -359,10 +362,11 @@ pub unsafe extern "C" fn tlb_handle_miss(
         return std::ptr::null_mut();
     }
 
+    debug_assert_eq!(ptr as u64 & WITHIN_PAGE, 0, "a guest page starts at a multiple of its size");
     unsafe {
         let entry = &mut (*tlb).entries[index(addr)];
         entry.page = page;
-        entry.data_minus_addr = (ptr as usize).wrapping_sub(page as usize);
+        entry.host = ptr as usize;
         // The generation this host pointer is valid for. A hit is trustworthy
         // only while `mmu->changes` still equals it.
         // bindgen renames `gen` to `gen_`: it is a keyword in edition 2024.
@@ -381,7 +385,7 @@ pub unsafe extern "C" fn tlb_handle_miss(
                 page
             }
         };
-        (entry.data_minus_addr.wrapping_add(addr as usize)) as *mut c_void
+        ptr.wrapping_byte_add((addr & WITHIN_PAGE) as usize)
     }
 }
 
@@ -469,7 +473,7 @@ mod tests {
     unsafe fn fill(tlb: *mut ffi::tlb, page: u64) {
         unsafe {
             let gen_ = generation((*tlb).mmu) as usize;
-            (*tlb).entries[index(page)] = ffi::tlb_entry { page, page_if_writable: page, data_minus_addr: 0, gen_ };
+            (*tlb).entries[index(page)] = ffi::tlb_entry { page, page_if_writable: page, host: page as usize, gen_ };
         }
     }
 
@@ -526,8 +530,8 @@ mod tests {
     #[test]
     fn the_page_is_an_address_and_not_a_page_number() {
         // The entry compares against `addr & ~0xfff`, not `addr >> 12`, because
-        // `data_minus_addr` is the difference between a host pointer and the
-        // guest *address* -- a hit adds the full address back.
+        // the gadgets take the page out of the address with a mask, and one
+        // shift more would be one instruction more.
         assert_eq!(page_base(0x1234_5678), 0x1234_5000);
     }
 }

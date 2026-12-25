@@ -35,7 +35,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::ffi;
-use crate::{index, page_base, tlb_handle_miss};
+use crate::{WITHIN_PAGE, index, page_base, tlb_handle_miss};
 
 const PAGE_SIZE: u64 = ffi::PAGE_SIZE as u64;
 
@@ -150,7 +150,7 @@ impl Tlb<'_> {
         if entry.gen_ as u64 != now {
             return None;
         }
-        Some(entry.data_minus_addr.wrapping_add(addr as usize) as *mut u8)
+        Some((entry.host | (addr & WITHIN_PAGE) as usize) as *mut u8)
     }
 
     /// A host pointer to read `addr` through, resolving a miss.

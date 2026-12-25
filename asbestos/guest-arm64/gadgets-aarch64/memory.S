@@ -1,481 +1,312 @@
 /*
- * ARM64 Guest Memory Access Gadgets
+ * ARM64 guest loads and stores
  *
- * These gadgets handle memory load and store operations for ARM64 guest code.
- * Address is calculated and stored in _addr (x7) before load/store gadgets.
+ * One gadget for an instruction. The operand word is the one at the top of
+ * control.S -- where the base is, two more places, and an immediate -- and what
+ * the places are is a table's business:
  *
- * Most operations use inline TLB lookup for fast-path performance.
- * Cross-page accesses and TLB misses fall through to C helpers.
+ *              bits 0-31  bits 32-39             bits 40-47        bits 48-63
+ *   immediate  the base   -                      what is moved     the offset
+ *   register   the base   the index              what is moved     -
+ *   pair       the base   the second of the two  the first         the offset
+ *   lane       the base   the offset, itself     -                 where the lane is
+ *
+ * A place is in eights; a vector register's is in sixteens, and an index that is
+ * extended from a word is in fours, because that is what the load of it scales by.
+ * The offset is signed and in bytes. One that does not fit, and an address that is
+ * known when the block is compiled, go through `fiber_frame.temp`.
+ *
+ * x7 is the guest address, tag and all, and stays that. x10 is where it is in the
+ * host. x22 is the operands and x24 the next gadget, and both outlive a miss.
  */
 
 #include "gadgets.h"
 
 .text
 
-/*
- * Address calculation gadgets
- */
+.macro operands
+    ldp x22, x24, [_pc], #16
+.endm
 
-// Calculate address from base register + immediate offset
-// Code stream: [gadget addr][rn | offset<<8]
-// offset is a signed immediate starting at bit 8
-// The width varies: imm9 for pre/post-indexed, larger for LDP/STP
-// Using 16-bit signed extraction to handle all cases (max ±32K)
-.gadget calc_addr_imm
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rn
-    // Extract offset from bits 8+ (arithmetic shift right preserves sign for negative offsets,
-    // and handles large unsigned offsets like SIMD Q-class up to 65520)
-    asr x10, x8, #8
-
-    // Load base register (or SP if rn == 31)
-    add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    b 2f
-1:  ldr x12, [_cpu, #CPU_sp]
-2:
-    add _addr, x12, x10
-    // For writeback_addr, which gives the base register the whole of it. Saved
-    // before the tag goes: it was saved after until 2026-12-25, so a pre-indexed
-    // access through a tagged pointer untagged the pointer.
-    str _addr, [_cpu, #LOCAL_indexed_addr]
-    // The address, with its top byte dropped: a data access ignores it (TBI),
-    // so a tagged pointer reaches its target. Bits 55:48 are kept, and the
-    // page table refuses them, as a real kernel faults on them. Every address
-    // computation below masks the same way; they masked to 48 bits until
-    // 2026-10-18, so a load from 0x0001_xxxx read the page at 0x0000_xxxx
-    // (tests/guest bad_pc_addr).
-    and _addr, _addr, #0x00ffffffffffffff
-    gret
-
-// Calculate address for PC-relative literal loads
-// Code stream: [gadget addr][64-bit target address]
-// Used for LDR (literal) instructions
-.gadget calc_addr_pc_rel
-    ldr _addr, [_pc]
-    add _pc, _pc, #8
-    gret
-
-// Calculate address from base register + register offset
-// Code stream: [gadget addr][rn | rm<<8 | extend<<16 | shift<<24]
-.gadget calc_addr_reg
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rn
-    ubfx x10, x8, #8, #5    // rm
-    ubfx x11, x8, #16, #3   // extend type
-    ubfx x12, x8, #24, #3   // shift amount
-
-    // Load base register (or SP if rn == 31)
-    add x13, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x14, [x13, x9, lsl #3]
-    b 2f
-1:  ldr x14, [_cpu, #CPU_sp]
-2:
-    // Load index register
-    cmp x10, #31
-    b.eq 3f
-    ldr x15, [x13, x10, lsl #3]
-    b 4f
-3:  mov x15, #0
-4:
-    // Apply extend based on option
-    // option values: 0=UXTB,1=UXTH,2=UXTW,3=UXTX,4=SXTB,5=SXTH,6=SXTW,7=SXTX
-    cmp x11, #4
-    b.ge 6f
-    cmp x11, #0
-    b.eq 5f
-    cmp x11, #1
-    b.eq 7f
-    cmp x11, #2
-    b.eq 8f
-    b 9f        // option==3 (UXTX) no-op
-5:  and x15, x15, #0xff
-    b 9f
-7:  and x15, x15, #0xffff
-    b 9f
-8:  and x15, x15, #0xffffffff
-    b 9f
-6:  cmp x11, #4
-    b.eq 10f
-    cmp x11, #5
-    b.eq 11f
-    cmp x11, #6
-    b.eq 12f
-    b 9f        // option==7 (SXTX) no-op
-10: sxtb x15, w15
-    b 9f
-11: sxth x15, w15
-    b 9f
-12: sxtw x15, w15
-9:
-    // Apply shift
-    lsl x15, x15, x12
-
-    // Calculate address (64-bit for 48-bit address space)
-    add _addr, x14, x15
-    and _addr, _addr, #0x00ffffffffffffff
-    gret
-
-/*
- * Load gadgets with inline TLB lookup
- * Address should be in _addr (x7)
- * Result goes to _tmp (x0)
- *
- * Fast path: inline TLB lookup (~12 instructions on TLB hit)
- * Slow path: call handle_read_miss on TLB miss, crosspage_load on page crossing
- */
-
-// LDR Xn, [addr] - 64-bit load (inline TLB)
-.gadget load64
-    mov x24, _addr
-    read_prep 64, load64_1
-    ldr _tmp, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 64, load64_1
-
-// LDR Wn, [addr] - 32-bit load (inline TLB)
-.gadget load32
-    mov x24, _addr
-    read_prep 32, load32_1
-    ldr w0, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 32, load32_1
-
-// LDRH Wn, [addr] - 16-bit load (inline TLB)
-.gadget load16
-    mov x24, _addr
-    read_prep 16, load16_1
-    ldrh w0, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 16, load16_1
-
-// LDRB Wn, [addr] - 8-bit load (inline TLB)
-.gadget load8
-    mov x24, _addr
-    read_prep 8, load8_1
-    ldrb w0, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 8, load8_1
-
-// LDRSW Xn, [addr] - 32-bit load with sign-extend to 64 (inline TLB)
-.gadget load32_sx
-    mov x24, _addr
-    read_prep 32, load32_sx_1
-    ldrsw _tmp, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 32, load32_sx_1
-
-// LDRSH Wn, [addr] - 16-bit load with sign-extend to 32 (inline TLB)
-.gadget load16_sx32
-    mov x24, _addr
-    read_prep 16, load16_sx32_1
-    ldrsh w0, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 16, load16_sx32_1
-
-// LDRSH Xn, [addr] - 16-bit load with sign-extend to 64 (inline TLB)
-.gadget load16_sx64
-    mov x24, _addr
-    read_prep 16, load16_sx64_1
-    ldrsh _tmp, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 16, load16_sx64_1
-
-// LDRSB Wn, [addr] - 8-bit load with sign-extend to 32 (inline TLB)
-.gadget load8_sx32
-    mov x24, _addr
-    read_prep 8, load8_sx32_1
-    ldrsb w0, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 8, load8_sx32_1
-
-// LDRSB Xn, [addr] - 8-bit load with sign-extend to 64 (inline TLB)
-.gadget load8_sx64
-    mov x24, _addr
-    read_prep 8, load8_sx64_1
-    ldrsb _tmp, [_addr]
-    mov _addr, x24
-    gret
-    read_bullshit 8, load8_sx64_1
-
-/*
- * Store gadgets with inline TLB lookup
- * Address should be in _addr (x7), value in _tmp (x0)
- * write_prep uses x8-x10, preserving x0 (the value) and x11+
- */
-
-// STR Xn, [addr] - 64-bit store (inline TLB)
-.gadget store64
-    mov x24, _addr
-    mov x11, x0              // save 64-bit value (x11 not clobbered by write_prep)
-    write_prep 64, store64_1
-    str x11, [_addr]
-    write_done 64, store64_1
-    mov _addr, x24
-    gret
-    write_bullshit 64, store64_1
-
-// STR Wn, [addr] - 32-bit store (inline TLB)
-.gadget store32
-    mov x24, _addr
-    mov w11, w0
-    write_prep 32, store32_1
-    str w11, [_addr]
-    write_done 32, store32_1
-    mov _addr, x24
-    gret
-    write_bullshit 32, store32_1
-
-// STRH Wn, [addr] - 16-bit store (inline TLB)
-.gadget store16
-    mov x24, _addr
-    mov w11, w0
-    write_prep 16, store16_1
-    strh w11, [_addr]
-    write_done 16, store16_1
-    mov _addr, x24
-    gret
-    write_bullshit 16, store16_1
-
-// STRB Wn, [addr] - 8-bit store (inline TLB)
-.gadget store8
-    mov x24, _addr
-    mov w11, w0
-    write_prep 8, store8_1
-    strb w11, [_addr]
-    write_done 8, store8_1
-    mov _addr, x24
-    gret
-    write_bullshit 8, store8_1
-
-/*
- * Loads and stores of the general registers, one gadget each.
- *
- * Operands are where things are and not register numbers: a "slot" is a byte
- * offset from _cpu, sixteen bits of it. A base register's slot for 31 is the
- * stack pointer's, which follows x30; a value's is `fiber_frame.zero` to store
- * and `fiber_frame.sink` to load. So no gadget asks whether a register is the
- * 31st, and there is one of each. `slot::base`, `source` and `dest` in
- * crates/asbestos/gen say which.
- *
- *   immediate:  [gadget][rt | rn << 16 | offset << 32]
- *   register:   [gadget][rt | rn << 16 | rm << 32 | shift << 48]
- *   pair:       [gadget][rt | rt2 << 16 | rn << 32 | offset << 48]
- *
- * Offsets are signed and in bytes. Across a lookup: x22 the operands, x23 and
- * x25 what is stored, x24 what goes back to the base, tag and all.
- *
- * `imm` leaves the base alone; `pre` and `post` write it back, after the
- * access, so that one that faults has changed nothing.
- */
-.macro mem_address mode, at
-    .ifc \mode,imm
-        add _addr, x12, x22, asr #\at
-        and _addr, _addr, #0x00ffffffffffffff
+/* The address, for a base with an offset. `pre` and `post` write the sum back. */
+.macro address mode
+    .ifc \mode,post
+        ldr _addr, [_cpu, w22, uxtw]
     .else
-        add x24, x12, x22, asr #\at
-        .ifc \mode,pre
-            and _addr, x24, #0x00ffffffffffffff
-        .else
-            and _addr, x12, #0x00ffffffffffffff
-        .endif
+        ldr x12, [_cpu, w22, uxtw]
+        add _addr, x12, x22, asr #48
     .endif
 .endm
 
-.macro mem_writeback mode, at
-    .ifnc \mode,imm
-        ubfx x8, x22, #\at, #16
-        str x24, [_cpu, x8]
+/* After the access, so that one that faults has changed nothing. */
+.macro writeback mode
+    .ifc \mode,pre
+        str _addr, [_cpu, w22, uxtw]
+    .endif
+    .ifc \mode,post
+        add x12, _addr, x22, asr #48
+        str x12, [_cpu, w22, uxtw]
     .endif
 .endm
 
-.macro mem_index ext
-    ubfx x9, x22, #32, #16
-    lsr x10, x22, #48
-    ldr x13, [_cpu, x9]
-    .ifc \ext,uxtw
-        mov w13, w13
+.macro address_index extend, shift
+    ldr x12, [_cpu, w22, uxtw]
+    ubfx x13, x22, #32, #8
+    .ifc \extend,lsl
+        ldr x13, [_cpu, x13, lsl #3]
     .endif
-    .ifc \ext,sxtw
-        sxtw x13, w13
+    .ifc \extend,uxtw
+        ldr w13, [_cpu, x13, lsl #2]
     .endif
-    lsl x13, x13, x10
-    add _addr, x12, x13
-    and _addr, _addr, #0x00ffffffffffffff
+    .ifc \extend,sxtw
+        ldrsw x13, [_cpu, x13, lsl #2]
+    .endif
+    add _addr, x12, x13, lsl #\shift
 .endm
 
-.macro load_finish name, size, insn, reg
-    read_prep \size, \name\()_1
-    \insn \reg, [_addr]
-    and x8, x22, #0xffff
-    str x0, [_cpu, x8]
+/* What is moved, between its place and x11, or q0. */
+.macro take kind
+    ubfx x12, x22, #40, #8
+    .ifc \kind,x
+        ldr x11, [_cpu, x12, lsl #3]
+    .else
+        ldr q0, [_cpu, x12, lsl #4]
+    .endif
+.endm
+.macro put kind
+    ubfx x12, x22, #40, #8
+    .ifc \kind,x
+        str x11, [_cpu, x12, lsl #3]
+    .else
+        str q0, [_cpu, x12, lsl #4]
+    .endif
 .endm
 
-.macro make_load name, size, insn, reg, mode
-.gadget \name\()_\mode
-    ldr x22, [_pc], #8
-    ubfx x9, x22, #16, #16
-    ldr x12, [_cpu, x9]
-    mem_address \mode, 32
-    load_finish \name\()_\mode, \size, \insn, \reg
-    mem_writeback \mode, 16
-    gret
-    read_bullshit \size, \name\()_\mode\()_1
+.macro load_body id, bits, insn, reg, kind
+    load_prep \bits, \id
+    \insn \reg, [_host]
+    put \kind
 .endm
-
-.macro make_load_index name, size, insn, reg, ext
-.gadget \name\()_\ext
-    ldr x22, [_pc], #8
-    ubfx x9, x22, #16, #16
-    ldr x12, [_cpu, x9]
-    mem_index \ext
-    load_finish \name\()_\ext, \size, \insn, \reg
-    gret
-    read_bullshit \size, \name\()_\ext\()_1
+.macro store_body id, bits, insn, reg, kind
+    store_prep \bits, \id
+    take \kind
+    \insn \reg, [_host]
+    store_done \bits, \id
 .endm
-
-.macro store_finish name, size, insn, reg
-    write_prep \size, \name\()_1
-    \insn \reg, [_addr]
-    write_done \size, \name\()_1
-.endm
-
-.macro make_store name, size, insn, reg, mode
-.gadget \name\()_\mode
-    ldr x22, [_pc], #8
-    and x8, x22, #0xffff
-    ubfx x9, x22, #16, #16
-    ldr x23, [_cpu, x8]
-    ldr x12, [_cpu, x9]
-    mem_address \mode, 32
-    store_finish \name\()_\mode, \size, \insn, \reg
-    mem_writeback \mode, 16
-    gret
-    write_bullshit \size, \name\()_\mode\()_1
-.endm
-
-.macro make_store_index name, size, insn, reg, ext
-.gadget \name\()_\ext
-    ldr x22, [_pc], #8
-    and x8, x22, #0xffff
-    ubfx x9, x22, #16, #16
-    ldr x23, [_cpu, x8]
-    ldr x12, [_cpu, x9]
-    mem_index \ext
-    store_finish \name\()_\ext, \size, \insn, \reg
-    gret
-    write_bullshit \size, \name\()_\ext\()_1
-.endm
-
-.irp mode, imm, pre, post
-    make_load ldr64, 64, ldr, x0, \mode
-    make_load ldr32, 32, ldr, w0, \mode
-    make_load ldr16, 16, ldrh, w0, \mode
-    make_load ldr8, 8, ldrb, w0, \mode
-    make_store str64, 64, str, x23, \mode
-    make_store str32, 32, str, w23, \mode
-    make_store str16, 16, strh, w23, \mode
-    make_store str8, 8, strb, w23, \mode
-.endr
-make_load ldrs32to64, 32, ldrsw, x0, imm
-make_load ldrs16to64, 16, ldrsh, x0, imm
-make_load ldrs16to32, 16, ldrsh, w0, imm
-make_load ldrs8to64, 8, ldrsb, x0, imm
-make_load ldrs8to32, 8, ldrsb, w0, imm
-
-.irp ext, lsl, uxtw, sxtw
-    make_load_index ldr64, 64, ldr, x0, \ext
-    make_load_index ldr32, 32, ldr, w0, \ext
-    make_load_index ldr16, 16, ldrh, w0, \ext
-    make_load_index ldr8, 8, ldrb, w0, \ext
-    make_load_index ldrs32to64, 32, ldrsw, x0, \ext
-    make_store_index str64, 64, str, x23, \ext
-    make_store_index str32, 32, str, w23, \ext
-    make_store_index str16, 16, strh, w23, \ext
-    make_store_index str8, 8, strb, w23, \ext
-.endr
-
-.macro make_load_pair name, size, insn, a, b, mode
-.gadget \name\()_\mode
-    ldr x22, [_pc], #8
-    ubfx x9, x22, #32, #16
-    ldr x12, [_cpu, x9]
-    mem_address \mode, 48
-    read_prep \size, \name\()_\mode\()_1
-    \insn \a, \b, [_addr]
-    and x8, x22, #0xffff
-    ubfx x10, x22, #16, #16
-    str x0, [_cpu, x8]
-    str x9, [_cpu, x10]
-    mem_writeback \mode, 32
-    gret
-    read_bullshit \size, \name\()_\mode\()_1
-.endm
-
-.macro make_store_pair name, size, a, b, mode
-.gadget \name\()_\mode
-    ldr x22, [_pc], #8
-    and x8, x22, #0xffff
-    ubfx x9, x22, #16, #16
-    ubfx x10, x22, #32, #16
-    ldr x23, [_cpu, x8]
-    ldr x25, [_cpu, x9]
-    ldr x12, [_cpu, x10]
-    mem_address \mode, 48
-    write_prep \size, \name\()_\mode\()_1
-    stp \a, \b, [_addr]
-    write_done \size, \name\()_\mode\()_1
-    mem_writeback \mode, 32
-    gret
-    write_bullshit \size, \name\()_\mode\()_1
-.endm
-
-.irp mode, imm, pre, post
-    make_load_pair ldp64, 128, ldp, x0, x9, \mode
-    make_store_pair stp64, 128, x23, x25, \mode
-.endr
-make_load_pair ldp32, 64, ldp, w0, w9, imm
-make_load_pair ldpsw, 64, ldpsw, x0, x9, imm
-make_store_pair stp32, 64, w23, w25, imm
 
 /*
- * Atomic memory operations (LSE): LD<op>, SWP and CAS are `slow_call`s into
- * `emu_tlb::access::slow_atomic_rmw` and `slow_atomic_cas` since 2026-10-17.
- * Their two gadgets decoded the registers, called the helper and carried a
- * fault exit each, all of which the helper and `slow_call` do now.
+ * Every addressing mode of one load or store. \what is `load` or `store`; \shift is
+ * that of an index that is scaled.
  */
+.macro make_access what, name, bits, insn, reg, kind, shift
+.irp mode, imm, pre, post
+.gadget \name\()_\mode
+    operands
+    address \mode
+    \what\()_body \name\()_\mode, \bits, \insn, \reg, \kind
+    writeback \mode
+    jump x24
+    \what\()_slow \bits, \name\()_\mode
+.endr
+.irp extend, lsl, uxtw, sxtw
+    make_index \what, \name, \bits, \insn, \reg, \kind, \shift, \extend
+.endr
+.endm
+
+.macro make_index what, name, bits, insn, reg, kind, shift, extend
+    make_indexed \what, \name\()_\extend, \bits, \insn, \reg, \kind, \extend, 0
+    .if \shift
+        make_indexed \what, \name\()_\extend\()_scaled, \bits, \insn, \reg, \kind, \extend, \shift
+    .endif
+.endm
+
+.macro make_indexed what, id, bits, insn, reg, kind, extend, shift
+.gadget \id
+    operands
+    address_index \extend, \shift
+    \what\()_body \id, \bits, \insn, \reg, \kind
+    jump x24
+    \what\()_slow \bits, \id
+.endm
+
+make_access load,  ldr64,      64, ldr,   x11, x, 3
+make_access load,  ldr32,      32, ldr,   w11, x, 2
+make_access load,  ldr16,      16, ldrh,  w11, x, 1
+make_access load,  ldr8,        8, ldrb,  w11, x, 0
+make_access load,  ldrs32to64, 32, ldrsw, x11, x, 2
+make_access load,  ldrs16to64, 16, ldrsh, x11, x, 1
+make_access load,  ldrs16to32, 16, ldrsh, w11, x, 1
+make_access load,  ldrs8to64,   8, ldrsb, x11, x, 0
+make_access load,  ldrs8to32,   8, ldrsb, w11, x, 0
+make_access store, str64,      64, str,   x11, x, 3
+make_access store, str32,      32, str,   w11, x, 2
+make_access store, str16,      16, strh,  w11, x, 1
+make_access store, str8,        8, strb,  w11, x, 0
+
+/* A load of part of a vector register clears the rest, here as there. */
+make_access load,  ldr_q,     128, ldr,   q0, v, 4
+make_access load,  ldr_d,      64, ldr,   d0, v, 3
+make_access load,  ldr_s,      32, ldr,   s0, v, 2
+make_access load,  ldr_h,      16, ldr,   h0, v, 1
+make_access load,  ldr_b,       8, ldr,   b0, v, 0
+make_access store, str_q,     128, str,   q0, v, 4
+make_access store, str_d,      64, str,   d0, v, 3
+make_access store, str_s,      32, str,   s0, v, 2
+make_access store, str_h,      16, str,   h0, v, 1
+make_access store, str_b,       8, str,   b0, v, 0
+
+/* Pairs. One lookup is for both, so \bits is of the two together. */
+.macro take_pair kind
+    ubfx x12, x22, #40, #8
+    ubfx x13, x22, #32, #8
+    .ifc \kind,x
+        ldr x11, [_cpu, x12, lsl #3]
+        ldr x14, [_cpu, x13, lsl #3]
+    .else
+        ldr q0, [_cpu, x12, lsl #4]
+        ldr q1, [_cpu, x13, lsl #4]
+    .endif
+.endm
+.macro put_pair kind
+    ubfx x12, x22, #40, #8
+    ubfx x13, x22, #32, #8
+    .ifc \kind,x
+        str x11, [_cpu, x12, lsl #3]
+        str x14, [_cpu, x13, lsl #3]
+    .else
+        str q0, [_cpu, x12, lsl #4]
+        str q1, [_cpu, x13, lsl #4]
+    .endif
+.endm
+
+.macro make_load_pair name, bits, insn, a, b, kind
+.irp mode, imm, pre, post
+.gadget \name\()_\mode
+    operands
+    address \mode
+    load_prep \bits, \name\()_\mode
+    \insn \a, \b, [_host]
+    put_pair \kind
+    writeback \mode
+    jump x24
+    load_slow \bits, \name\()_\mode
+.endr
+.endm
+.macro make_store_pair name, bits, a, b, kind
+.irp mode, imm, pre, post
+.gadget \name\()_\mode
+    operands
+    address \mode
+    store_prep \bits, \name\()_\mode
+    take_pair \kind
+    stp \a, \b, [_host]
+    store_done \bits, \name\()_\mode
+    writeback \mode
+    jump x24
+    store_slow \bits, \name\()_\mode
+.endr
+.endm
+make_load_pair ldp64, 128, ldp,   x11, x14, x
+make_load_pair ldp32,  64, ldp,   w11, w14, x
+make_load_pair ldpsw,  64, ldpsw, x11, x14, x
+make_load_pair ldp_q, 256, ldp,   q0, q1, v
+make_load_pair ldp_d, 128, ldp,   d0, d1, v
+make_load_pair ldp_s,  64, ldp,   s0, s1, v
+make_store_pair stp64, 128, x11, x14, x
+make_store_pair stp32,  64, w11, w14, x
+make_store_pair stp_q, 256, q0, q1, v
+make_store_pair stp_d, 128, d0, d1, v
+make_store_pair stp_s,  64, s0, s1, v
 
 /*
- * slow_call code stream: [gadget addr][fn][arg]
+ * One element of a vector register, which is a place of its own in the frame, and
+ * one that is loaded into all of them.
+ */
+.macro address_element
+    ldr x12, [_cpu, w22, uxtw]
+    ubfx x13, x22, #32, #8
+    add _addr, x12, x13
+.endm
+.macro make_lane bits, load, store, w, arrangement
+.gadget ld1_lane_\bits
+    operands
+    address_element
+    load_prep \bits, ld1_lane_\bits
+    \load \w\()11, [_host]
+    lsr x12, x22, #48
+    \store \w\()11, [_cpu, x12]
+    jump x24
+    load_slow \bits, ld1_lane_\bits
+.gadget st1_lane_\bits
+    operands
+    address_element
+    store_prep \bits, st1_lane_\bits
+    lsr x12, x22, #48
+    \load \w\()11, [_cpu, x12]
+    \store \w\()11, [_host]
+    store_done \bits, st1_lane_\bits
+    jump x24
+    store_slow \bits, st1_lane_\bits
+.gadget ld1r_\bits
+    operands
+    address_element
+    load_prep \bits, ld1r_\bits
+    ld1r {v0.\arrangement}, [_host]
+    lsr x12, x22, #48
+    add x12, _cpu, x12
+    str q0, [x12]
+    jump x24
+    load_slow \bits, ld1r_\bits
+.endm
+make_lane  8, ldrb, strb, w, 16b
+make_lane 16, ldrh, strh, w, 8h
+make_lane 32, ldr,  str,  w, 4s
+make_lane 64, ldr,  str,  x, 2d
+
+/* The upper half of a vector register, for the forms that are of 64 bits. */
+.gadget clear_upper
+    ldp x8, x9, [_pc], #16
+    add x8, _cpu, x8
+    str xzr, [x8, #8]
+    jump x9
+
+/*
+ * ADRP Xd and LDR Xt, [Xd, #imm] after it: a global. Both addresses are known when
+ * the block is compiled.
+ * Code stream: [gadget][ops: where Xd is, and Xt as what is moved][Xd][the address]
+ */
+.gadget fused_adrp_ldr64
+    ldp x22, x11, [_pc], #16
+    ldr _addr, [_pc], #8
+    str x11, [_cpu, w22, uxtw]
+    load_body fused_adrp_ldr64, 64, ldr, x11, x
+    gret
+    load_slow 64, fused_adrp_ldr64
+
+/*
+ * The address of an access that is made elsewhere, in x7 without its tag.
+ * Code stream: [gadget][ops: the base, and the offset]
+ */
+.gadget address
+    operands
+    address imm
+    and _addr, _addr, #0x00ffffffffffffff
+    jump x24
+
+/*
+ * slow_call code stream: [gadget][fn][arg]
  *
  * The one gadget a slow path is reached through: `fn(cpu, tlb, addr, arg)`,
  * an `emu_tlb::access::SlowFn`, which reads and writes the guest registers it
  * needs itself and answers 0 to carry on, 1 for a read fault and 2 for a write
  * fault with `tlb->segfault_addr` set. So this is the one exit those paths
- * share, and a family moved here keeps no assembly of its own.
+ * share, and a family moved here keeps no assembly of its own: the LSE atomics,
+ * CASP, LDXP and STXP, LD2-4 and ST2-4, IC IVAU.
  *
- * x19 carries the answer across `restore_c`; the gadget convention leaves it
- * free, as the families that did this by hand used it.
+ * x19 carries the answer across `restore_c`.
  */
 .gadget slow_call
-    ldp x8, x9, [_pc]
-    add _pc, _pc, #16
+    ldp x8, x9, [_pc], #16
     save_c
     mov x0, _cpu
     sub x1, _tlb, #TLB_entries
@@ -487,9 +318,8 @@ make_store_pair stp32, 64, w23, w25, imm
     cbnz w19, 1f
     gret
 1:  cmp w19, #1
-    b.ne 2f
-    segfault_exit 0
-2:  segfault_exit 1
+    b.eq load_fault
+    b store_fault
 
 /*
  * Memory barrier gadget for DMB/DSB/ISB and acquire/release semantics.
@@ -501,846 +331,7 @@ make_store_pair stp32, 64, w23, w25, imm
     gret
 
 /*
- * The interleaved SIMD accesses (LD2-4/ST2-4) are `slow_call`s into
- * `emu_tlb::access` since 2026-10-17, and IC IVAU one into
- * `asbestos_blockcache`.
- */
-
-/*
- * Base register update gadget for post/pre-indexed addressing
- * Code stream: [gadget addr][rn | offset<<8]
- * Updates: Rn = Rn + offset
- * The offset can be imm9 for pre/post load/store or imm7*scale for LDP/STP
- * Using 16-bit signed extraction to handle all cases
- */
-.gadget update_base
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rn
-    asr x10, x8, #8         // offset (sign-extended from gen.c packing)
-
-    // Load current base register and update with offset
-    add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr x12, [x11, x9, lsl #3]
-    add x12, x12, x10
-    str x12, [x11, x9, lsl #3]
-    gret
-1:  // SP update
-    ldr x12, [_cpu, #CPU_sp]
-    add x12, x12, x10
-    str x12, [_cpu, #CPU_sp]
-    gret
-
-/*
- * Writeback address to base register (for pre-indexed)
- * Code stream: [gadget addr][rn]
- *
- * Uses the address saved in LOCAL_indexed_addr by calc_addr_imm, tag and
- * all, NOT _addr which has been transformed to a host pointer by read_prep.
- */
-.gadget writeback_addr
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rn
-    ldr x10, [_cpu, #LOCAL_indexed_addr]
-
-    // Store guest address to register
-    add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    str x10, [x11, x9, lsl #3]
-    gret
-1:  // SP writeback
-    str x10, [_cpu, #CPU_sp]
-    gret
-
-/*
- * Calculate address from base register only (for pre/post-indexed)
- * Code stream: [gadget addr][rn]
- */
-.gadget calc_addr_base
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rn
-
-    // Load base register (or SP if rn == 31), and drop its top byte as every
-    // other address computation does. This one did not until 2026-12-25, so a
-    // post-indexed access through a tagged pointer faulted.
-    add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    ldr _addr, [x11, x9, lsl #3]
-    b 2f
-1:  ldr _addr, [_cpu, #CPU_sp]
-2:  and _addr, _addr, #0x00ffffffffffffff
-    gret
-
-/*
- * Load/Store Pair gadgets (LDP/STP) with inline TLB lookup
- * Address should be in _addr (x7)
- * Code stream: [gadget addr][rt | rt2<<8]
- * Single TLB lookup covers both values when on same page.
- */
-
-// LDP Xn, Xm, [addr] - 64-bit load pair (inline TLB)
-.gadget ldp64
-    ldr x22, [_pc]              // rt | rt2<<8
-    add _pc, _pc, #8
-    mov x24, _addr
-    read_prep 128, ldp64_1      // 16 bytes: cross-page if offset > 0xff0
-    ldr x23, [_addr]            // val1
-    ldr x25, [_addr, #8]        // val2
-    and x8, x22, #0x1f          // rt
-    ubfx x9, x22, #8, #5        // rt2
-    add x10, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
-    str x23, [x10, x8, lsl #3]
-1:  cmp x9, #31
-    b.eq 2f
-    str x25, [x10, x9, lsl #3]
-2:  mov _addr, x24
-    gret
-    read_bullshit 128, ldp64_1
-
-// LDP Wn, Wm, [addr] and LDPSW Xn, Xm, [addr]: a pair of words (inline TLB).
-// They differ in the load alone, which is why the load is the parameter: LDPSW
-// was decoded as the first until 2026-12-25, and a negative word widened to a
-// positive doubleword.
-.macro make_ldp32 name, load, width
-.gadget \name
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    mov x24, _addr
-    read_prep 64, \name\()_1     // 8 bytes total (2x4): cross-page if offset > 0xff8
-    \load \width\()23, [_addr]
-    \load \width\()25, [_addr, #4]
-    and x8, x22, #0x1f          // rt
-    ubfx x9, x22, #8, #5        // rt2
-    add x10, _cpu, #CPU_x0
-    cmp x8, #31
-    b.eq 1f
-    str x23, [x10, x8, lsl #3]
-1:  cmp x9, #31
-    b.eq 2f
-    str x25, [x10, x9, lsl #3]
-2:  mov _addr, x24
-    gret
-    read_bullshit 64, \name\()_1
-.endm
-
-make_ldp32 ldp32, ldr, w        // zero-extends
-make_ldp32 ldpsw, ldrsw, x      // sign-extends
-
-// STP Xn, Xm, [addr] - 64-bit store pair (inline TLB)
-.gadget stp64
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    // Load register values before write_prep (which clobbers x8-x10)
-    and x8, x22, #0x1f          // rt
-    ubfx x9, x22, #8, #5        // rt2
-    add x10, _cpu, #CPU_x0
-    mov x23, #0
-    cmp x8, #31
-    b.eq 1f
-    ldr x23, [x10, x8, lsl #3]
-1:  mov x25, #0
-    cmp x9, #31
-    b.eq 2f
-    ldr x25, [x10, x9, lsl #3]
-2:  mov x24, _addr
-    write_prep 128, stp64_1     // 16 bytes
-    str x23, [_addr]
-    str x25, [_addr, #8]
-    write_done 128, stp64_1
-    mov _addr, x24
-    gret
-    write_bullshit 128, stp64_1
-
-// STP Wn, Wm, [addr] - 32-bit store pair (inline TLB)
-.gadget stp32
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x8, x22, #0x1f          // rt
-    ubfx x9, x22, #8, #5        // rt2
-    add x10, _cpu, #CPU_x0
-    mov x23, #0
-    cmp x8, #31
-    b.eq 1f
-    ldr x23, [x10, x8, lsl #3]  // load full 64-bit (upper 32 bits zero for W-reg ops)
-1:  mov x25, #0
-    cmp x9, #31
-    b.eq 2f
-    ldr x25, [x10, x9, lsl #3]
-2:  mov x24, _addr
-    write_prep 64, stp32_1      // 8 bytes total (2x4)
-    str w23, [_addr]             // store only low 32 bits
-    str w25, [_addr, #4]
-    write_done 64, stp32_1
-    mov _addr, x24
-    gret
-    write_bullshit 64, stp32_1
-
-/*
- * STR XZR variants — rt=31 means store zero. Skips the load-from-cpu-state
- * step and writes directly. Same other constraints (rn != 31, etc.).
- * Param: rn<<8 | offset<<16 (rt implicit = XZR; bits 0-4 ignored)
- */
-
-/*
- * SP-base variants: rn == 31 (i.e. SP). Used for function prologue/epilogue
- * `STP X29, X30, [SP, #-N]!` and `LDP X29, X30, [SP], #N`.
- * Param: rt | rt2<<8 | offset<<16  (offset signed 32-bit; rn implicit = SP)
- */
-
-/*
- * ADRP Xd and LDR Xt, [Xd, #imm] after it: a global. Both addresses are known when
- * the block is compiled.
- * Code stream: [gadget][ops: where Xd is, and Xt as the destination][Xd][the address]
- */
-.gadget fused_adrp_ldr64
-    ldp x22, x11, [_pc], #16
-    ldr _addr, [_pc], #8
-    str x11, [_cpu, w22, uxtw]
-    read_prep 64, fused_adrp_ldr64_1
-    ldr x11, [_addr]
-    ubfx x12, x22, #40, #8
-    str x11, [_cpu, x12, lsl #3]
-    gret
-    read_bullshit 64, fused_adrp_ldr64_1
-
-/*
- * Address manipulation gadgets
- */
-
-// Advance _addr by immediate value
-// Code stream: [gadget addr][imm]
-.gadget advance_addr
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    add _addr, _addr, x8
-    gret
-
-// Update base register from another register (for post-indexed addressing)
-// Code stream: [gadget addr][rn | rm<<8]
-.gadget update_base_reg
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rn (base register to update)
-    ubfx x10, x8, #8, #5    // rm (offset register)
-
-    // Load offset from Rm
-    add x11, _cpu, #CPU_x0
-    cmp x10, #31
-    b.eq 1f
-    ldr x12, [x11, x10, lsl #3]
-    b 2f
-1:  mov x12, #0
-2:
-    // Load current base and update
-    cmp x9, #31
-    b.eq 3f
-    ldr x13, [x11, x9, lsl #3]
-    add x13, x13, x12
-    str x13, [x11, x9, lsl #3]
-    gret
-3:  // Update SP
-    ldr x13, [_cpu, #CPU_sp]
-    add x13, x13, x12
-    str x13, [_cpu, #CPU_sp]
-    gret
-
-/*
- * Advance _addr by immediate
- * Code stream: [gadget addr][imm]
- * Used between multi-element single-structure load/stores (LD2/ST2/LD3/ST3/LD4/ST4)
- */
-.gadget addr_add_imm
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    add _addr, _addr, x8
-    and _addr, _addr, #0x00ffffffffffffff
-    gret
-
-/*
- * LD1/ST1 Single Structure Gadgets
- *
- * These load/store a single element from memory to/from a specific lane
- * within a vector register.
- *
- * Code stream: [gadget addr][rt | (lane_offset << 8)]
- *   rt: vector register index (0-31)
- *   lane_offset: byte offset within the vector (0-15)
- *
- * Address should already be in _addr (x7)
- */
-
-/*
- * LD1 {Vt.B}[lane], [Xn] - Load single byte to vector lane
- */
-.gadget ld1_single_b
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f         // rt (vector reg index)
-    ubfx x25, x22, #8, #8       // lane_offset (byte offset)
-
-    mov x24, _addr              // Save guest address
-    read_prep 8, ld1_single_b_1
-    ldrb w11, [_addr]
-
-    // Calculate address of byte within vector
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4            // each V reg is 16 bytes
-    add x9, x9, x10             // base of vector
-    add x9, x9, x25             // add lane offset
-    strb w11, [x9]              // store byte to lane
-    mov _addr, x24
-    gret
-    read_bullshit 8, ld1_single_b_1
-
-/*
- * LD1 {Vt.H}[lane], [Xn] - Load single halfword to vector lane
- */
-.gadget ld1_single_h
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f
-    ubfx x25, x22, #8, #8
-
-    mov x24, _addr
-    read_prep 16, ld1_single_h_1
-    ldrh w11, [_addr]
-
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-    add x9, x9, x25
-    strh w11, [x9]
-    mov _addr, x24
-    gret
-    read_bullshit 16, ld1_single_h_1
-
-/*
- * LD1 {Vt.S}[lane], [Xn] - Load single word to vector lane
- */
-.gadget ld1_single_s
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f
-    ubfx x25, x22, #8, #8
-
-    mov x24, _addr
-    read_prep 32, ld1_single_s_1
-    ldr w11, [_addr]
-
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-    add x9, x9, x25
-    str w11, [x9]
-    mov _addr, x24
-    gret
-    read_bullshit 32, ld1_single_s_1
-
-/*
- * LD1 {Vt.D}[lane], [Xn] - Load single doubleword to vector lane
- */
-.gadget ld1_single_d
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f
-    ubfx x25, x22, #8, #8
-
-    mov x24, _addr
-    read_prep 64, ld1_single_d_1
-    ldr x11, [_addr]
-
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-    add x9, x9, x25
-    str x11, [x9]
-    mov _addr, x24
-    gret
-    read_bullshit 64, ld1_single_d_1
-
-/*
- * LD1R {Vt.T}, [Xn] - Load single element and replicate to all lanes
- *
- * Code stream: [gadget addr][rt | (size << 8) | (Q << 16)]
- *   rt: vector register index (0-31)
- *   size: element size (0=B, 1=H, 2=S, 3=D)
- *   Q: 0=64-bit (lower half), 1=128-bit (full vector)
- *
- * Address should already be in _addr (x7) from calc_addr_imm
- */
-.gadget ld1r_vec
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f         // rt (vector reg index)
-    ubfx x25, x22, #8, #8       // size (0=B, 1=H, 2=S, 3=D)
-    ubfx x6, x22, #16, #8      // Q
-
-    mov x24, _addr              // Save guest address
-
-    // Dispatch on element size for read_prep and load
-    cmp x25, #0
-    b.eq ld1r_byte
-    cmp x25, #1
-    b.eq ld1r_half
-    cmp x25, #2
-    b.eq ld1r_word
-    // else: doubleword
-
-ld1r_dword:
-    read_prep 64, ld1r_dword_1
-    ldr x11, [_addr]
-    dup v0.2d, x11
-    b ld1r_store
-
-    read_bullshit 64, ld1r_dword_1
-
-ld1r_word:
-    read_prep 32, ld1r_word_1
-    ldr w11, [_addr]
-    dup v0.4s, w11
-    b ld1r_store
-
-    read_bullshit 32, ld1r_word_1
-
-ld1r_half:
-    read_prep 16, ld1r_half_1
-    ldrh w11, [_addr]
-    dup v0.8h, w11
-    b ld1r_store
-
-    read_bullshit 16, ld1r_half_1
-
-ld1r_byte:
-    read_prep 8, ld1r_byte_1
-    ldrb w11, [_addr]
-    dup v0.16b, w11
-    b ld1r_store
-
-    read_bullshit 8, ld1r_byte_1
-
-ld1r_store:
-    // Store replicated vector to cpu->fp[rt]
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4            // each V reg is 16 bytes
-    add x9, x9, x10
-
-    cbz x6, ld1r_store_64
-    // Q=1: store full 128-bit vector
-    str q0, [x9]
-    mov _addr, x24
-    gret
-
-ld1r_store_64:
-    // Q=0: store lower 64 bits, zero upper 64 bits
-    str d0, [x9]
-    str xzr, [x9, #8]           // zero upper 64 bits
-    mov _addr, x24
-    gret
-
-/*
- * LD2R {Vt.T, Vt2.T}, [Xn] - Load 2 elements and replicate to all lanes
- *
- * Code stream: [gadget addr][rt | (size << 8) | (Q << 16)]
- * Reads 2 consecutive elements, replicates each to Vt and V(t+1) mod 32
- */
-.gadget ld2r_vec
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f         // rt
-    ubfx x25, x22, #8, #8       // size
-    ubfx x6, x22, #16, #8      // Q
-
-    mov x24, _addr
-
-    cmp x25, #0
-    b.eq ld2r_byte
-    cmp x25, #1
-    b.eq ld2r_half
-    cmp x25, #2
-    b.eq ld2r_word
-
-ld2r_dword:
-    read_prep 128, ld2r_dword_1
-    ldr x11, [_addr]
-    ldr x12, [_addr, #8]
-    dup v0.2d, x11
-    dup v1.2d, x12
-    b ld2r_store
-    read_bullshit 128, ld2r_dword_1
-
-ld2r_word:
-    read_prep 64, ld2r_word_1
-    ldr w11, [_addr]
-    ldr w12, [_addr, #4]
-    dup v0.4s, w11
-    dup v1.4s, w12
-    b ld2r_store
-    read_bullshit 64, ld2r_word_1
-
-ld2r_half:
-    read_prep 32, ld2r_half_1
-    ldrh w11, [_addr]
-    ldrh w12, [_addr, #2]
-    dup v0.8h, w11
-    dup v1.8h, w12
-    b ld2r_store
-    read_bullshit 32, ld2r_half_1
-
-ld2r_byte:
-    read_prep 16, ld2r_byte_1
-    ldrb w11, [_addr]
-    ldrb w12, [_addr, #1]
-    dup v0.16b, w11
-    dup v1.16b, w12
-    b ld2r_store
-    read_bullshit 16, ld2r_byte_1
-
-ld2r_store:
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-    // rt2 = (rt + 1) % 32
-    add x14, x23, #1
-    and x14, x14, #0x1f
-    add x15, _cpu, #CPU_fp
-    lsl x14, x14, #4
-    add x15, x15, x14
-
-    cbz x6, ld2r_store_64
-    str q0, [x9]
-    str q1, [x15]
-    mov _addr, x24
-    gret
-
-ld2r_store_64:
-    str d0, [x9]
-    str xzr, [x9, #8]
-    str d1, [x15]
-    str xzr, [x15, #8]
-    mov _addr, x24
-    gret
-
-/*
- * LD3R {Vt.T, Vt2.T, Vt3.T}, [Xn] - Load 3 elements and replicate
- */
-.gadget ld3r_vec
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f         // rt
-    ubfx x25, x22, #8, #8       // size
-    ubfx x6, x22, #16, #8      // Q
-
-    mov x24, _addr
-
-    cmp x25, #0
-    b.eq ld3r_byte
-    cmp x25, #1
-    b.eq ld3r_half
-    cmp x25, #2
-    b.eq ld3r_word
-
-ld3r_dword:
-    read_prep 192, ld3r_dword_1
-    ldr x11, [_addr]
-    ldr x12, [_addr, #8]
-    ldr x13, [_addr, #16]
-    dup v0.2d, x11
-    dup v1.2d, x12
-    dup v2.2d, x13
-    b ld3r_store
-    read_bullshit 192, ld3r_dword_1
-
-ld3r_word:
-    read_prep 96, ld3r_word_1
-    ldr w11, [_addr]
-    ldr w12, [_addr, #4]
-    ldr w13, [_addr, #8]
-    dup v0.4s, w11
-    dup v1.4s, w12
-    dup v2.4s, w13
-    b ld3r_store
-    read_bullshit 96, ld3r_word_1
-
-ld3r_half:
-    read_prep 48, ld3r_half_1
-    ldrh w11, [_addr]
-    ldrh w12, [_addr, #2]
-    ldrh w13, [_addr, #4]
-    dup v0.8h, w11
-    dup v1.8h, w12
-    dup v2.8h, w13
-    b ld3r_store
-    read_bullshit 48, ld3r_half_1
-
-ld3r_byte:
-    read_prep 24, ld3r_byte_1
-    ldrb w11, [_addr]
-    ldrb w12, [_addr, #1]
-    ldrb w13, [_addr, #2]
-    dup v0.16b, w11
-    dup v1.16b, w12
-    dup v2.16b, w13
-    b ld3r_store
-    read_bullshit 24, ld3r_byte_1
-
-ld3r_store:
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-
-    // Calculate rt2 and rt3 offsets
-    add x14, x23, #1
-    and x14, x14, #0x1f
-    add x15, x23, #2
-    and x15, x15, #0x1f
-
-    add x16, _cpu, #CPU_fp
-    add x17, _cpu, #CPU_fp
-    lsl x14, x14, #4
-    lsl x15, x15, #4
-    add x16, x16, x14
-    add x17, x17, x15
-
-    cbz x6, ld3r_store_64
-    str q0, [x9]
-    str q1, [x16]
-    str q2, [x17]
-    mov _addr, x24
-    gret
-
-ld3r_store_64:
-    str d0, [x9]
-    str xzr, [x9, #8]
-    str d1, [x16]
-    str xzr, [x16, #8]
-    str d2, [x17]
-    str xzr, [x17, #8]
-    mov _addr, x24
-    gret
-
-/*
- * LD4R {Vt.T, Vt2.T, Vt3.T, Vt4.T}, [Xn] - Load 4 elements and replicate
- */
-.gadget ld4r_vec
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f         // rt
-    ubfx x25, x22, #8, #8       // size
-    ubfx x6, x22, #16, #8      // Q
-
-    mov x24, _addr
-
-    cmp x25, #0
-    b.eq ld4r_byte
-    cmp x25, #1
-    b.eq ld4r_half
-    cmp x25, #2
-    b.eq ld4r_word
-
-ld4r_dword:
-    read_prep 256, ld4r_dword_1
-    ldr x11, [_addr]
-    ldr x12, [_addr, #8]
-    ldr x13, [_addr, #16]
-    ldr x14, [_addr, #24]
-    dup v0.2d, x11
-    dup v1.2d, x12
-    dup v2.2d, x13
-    dup v3.2d, x14
-    b ld4r_store
-    read_bullshit 256, ld4r_dword_1
-
-ld4r_word:
-    read_prep 128, ld4r_word_1
-    ldr w11, [_addr]
-    ldr w12, [_addr, #4]
-    ldr w13, [_addr, #8]
-    ldr w14, [_addr, #12]
-    dup v0.4s, w11
-    dup v1.4s, w12
-    dup v2.4s, w13
-    dup v3.4s, w14
-    b ld4r_store
-    read_bullshit 128, ld4r_word_1
-
-ld4r_half:
-    read_prep 64, ld4r_half_1
-    ldrh w11, [_addr]
-    ldrh w12, [_addr, #2]
-    ldrh w13, [_addr, #4]
-    ldrh w14, [_addr, #6]
-    dup v0.8h, w11
-    dup v1.8h, w12
-    dup v2.8h, w13
-    dup v3.8h, w14
-    b ld4r_store
-    read_bullshit 64, ld4r_half_1
-
-ld4r_byte:
-    read_prep 32, ld4r_byte_1
-    ldrb w11, [_addr]
-    ldrb w12, [_addr, #1]
-    ldrb w13, [_addr, #2]
-    ldrb w14, [_addr, #3]
-    dup v0.16b, w11
-    dup v1.16b, w12
-    dup v2.16b, w13
-    dup v3.16b, w14
-    b ld4r_store
-    read_bullshit 32, ld4r_byte_1
-
-ld4r_store:
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-
-    // Calculate rt2, rt3, rt4 offsets
-    add x10, x23, #1
-    and x10, x10, #0x1f
-    add x11, x23, #2
-    and x11, x11, #0x1f
-    add x12, x23, #3
-    and x12, x12, #0x1f
-
-    lsl x10, x10, #4
-    lsl x11, x11, #4
-    lsl x12, x12, #4
-    add x10, x10, _cpu
-    add x11, x11, _cpu
-    add x12, x12, _cpu
-    add x10, x10, #CPU_fp
-    add x11, x11, #CPU_fp
-    add x12, x12, #CPU_fp
-
-    cbz x6, ld4r_store_64
-    str q0, [x9]
-    str q1, [x10]
-    str q2, [x11]
-    str q3, [x12]
-    mov _addr, x24
-    gret
-
-ld4r_store_64:
-    str d0, [x9]
-    str xzr, [x9, #8]
-    str d1, [x10]
-    str xzr, [x10, #8]
-    str d2, [x11]
-    str xzr, [x11, #8]
-    str d3, [x12]
-    str xzr, [x12, #8]
-    mov _addr, x24
-    gret
-
-/*
- * ST1 {Vt.B}[lane], [Xn] - Store single byte from vector lane
- */
-.gadget st1_single_b
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f         // rt
-    ubfx x25, x22, #8, #8       // lane_offset
-
-    // Load byte from vector lane
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-    add x9, x9, x25
-    ldrb w11, [x9]
-
-    mov x24, _addr
-    write_prep 8, st1_single_b_1
-    strb w11, [_addr]
-    write_done 8, st1_single_b_1
-    mov _addr, x24
-    gret
-    write_bullshit 8, st1_single_b_1
-
-/*
- * ST1 {Vt.H}[lane], [Xn] - Store single halfword from vector lane
- */
-.gadget st1_single_h
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f
-    ubfx x25, x22, #8, #8
-
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-    add x9, x9, x25
-    ldrh w11, [x9]
-
-    mov x24, _addr
-    write_prep 16, st1_single_h_1
-    strh w11, [_addr]
-    write_done 16, st1_single_h_1
-    mov _addr, x24
-    gret
-    write_bullshit 16, st1_single_h_1
-
-/*
- * ST1 {Vt.S}[lane], [Xn] - Store single word from vector lane
- */
-.gadget st1_single_s
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f
-    ubfx x25, x22, #8, #8
-
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-    add x9, x9, x25
-    ldr w11, [x9]
-
-    mov x24, _addr
-    write_prep 32, st1_single_s_1
-    str w11, [_addr]
-    write_done 32, st1_single_s_1
-    mov _addr, x24
-    gret
-    write_bullshit 32, st1_single_s_1
-
-/*
- * ST1 {Vt.D}[lane], [Xn] - Store single doubleword from vector lane
- */
-.gadget st1_single_d
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-    and x23, x22, #0x1f
-    ubfx x25, x22, #8, #8
-
-    add x9, _cpu, #CPU_fp
-    lsl x10, x23, #4
-    add x9, x9, x10
-    add x9, x9, x25
-    ldr x11, [x9]
-
-    mov x24, _addr
-    write_prep 64, st1_single_d_1
-    str x11, [_addr]
-    write_done 64, st1_single_d_1
-    mov _addr, x24
-    gret
-    write_bullshit 64, st1_single_d_1
-
-/*
  * LDXR -- load exclusive, arming the monitor with the address and the value.
- * Code stream: [gadget addr][rt]
- * Expects _addr = guest address (from calc_addr_imm).
  *
  * One gadget per width, because the width decides two things besides the load:
  * how near the end of a page the access may start, and whether it is aligned
@@ -1351,37 +342,30 @@ ld4r_store_64:
  *
  * An access that crosses a sixteen-byte granule is an alignment fault, as it is
  * in `emu_tlb::access`'s `atomic_aligned`, which has the measurement. That also
- * covers a page crossing, so `read_prep`'s cross-page arm is never taken here.
+ * covers a page crossing, so the miss's cross-page arm is never taken here.
  */
-.macro make_ldxr name, bits, load, width
-.gadget \name
-    ldr x22, [_pc]              // rt
-    add _pc, _pc, #8
+.macro make_ldxr bits, load, w
+.gadget ldxr\bits
+    operands
+    address imm
+    and _addr, _addr, #0x00ffffffffffffff
 .if \bits > 8
     and x8, _addr, #15
     cmp x8, #(16 - \bits / 8)
     b.hi ldxr_misaligned
 .endif
-    mov x24, _addr
-    read_prep \bits, \name\()_1
-    \load \width\()0, [_addr]
-    mov _addr, x24              // the guest address again
-
+    load_prep \bits, ldxr\bits
+    \load \w\()11, [_host]
     str _addr, [_cpu, #CPU_excl_addr]
-    str _tmp, [_cpu, #CPU_excl_val]
-
-    cmp x22, #31                // XZR: the monitor is armed all the same
-    b.eq 1f
-    add x9, _cpu, #CPU_x0
-    str _tmp, [x9, x22, lsl #3]
-1:  gret
-    read_bullshit \bits, \name\()_1
+    str x11, [_cpu, #CPU_excl_val]
+    put x
+    jump x24
+    load_slow \bits, ldxr\bits
 .endm
-
-make_ldxr ldxrb, 8, ldrb, w
-make_ldxr ldxrh, 16, ldrh, w
-make_ldxr ldxr32, 32, ldr, w
-make_ldxr ldxr64, 64, ldr, x
+make_ldxr  8, ldrb, w
+make_ldxr 16, ldrh, w
+make_ldxr 32, ldr,  w
+make_ldxr 64, ldr,  x
 
 // SIGBUS at the address the instruction named, which the miss handler has not
 // been asked about: `segfault_was_align` is what says so to the fault handler.
@@ -1389,74 +373,53 @@ ldxr_misaligned:
     str _addr, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
     mov w8, #1
     strb w8, [_cpu, #CPU_segfault_was_align]
-    segfault_exit 0
+    b load_fault
 
 /*
- * LDXP, STXP and CASP are `slow_call`s into `emu_tlb::access` since
- * 2026-10-17. STXR stays here: it is on every lock release, and through
- * `slow_call` it measured 6.5% slower on an LDXR/STXR loop (5.96 -> 6.35 ns,
- * six rounds of six, `tests/guest/src/bin/atomic_bench.rs`).
- */
-
-/*
- * STXR — Store exclusive via atomic CAS
- * Code stream: [gadget addr][rt | (rs << 8) | (size << 16)]
- * Expects _addr = guest address (from calc_addr_imm)
- * Checks excl_addr match, does atomic CAS, stores result to Rs
+ * STXR -- store exclusive, as a compare-and-swap against what LDXR loaded.
+ * Code stream: [gadget][ops: the base, Rt, and Rs as what is moved; log2 of the size]
+ *
+ * It is on every lock release, and through `slow_call` it measured 6.5% slower on
+ * an LDXR/STXR loop (5.96 -> 6.35 ns, six rounds of six,
+ * `tests/guest/src/bin/atomic_bench.rs`).
+ *
+ * A monitor that is armed for another address fails the store, but the address is
+ * checked first, as the hardware does: see `c_exclusive_probe`.
  */
 .gadget stxr
-    ldr x22, [_pc]
-    add _pc, _pc, #8
-
-    and x23, x22, #0x1f         // rt (new value register)
-    ubfx x25, x22, #8, #5       // rs (status result register)
-    ubfx x6, x22, #16, #2      // size
-
-    mov x24, _addr               // save guest address
-
-    // Check exclusive monitor: does excl_addr match current address?
+    operands
+    ldr _addr, [_cpu, w22, uxtw]
+    and _addr, _addr, #0x00ffffffffffffff
+    lsr x23, x22, #48           // log2 of the size
     ldr x8, [_cpu, #CPU_excl_addr]
-    cmp x8, _addr
-    b.ne stxr_fail               // mismatch -> fail
-
-    // Load the new value from Rt
-    add x12, _cpu, #CPU_x0
-    cmp x23, #31
-    b.eq 1f
-    ldr x13, [x12, x23, lsl #3]
-    b 2f
-1:  mov x13, #0                  // XZR
-2:
-    // Load expected value from exclusive monitor
     ldr x14, [_cpu, #CPU_excl_val]
-
-    // Call C helper: c_stxr_cas(tlb, addr, expected_val, new_val, size)
+    ubfx x13, x22, #32, #8
+    ldr x13, [_cpu, x13, lsl #3]
     save_c
-    sub x0, _tlb, #TLB_entries   // tlb struct pointer
-    mov x1, x24                  // guest address
-    mov x2, x14                  // expected value (from LDXR)
-    mov x3, x13                  // new value (from Rt)
-    mov w4, w6                  // size
+    sub x0, _tlb, #TLB_entries
+    mov x1, _addr
+    cmp x8, _addr
+    b.ne 1f
+    // c_stxr_cas(tlb, addr, expected, new, size): 0 done, 1 not, -1 a fault
+    mov x2, x14
+    mov x3, x13
+    mov w4, w23
     bl NAME(c_stxr_cas)
-    mov w19, w0                  // save result (0=success, 1=fail, -1=segfault)
+    b 2f
+1:  mov w8, #1
+    lsl w2, w8, w23
+    bl NAME(c_exclusive_probe)
+    // 0 unless it faults, and then the store has failed.
+    cbnz w0, 2f
+    mov w0, #1
+2:  mov w19, w0
     restore_c
-    mov _addr, x24               // restore _addr
-
-    // Check for segfault
-    cmn w19, #1
-    b.eq stxr_segfault
-
-    // Invalidate exclusive monitor
     movn x8, #0
     str x8, [_cpu, #CPU_excl_addr]
-
-    // Store result to Rs (w19 = 0 or 1)
-    cmp x25, #31
-    b.eq 3f                      // Rs == XZR, discard
-    add x9, _cpu, #CPU_x0
-    and x8, x19, #0xff          // zero-extend w19 to 64-bit
-    str x8, [x9, x25, lsl #3]   // store to Rs
-3:  gret
+    tbnz w19, #31, store_fault
+    mov w11, w19
+    put x
+    jump x24
 
 /*
  * CLREX -- clear the exclusive monitor.
@@ -1469,39 +432,155 @@ ldxr_misaligned:
  * tests/guest/src/bin/atomics_probe.rs -- status 0 and the word written, where
  * the hardware answers 1 and leaves it.
  *
- * All-ones is the invalid marker, the same one every STXR path above stores.
+ * All-ones is the invalid marker, the same one STXR stores.
  */
 .gadget clrex
     movn x8, #0
     str x8, [_cpu, #CPU_excl_addr]
     gret
 
-stxr_fail:
-    // Exclusive monitor mismatch — the store fails, but the address is
-    // checked first, as the hardware does: see `c_exclusive_probe`.
-    save_c
+/*
+ * What a lookup that missed calls, from \id's own `miss_`: x7 the address, and
+ * back with _host. An access that straddles two pages has missed too (`tlb_lookup`),
+ * and is made into or out of `fiber_frame.value`.
+ *
+ * Everything a gadget may have in x0-x18 is kept.
+ */
+.macro make_miss bits
+load_miss_\bits:
+    .if \bits > 8
+        and w8, w7, #0xfff
+        cmp w8, #(0x1000 - \bits/8)
+        mov w8, #(\bits/8)
+        b.hi load_straddling
+    .endif
+    b load_miss
+store_miss_\bits:
+    .if \bits > 8
+        and w8, w7, #0xfff
+        cmp w8, #(0x1000 - \bits/8)
+        b.hi store_straddling
+    .endif
+    b store_miss
+store_rest_\bits:
+    mov w8, #(\bits/8)
+    b store_straddled
+.endm
+.irp bits, 8, 16, 32, 64, 128, 256
+    make_miss \bits
+.endr
+
+/* Where save_c has a register it will put back. */
+#define SAVED_x10 0x50
+#define SAVED_x16 0x80
+
+/*
+ * What C takes for an address: the TLB, the address, and in x2 the buffer of a
+ * straddling access if it is one. _tlb is x2 and _cpu is x1, so in this order, and
+ * neither is there afterwards.
+ */
+.macro address_arguments buffer=0
     sub x0, _tlb, #TLB_entries
-    mov x1, x24
-    mov w8, #1
-    lsl w2, w8, w6              // bytes = 1 << size
-    bl NAME(c_exclusive_probe)
-    mov w19, w0
+    .if \buffer
+        add x2, _cpu, #LOCAL_value
+    .endif
+    and x1, _addr, #0x00ffffffffffffff
+.endm
+
+load_miss:
+    save_c
+    address_arguments
+    mov w2, #0                      // MEM_READ
+    bl NAME(tlb_handle_miss)
+    str x0, [sp, #SAVED_x10]
     restore_c
-    mov _addr, x24
-    cmn w19, #1
-    b.eq stxr_segfault
-    movn x8, #0
-    str x8, [_cpu, #CPU_excl_addr]
-    cmp x25, #31
-    b.eq 4f
-    add x9, _cpu, #CPU_x0
-    mov x8, #1
-    str x8, [x9, x25, lsl #3]   // Rs = 1 (failure)
-4:  gret
+    cbz _host, load_fault
+    ret
 
-stxr_segfault:
-    // Invalidate exclusive monitor
-    movn x8, #0
-    str x8, [_cpu, #CPU_excl_addr]
-    segfault_exit 1
+store_miss:
+    save_c
+    address_arguments
+    mov w2, #1                      // MEM_WRITE
+    bl NAME(tlb_handle_miss)
+    str x0, [sp, #SAVED_x10]
+    mov x8, #1                      // not straddling: see store_done
+    str x8, [sp, #SAVED_x16]
+    restore_c
+    cbz _host, store_fault
+    ret
 
+load_straddling:                    // w8 bytes
+    save_c
+    mov w3, w8
+    address_arguments 1
+    bl NAME(__tlb_read_cross_page)
+    and x0, x0, #0xff
+    str x0, [sp, #SAVED_x10]
+    restore_c
+    cbz _host, load_fault
+    add _host, _cpu, #LOCAL_value
+    ret
+
+store_straddling:                   // the store goes to the buffer, and from there
+    add _host, _cpu, #LOCAL_value
+    mov x16, #0                     // see store_done
+    ret
+
+store_straddled:                    // w8 bytes
+    save_c
+    mov w3, w8
+    address_arguments 1
+    bl NAME(__tlb_write_cross_page)
+    and x0, x0, #0xff
+    str x0, [sp, #SAVED_x10]
+    restore_c
+    cbz _host, store_fault
+    ret
+
+/*
+ * The one way out of a gadget whose access faulted.
+ *
+ * Three things are recorded, and each was missing somewhere before this was one
+ * place:
+ *
+ *   - the address, from `tlb->segfault_addr`, which the miss handler and the
+ *     Rust helpers leave for exactly this -- *where* in the access it faulted, so
+ *     the second page of a straddling one, not the base the gadget had. An
+ *     alignment fault records its address there too.
+ *   - whether it was a write.
+ *   - the threaded-code cursor, which is the only record of *where in the
+ *     block* the fault happened. `name_the_faulting_instruction` turns it back
+ *     into the faulting instruction's pc. Ten exits did not store it, so the pc
+ *     was the block's start and a handler that repaired the page and returned
+ *     re-ran every instruction before the fault -- stores included.
+ *     `tests/guest/src/bin/fault_pc.rs` is the check.
+ *
+ * _pc may be past the next gadget's word, which most of these load with their
+ * operands, so the cursor is the word before it: that is after this gadget's own
+ * first word either way, and before the next instruction's second.
+ */
+load_fault:
+    mov w9, #0
+    b fault
+store_fault:
+    mov w9, #1
+fault:
+    ldr x8, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
+    str x8, [_cpu, #CPU_segfault_addr]
+    strb w9, [_cpu, #CPU_segfault_was_write]
+    sub x8, _pc, #8
+    str x8, [_cpu, #CPU_fault_code_pc]
+    mov w0, #INT_GPF
+    b fiber_exit
+
+#ifdef ENABLE_WRITE_WATCHPOINT
+/* A store to a page that is watched: x7 the address, _pc where the block is. */
+watched_store:
+    save_c
+    mov x0, _cpu
+    and x1, _addr, #0x00ffffffffffffff
+    sub x2, _pc, #8
+    bl NAME(jit_watch_write_hit)
+    restore_c
+    ret
+#endif

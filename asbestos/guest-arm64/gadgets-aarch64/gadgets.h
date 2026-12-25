@@ -25,12 +25,6 @@
  *   x16-x17  - IP0/IP1, linker scratch
  *   x18      - Platform register (reserved on some platforms)
  *   x19-x28  - Callee-saved (we use these for guest state)
- *
- *   x19 is also how a cross-page access passes its size: the `crosspage_load`
- *   and `crosspage_store` paths set it before the `bl`, so a gadget's x19 does
- *   not survive a memory access that straddles a page. No gadget holds a value
- *   in x19 across its own `read_prep`/`write_prep` (scanned 2026-09-30); one
- *   that needs to must use another register.
  *   x29      - Frame pointer
  *   x30      - Link register
  *   sp       - Stack pointer
@@ -58,16 +52,17 @@ _changes .req x27
 _left   .req x26
 #define BLOCKS_PER_ENTRY 1024
 
-// Temporary registers for gadget use
-_tmp    .req x0
-_tmp2   .req x8
-_addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low registers
+_addr   .req x7     // the guest's, and stays that through a lookup
+_host   .req x10    // the host's, out of one
 
 /*
- * The TLB lookup: x7 is the guest address, and leaves as the host's.
- * Clobbers x8-x10, x16, x17 and the flags. x10 leaves as `data_minus_addr`,
- * which the CLI's crash handler takes the guest address back out of x7 with.
+ * The TLB lookup: _addr is the guest address, tag and all, and _host comes out as
+ * where it is in the host. Clobbers x8, x9, x16, x17 and the flags.
  *
+ * - The top byte is ignored, as the CPU ignores it on a data access (TBI), so a
+ *   tagged pointer reaches its target. Bits 55:48 are kept: no page has any, and
+ *   the page table refuses them, as a real kernel faults on them
+ *   (tests/guest bad_pc_addr).
  * - The page looked for is the one the access *ends* on and the entry the one
  *   its start hashes to, so an access that straddles two pages misses, and the
  *   miss sees that it straddles. That needs two neighbouring pages never to
@@ -80,18 +75,18 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
  *
  * The index is `crates/emu/tlb`'s `index` and must stay the same formula.
  */
-.macro tlb_lookup type, size, id
-    .if \size > 8
-        add x8, x7, #(\size/8-1)
-        and x8, x8, #0xfffffffffffff000
+.macro tlb_lookup type, bits, id
+    .if \bits > 8
+        add x8, _addr, #(\bits/8-1)
+        and x8, x8, #0x00fffffffffff000
     .else
-        and x8, x7, #0xfffffffffffff000
+        and x8, _addr, #0x00fffffffffff000
     .endif
-    lsr x9, x7, #12
+    lsr x9, _addr, #12
     add w9, w9, w9, lsr #13
     ubfiz x9, x9, #5, #13           // TLB_BITS, and 32 bytes an entry
     add x9, x9, _tlb
-    .ifc \type,read
+    .ifc \type,load
         ldp x10, x16, [x9, #TLB_ENTRY_page]    // page, gen
     .else
         ldp x16, x10, [x9, #TLB_ENTRY_gen]     // gen, page_if_writable
@@ -99,9 +94,68 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
     ldr x17, [_changes]
     cmp x8, x10
     ccmp x16, x17, #0, eq
-    b.ne handle_miss_\id
-    ldr x10, [x9, #TLB_ENTRY_data_minus_addr]
-    add x7, x10, x7
+    b.ne miss_\id
+    ldr _host, [x9, #TLB_ENTRY_host]
+    bfxil _host, _addr, #0, #12
+.endm
+
+/*
+ * Around an access of \bits, in memory.S:
+ *
+ *     load_prep 64, name           store_prep 64, name
+ *     ldr x11, [_host]             str x11, [_host]
+ *     ...                          store_done 64, name
+ *     jump                         ...
+ *     load_slow 64, name           jump
+ *                                  store_slow 64, name
+ */
+.macro load_prep bits, id
+    tlb_lookup load, \bits, \id
+found_\id:
+.endm
+.macro load_slow bits, id
+miss_\id:
+    bl load_miss_\bits
+    b found_\id
+.endm
+
+.macro store_prep bits, id
+#ifdef ENABLE_WRITE_WATCHPOINT
+    adrp x8, NAME(g_watch_pages)@PAGE
+    add x8, x8, NAME(g_watch_pages)@PAGEOFF
+    ldp x8, x9, [x8]                  // watched pages 1 and 2, 0 for none
+    cbz x8, 9f
+    and x10, _addr, #0x00fffffffffff000
+    cmp x10, x8
+    b.eq 8f
+    cbz x9, 9f
+    cmp x10, x9
+    b.ne 9f
+8:  bl watched_store
+9:
+#endif
+    tlb_lookup store, \bits, \id
+found_\id:
+.endm
+// After the store itself: one that straddles two pages went to a buffer, and goes
+// on from there. x16 tells, from store_prep on, so nothing in between may use it: 0
+// for the buffer, and otherwise the generation the lookup compared, which is never 0
+// (`emu_tlb::next_generation`).
+.macro store_done bits, id
+    .if \bits > 8
+        cbz x16, rest_\id
+stored_\id:
+    .endif
+.endm
+.macro store_slow bits, id
+miss_\id:
+    bl store_miss_\bits
+    b found_\id
+    .if \bits > 8
+rest_\id:
+    bl store_rest_\bits
+    b stored_\id
+    .endif
 .endm
 
 // For compatibility, we use memory-based access for most guest registers
@@ -139,183 +193,6 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
 .macro gret
     ldr x8, [_pc], #8
     jump x8
-.endm
-
-/*
- * Memory Access Helpers
- *
- * These macros handle TLB lookups and memory access for the guest.
- */
-.irp type, read,write
-
-.macro \type\()_prep size, id
-#ifdef ENABLE_WRITE_WATCHPOINT
-    .ifc \type,write
-    // Write watchpoint: compare guest page against watched page
-    // x7 = guest address at this point (before TLB translation)
-    // g_watch_page_val is loaded from a nearby literal pool
-    adrp x8, NAME(g_watch_pages)@PAGE
-    add x8, x8, NAME(g_watch_pages)@PAGEOFF
-    ldp x8, x9, [x8]                  // watched pages 1 and 2
-    cbz x8, 9f                        // skip if no watchpoint set
-    and x10, x7, #0xfffffffffffff000  // guest page
-    cmp x10, x8
-    b.eq watch_hit_\id
-    cbz x9, 9f
-    cmp x10, x9
-    b.eq watch_hit_\id
-9:
-    .endif
-#endif
-    tlb_lookup \type, \size, \id
-back_\id:
-.endm
-
-.endr
-
-// The one way out of a gadget whose access faulted: every path that answers
-// INT_GPF for a guest access comes through here, the inline miss above and
-// every gadget with a slow path of its own -- cross-page, the LSE atomics, the
-// exclusives, LD2-4/ST2-4.
-//
-// Three things are recorded, and each was missing somewhere before this was
-// one macro:
-//
-//   - the address, from `tlb->segfault_addr`, which the miss handler and the
-//     C helpers leave for exactly this -- *where* in the access it faulted, so
-//     the second page of a cross-page access, not the base the gadget had. An
-//     alignment fault records its address there too.
-//   - whether it was a write.
-//   - the threaded-code cursor, which is the only record of *where in the
-//     block* the fault happened: `cpu->pc` holds the block's start address and
-//     nothing updates it mid-block. `name_the_faulting_instruction` turns it
-//     back into the faulting instruction's pc. Ten exits did not store it, so
-//     the pc fell back to the block's start and a handler that repaired the
-//     page and returned re-ran every instruction before the fault -- stores
-//     included. `tests/guest/src/bin/fault_pc.rs` is the check.
-//
-// It used to go in `LOCAL_value`, which is the crosspage scratch buffer: any
-// access that straddles a page overwrites it.
-.macro segfault_exit was_write
-    ldr x8, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
-    str x8, [_cpu, #CPU_segfault_addr]
-    mov w9, #\was_write
-    strb w9, [_cpu, #CPU_segfault_was_write]
-    str _pc, [_cpu, #CPU_fault_code_pc]
-    mov w0, #INT_GPF
-    b fiber_exit
-.endm
-
-.irp type, read,write
-.macro \type\()_bullshit size, id
-handle_miss_\id :
-    .if \size > 8
-        // Straddling two pages is a miss too: see tlb_lookup.
-        and w8, w7, #0xfff
-        cmp w8, #(0x1000-(\size/8))
-        .ifc \type,read
-            b.hi crosspage_load_\id
-        .else
-            b.hi crosspage_write_prep_\id
-        .endif
-    .endif
-    bl NAME(handle_\type\()_miss)
-    cbz x0, segfault_\type\()_\id
-    mov _addr, x0
-    .ifc \type,write
-        mov x16, #1                 // not a crosspage store: see write_done
-    .endif
-    b back_\id
-segfault_\type\()_\id :
-    .ifc \type,read
-        segfault_exit 0
-    .else
-        segfault_exit 1
-    .endif
-crosspage_load_\id :
-    mov x19, #(\size/8)
-    bl NAME(crosspage_load)
-    b back_\id
-.ifc \type,write
-crosspage_write_prep_\id :
-    str x7, [_cpu, #LOCAL_value_addr]
-    add _addr, _cpu, #LOCAL_value
-    mov x16, #0                     // see write_done
-    b back_\id
-crosspage_store_\id :
-    mov x19, #(\size/8)
-    bl NAME(crosspage_store)
-    b back_write_done_\id
-.endif
-#ifdef ENABLE_WRITE_WATCHPOINT
-.ifc \type,write
-watch_hit_\id :
-    // Write watchpoint hit: guest addr in x7 matches watched page
-    // Save all state and call C handler
-    // x24 = saved guest addr (set by caller before write_prep)
-    // _pc = current position in code stream
-    stp x19, x20, [sp, #-0x60]!
-    stp x21, x22, [sp, #0x10]
-    stp x23, x24, [sp, #0x20]
-    stp x25, x26, [sp, #0x30]
-    stp x27, x28, [sp, #0x40]
-    str lr, [sp, #0x50]
-    save_c
-    mov x0, _cpu               // arg0: cpu_state
-    mov x1, x7                 // arg1: guest store address (still in x7)
-    mov x2, _pc                // arg2: code stream pointer (for PC recovery)
-    bl NAME(jit_watch_write_hit)
-    restore_c
-    ldr lr, [sp, #0x50]
-    ldp x27, x28, [sp, #0x40]
-    ldp x25, x26, [sp, #0x30]
-    ldp x23, x24, [sp, #0x20]
-    ldp x21, x22, [sp, #0x10]
-    ldp x19, x20, [sp], #0x60
-    tlb_lookup write, \size, \id
-    b back_\id
-.endif
-#endif
-.endm
-
-.endr
-
-// After the store itself: one that straddles two pages went to a buffer, and
-// goes on from there. x16 tells, from write_prep on, so nothing in between may
-// use it: 0 for the buffer, and otherwise the generation the lookup compared,
-// which is never 0 (`emu_tlb::next_generation`).
-.macro write_done size, id
-    cbz x16, crosspage_store_\id
-back_write_done_\id :
-.endm
-
-/*
- * Guest Register Access Macros
- *
- * For ARM64 guest, we access registers directly from the cpu_state structure.
- */
-.macro load_guest_reg host_reg, guest_idx
-    ldr \host_reg, [_cpu, #(CPU_x0 + \guest_idx * 8)]
-.endm
-
-.macro store_guest_reg host_reg, guest_idx
-    str \host_reg, [_cpu, #(CPU_x0 + \guest_idx * 8)]
-.endm
-
-.macro load_guest_sp host_reg
-    ldr \host_reg, [_cpu, #CPU_sp]
-.endm
-
-.macro store_guest_sp host_reg
-    str \host_reg, [_cpu, #CPU_sp]
-.endm
-
-.macro load_guest_pc host_reg
-    ldr \host_reg, [_cpu, #CPU_pc]
-.endm
-
-.macro store_guest_pc host_reg
-    str \host_reg, [_cpu, #CPU_pc]
 .endm
 
 /*
