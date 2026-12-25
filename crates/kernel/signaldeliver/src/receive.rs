@@ -538,20 +538,26 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
         return no_frame(sp);
     }
     let mut frame = [0u8; FRAME_SIZE];
-    if GuestMem::current().read(sp, &mut frame) != 0 {
-        // Linux reads a frame word by word, and a word that is not there is zero.
-        let mut its_sp = [0u8; 8];
-        let there = GuestMem::current().read(sp.wrapping_add(sigframe::SP_OFFSET as u64), &mut its_sp) == 0;
-        return no_frame(if there { u64::from_le_bytes(its_sp) } else { 0 });
+    // Up to the first page that cannot be read.
+    let mut there = FRAME_SIZE;
+    while there > 0 && GuestMem::current().read(sp, &mut frame[..there]) != 0 {
+        let last_page = (sp.saturating_add(there as u64) - 1) & !(ffi::PAGE_SIZE as u64 - 1);
+        there = last_page.saturating_sub(sp) as usize;
     }
-    let decoded = sigframe::decode(&frame);
+    frame[there..].fill(0);
+    let decoded = sigframe::decode(&frame, there);
 
     // SAFETY: this thread's own CPU, and no gadget is running.
     unsafe { restore_regs(cpu, &decoded.regs, decoded.valid) };
+    let mask = |queue: &mut kernel_sigqueue::Signals| {
+        if let Some(mask) = decoded.sigmask {
+            // The two unblockable signals are dropped without an error, which is
+            // the other half of the rule sigdisp's may_change is the first half of.
+            queue.set_blocked(kernel_sigdisp::maskable(mask));
+        }
+    };
     if !decoded.valid {
-        taskview::with_current_queue(|queue| {
-            queue.lock().queue_mut().set_blocked(kernel_sigdisp::maskable(decoded.sigmask));
-        });
+        taskview::with_current_queue(|queue| mask(queue.lock().queue_mut()));
         return no_frame(decoded.regs.sp);
     }
 
@@ -567,9 +573,7 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
             decoded.stack.flags as u32,
             sp,
         );
-        // The two unblockable signals are dropped without an error, which is
-        // the other half of the rule sigdisp's may_change is the first half of.
-        guard.queue_mut().set_blocked(kernel_sigdisp::maskable(decoded.sigmask));
+        mask(guard.queue_mut());
     });
     // **The dispatcher discards this**, and has to: syscall 139 restores the
     // whole CPU from the signal frame, x0 included, so writing a return value

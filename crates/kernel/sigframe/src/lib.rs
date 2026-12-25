@@ -98,8 +98,6 @@ const SIGCONTEXT_BYTES: usize = SC_RESERVED + SC_RESERVED_LEN;
 const UCONTEXT_BYTES: usize = UC_MCONTEXT + SIGCONTEXT_BYTES;
 /// The whole frame, which is what the guest's `sp` is moved down by.
 pub const FRAME_SIZE: usize = UC_OFFSET + UCONTEXT_BYTES;
-/// Where the `sp` to go back to is in it.
-pub const SP_OFFSET: usize = UC_OFFSET + UC_MCONTEXT + SC_SP;
 
 /// Extension record magics, from `arch/arm64/include/uapi/asm/sigcontext.h`.
 pub const FPSIMD_MAGIC: u32 = 0x4650_8001;
@@ -250,7 +248,8 @@ pub struct Frame {
     /// The registers. The floating-point ones are zeroes in a frame that is not valid.
     pub regs: Regs,
     pub stack: Stack,
-    pub sigmask: u64,
+    /// `None` if it was not there to be read.
+    pub sigmask: Option<u64>,
     /// Whether this is a frame. If not, Linux has the general registers from it all the
     /// same, and then sends `SIGSEGV`, for the address that `sp` now is.
     pub valid: bool,
@@ -265,7 +264,11 @@ const PSTATE_NOT_USER: u64 = 0b11_1101_1111;
 /// All of it is untrusted: a guest may hand `rt_sigreturn` any bytes it likes, and one that
 /// calls it without a frame hands it whatever its stack had. Until 2026-12-26 a chain that
 /// made no sense ended there, and the guest went on at whatever `pc` was in it.
-pub fn decode(frame: &[u8; FRAME_SIZE]) -> Frame {
+///
+/// `there` is how many bytes of it could be read, and what could not is zeroes: Linux reads
+/// word by word, and only as far as the records go. A frame that a program has made may end
+/// where a mapping does.
+pub fn decode(frame: &[u8; FRAME_SIZE], there: usize) -> Frame {
     let uc = UC_OFFSET;
     let sc = uc + UC_MCONTEXT;
 
@@ -278,7 +281,7 @@ pub fn decode(frame: &[u8; FRAME_SIZE]) -> Frame {
     for (i, reg) in regs.regs.iter_mut().enumerate() {
         *reg = get_u64(frame, sc + SC_REGS + i * 8);
     }
-    regs.sp = get_u64(frame, SP_OFFSET);
+    regs.sp = get_u64(frame, sc + SC_SP);
     regs.pc = get_u64(frame, sc + SC_PC);
     regs.pstate = get_u64(frame, sc + SC_PSTATE);
 
@@ -287,9 +290,9 @@ pub fn decode(frame: &[u8; FRAME_SIZE]) -> Frame {
         flags: get_u32(frame, uc + UC_STACK + STACK_FLAGS) as i32,
         size: get_u64(frame, uc + UC_STACK + STACK_SIZE),
     };
-    let sigmask = get_u64(frame, uc + UC_SIGMASK);
+    let sigmask = (there >= uc + UC_SIGMASK + 8).then(|| get_u64(frame, uc + UC_SIGMASK));
 
-    let records = &frame[sc + SC_RESERVED..sc + SC_RESERVED + SC_RESERVED_LEN];
+    let records = frame[..there].get(sc + SC_RESERVED..).unwrap_or_default();
     let fpsimd = if regs.pstate & PSTATE_NOT_USER == 0 { fpsimd_record(records) } else { None };
     if let Some(record) = fpsimd {
         regs.fpsr = get_u32(record, RECORD_HEADER);
@@ -308,7 +311,8 @@ pub fn decode(frame: &[u8; FRAME_SIZE]) -> Frame {
 ///
 /// The records a kernel makes for a CPU with more than this one has are not known here, as
 /// they are not to Linux on such a CPU. An `EXTRA` record, which says that the chain goes on
-/// behind the frame, is refused too: only what those make is long enough for one.
+/// behind this one, is refused as well, and Linux takes one that says so of the bytes right
+/// after it. Only those other records make a frame that long, so there is none here.
 fn fpsimd_record(records: &[u8]) -> Option<&[u8; FPSIMD_SIZE]> {
     let mut fpsimd = None;
     let mut rest = records;

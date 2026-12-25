@@ -191,6 +191,32 @@ fn sigreturn_at(at: u64) {
     unsafe { asm!("mov sp, {0}", "mov x8, #139", "svc #0", "brk #0", in(reg) at, options(noreturn)) }
 }
 
+/// Where a frame that a program has made goes.
+extern "C" fn arrive() -> ! {
+    say("it goes there\n");
+    // SAFETY: ends the child.
+    unsafe { libc::_exit(0) }
+}
+
+/// A frame at `at` in the pages at `pages`, as far as it goes: the registers, an FPSIMD
+/// record and the end, if there is room for that before the third page.
+fn made(pages: u64, at: usize) -> u64 {
+    let room = 2 * PAGE - at;
+    let mut frame = [0u8; 1136];
+    let stack = Box::leak(Box::new([0u64; 512]));
+    let mut put = |at: usize, bytes: &[u8]| frame[at..at + bytes.len()].copy_from_slice(bytes);
+    const CONTEXT: usize = 128 + 176;
+    let sp = stack.as_ptr_range().end as u64 & !15;
+    put(CONTEXT + 256, &sp.to_le_bytes());
+    put(CONTEXT + 264, &(arrive as *const () as u64).to_le_bytes());
+    put(CONTEXT + 288, &FPSIMD.to_le_bytes());
+    put(CONTEXT + 292, &(FPSIMD_SIZE as u32).to_le_bytes());
+    let len = frame.len().min(room);
+    // SAFETY: as much as there is room for.
+    unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), (pages as usize + at) as *mut u8, len) };
+    pages + at as u64
+}
+
 fn main() {
     println!("## a handler that changes its frame, and returns");
     for (i, (what, _)) in CHANGES.iter().enumerate() {
@@ -207,6 +233,18 @@ fn main() {
         unsafe { libc::mmap(std::ptr::null_mut(), 4 * PAGE, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as u64 }
     };
     let (zeroes, none) = (map(libc::PROT_READ | libc::PROT_WRITE), map(libc::PROT_NONE));
+    in_child("on a frame of its own", || sigreturn_at(made(zeroes, 0)));
+    in_child("on one that ends with its mapping", || {
+        // SAFETY: the page behind the first two.
+        unsafe { libc::munmap((zeroes + 2 * PAGE as u64) as *mut _, 2 * PAGE) };
+        // The records are the last 536 bytes of a frame that is 1128 long.
+        sigreturn_at(made(zeroes, 2 * PAGE - 1136));
+    });
+    in_child("on one whose end is behind its mapping", || {
+        // SAFETY: as above.
+        unsafe { libc::munmap((zeroes + 2 * PAGE as u64) as *mut _, 2 * PAGE) };
+        sigreturn_at(made(zeroes, 2 * PAGE - 1120));
+    });
     in_child("on zeroes", || sigreturn_at(zeroes));
     in_child("on zeroes, sp eight bytes off", || sigreturn_at(zeroes + 8));
     in_child("on a page that cannot be read", || sigreturn_at(none));

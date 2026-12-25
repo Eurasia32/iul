@@ -35,7 +35,7 @@ fn the_offsets_are_the_ones_linux_fixes() {
 }
 
 fn parsed(frame: &[u8]) -> Frame {
-    decode(frame.try_into().expect("a whole frame"))
+    decode(frame.try_into().expect("a whole frame"), FRAME_SIZE)
 }
 
 fn sample() -> Regs {
@@ -81,7 +81,7 @@ fn a_frame_round_trips() {
     let got = parsed(&buf);
     assert_eq!(got.regs, regs);
     assert_eq!(got.stack, stack);
-    assert_eq!(got.sigmask, 0xdead_0000_beef_0000);
+    assert_eq!(got.sigmask, Some(0xdead_0000_beef_0000));
     assert!(got.valid);
 }
 
@@ -208,5 +208,25 @@ fn a_pstate_of_another_mode_is_no_frame() {
     assert!(valid(0) && valid(0xf000_0000) && valid(1 << 24) && valid(1 << 20) && valid(1 << 5));
     for bit in [0, 1, 2, 3, 4, 6, 7, 8, 9] {
         assert!(!valid(1 << bit), "bit {bit}");
+    }
+}
+
+/// A frame is as long as its records are. What is missing of a shorter one is zeroes, and
+/// then it is none.
+#[test]
+fn a_frame_may_end_after_its_last_record() {
+    let mut buf = vec![0u8; FRAME_SIZE];
+    let written = encode(&mut buf, &[0u8; INFO_SIZE], Stack::default(), 5, &sample());
+    let frame: &[u8; FRAME_SIZE] = buf.as_slice().try_into().unwrap();
+    assert_eq!(decode(frame, written), decode(frame, FRAME_SIZE));
+    assert!(decode(frame, written).valid);
+    assert!(!decode(frame, written - 1).valid, "the end is not there");
+    for there in [UC_OFFSET + UC_MCONTEXT + SC_RESERVED, 512, UC_OFFSET, 0] {
+        let mut cut = buf.clone();
+        cut[there..].fill(0);
+        let got = decode(cut.as_slice().try_into().unwrap(), there);
+        assert!(!got.valid);
+        assert_eq!(got.sigmask, (there > UC_OFFSET).then_some(5), "{there}");
+        assert_eq!(got.regs.sp, if there > UC_OFFSET + UC_MCONTEXT + SC_SP { sample().sp } else { 0 }, "{there}");
     }
 }

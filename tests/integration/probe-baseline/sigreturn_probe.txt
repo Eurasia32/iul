@@ -22,6 +22,9 @@ pstate: a bit that means nothing               -> it goes on
 pc between two instructions                    -> SIGBUS, BUS_ADRALN, at pc
 pc above the address space                     -> SIGSEGV, SEGV_MAPERR, at pc
 ## a program that calls it
+on a frame of its own                          -> it goes there
+on one that ends with its mapping              -> it goes there
+on one whose end is behind its mapping         -> SIGSEGV, SEGV_ACCERR, at somewhere else
 on zeroes                                      -> SIGSEGV, SEGV_ACCERR, at 0
 on zeroes, sp eight bytes off                  -> SIGSEGV, SEGV_ACCERR, at sp
 on a page that cannot be read                  -> SIGSEGV, SEGV_ACCERR, at 0
