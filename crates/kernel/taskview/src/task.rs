@@ -569,18 +569,18 @@ pub struct task {
     /// null is not a sentinel the reader tests by hand.
     pub native_offload_entry: OffloadSlot,
     /// What this task is blocked on, so a signal can wake it: the condition
-    /// variable it is inside, under a lock of its own.
+    /// variable it is inside or about to be, and the lock that goes with it,
+    /// under a lock of this field's own.
     ///
-    /// There was a `lock_t *waiting_lock` beside it, set to the mutex the
-    /// condition goes with -- and read nowhere, in any revision. The signal path
-    /// says why: it deliberately does *not* take that mutex, because the target
-    /// thread holds it inside pthread_cond_wait and spinning on it would stop
-    /// the wait it is trying to end. A broadcast without the mutex costs at most
-    /// a spurious wakeup, which every wait here re-checks for.
+    /// The lock went unrecorded until 2026-12-25, on the argument that a
+    /// broadcast without it costs at most a spurious wakeup. It costs a missed
+    /// one too: a thread that has looked for a signal and is still on its way
+    /// into the wait hears no broadcast, and the lock is what says it is there.
+    /// See `crates/util/waitfor`'s `Parked`.
     ///
     /// A pointer and a `lock_t` beside it until 2026-10-16; the lock owns the
     /// field now, so it cannot be read without it.
-    pub waiting_cond: locks::mutex::Mutex<Option<std::ptr::NonNull<cond_t>>>,
+    pub waiting_cond: locks::mutex::Mutex<Option<waitfor::Parked>>,
 }
 
 impl task {

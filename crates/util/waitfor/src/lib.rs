@@ -31,6 +31,21 @@
 //! `SigHand::owns_lock`, so waitfor does not need to know the internal lock
 //! layout.
 //!
+//! # A signal that arrives while the thread is parking
+//!
+//! A sender records the signal and then wakes the thread, and a thread asks
+//! whether one is recorded and then parks. The thread publishes what it is
+//! about to park on **before** it asks, so one of the two always sees the
+//! other: either the question finds the signal, or the sender finds the
+//! [`Parked`] record. Published after the question, as it was until
+//! 2026-12-25, both could miss (`signal_wake_race`).
+//!
+//! That leaves a thread that has asked and is not in `pthread_cond_wait` yet,
+//! where a broadcast reaches nobody. It holds the condition's lock for exactly
+//! that long, so [`Parked::try_wake`] can tell, and has the sender look again.
+//! The sender never *waits* for the lock: it usually holds `pids_lock`, and the
+//! lock may be held by a third thread that wants `pids_lock`.
+//!
 //! # What stays in C
 //!
 //! Three things, and each has a reason rather than a shrug.
@@ -108,6 +123,7 @@ pub fn hooks_installed() -> (bool, bool) {
 }
 
 use std::ffi::c_int;
+use std::ptr::NonNull;
 use std::sync::OnceLock;
 
 /// Guest errnos, negated as everything in this tree reports them.
@@ -135,13 +151,16 @@ fn signal_pending(lock: &ffi::lock_t) -> bool {
 /// caller's word, and is now the [`Held`] it passes.
 pub fn wait_for(cond: &ffi::cond_t, held: &impl Held, timeout: Option<&libc::timespec>) -> c_int {
     let lock = held.held();
+    // Published before the question, not after it; see the module comment.
+    let parked = Published::new(cond, lock);
     // Before parking: a signal that arrived while this thread was running has
     // to be taken now, or the wait could park for ever on something the signal
     // was meant to interrupt.
     if signal_pending(lock) {
         return EINTR;
     }
-    let err = wait_for_ignore_signals(cond, held, timeout);
+    let err = park(cond, lock, timeout);
+    drop(parked);
     if err < 0 {
         return ETIMEDOUT;
     }
@@ -163,17 +182,19 @@ pub fn wait_for_ignore_signals(
     timeout: Option<&libc::timespec>,
 ) -> c_int {
     let lock = held.held();
-    // Publish which condition this thread is parked on, so that the group-exit
-    // valve and the futex-stall diagnostic can find it. Under its own lock,
-    // because the reader is another thread.
-    set_parked(cond);
+    let _parked = Published::new(cond, lock);
+    park(cond, lock, timeout)
+}
 
+/// The wait itself, with the calling thread's [`Parked`] record published.
+/// 0 or `_ETIMEDOUT`. The caller holds `lock`, and does again on return.
+fn park(cond: &ffi::cond_t, lock: &ffi::lock_t, timeout: Option<&libc::timespec>) -> c_int {
     // The lock is not held while parked, so the record of who holds it has to
     // be put down or the debug checks report this thread as the owner. Zero
     // bytes in a build without `-DLOCK_DEBUG=1`, where both calls are no-ops.
     // A type rather than a byte buffer and a maximum: the compiler knows the
     // size, so there is nothing for a `static_assert` to keep honest.
-    // SAFETY: `held` is the proof this thread holds `lock`, here and below.
+    // SAFETY: both callers have a `Held` for `lock`, here and below.
     let saved = unsafe { locks::mutex::debug_suspend(lock) };
 
     let m = lock.mutex();
@@ -187,8 +208,10 @@ pub fn wait_for_ignore_signals(
         Some(t) => unsafe { libc::pthread_cond_timedwait_relative_np(c, m, t) },
     };
 
+    // Whoever held it meanwhile left its own name, or none. This thread has it
+    // again, and both `held_by_this_thread` and `Parked::try_wake` read that.
+    lock.set_owner(this_thread());
     unsafe { locks::mutex::debug_restore(lock, saved) };
-    unset_parked();
 
     if rc == libc::ETIMEDOUT { ETIMEDOUT } else { 0 }
 }
@@ -207,26 +230,95 @@ pub fn wait_for_ignore_signals(
 /// says "parked on `cond`" and "no longer parked", and nothing here knows what
 /// records it. `None` before anything installs one, which is a host thread with
 /// no task — the same case the null check used to cover.
-static PARKED: OnceLock<fn(Option<&ffi::cond_t>)> = OnceLock::new();
+static PARKED: OnceLock<fn(Option<Parked>)> = OnceLock::new();
 
 /// Install it. `crates/kernel/taskcalls` does this when it makes a task, for
 /// the reason [`set_signal_pending_hook`] gives.
-pub fn set_parked_hook(f: fn(Option<&ffi::cond_t>)) {
+pub fn set_parked_hook(f: fn(Option<Parked>)) {
     let _ = PARKED.set(f);
 }
 
-fn set_parked(cond: &ffi::cond_t) {
-    if let Some(f) = PARKED.get() {
-        f(Some(cond));
+/// What a thread is parked on, or about to be: the condition, the lock that
+/// goes with it, and the thread.
+///
+/// Published by the thread through [`set_parked_hook`]'s hook and read by the
+/// thread that has a signal for it. The pointers are live for as long as the
+/// record is published: the thread takes it back before its wait returns.
+pub struct Parked {
+    cond: NonNull<ffi::cond_t>,
+    lock: NonNull<ffi::lock_t>,
+    /// The parked thread, as [`ffi::lock_t::owner`] spells one.
+    thread: usize,
+}
+
+// SAFETY: made by one thread to be read by another, which reaches the two
+// objects only through `try_wake`; both are `Sync`.
+unsafe impl Send for Parked {}
+
+impl Parked {
+    /// Wake the thread, for something it will find when it looks: a signal
+    /// already recorded where the [`set_signal_pending_hook`] question reads
+    /// it. `false` when it is between that question and the wait, and a
+    /// broadcast would reach nobody: **look the record up again and retry**.
+    /// That lasts as long as the question and the call into the host's wait do,
+    /// neither of which needs anything a caller may hold but the record's own
+    /// lock and sighand's.
+    ///
+    /// Never blocks. The lock says which case it is:
+    ///
+    /// - **Taken here**: the thread released it by entering the wait.
+    /// - **Held by the calling thread, or by a third**: the same, since the
+    ///   thread held it when it published this.
+    /// - **Held by the thread itself**: it is on its way in (or back out, which
+    ///   the retry sees). A third thread that has the mutex and has not written
+    ///   its name yet reads as this too, and is another case next time.
+    ///
+    /// # Safety
+    /// This record is still published, and stays so for the call: the caller
+    /// holds the lock it is published under.
+    pub unsafe fn try_wake(&self) -> bool {
+        // SAFETY: the caller's contract; see the type.
+        let (cond, lock) = unsafe { (self.cond.as_ref(), self.lock.as_ref()) };
+        if let Some(_held) = locks::try_guard!(lock) {
+            notify_all(cond);
+            return true;
+        }
+        if lock.owner() == self.thread {
+            return false;
+        }
+        notify_all(cond);
+        true
     }
 }
 
-/// The other half: no longer parked. A separate function rather than a null
-/// argument, which is what `Option` costs and what it buys.
-fn unset_parked() {
-    if let Some(f) = PARKED.get() {
-        f(None);
+/// The calling thread's [`Parked`] record, taken back when dropped.
+struct Published;
+
+impl Published {
+    fn new(cond: &ffi::cond_t, lock: &ffi::lock_t) -> Published {
+        // `try_wake` tells this thread from another holder by the owner word.
+        debug_assert!(locks::mutex::held_by_this_thread(lock), "waiting on a lock whose owner word is not this thread's");
+        publish(Some(Parked { cond: cond.into(), lock: lock.into(), thread: this_thread() }));
+        Published
     }
+}
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        publish(None);
+    }
+}
+
+fn publish(parked: Option<Parked>) {
+    if let Some(f) = PARKED.get() {
+        f(parked);
+    }
+}
+
+/// This thread, as [`ffi::lock_t::owner`] spells one.
+fn this_thread() -> usize {
+    // SAFETY: `pthread_self` reads this thread's own identity and takes nothing.
+    unsafe { libc::pthread_self() as usize }
 }
 
 // ---------------------------------------------------------------------------
