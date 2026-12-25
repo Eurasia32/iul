@@ -404,7 +404,8 @@ segfault_write_cp:
  *
  * The crash_handler has already:
  *   1. Written segfault_addr and segfault_was_write to cpu_state via _cpu (x1)
- *   2. Restored cpu->pc to the block start PC (from jit_saved_pc TLS)
+ *   2. Left cpu->pc, which is the start of the block that faulted: every way
+ *      into a block stores it
  *   3. Restored SP from frame->jit_exit_sp so fiber_exit can pop correctly
  *   4. Set x0 to a crash marker value
  *

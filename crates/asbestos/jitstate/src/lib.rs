@@ -39,7 +39,7 @@
 
 use std::sync::OnceLock;
 
-/// The per-thread facts, in the order the handler reads them.
+/// The per-thread facts.
 ///
 /// `#[repr(C)]` because a crash handler walks it with the machine in an
 /// unusual state and a stable layout is one less thing to reason about.
@@ -49,9 +49,9 @@ pub struct JitState {
     /// the *guest's*, and the handler redirects to the trampoline rather than
     /// the emulator `_setjmp`ing on every block entry.
     pub in_jit: std::sync::atomic::AtomicI32,
-    /// The guest PC the current block starts at, which the handler restores
-    /// so the block is re-executed after the fault is turned into a guest
-    /// signal.
+    /// The guest PC `fiber_enter` was last given, for a watchpoint's record. Not
+    /// where the thread is: a chained or an indirect branch enters another block
+    /// without the dispatch loop, and the gadgets keep `cpu->pc` for that.
     pub saved_pc: std::sync::atomic::AtomicU64,
 }
 

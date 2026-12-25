@@ -230,11 +230,15 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
             at(offset_of!(ffi::cpu_state, segfault_was_write))
                 .cast::<i32>()
                 .write(was_write);
-            // Back to the start of the block, to be re-executed.
-            at(offset_of!(ffi::cpu_state, pc))
-                .cast::<u64>()
-                .write((*jit).saved_pc.load(std::sync::atomic::Ordering::Relaxed));
-            // And the stack pointer `fiber_enter` saved, so `fiber_exit` pops
+            // `pc` is left alone: it is the start of the block that faulted, which
+            // is where to go on from. The gadgets store it on every way into a
+            // block. This wrote back the pc `fiber_enter` was given until
+            // 2026-12-25, which is an earlier block's if any branch had been
+            // taken without going through the dispatch loop -- so the guest ran
+            // again, with the registers it had by then, from up to a thousand
+            // blocks before.
+            //
+            // The stack pointer `fiber_enter` saved, so `fiber_exit` pops
             // the callee-saved frame from where it actually is.
             ss.__sp = at(offset_of!(ffi::fiber_frame, jit_exit_sp))
                 .cast::<u64>()
