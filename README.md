@@ -8,7 +8,7 @@ Apart from the gadget assembly, the engine is written in Rust.
 中文版:**[README_zh.md](README_zh.md)**
 
 There is no app here. What ships is the engine an embedder links — one static library,
-`libiul.a`, published as a `vX.Y.Z` release on every push to `main`.
+`libiul.a`, published as a release when a `vX.Y.Z` tag is pushed.
 
 ## How it works
 
