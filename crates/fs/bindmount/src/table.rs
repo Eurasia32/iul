@@ -261,50 +261,28 @@ impl Table {
             .is_some_and(|rootfs| bindpath::is_under_bytes(host_path.as_bytes(), rootfs.as_bytes(), case_insensitive))
     }
 
-    /// Add a mount owned by `owner`, replacing any registration at the same
-    /// `(owner, rel_path)` (or matching case-insensitively on a case-insensitive
-    /// volume).
-    pub fn insert_for(
-        &mut self,
-        owner: usize,
-        path: String,
-        guest_path: String,
-        host_path: String,
-        read_only: bool,
-        guest_case_insensitive: bool,
-        host_case_insensitive: bool,
-    ) -> Result<bool, c_int> {
+    /// Add a mount owned by `mount.owner`, replacing any registration at the
+    /// same `(owner, path)` (or matching case-insensitively on a
+    /// case-insensitive volume).
+    pub fn insert_for(&mut self, mount: Mount) -> Result<bool, c_int> {
         let same = |m: &Mount| {
-            m.owner == owner
-                && (m.path == path
-                    || ((m.guest_case_insensitive || guest_case_insensitive)
-                        && bindpath::suffix_under_bytes(m.path.as_bytes(), path.as_bytes(), true)
+            m.owner == mount.owner
+                && (m.path == mount.path
+                    || ((m.guest_case_insensitive || mount.guest_case_insensitive)
+                        && bindpath::suffix_under_bytes(m.path.as_bytes(), mount.path.as_bytes(), true)
                             .is_some_and(|r| r.is_empty())))
         };
         let changed = match self.mounts.iter_mut().find(|m| same(m)) {
             Some(existing) => {
-                let changed = existing.host_path != host_path;
-                existing.path = path;
-                existing.guest_path = guest_path;
-                existing.host_path = host_path;
-                existing.read_only = read_only;
-                existing.guest_case_insensitive = guest_case_insensitive;
-                existing.host_case_insensitive = host_case_insensitive;
+                let changed = existing.host_path != mount.host_path;
+                *existing = mount;
                 changed
             }
             None => {
                 // Rust aborts on allocation failure and the C returned ENOMEM,
                 // so the growth is asked for rather than assumed.
                 self.mounts.try_reserve(1).map_err(|_| ENOMEM)?;
-                self.mounts.push(Mount {
-                    owner,
-                    path,
-                    guest_path,
-                    host_path,
-                    read_only,
-                    guest_case_insensitive,
-                    host_case_insensitive,
-                });
+                self.mounts.push(mount);
                 true
             }
         };
@@ -322,8 +300,16 @@ impl Table {
         host_path: String,
         read_only: bool,
     ) -> Result<bool, c_int> {
-        let guest = path.clone();
-        self.insert_for(0, path, guest, host_path, read_only, false, false)
+        let guest_path = path.clone();
+        self.insert_for(Mount {
+            owner: 0,
+            path,
+            guest_path,
+            host_path,
+            read_only,
+            guest_case_insensitive: false,
+            host_case_insensitive: false,
+        })
     }
 
     /// Remove the mount registered on `owner` at `path`.
@@ -639,7 +625,15 @@ mod tests {
     fn root_read_only_mount_has_no_read_only_parent_and_respects_owner_and_case() {
         let mut table = Table::default();
         table
-            .insert_for(1, "/".into(), "/".into(), "/host-root".into(), true, true, true)
+            .insert_for(Mount {
+                owner: 1,
+                path: "/".into(),
+                guest_path: "/".into(),
+                host_path: "/host-root".into(),
+                read_only: true,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
             .unwrap();
         let root_info = table.inspect_for(1, b"/");
         assert!(root_info.is_point);
@@ -649,10 +643,26 @@ mod tests {
 
         let mut scoped = Table::default();
         scoped
-            .insert_for(1, "/mnt/ro".into(), "/mnt/ro".into(), "/host-ro".into(), true, true, true)
+            .insert_for(Mount {
+                owner: 1,
+                path: "/mnt/ro".into(),
+                guest_path: "/mnt/ro".into(),
+                host_path: "/host-ro".into(),
+                read_only: true,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
             .unwrap();
         scoped
-            .insert_for(1, "/mnt/ro/in".into(), "/mnt/ro/in".into(), "/host-in".into(), false, true, true)
+            .insert_for(Mount {
+                owner: 1,
+                path: "/mnt/ro/in".into(),
+                guest_path: "/mnt/ro/in".into(),
+                host_path: "/host-in".into(),
+                read_only: false,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
             .unwrap();
         // Case-insensitive match on owner 1.
         let inner = scoped.inspect_for(1, b"/MNT/RO/IN");

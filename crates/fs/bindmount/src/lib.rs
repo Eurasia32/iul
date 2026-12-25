@@ -341,15 +341,15 @@ pub fn bindmount_register_for(
     };
     let host = trim_host_path(host);
     match with_table(|table| {
-        table.insert_for(
+        table.insert_for(table::Mount {
             owner,
-            rel,
-            guest,
-            host,
+            path: rel,
+            guest_path: guest,
+            host_path: host,
             read_only,
             guest_case_insensitive,
             host_case_insensitive,
-        )
+        })
     }) {
         Ok(changed) => c_int::from(changed),
         Err(errno) => errno,
