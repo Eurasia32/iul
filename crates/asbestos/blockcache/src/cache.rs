@@ -153,11 +153,11 @@ impl Held {
 /// something an invalidation was about to walk.
 pub struct Cache {
     /// Which block a dispatch runs for an address: a direct-mapped table of
-    /// chain heads, `addr % by_addr.len()`, threaded through each block's
+    /// chain heads, indexed by [`Cache::slot`], threaded through each block's
     /// `hash_next`. A subset of `by_page`.
     ///
     /// **Not a `HashMap`**, and the reason is measured: hashbrown's insert and
-    /// lookup against `addr % size` and four pointer stores cost 4% on a
+    /// lookup against an index and four pointer stores cost 4% on a
     /// workload that is nothing but `execve`, and closing that was the last
     /// thing between this crate and parity with the C. Two things it needs from
     /// a hash table it does not have — an owned key and safety — it does not
@@ -311,7 +311,7 @@ impl Cache {
 
     /// The block compiled for `addr`, or null.
     pub fn lookup(&self, addr: u64) -> *mut Block {
-        let mut p = self.by_addr[(addr as usize) % self.by_addr.len()];
+        let mut p = self.by_addr[self.slot(addr)];
         while let Some(b) = p {
             if self.header(b).addr == addr {
                 return b.as_ptr();
@@ -344,9 +344,17 @@ impl Cache {
         }
     }
 
+    /// Which chain holds the block for `addr`: the *instruction* number, because
+    /// the low two bits of an address are the same for every block. By the address
+    /// itself, three slots in four were never used and a chain was four times as
+    /// long as the load factor `grow_if_full` keeps.
+    fn slot(&self, addr: u64) -> usize {
+        (addr >> 2) as usize % self.by_addr.len()
+    }
+
     /// Where `b`'s address chain starts.
     fn slot_of(&self, b: Held) -> usize {
-        (self.header(b).addr as usize) % self.by_addr.len()
+        self.slot(self.header(b).addr)
     }
 
     /// Take `block` out of its address chain, if it is the one there.
