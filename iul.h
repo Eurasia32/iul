@@ -550,7 +550,14 @@ void iul_set_proc_host(const struct iul_proc_host *host);
 
 /* Where a `TRACE()` or a `printk` goes is decided at build time by a
  * `LOG_HANDLER_*` define; these are the entry points an embedder's own wrapper
- * calls. `die` formats, hands the line to the die handler, and aborts. */
+ * calls. `die` formats, hands the line to the die handler, and aborts.
+ *
+ * A build that names no handler, which the released library is, writes each line
+ * to **descriptor 666**. `dup2` a descriptor there to have the log. Booting puts
+ * `/dev/null` there if the number is free, so keep nothing else of your own at
+ * it; until 2026-12-25 it was left free, and the log went into whatever file or
+ * socket was the 666th to be opened. The lines name programs and their
+ * arguments, which are the guest's. */
 void iul_printk(const char *msg, ...);
 void iul_vprintk(const char *msg, va_list args);
 _Noreturn void die(const char *msg, ...);

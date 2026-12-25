@@ -1062,6 +1062,7 @@ dependencies = [
  "util-hostsig",
  "util-iulenv",
  "util-locks",
+ "util-logline",
 ]
 
 [[package]]

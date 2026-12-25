@@ -90,6 +90,9 @@ fn boot(source: &CString) -> Sender<()> {
         unsafe { exitcalls::do_exit_group(3 << 8) }
     });
     booted.recv().unwrap();
+    // The log's descriptor, taken before a guest's file could be given it.
+    // SAFETY: a question about a number.
+    assert_ne!(unsafe { libc::fcntl(666, libc::F_GETFD) }, -1);
     end
 }
 

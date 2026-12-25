@@ -88,8 +88,9 @@ pub fn mount_root_at(fs: &'static dyn ffi::FsOps, source: &std::ffi::CStr) -> Re
 }
 
 /// Raise the host's descriptor limit as far as it will go. See the module
-/// comment.
-fn raise_nofile() {
+/// comment. Public for `crates/tools/iul`, whose log is at a number the limit a
+/// Mac starts a process with does not reach.
+pub fn raise_nofile() {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     let now = getrlimit(Resource::Nofile);
     let cur = now.current.unwrap_or(u64::MAX);
@@ -251,6 +252,8 @@ pub extern "C" fn become_first_process() -> c_int {
     // See the module comment for both of these.
     rustix::process::umask(rustix::fs::Mode::empty());
     raise_nofile();
+    // Now that the number exists, and before the guest can be given it.
+    logline::claim_log_descriptor();
 
     let task = match construct_task(std::ptr::null_mut()) {
         Ok(task) => task,

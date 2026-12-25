@@ -87,6 +87,43 @@ pub fn printk(msg: &str) {
     });
 }
 
+/// Where a `dprintf` build writes, which is what a build that names no handler
+/// is. An embedder that wants the log puts a descriptor there.
+#[cfg(iul_log_handler_dprintf)]
+#[cfg_attr(test, allow(dead_code))]
+const LOG_FD: libc::c_int = 666;
+
+/// Take the log's descriptor before anything else is given the number: for the
+/// boot, once it has raised the limit on them.
+///
+/// Until 2026-12-25 nothing did. A process with that many open -- a guest with
+/// a few hundred files, since each has a host descriptor -- had one *at* 666,
+/// and every line of the log was written into it.
+pub fn claim_log_descriptor() {
+    #[cfg(iul_log_handler_dprintf)]
+    claim(LOG_FD);
+}
+
+/// Put `/dev/null` at `at`, unless something is there: that is the embedder's.
+#[cfg(iul_log_handler_dprintf)]
+fn claim(at: libc::c_int) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a question about a number, which has no memory contract.
+    if unsafe { libc::fcntl(at, libc::F_GETFD) } != -1 {
+        return;
+    }
+    let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") else {
+        return;
+    };
+    // SAFETY: `null` is open, and `at` was not. Close-on-exec, or a program
+    // started natively has it too.
+    unsafe {
+        if libc::dup2(null.as_raw_fd(), at) != -1 {
+            libc::fcntl(at, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+}
+
 /// One complete line, without its newline.
 fn output_line(line: &[u8]) {
     backend::write_line(line);
@@ -112,13 +149,13 @@ fn output_line(line: &[u8]) {
 mod backend {
     #[cfg(iul_log_handler_dprintf)]
     pub fn write_line(line: &[u8]) {
-        // Descriptor 666 is the embedder contract. A standalone test binary
-        // cannot assume that descriptor exists because its `OPEN_MAX` may be
-        // lower, so the test build uses stderr, which the child harness owns.
+        // The embedder contract. A standalone test binary cannot assume that
+        // descriptor exists because its `OPEN_MAX` may be lower, so the test
+        // build uses stderr, which the child harness owns.
         #[cfg(test)]
         let fd = libc::STDERR_FILENO;
         #[cfg(not(test))]
-        let fd = 666;
+        let fd = super::LOG_FD;
         // `writev` keeps the line and its newline in one call.
         let iov = [
             libc::iovec {
@@ -371,4 +408,42 @@ pub fn die(msg: &str) -> ! {
         unsafe { die_handler()(c.as_ptr()) };
     }
     std::process::abort()
+}
+
+#[cfg(all(test, iul_log_handler_dprintf))]
+mod tests {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    /// High enough that nothing in this binary is given it, and below the 256 a
+    /// process starts with.
+    const AT: libc::c_int = 201;
+
+    #[test]
+    fn the_logs_descriptor_is_taken_unless_it_is_somebodys() {
+        let open = || unsafe { libc::fcntl(AT, libc::F_GETFD) } != -1;
+        assert!(!open(), "{AT} is in use here, so this can say nothing");
+        super::claim(AT);
+        assert!(open());
+        // SAFETY: just made, and this test's.
+        let mut log = unsafe { std::fs::File::from_raw_fd(AT) };
+        log.write_all(b"goes nowhere\n").unwrap();
+        assert_eq!(std::os::unix::fs::MetadataExt::size(&log.metadata().unwrap()), 0);
+        drop(log);
+
+        // An embedder that put its own there first keeps it.
+        let path = std::env::temp_dir().join(format!("logline-claim-{}", std::process::id()));
+        let file = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        // SAFETY: `file` is open and nothing is at `AT`.
+        assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), AT) }, AT);
+        // SAFETY: as above.
+        let mut log = unsafe { std::fs::File::from_raw_fd(AT) };
+        super::claim(AT);
+        log.write_all(b"kept\n").unwrap();
+        let (mut said, mut file) = (String::new(), file);
+        file.rewind().unwrap();
+        file.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "kept\n");
+        std::fs::remove_file(path).unwrap();
+    }
 }
