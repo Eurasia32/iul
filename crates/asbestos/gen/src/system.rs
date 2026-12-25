@@ -442,6 +442,6 @@ mod tests {
             d.decodes(decode, mrs(0, 0, 6, 2)),
             "ID_AA64ISAR2_EL1 decodes"
         );
-        assert_eq!(d.last_pair(), (7, 0), "the register MRS names, and zero");
+        assert_eq!(d.last_pair(), (crate::slot::dest(7), 0), "the register MRS names, and zero");
     }
 }

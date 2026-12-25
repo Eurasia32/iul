@@ -52,45 +52,6 @@
     and _addr, _addr, #0x00ffffffffffffff
     gret
 
-// Fast path: calculate address from base reg + immediate, no SP, no writeback save.
-// Condition: rn != 31. Used when the consumer load/store does not need the
-// guest address preserved across read_prep (i.e., no pre-indexed LDP/STP).
-// Param: rn<<0 | offset<<8 (signed, 56 bits)
-//
-// **Nothing emits this.** No decoder in `crates/asbestos/gen` names it, which
-// was found on 2026-09-06 by listing the `.gadget` labels no Rust names --
-// the same sweep that removed twenty-eight dead ones and enabled
-// `mov_v_to_gpr`, whose arm had a mask that could never match.
-//
-// It is kept rather than deleted because it is not superseded. What it saves
-// against `calc_addr_imm` above is a compare-and-branch for the SP case and
-// the `str _addr, [_cpu, #LOCAL_indexed_addr]` -- and the only consumer of that
-// store is `writeback_addr`, for a *pre-indexed* access. So the condition the
-// comment calls a property of the consumer is decidable at the decode site:
-// `rn != 31` and no `writeback_addr` follows.
-//
-// **Wiring it up was declined on 2026-09-06, on a measurement.**
-// `tests/guest/src/bin/mem_bench.rs`'s `resident` case is the tightest thing
-// here -- address calculation, a TLB hit and a load, no host miss -- and it is
-// 8.56 ns/access with a standard deviation of 0.33, which is **3.8%**. Two
-// instructions out of that path is of the same order, so the instrument that
-// would justify the change cannot resolve it, and the failure mode if the
-// `writeback_addr` condition is got wrong is a pre-indexed access writing a
-// stale address into a guest register: silent, and on the hottest path in the
-// emulator.
-//
-// The way to do it is to make `mem_bench` able to see the difference first.
-.gadget calc_addr_imm_fast
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f          // rn (caller guarantees != 31)
-    asr x10, x8, #8            // signed offset
-    add x11, _cpu, #CPU_x0
-    ldr x12, [x11, x9, lsl #3] // base
-    add _addr, x12, x10
-    and _addr, _addr, #0x00ffffffffffffff
-    gret
-
 // Calculate address for PC-relative literal loads
 // Code stream: [gadget addr][64-bit target address]
 // Used for LDR (literal) instructions
@@ -738,60 +699,20 @@ make_ldp32 ldpsw, ldrsw, x      // sign-extends
  */
 
 /*
- * Fused ADRP+LDR64 gadget
- * When ADRP Xd, #page is immediately followed by LDR Xt, [Xd, #offset],
- * we can compute the final address directly and do a single TLB lookup.
- * Code stream: [gadget addr][ldr_rt(0:4) | rd(5:9) | ldr_offset(16:31)][adrp_target]
+ * ADRP Xd and LDR Xt, [Xd, #imm] after it: a global. Both addresses are known when
+ * the block is compiled.
+ * Code stream: [gadget][ops: where Xd is, and Xt as the destination][Xd][the address]
  */
 .gadget fused_adrp_ldr64
-    ldr x22, [_pc]
-    ldr x23, [_pc, #8]          // adrp_target
-    add _pc, _pc, #16
-
-    // Store ADRP result to rd (so subsequent code can use it)
-    ubfx x9, x22, #5, #5        // rd (ADRP destination register)
-    add x11, _cpu, #CPU_x0
-    str x23, [x11, x9, lsl #3]  // cpu->x[rd] = adrp_target
-
-    // Compute final address = adrp_target + ldr_offset
-    ubfx x10, x22, #16, #16     // ldr_offset (unsigned, scaled)
-    add _addr, x23, x10
-    and _addr, _addr, #0x00ffffffffffffff
-    mov x24, _addr
-
-    // TLB read lookup + load 64-bit
+    ldp x22, x11, [_pc], #16
+    ldr _addr, [_pc], #8
+    str x11, [_cpu, w22, uxtw]
     read_prep 64, fused_adrp_ldr64_1
-    ldr _tmp, [_addr]
-
-    // Store to guest ldr_rt
-    and x8, x22, #0x1f          // ldr_rt
-    add x11, _cpu, #CPU_x0
-    str _tmp, [x11, x8, lsl #3]
-    mov _addr, x24
+    ldr x11, [_addr]
+    ubfx x12, x22, #40, #8
+    str x11, [_cpu, x12, lsl #3]
     gret
     read_bullshit 64, fused_adrp_ldr64_1
-
-/*
- * Fused ADRP+ADD gadget
- * When ADRP Xd, #page is immediately followed by ADD Xd, Xd, #imm12,
- * we compute the final address directly without intermediate register writes.
- * Code stream: [gadget addr][rd(0:4) | imm12(8:19)][adrp_target]
- */
-.gadget fused_adrp_add
-    ldr x22, [_pc]
-    ldr x23, [_pc, #8]          // adrp_target
-    add _pc, _pc, #16
-
-    // Compute final address = adrp_target + imm12
-    ubfx x10, x22, #8, #12      // imm12
-    add x8, x23, x10
-    // No masking: ADRP/ADR keep all 64 bits (a negative offset wraps below zero).
-
-    // Store to rd
-    and x9, x22, #0x1f          // rd
-    add x11, _cpu, #CPU_x0
-    str x8, [x11, x9, lsl #3]
-    gret
 
 /*
  * Address manipulation gadgets

@@ -115,30 +115,30 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
     NAME(gadget_\()\name) :
 .endm
 
-.macro gret pop=0
-.if \pop == 0
-    ldr x8, [_pc], #8
-.else
-    ldr x8, [_pc, \pop*8]!
-    add _pc, _pc, 8
-.endif
+// On to the gadget at \next.
+.macro jump next
 #ifdef IUL_GADGET_PROFILE
     // Profile: append next-gadget pointer to a ring buffer indexed by g_profile_idx.
     // The index and the ring are shared by every guest thread and updated
     // without an atomic, so with more than one thread running samples are lost
     // or overwritten -- a diagnostic that is approximate by design, not a
-    // count. Caller must ensure x9-x12 free (gret runs in callee-saved frame
-    // state at gadget boundary).
-    adrp x9, NAME(g_profile_idx)@PAGE
-    ldr  x10, [x9, NAME(g_profile_idx)@PAGEOFF]
-    adrp x11, NAME(g_profile_buf)@PAGE
-    add  x11, x11, NAME(g_profile_buf)@PAGEOFF
-    and  x12, x10, #0xffff           // ring index = idx & 65535
-    str  x8, [x11, x12, lsl #3]
-    add  x10, x10, #1
-    str  x10, [x9, NAME(g_profile_idx)@PAGEOFF]
+    // count. x10-x13 are free here, and x8 and x9 hold what \next can be.
+    adrp x10, NAME(g_profile_idx)@PAGE
+    ldr  x11, [x10, NAME(g_profile_idx)@PAGEOFF]
+    adrp x12, NAME(g_profile_buf)@PAGE
+    add  x12, x12, NAME(g_profile_buf)@PAGEOFF
+    and  x13, x11, #0xffff           // ring index = idx & 65535
+    str  \next, [x12, x13, lsl #3]
+    add  x11, x11, #1
+    str  x11, [x10, NAME(g_profile_idx)@PAGEOFF]
 #endif
-    br x8
+    br \next
+.endm
+
+// On to the gadget the code stream has next.
+.macro gret
+    ldr x8, [_pc], #8
+    jump x8
 .endm
 
 /*

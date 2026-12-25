@@ -106,13 +106,16 @@ pub(crate) mod slot {
         if r == 31 { offset_of!(fiber_frame, sink) as u64 } else { base(r) }
     }
 
+    /// Between two gadgets of one instruction.
+    pub const TEMP: u64 = offset_of!(fiber_frame, temp) as u64;
+
     /// The word a gadget with up to three places and an immediate takes; the
     /// layout is at the top of `control.S`. The first source is a whole offset,
     /// so that the load of it is also what takes it out of the word.
     pub fn ops(first: u64, second: u64, dest: u64, imm: u16) -> u64 {
         // The last of the places, in eights, is what has to fit in eight bits.
-        const { assert!(offset_of!(fiber_frame, sink) / 8 < 1 << 8) };
-        first | second / 8 << 32 | dest / 8 << 40 | (imm as u64) << 48
+        const { assert!(offset_of!(fiber_frame, temp) / 8 < 1 << 8) };
+        first | ((second / 8) << 32) | ((dest / 8) << 40) | ((imm as u64) << 48)
     }
 }
 pub const BLOCK_ENDS: c_int = 0;
@@ -267,6 +270,13 @@ impl Gen<'_> {
         self.s().orig_ip
     }
 
+    /// Say that a fault is the instruction's just consumed, and not the first one's
+    /// of a pair compiled together: everything before it has been done.
+    pub fn faults_as_the_last(&mut self) {
+        let st = self.m();
+        st.orig_ip = st.ip - 4;
+    }
+
     /// Consume `n` more instructions, for a peephole that fused them.
     pub fn consume(&mut self, n: u64) {
         self.m().ip += 4 * n;
@@ -309,10 +319,21 @@ impl Gen<'_> {
     /// Into register 31, which is `XZR` for every one of them, it is nothing.
     pub fn constant(&mut self, rd: u32, value: u64) {
         if rd != 31 {
-            self.gadget(gadgets::gadget_mov_const);
-            self.emit(rd as u64);
-            self.emit(value);
+            self.constant_at(slot::dest(rd), value);
         }
+    }
+
+    /// The same, somewhere that is not a general register.
+    pub fn constant_at(&mut self, dest: u64, value: u64) {
+        self.gadget(gadgets::gadget_mov_const);
+        self.emit(dest);
+        self.emit(value);
+    }
+
+    /// A gadget and its operand word: see [`slot::ops`].
+    pub fn op(&mut self, gadget: Gadget, first: u64, second: u64, dest: u64, imm: u16) {
+        self.gadget(gadget);
+        self.emit(slot::ops(first, second, dest, imm));
     }
 
     /// End the block with an interrupt, pointing the guest's pc at the

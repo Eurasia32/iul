@@ -50,15 +50,15 @@ pub(crate) fn subs_imm_bcond(g: &mut Gen, sf: u32, rd: u32, rn: u32, imm: i64) -
     branch(g, g.ip(), |i| Some(table[i]), &[slot::ops(slot::base(rn), 0, slot::dest(rd), imm)])
 }
 
-/// `CMP`/`SUBS` of two registers, followed by `B.cond`.
-pub(crate) fn subs_reg_bcond(g: &mut Gen, sf: u32, rd: u32, rn: u32, rm: u32) -> Option<i32> {
-    let table = match (sf != 0, rd != 31) {
+/// `CMP`/`SUBS` of two places, followed by `B.cond`.
+pub(crate) fn subs_reg_bcond(g: &mut Gen, wide: bool, first: u64, second: u64, dest: u64) -> Option<i32> {
+    let table = match (wide, dest != slot::dest(31)) {
         (true, false) => &FUSED_CMP_REG_BCOND,
         (true, true) => &FUSED_SUBS_REG_BCOND,
         (false, false) => &FUSED_CMP32_REG_BCOND,
         (false, true) => &FUSED_SUBS32_REG_BCOND,
     };
-    branch(g, g.ip(), |i| Some(table[i]), &[slot::ops(slot::source(rn), slot::source(rm), slot::dest(rd), 0)])
+    branch(g, g.ip(), |i| Some(table[i]), &[slot::ops(first, second, dest, 0)])
 }
 
 /// `AND Wd, Wn, #mask` then `CMP Wd, #imm12` then `B.cond`, three guest

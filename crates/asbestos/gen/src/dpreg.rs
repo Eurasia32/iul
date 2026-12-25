@@ -4,15 +4,13 @@
 //! Nine groups, told apart by three fields — `op0` at bit 30, `op1` at 28 and
 //! `op2` at 24:21 — except for the four that have a pattern of their own.
 //!
-//! # The specialisations, and the one condition behind all of them
+//! # One gadget for an operation, and two for a rare form of it
 //!
-//! Nearly every group here has a fast gadget and a generic one, and the test
-//! is always some combination of the same three things: **no shift, no
-//! register 31, no flags**. Register 31 is `XZR` in these encodings and `SP`
-//! in a few, and the shift and extend fields cost work per operand; the
-//! generic gadget knows all of that and the fast one assumes none of it
-//! applies. What the fast path covers is "an ordinary two-register operation",
-//! which is nearly everything a compiler emits.
+//! A gadget is an operation at a width, on two places. Register 31 is one of
+//! those, chosen here: `XZR`, or `SP` in the few forms that mean it. A second
+//! operand that is shifted or extended has a gadget with the operation if the two
+//! are common together, and otherwise goes to `fiber_frame.temp` first, which is
+//! a place like any other ([`second_operand`]).
 //!
 //! # The three identities
 //!
@@ -89,93 +87,131 @@ fn logical_shifted(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     }
 
-    if shift != 0 || imm6 != 0 {
-        let gadget = match opc {
-            0 | 3 => gadget_and_reg_shifted,
-            1 => gadget_orr_reg_shifted,
-            2 => gadget_eor_reg_shifted,
-            _ => return g.undefined(),
-        };
-        g.gadget(gadget);
-        g.emit(
-            rd as u64
-                | ((rn as u64) << 8)
-                | ((rm as u64) << 16)
-                | ((sf as u64) << 24)
-                | if opc == 3 { 1 << 25 } else { 0 }
-                | ((n as u64) << 26)
-                | ((shift as u64) << 27),
-        );
-        g.emit(imm6 as u64);
+    let wide = sf != 0;
+    if rd == 31 && opc != 3 {
+        return DECODED;
+    }
+    let dest = slot::dest(rd);
+
+    // `MOV Xd, Xm` is `ORR Xd, XZR, Xm` — the assembler has no other spelling, so
+    // this is every register move in every program, and every shift and rotation
+    // of one that is written so.
+    if opc == 1 && n == 0 && rn == 31 {
+        second_operand(g, wide, rm, shift, imm6, Some(dest));
         return DECODED;
     }
 
-    // `MOV Xd, Xm` is `ORR Xd, XZR, Xm` — the assembler has no other spelling,
-    // so this is every register move in every program.
-    if opc == 1 && n == 0 && rn == 31 && rd != 31 && rm != 31 {
-        g.gadget(if sf != 0 {
-            gadget_mov_reg
-        } else {
-            gadget_mov_reg32
-        });
-        g.emit(rd as u64 | ((rm as u64) << 16));
-        return DECODED;
-    }
-
-    // A logical operation of a register with itself has a constant answer.
-    if rn == rm && n == 0 && opc != 3 {
-        // `EOR Xd, Xn, Xn` is zero.
+    // A logical operation of a register with itself has a constant answer, or none.
+    if rn == rm && n == 0 && opc != 3 && imm6 == 0 {
         if opc == 2 {
             g.constant(rd, 0);
-            return DECODED;
+        } else {
+            g.op(if wide { gadget_move_64 } else { gadget_move_32 }, slot::source(rn), 0, dest, 0);
         }
-        // `AND` and `ORR` of a register with itself are that register.
-        if (opc == 0 || opc == 1) && rd != 31 && rn != 31 {
-            g.gadget(if sf != 0 {
-                gadget_mov_reg
-            } else {
-                gadget_mov_reg32
-            });
-            g.emit(rd as u64 | ((rn as u64) << 16));
-            return DECODED;
-        }
-    }
-
-    // The unshifted, uninverted, no-flags, no-`XZR` case, which is the bulk of
-    // any interpreter's bit manipulation.
-    if n == 0 && opc != 3 && rn != 31 && rm != 31 && rd != 31 {
-        let fast = match (sf != 0, opc) {
-            (true, 0) => gadget_and_reg_64_nshift,
-            (true, 1) => gadget_orr_reg_64_nshift,
-            (true, 2) => gadget_eor_reg_64_nshift,
-            (false, 0) => gadget_and_reg_32_nshift,
-            (false, 1) => gadget_orr_reg_32_nshift,
-            (false, 2) => gadget_eor_reg_32_nshift,
-            _ => unreachable!("opc 3 is excluded above"),
-        };
-        g.gadget(fast);
-        g.emit(rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16));
         return DECODED;
     }
 
-    // The generic gadget, which reads the inversion and the flag bit out of
-    // the packed word. `ANDS`, `BIC`, `ORN` and `EON` all reach it.
-    let gadget = match opc {
-        0 | 3 => gadget_and_reg,
-        1 => gadget_orr_reg,
-        2 => gadget_eor_reg,
-        _ => return g.undefined(),
+    // `ORR` and `EOR` with a shift: a field put in its place, and a hash.
+    if n == 0 && imm6 != 0 && shift < 2 && (opc == 1 || opc == 2) {
+        let gadget = match (opc, shift, wide) {
+            (1, 0, true) => gadget_orr_lsl_64,
+            (1, 0, false) => gadget_orr_lsl_32,
+            (1, _, true) => gadget_orr_lsr_64,
+            (1, _, false) => gadget_orr_lsr_32,
+            (_, 0, true) => gadget_eor_lsl_64,
+            (_, 0, false) => gadget_eor_lsl_32,
+            (_, _, true) => gadget_eor_lsr_64,
+            (_, _, false) => gadget_eor_lsr_32,
+        };
+        g.op(gadget, slot::source(rn), slot::source(rm), dest, imm6 as u16);
+        return DECODED;
+    }
+
+    let second = second_operand(g, wide, rm, shift, imm6, None);
+    let gadget = match (opc, n, wide) {
+        (0, 0, true) => gadget_and_64,
+        (0, 0, false) => gadget_and_32,
+        (0, _, true) => gadget_bic_64,
+        (0, _, false) => gadget_bic_32,
+        (1, 0, true) => gadget_orr_64,
+        (1, 0, false) => gadget_orr_32,
+        (1, _, true) => gadget_orn_64,
+        (1, _, false) => gadget_orn_32,
+        (2, 0, true) => gadget_eor_64,
+        (2, 0, false) => gadget_eor_32,
+        (2, _, true) => gadget_eon_64,
+        (2, _, false) => gadget_eon_32,
+        (_, 0, true) => gadget_ands_64,
+        (_, 0, false) => gadget_ands_32,
+        (_, _, true) => gadget_bics_64,
+        (_, _, false) => gadget_bics_32,
     };
-    g.gadget(gadget);
-    g.emit(
-        rd as u64
-            | ((rn as u64) << 8)
-            | ((rm as u64) << 16)
-            | ((sf as u64) << 24)
-            | if opc == 3 { 1 << 25 } else { 0 }
-            | ((n as u64) << 26),
-    );
+    g.op(gadget, slot::source(rn), second, dest, 0);
     DECODED
+}
+
+/// Where register `rm` shifted by `amount` is: where it was, if that is not at all,
+/// and otherwise in `dest`, or between the two gadgets of the instruction.
+fn second_operand(g: &mut Gen, wide: bool, rm: u32, shift: u32, amount: u32, dest: Option<u64>) -> u64 {
+    let source = slot::source(rm);
+    let gadget = match (amount, shift, wide) {
+        (0, ..) => match dest {
+            None => return source,
+            Some(_) if wide => gadget_move_64,
+            Some(_) => gadget_move_32,
+        },
+        (_, 0, true) => gadget_lsl_imm_64,
+        (_, 0, false) => gadget_lsl_imm_32,
+        (_, 1, true) => gadget_lsr_imm_64,
+        (_, 1, false) => gadget_lsr_imm_32,
+        (_, 2, true) => gadget_asr_imm_64,
+        (_, 2, false) => gadget_asr_imm_32,
+        (_, _, true) => gadget_ror_imm_64,
+        (_, _, false) => gadget_ror_imm_32,
+    };
+    let dest = dest.unwrap_or(slot::TEMP);
+    g.op(gadget, source, 0, dest, amount as u16);
+    dest
+}
+
+/// `ADD`, `SUB`, `ADDS` or `SUBS` of two places, and the `B.cond` after it if it
+/// is a comparison.
+fn add_sub(g: &mut Gen, wide: bool, op: u32, s: u32, first: u64, second: u64, dest: u64) -> c_int {
+    // The commonest pair there is.
+    if s != 0
+        && op != 0
+        && let Some(r) = fuse::subs_reg_bcond(g, wide, first, second, dest)
+    {
+        return r;
+    }
+    let gadget = match (op != 0, s != 0, wide) {
+        (false, false, true) => gadget_add_64,
+        (false, false, false) => gadget_add_32,
+        (false, true, true) => gadget_adds_64,
+        (false, true, false) => gadget_adds_32,
+        (true, false, true) => gadget_sub_64,
+        (true, false, false) => gadget_sub_32,
+        (true, true, true) => gadget_subs_64,
+        (true, true, false) => gadget_subs_32,
+    };
+    g.op(gadget, first, second, dest, 0);
+    DECODED
+}
+
+/// `ADD` and `SUB` of a second operand that is shifted, in one gadget, for the
+/// shifts that have one.
+fn add_sub_shift_gadget(op: u32, shift: u32, wide: bool) -> Option<Gadget> {
+    Some(match (op != 0, shift, wide) {
+        (false, 0, true) => gadget_add_lsl_64,
+        (false, 0, false) => gadget_add_lsl_32,
+        (false, 1, true) => gadget_add_lsr_64,
+        (false, 1, false) => gadget_add_lsr_32,
+        (true, 0, true) => gadget_sub_lsl_64,
+        (true, 0, false) => gadget_sub_lsl_32,
+        (true, 1, true) => gadget_sub_lsr_64,
+        (true, 1, false) => gadget_sub_lsr_32,
+        _ => return None,
+    })
 }
 
 /// `ADD`/`SUB` where the second operand is a register, optionally shifted.
@@ -198,81 +234,28 @@ fn add_sub_shifted(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     }
 
-    let spec = sf != 0 && imm6 == 0 && rn != 31 && rm != 31;
-    let packed = rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16);
-
-    // `SUBS`/`CMP` of two registers followed by `B.cond`, which is the
-    // register form of the commonest pair there is.
-    if imm6 == 0
-        && s != 0
-        && op == 1
-        && let Some(r) = fuse::subs_reg_bcond(g, sf, rd, rn, rm)
+    let wide = sf != 0;
+    if s == 0 && rd == 31 {
+        return DECODED;
+    }
+    let (first, dest) = (slot::source(rn), slot::dest(rd));
+    if s == 0
+        && imm6 != 0
+        && let Some(gadget) = add_sub_shift_gadget(op, shift, wide)
     {
-        return r;
-    }
-    if spec && s != 0 {
-        g.gadget(if op != 0 {
-            gadget_subs_reg_64_nshift
-        } else {
-            gadget_adds_reg_64_nshift
-        });
-        g.emit(packed);
+        g.op(gadget, first, slot::source(rm), dest, imm6 as u16);
         return DECODED;
     }
-    if spec && s == 0 && rd != 31 {
-        g.gadget(if op != 0 {
-            gadget_sub_reg_64_nshift
-        } else {
-            gadget_add_reg_64_nshift
-        });
-        g.emit(packed);
-        return DECODED;
-    }
-
-    let spec32 = sf == 0 && imm6 == 0 && shift == 0 && rn != 31 && rm != 31;
-    if spec32 && s == 0 && rd != 31 {
-        g.gadget(if op != 0 {
-            gadget_sub_reg_32_nshift
-        } else {
-            gadget_add_reg_32_nshift
-        });
-        g.emit(packed);
-        return DECODED;
-    }
-    // `rd == 31` is allowed here: that is `CMP`/`CMN`, and the gadget knows.
-    if spec32 && s != 0 {
-        g.gadget(if op != 0 {
-            gadget_subs_reg_32_nshift
-        } else {
-            gadget_adds_reg_32_nshift
-        });
-        g.emit(packed);
-        return DECODED;
-    }
-
-    let gadget = match (s != 0, op != 0) {
-        (true, true) => gadget_subs_reg,
-        (true, false) => gadget_adds_reg,
-        (false, true) => gadget_sub_reg,
-        (false, false) => gadget_add_reg,
-    };
-    g.gadget(gadget);
-    g.emit(
-        packed
-            | ((sf as u64) << 24)
-            | ((s as u64) << 25)
-            | ((shift as u64) << 26)
-            | ((imm6 as u64) << 32),
-    );
-    DECODED
+    let second = second_operand(g, wide, rm, shift, imm6, None);
+    add_sub(g, wide, op, s, first, second, dest)
 }
 
 /// `ADD`/`SUB` with an *extended* register: the second operand is sign- or
 /// zero-extended from a narrower width and then shifted by up to four.
 ///
 /// This is what indexing an array with a 32-bit value compiles to, and it is
-/// also the only form in which register 31 means `SP` for the first operand —
-/// which is why there is no fast path here.
+/// also the only form in which register 31 means `SP`: as the first operand, and as
+/// the destination of the ones that leave the flags alone.
 fn add_sub_extended(g: &mut Gen, insn: u32) -> c_int {
     let sf = (insn >> 31) & 1;
     let op = (insn >> 30) & 1;
@@ -298,22 +281,54 @@ fn add_sub_extended(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     }
 
-    let gadget = match (s != 0, op != 0) {
-        (true, true) => gadget_subs_ext,
-        (true, false) => gadget_adds_ext,
-        (false, true) => gadget_sub_ext,
-        (false, false) => gadget_add_ext,
+    let wide = sf != 0;
+    let (first, dest) = (slot::base(rn), if s == 0 { slot::base(rd) } else { slot::dest(rd) });
+    let source = slot::source(rm);
+
+    // An index, 32 bits of one.
+    let indexed: Option<Gadget> = match (op != 0, option) {
+        (false, 2) => Some(gadget_add_uxtw),
+        (false, 6) => Some(gadget_add_sxtw),
+        (true, 2) => Some(gadget_sub_uxtw),
+        (true, 6) => Some(gadget_sub_sxtw),
+        _ => None,
     };
-    g.gadget(gadget);
-    g.emit(
-        rd as u64
-            | ((rn as u64) << 8)
-            | ((rm as u64) << 16)
-            | ((option as u64) << 24)
-            | ((imm3 as u64) << 27)
-            | ((sf as u64) << 30),
-    );
-    DECODED
+    if wide
+        && s == 0
+        && let Some(gadget) = indexed
+    {
+        g.op(gadget, first, source, dest, imm3 as u16);
+        return DECODED;
+    }
+
+    // The extend, which is none for a doubleword, nor for a word that is added to a
+    // word.
+    let extend: Option<Gadget> = match (option, wide) {
+        (0, _) => Some(gadget_move_uxtb),
+        (1, _) => Some(gadget_move_uxth),
+        (2, true) => Some(gadget_move_32),
+        (4, true) => Some(gadget_move_sxtb_64),
+        (4, false) => Some(gadget_move_sxtb_32),
+        (5, true) => Some(gadget_move_sxth_64),
+        (5, false) => Some(gadget_move_sxth_32),
+        (6, true) => Some(gadget_move_sxtw),
+        _ => None,
+    };
+    let mut second = source;
+    if let Some(extend) = extend {
+        g.op(extend, second, 0, slot::TEMP, 0);
+        second = slot::TEMP;
+    }
+    if imm3 != 0 {
+        if s == 0 {
+            let gadget = add_sub_shift_gadget(op, 0, wide).expect("a left shift has one");
+            g.op(gadget, first, second, dest, imm3 as u16);
+            return DECODED;
+        }
+        g.op(if wide { gadget_lsl_imm_64 } else { gadget_lsl_imm_32 }, second, 0, slot::TEMP, imm3 as u16);
+        second = slot::TEMP;
+    }
+    add_sub(g, wide, op, s, first, second, dest)
 }
 
 /// `ADC`, `ADCS`, `SBC`, `SBCS`: the carry-in forms, which are how anything
@@ -326,18 +341,17 @@ fn add_sub_carry(g: &mut Gen, insn: u32) -> c_int {
     let rn = (insn >> 5) & 0x1f;
     let rd = insn & 0x1f;
 
-    g.gadget(if op != 0 {
-        gadget_sbc_reg
-    } else {
-        gadget_adc_reg
-    });
-    g.emit(
-        rd as u64
-            | ((rn as u64) << 8)
-            | ((rm as u64) << 16)
-            | ((sf as u64) << 24)
-            | ((s as u64) << 25),
-    );
+    let gadget = match (op != 0, s != 0, sf != 0) {
+        (false, false, true) => gadget_adc_64,
+        (false, false, false) => gadget_adc_32,
+        (false, true, true) => gadget_adcs_64,
+        (false, true, false) => gadget_adcs_32,
+        (true, false, true) => gadget_sbc_64,
+        (true, false, false) => gadget_sbc_32,
+        (true, true, true) => gadget_sbcs_64,
+        (true, true, false) => gadget_sbcs_32,
+    };
+    g.op(gadget, slot::source(rn), slot::source(rm), slot::dest(rd), 0);
     DECODED
 }
 
@@ -356,20 +370,40 @@ fn cond_compare(g: &mut Gen, insn: u32) -> c_int {
     let rn = (insn >> 5) & 0x1f;
     let nzcv = insn & 0xf;
 
-    let gadget = match (is_imm != 0, op != 0) {
-        (true, true) => gadget_ccmp_imm,
-        (true, false) => gadget_ccmn_imm,
-        (false, true) => gadget_ccmp_reg,
-        (false, false) => gadget_ccmn_reg,
+    let wide = sf != 0;
+    let (is_imm, is_ccmp) = (is_imm != 0, op != 0);
+    // Compared with this if it is an immediate: a `CCMN` with one compares with the
+    // negative, but for zero, whose negative is itself and which carries nothing.
+    let imm = if is_ccmp { Some(rm_or_imm5 as i16) } else { (rm_or_imm5 != 0).then_some(-(rm_or_imm5 as i16)) };
+    let first = slot::source(rn);
+    // And with this if it is not, which is `XZR` for that zero.
+    let second = if is_imm { slot::source(31) } else { slot::source(rm_or_imm5) };
+
+    // `AL` and `NV` always hold, so it is a comparison.
+    if cond >= 14 {
+        let nowhere = slot::dest(31);
+        match (is_imm, imm) {
+            (true, Some(imm)) => {
+                g.op(if wide { gadget_subs_imm_64 } else { gadget_subs_imm_32 }, first, 0, nowhere, imm as u16);
+                return DECODED;
+            }
+            _ => return add_sub(g, wide, op, 1, first, second, nowhere),
+        }
+    }
+    let (family, imm) = match (is_imm, imm) {
+        (true, Some(imm)) => (if wide { &CCMP_IMM_64 } else { &CCMP_IMM_32 }, imm),
+        _ => (
+            match (is_ccmp, wide) {
+                (true, true) => &CCMP_REG_64,
+                (true, false) => &CCMP_REG_32,
+                (false, true) => &CCMN_REG_64,
+                (false, false) => &CCMN_REG_32,
+            },
+            0,
+        ),
     };
-    g.gadget(gadget);
-    g.emit(
-        rn as u64
-            | ((rm_or_imm5 as u64) << 8)
-            | ((cond as u64) << 16)
-            | ((nzcv as u64) << 20)
-            | ((sf as u64) << 24),
-    );
+    g.op(family[cond as usize], first, second, 0, imm as u16);
+    g.emit((nzcv as u64) << 28);
     DECODED
 }
 
@@ -407,12 +441,7 @@ fn cond_select(g: &mut Gen, insn: u32) -> c_int {
     }
     // `AL` and `NV` both hold, always: the first operand, at the width.
     if cond >= 14 {
-        if rn == 31 {
-            g.constant(rd, 0);
-        } else {
-            g.gadget(if sf != 0 { gadget_mov_reg } else { gadget_mov_reg32 });
-            g.emit(rd as u64 | ((rn as u64) << 16));
-        }
+        g.op(if sf != 0 { gadget_move_64 } else { gadget_move_32 }, slot::source(rn), 0, slot::dest(rd), 0);
         return DECODED;
     }
     g.gadget(SELECT[((op << 1) | op2) as usize][cond as usize]);
@@ -433,22 +462,6 @@ fn two_source(g: &mut Gen, insn: u32) -> c_int {
 
     if s != 0 {
         return g.undefined();
-    }
-
-    // The three shifts are hot enough for a 64-bit fast gadget. `RORV` is not
-    // among them because it is rare outside hashing.
-    if sf != 0 && rd != 31 && rn != 31 && rm != 31 {
-        let fast: Option<Gadget> = match opcode {
-            0x08 => Some(gadget_lslv_64),
-            0x09 => Some(gadget_lsrv_64),
-            0x0a => Some(gadget_asrv_64),
-            _ => None,
-        };
-        if let Some(fast) = fast {
-            g.gadget(fast);
-            g.emit(rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16));
-            return DECODED;
-        }
     }
 
     // Every CRC32 form fixes its width. The byte, halfword and word ones take
@@ -482,17 +495,22 @@ fn two_source(g: &mut Gen, insn: u32) -> c_int {
         return DECODED;
     }
 
-    let gadget = match opcode {
-        0x02 => gadget_udiv,
-        0x03 => gadget_sdiv,
-        0x08 => gadget_lslv,
-        0x09 => gadget_lsrv,
-        0x0a => gadget_asrv,
-        0x0b => gadget_rorv,
+    let gadget = match (opcode, sf != 0) {
+        (0x02, true) => gadget_udiv_64,
+        (0x02, false) => gadget_udiv_32,
+        (0x03, true) => gadget_sdiv_64,
+        (0x03, false) => gadget_sdiv_32,
+        (0x08, true) => gadget_lslv_64,
+        (0x08, false) => gadget_lslv_32,
+        (0x09, true) => gadget_lsrv_64,
+        (0x09, false) => gadget_lsrv_32,
+        (0x0a, true) => gadget_asrv_64,
+        (0x0a, false) => gadget_asrv_32,
+        (0x0b, true) => gadget_rorv_64,
+        (0x0b, false) => gadget_rorv_32,
         _ => return g.undefined(),
     };
-    g.gadget(gadget);
-    g.emit(rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16) | ((sf as u64) << 24));
+    g.op(gadget, slot::source(rn), slot::source(rm), slot::dest(rd), 0);
     DECODED
 }
 
@@ -509,29 +527,27 @@ fn one_source(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     }
 
-    let gadget = match opcode {
-        0x00 => gadget_rbit,
-        0x01 => gadget_rev16,
+    let gadget = match (opcode, sf != 0) {
+        (0x00, true) => gadget_rbit_64,
+        (0x00, false) => gadget_rbit_32,
+        (0x01, true) => gadget_rev16_64,
+        (0x01, false) => gadget_rev16_32,
         // Opcode 2 is `REV` for a 32-bit destination and `REV32` for a 64-bit
         // one — the same number meaning two different reversals, which is the
         // one place in this group where `sf` picks the instruction rather than
         // its width.
-        0x02 => {
-            if sf == 0 {
-                gadget_rev
-            } else {
-                gadget_rev32
-            }
-        }
+        (0x02, true) => gadget_rev32,
+        (0x02, false) => gadget_rev_32,
         // And opcode 3 is the 64-bit `REV`, which has no 32-bit form because
         // opcode 2 already is it.
-        0x03 if sf == 1 => gadget_rev,
-        0x04 => gadget_clz,
-        0x05 => gadget_cls,
+        (0x03, true) => gadget_rev_64,
+        (0x04, true) => gadget_clz_64,
+        (0x04, false) => gadget_clz_32,
+        (0x05, true) => gadget_cls_64,
+        (0x05, false) => gadget_cls_32,
         _ => return g.undefined(),
     };
-    g.gadget(gadget);
-    g.emit(rd as u64 | ((rn as u64) << 8) | ((sf as u64) << 24));
+    g.op(gadget, slot::source(rn), 0, slot::dest(rd), 0);
     DECODED
 }
 
@@ -554,7 +570,14 @@ fn three_source(g: &mut Gen, insn: u32) -> c_int {
         match (sf, op31) {
             // `MADD`/`MSUB` at both widths, which is also how `MUL` and `MNEG`
             // are spelled — with `XZR` as the accumulator.
-            (_, 0) => Some(if o0 != 0 { gadget_msub } else { gadget_madd }),
+            (_, 0) => Some(match (o0 != 0, ra, sf != 0) {
+                (false, 31, true) => gadget_mul_64,
+                (false, 31, false) => gadget_mul_32,
+                (false, _, true) => gadget_madd_64,
+                (false, _, false) => gadget_madd_32,
+                (true, _, true) => gadget_msub_64,
+                (true, _, false) => gadget_msub_32,
+            }),
             // The widening and high-half forms are 64-bit only: they exist to
             // produce a result wider than their operands.
             (1, 1) => Some(if o0 != 0 {
@@ -581,22 +604,16 @@ fn three_source(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     };
 
-    g.gadget(gadget);
-    // `SMULH` and `UMULH` have no accumulator, and `ra` is packed anyway —
-    // the gadget ignores it, and leaving it out would need a second layout.
-    g.emit(
-        rd as u64
-            | ((rn as u64) << 8)
-            | ((rm as u64) << 16)
-            | ((ra as u64) << 24)
-            | ((sf as u64) << 29),
-    );
+    // The accumulator is a third source, which goes where an immediate does. The
+    // multiplies without one do not look.
+    g.op(gadget, slot::source(rn), slot::source(rm), slot::dest(rd), (slot::source(ra) / 8) as u16);
     DECODED
 }
 
 #[cfg(test)]
 mod tests {
     use super::{add_sub_extended, cond_select, three_source, two_source};
+    use crate::slot;
     use crate::harness::Decoder;
 
     /// `MOV Xd, Xm` has no encoding of its own: it is `ORR Xd, XZR, Xm`, which
@@ -753,7 +770,8 @@ mod tests {
             0xffff_ffff,
         ]);
         assert!(words(0x9a82_003f).is_empty(), "csel xzr, x1, x2, eq is nothing");
-        assert_eq!(words(0x9a82_e3e0)[1..], [0, 0], "csel x0, xzr, x2, al is zero");
+        let ops = slot::ops(zero, 0, slot::dest(0), 0);
+        assert_eq!(words(0x9a82_e3e0)[1..], [ops], "csel x0, xzr, x2, al is a move of it");
     }
 
     /// Each `CRC32` form fixes the width of its source, so `sf` is part of the

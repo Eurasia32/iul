@@ -31,7 +31,7 @@
 //! first, which is the order that makes a rewrite of a decoder safe.
 
 use crate::gadgets::*;
-use crate::{DECODED, Gen, decode, fuse};
+use crate::{DECODED, Gadget, Gen, decode, fuse, slot};
 use std::ffi::c_int;
 
 pub fn decode(g: &mut Gen, insn: u32) -> c_int {
@@ -62,13 +62,12 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
         }
         let rn = (insn >> 5) & 0x1f;
         let rd = insn & 0x1f;
-        g.gadget(gadget_extr);
-        g.emit(
-            rd as u64
-                | ((rn as u64) << 8)
-                | ((rm as u64) << 16)
-                | ((imm as u64) << 24)
-                | ((sf as u64) << 30),
+        g.op(
+            if sf != 0 { gadget_extr_64 } else { gadget_extr_32 },
+            slot::source(rn),
+            slot::source(rm),
+            slot::dest(rd),
+            imm as u16,
         );
         return DECODED;
     }
@@ -116,27 +115,22 @@ fn adr(g: &mut Gen, insn: u32) -> c_int {
             let ldr_rt = next & 0x1f;
             let ldr_rn = (next >> 5) & 0x1f;
             let offset = ((next >> 10) & 0xfff) << 3; // scaled by 8
-            if ldr_rn == rd && ldr_rt != 31 {
+            if ldr_rn == rd {
                 g.consume(1);
-                g.gadget(gadget_fused_adrp_ldr64);
-                g.emit(ldr_rt as u64 | ((rd as u64) << 5) | ((offset as u64) << 16));
+                g.faults_as_the_last();
+                g.op(gadget_fused_adrp_ldr64, slot::dest(rd), 0, slot::dest(ldr_rt), 0);
                 g.emit(target);
+                // The top byte of an address is ignored.
+                g.emit(target.wrapping_add(offset as u64) & 0x00ff_ffff_ffff_ffff);
                 return DECODED;
             }
         }
         // `ADRP Xd, #page` then `ADD Xd, Xd, #imm12`, which is how its
-        // address is taken. Same destination both times, no shift.
-        if next & 0xffc0_0000 == 0x9100_0000 {
-            let add_rd = next & 0x1f;
-            let add_rn = (next >> 5) & 0x1f;
-            let add_imm = (next >> 10) & 0xfff;
-            if add_rn == rd && add_rd == rd {
-                g.consume(1);
-                g.gadget(gadget_fused_adrp_add);
-                g.emit(rd as u64 | ((add_imm as u64) << 8));
-                g.emit(target);
-                return DECODED;
-            }
+        // address is taken: a constant. Same destination both times, no shift.
+        if next & 0xffc0_0000 == 0x9100_0000 && next & 0x1f == rd && (next >> 5) & 0x1f == rd {
+            g.consume(1);
+            g.constant(rd, target.wrapping_add((next >> 10) as u64 & 0xfff));
+            return DECODED;
         }
     }
 
@@ -169,92 +163,38 @@ fn add_sub_imm(g: &mut Gen, insn: u32) -> c_int {
         return r;
     }
 
-    // The specialised gadgets, which is everything whose source is neither SP
-    // nor XZR. The immediate is *not* pre-shifted: `imm12 << 12` does not fit
-    // in twelve bits, so the shift is a flag the gadget applies.
-    let plain = sf != 0 && sh == 0 && rn != 31;
-    let shifted = sf != 0 && sh != 0 && rn != 31;
-    let packed = rd as u64 | ((rn as u64) << 8) | ((imm12 as u64) << 16);
-
-    // `rd == 31` is allowed for the flag-setting forms, because that is `CMP`
-    // and `CMN` and the result is genuinely discarded.
-    if plain && s != 0 {
-        g.gadget(if op != 0 {
-            gadget_subs_imm_64
+    // What is added, or for `SUBS` subtracted. The flags of an addition are those
+    // of subtracting the negative, but for a zero, and then the gadget with the
+    // immediate in its operand word does for both.
+    let wide = sf != 0;
+    if s == 0 {
+        // Register 31 is `SP` on both sides.
+        let (rn, rd) = (slot::base(rn), slot::base(rd));
+        let imm = if op != 0 { -imm } else { imm };
+        if imm == 0 {
+            g.op(if wide { gadget_move_64 } else { gadget_move_32 }, rn, 0, rd, 0);
+        } else if let Ok(imm) = i16::try_from(imm) {
+            g.op(if wide { gadget_add_imm_64 } else { gadget_add_imm_32 }, rn, 0, rd, imm as u16);
         } else {
-            gadget_adds_imm_64
-        });
-        g.emit(packed);
+            g.op(if wide { gadget_add_word_64 } else { gadget_add_word_32 }, rn, 0, rd, 0);
+            g.emit(imm as u64);
+        }
         return DECODED;
     }
-    if shifted && s != 0 {
-        g.gadget(if op != 0 {
-            gadget_subs_imm_64_sh
-        } else {
-            gadget_adds_imm_64_sh
-        });
-        g.emit(packed);
+    let (rn, rd) = (slot::base(rn), slot::dest(rd));
+    let subtracted = if op != 0 { Some(imm) } else { (imm != 0).then_some(-imm) };
+    if let Some(Ok(imm)) = subtracted.map(i16::try_from) {
+        g.op(if wide { gadget_subs_imm_64 } else { gadget_subs_imm_32 }, rn, 0, rd, imm as u16);
         return DECODED;
     }
-    if plain && s == 0 && rd != 31 {
-        g.gadget(if op != 0 {
-            gadget_sub_imm_64
-        } else {
-            gadget_add_imm_64
-        });
-        g.emit(packed);
-        return DECODED;
-    }
-    if shifted && s == 0 && rd != 31 {
-        g.gadget(if op != 0 {
-            gadget_sub_imm_64_sh
-        } else {
-            gadget_add_imm_64_sh
-        });
-        g.emit(packed);
-        return DECODED;
-    }
-
-    let plain32 = sf == 0 && sh == 0 && rn != 31;
-    if plain32 && s != 0 {
-        g.gadget(if op != 0 {
-            gadget_subs_imm_32
-        } else {
-            gadget_adds_imm_32
-        });
-        g.emit(packed);
-        return DECODED;
-    }
-    if plain32 && s == 0 && rd != 31 {
-        g.gadget(if op != 0 {
-            gadget_sub_imm_32
-        } else {
-            gadget_add_imm_32
-        });
-        g.emit(packed);
-        return DECODED;
-    }
-
-    // `ADD Xd, SP, #imm` — a stack slot's address, which every function
-    // prologue with a local produces.
-    if sf != 0 && sh == 0 && rn == 31 && s == 0 && rd != 31 {
-        g.gadget(if op != 0 {
-            gadget_sub_imm_sp_src_64
-        } else {
-            gadget_add_imm_sp_src_64
-        });
-        g.emit(rd as u64 | ((imm12 as u64) << 16));
-        return DECODED;
-    }
-
-    // What is left is the SP cases and 32-bit with a shift, which the generic
-    // gadget handles from the flags in the packed word.
-    g.gadget(if op != 0 {
-        gadget_sub_imm
-    } else {
-        gadget_add_imm
-    });
-    g.emit(packed | ((sf as u64) << 28) | ((s as u64) << 29) | ((sh as u64) << 30));
+    let gadget = match (op != 0, wide) {
+        (true, true) => gadget_subs_word_64,
+        (true, false) => gadget_subs_word_32,
+        (false, true) => gadget_adds_word_64,
+        (false, false) => gadget_adds_word_32,
+    };
+    g.op(gadget, rn, 0, rd, 0);
+    g.emit(imm as u64);
     DECODED
 }
 
@@ -278,47 +218,29 @@ fn logical_imm(g: &mut Gen, insn: u32) -> c_int {
     // instructions in one gadget, and the commonest triple there is.
     if opc == 0
         && sf == 0
-        && rn != 31
         && rd != 31
         && let Some(r) = fuse::and_cmp32_bcond(g, rd, rn, imm)
     {
         return r;
     }
 
-    // The two hot shapes get their own gadget: masking a tag bit off a pointer
-    // and testing one.
-    if opc == 0 && rn != 31 && rd != 31 {
-        g.gadget(if sf != 0 {
-            gadget_and_imm_64_simple
-        } else {
-            gadget_and_imm_32_simple
-        });
-        g.emit(rd as u64 | ((rn as u64) << 8));
-        g.emit(imm);
+    // Register 31 is `SP` as the destination, but for `ANDS`.
+    let dest = if opc == 3 { slot::dest(rd) } else { slot::base(rd) };
+    // `ORR Xd, XZR, #imm` is how a constant that is a bitmask is spelled.
+    if rn == 31 && opc != 3 {
+        g.constant_at(dest, if opc == 0 { 0 } else { imm });
         return DECODED;
     }
-    // `ANDS`, where `rd == 31` is `TST` and is handled inside the gadget.
-    if opc == 3 && rn != 31 {
-        g.gadget(if sf != 0 {
-            gadget_ands_imm_64
-        } else {
-            gadget_ands_imm_32
-        });
-        g.emit(rd as u64 | ((rn as u64) << 8));
-        g.emit(imm);
-        return DECODED;
-    }
-
-    let gadget = match opc {
-        0 | 3 => gadget_and_imm, // ANDS reaches the same gadget, with a flag
-        1 => gadget_orr_imm,
-        2 => gadget_eor_imm,
-        _ => return g.undefined(),
+    let gadget = match (opc, sf != 0) {
+        (0, _) => gadget_and_word,
+        (1, true) => gadget_orr_word_64,
+        (1, false) => gadget_orr_word_32,
+        (2, true) => gadget_eor_word_64,
+        (2, false) => gadget_eor_word_32,
+        (_, true) => gadget_ands_word_64,
+        (_, false) => gadget_ands_word_32,
     };
-    g.gadget(gadget);
-    g.emit(
-        rd as u64 | ((rn as u64) << 8) | ((sf as u64) << 16) | if opc == 3 { 1 << 17 } else { 0 },
-    );
+    g.op(gadget, slot::source(rn), 0, dest, 0);
     g.emit(imm);
     DECODED
 }
@@ -328,7 +250,6 @@ fn move_wide(g: &mut Gen, insn: u32) -> c_int {
     let sf = (insn >> 31) & 1;
     let opc = (insn >> 29) & 0x3;
     let hw = (insn >> 21) & 0x3;
-    let imm16 = (insn >> 5) & 0xffff;
     let rd = insn & 0x1f;
 
     // A 32-bit destination has only two halfwords, so `hw` above 1 is not an
@@ -339,19 +260,31 @@ fn move_wide(g: &mut Gen, insn: u32) -> c_int {
 
     // A write to a `W` register clears the top half of the `X` one.
     let width = if sf != 0 { u64::MAX } else { 0xffff_ffff };
-    let set = (imm16 as u64) << (16 * hw);
-    match opc {
-        0 => g.constant(rd, !set & width),
-        2 => g.constant(rd, set),
-        3 if rd == 31 => {}
+    let set = |insn: u32| (((insn >> 5) & 0xffff) as u64) << (16 * ((insn >> 21) & 0x3));
+    let keep = |insn: u32| !(0xffff << (16 * ((insn >> 21) & 0x3))) & width;
+    let mut value = match opc {
+        0 => !set(insn) & width,
+        2 => set(insn),
+        3 if rd == 31 => return DECODED,
         3 => {
-            g.gadget(gadget_movk);
-            g.emit(rd as u64);
-            g.emit(!(0xffff << (16 * hw)) & width);
-            g.emit(set);
+            g.op(gadget_movk, slot::source(rd), 0, slot::dest(rd), 0);
+            g.emit(keep(insn));
+            g.emit(set(insn));
+            return DECODED;
         }
         _ => return g.undefined(), // opc 1 is unallocated
+    };
+    // The rest of a constant that needs more than sixteen bits: each `MOVK` of the
+    // same register at the same width.
+    let movk = 0x7280_0000 | (sf << 31) | rd;
+    while let Some(next) = g.peek()
+        && next & 0xff80_001f == movk
+        && (sf != 0 || next & (1 << 22) == 0)
+    {
+        g.consume(1);
+        value = value & keep(next) | set(next);
     }
+    g.constant(rd, value);
     DECODED
 }
 
@@ -360,8 +293,8 @@ fn move_wide(g: &mut Gen, insn: u32) -> c_int {
 ///
 /// One encoding, seven mnemonics: `LSL`, `LSR`, `ASR`, `UBFX`, `SBFX`, `BFI`
 /// and the sign/zero extends are all `immr`/`imms` pairs. Recognising an alias
-/// is worth a gadget of its own because the generic bitfield extractor is
-/// several times the work of a shift, and a shift is what most of these are.
+/// is worth it: a shift is less work than a field, and a byte, a halfword or a word
+/// of a register is less than either.
 fn bitfield(g: &mut Gen, insn: u32) -> c_int {
     let sf = (insn >> 31) & 1;
     let opc = (insn >> 29) & 0x3;
@@ -381,151 +314,122 @@ fn bitfield(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     }
 
-    // The fused gadgets read both registers out of one word, so they need real
-    // ones; `BFM` needs the destination as a source too and has no fused form.
-    let can_fuse = rn != 31 && rd != 31 && opc != 1;
-    let fused_param = immr as u64
-        | ((imms as u64) << 8)
-        | ((sf as u64) << 16)
-        | ((rn as u64) << 20)
-        | ((rd as u64) << 28);
+    if opc == 3 {
+        return g.undefined();
+    }
+    if rd == 31 {
+        return DECODED;
+    }
 
-    if can_fuse {
-        let size = if sf != 0 { 64 } else { 32 };
-        let pkt = rd as u64 | ((rn as u64) << 8);
-        // `LSR #s` is `UBFM` with `imms = size-1`, and `ASR #s` is `SBFM` with
-        // the same — the extract runs to the top of the register, which is
-        // what makes it a shift rather than a field.
-        if imms == size - 1 {
-            if opc == 2 {
-                g.gadget(if sf != 0 {
-                    gadget_lsr_imm_64
-                } else {
-                    gadget_lsr_imm_32
-                });
-                g.emit(pkt | ((immr as u64) << 16));
-                return DECODED;
-            }
-            if opc == 0 {
-                g.gadget(if sf != 0 {
-                    gadget_asr_imm_64
-                } else {
-                    gadget_asr_imm_32
-                });
-                g.emit(pkt | ((immr as u64) << 16));
-                return DECODED;
-            }
-        }
-        // `LSL #s` is `UBFM` with `immr = size - s` and `imms = size - 1 - s`,
-        // so the two are adjacent. A shift of zero would need `imms = -1` and
-        // is never encoded this way, which is why the equality is exact.
-        if opc == 2 && immr == imms + 1 && immr < size {
-            let shift = size - immr;
-            g.gadget(if sf != 0 {
-                gadget_lsl_imm_64
-            } else {
-                gadget_lsl_imm_32
-            });
-            g.emit(pkt | ((shift as u64) << 16));
+    // `width` bits from `from` up go to `to` and up. One of the two is zero.
+    let size = if sf != 0 { 64 } else { 32 };
+    let (width, from, to) = if imms >= immr { (imms - immr + 1, immr, 0) } else { (imms + 1, 0, size - immr) };
+    let (source, dest) = (slot::source(rn), slot::dest(rd));
+
+    if opc == 1 {
+        // `BFM` keeps the rest of the destination. Turning a 64-bit register right
+        // by this brings the field to where it goes, at either width.
+        let turn = if to == 0 { from } else { 64 - to };
+        let mask = u64::MAX >> (64 - width) << to;
+        g.op(if sf != 0 { gadget_bfm_64 } else { gadget_bfm_32 }, source, dest, dest, turn as u16);
+        g.emit(mask);
+        return DECODED;
+    }
+    let signed = opc == 0;
+
+    // A field that is a byte, a halfword or a word of the register, put at the
+    // bottom: a load of that part of it.
+    if to == 0 && from % 8 == 0 {
+        let part: Option<Gadget> = match (width, signed, sf != 0) {
+            (8, false, _) => Some(gadget_move_uxtb),
+            (16, false, _) => Some(gadget_move_uxth),
+            (32, false, _) | (32, true, false) => Some(gadget_move_32),
+            (64, ..) => Some(gadget_move_64),
+            (8, true, true) => Some(gadget_move_sxtb_64),
+            (8, true, false) => Some(gadget_move_sxtb_32),
+            (16, true, true) => Some(gadget_move_sxth_64),
+            (16, true, false) => Some(gadget_move_sxth_32),
+            (32, true, true) => Some(gadget_move_sxtw),
+            _ => None,
+        };
+        if let Some(part) = part {
+            g.op(part, source + from as u64 / 8, 0, dest, 0);
             return DECODED;
         }
     }
 
-    match opc {
-        0 => {
-            if can_fuse {
-                g.gadget(gadget_sbfm_fused);
-                g.emit(fused_param);
-                return DECODED;
-            }
-            g.gadget(gadget_load_reg);
-            g.emit(rn as u64);
-            // The sign-extend aliases, which are `SBFM` from bit 0.
-            if immr == 0 && imms == 31 && sf == 1 {
-                g.gadget(gadget_sxtw);
-            } else if immr == 0 && imms == 15 {
-                g.gadget(gadget_sxth);
-                g.emit(sf as u64);
-            } else if immr == 0 && imms == 7 {
-                g.gadget(gadget_sxtb);
-                g.emit(sf as u64);
-            } else {
-                g.gadget(gadget_sbfm);
-                g.emit(immr as u64 | ((imms as u64) << 8) | ((sf as u64) << 16));
-            }
-        }
-        2 => {
-            if can_fuse {
-                g.gadget(gadget_ubfm_fused);
-                g.emit(fused_param);
-                return DECODED;
-            }
-            g.gadget(gadget_load_reg);
-            g.emit(rn as u64);
-            if immr == 0 && imms == 31 && sf == 1 {
-                g.gadget(gadget_uxtw);
-            } else if immr == 0 && imms == 15 {
-                g.gadget(gadget_uxth);
-                g.emit(sf as u64);
-            } else if immr == 0 && imms == 7 {
-                g.gadget(gadget_uxtb);
-                g.emit(sf as u64);
-            } else {
-                g.gadget(gadget_ubfm);
-                g.emit(immr as u64 | ((imms as u64) << 8) | ((sf as u64) << 16));
-            }
-        }
-        1 => {
-            // `BFM` merges into the destination, so it reads it as well —
-            // which is why the destination register is in the operand word and
-            // there is no fused form.
-            g.gadget(gadget_load_reg);
-            g.emit(rn as u64);
-            g.gadget(gadget_bfm);
-            g.emit(immr as u64 | ((imms as u64) << 8) | ((sf as u64) << 16) | ((rd as u64) << 24));
-        }
-        _ => return g.undefined(),
+    // A field that reaches the top on one side is a shift.
+    if from + width == size {
+        let gadget = match (signed, sf != 0) {
+            (true, true) => gadget_asr_imm_64,
+            (true, false) => gadget_asr_imm_32,
+            (false, true) => gadget_lsr_imm_64,
+            (false, false) => gadget_lsr_imm_32,
+        };
+        g.op(gadget, source, 0, dest, from as u16);
+        return DECODED;
+    }
+    if to + width == size {
+        g.op(if sf != 0 { gadget_lsl_imm_64 } else { gadget_lsl_imm_32 }, source, 0, dest, to as u16);
+        return DECODED;
     }
 
-    // Everything that did not take a fused path leaves its answer in the
-    // scratch register, and this is what puts it back.
-    g.gadget(gadget_store_reg);
-    g.emit(rd as u64);
+    // Up to the top, and down to where it goes. Without a sign to copy, a field of a
+    // 32-bit register is one of the 64-bit register it is the bottom of.
+    let (gadget, top): (Gadget, u32) = match (signed, sf != 0) {
+        (false, _) => (gadget_ubfm, 64),
+        (true, true) => (gadget_sbfm_64, 64),
+        (true, false) => (gadget_sbfm_32, 32),
+    };
+    let (up, down) = (top - from - width, top - width - to);
+    g.op(gadget, source, 0, dest, (up | down << 8) as u16);
     DECODED
 }
 
 #[cfg(test)]
 mod tests {
     use super::{bitfield, decode};
+    use crate::slot;
     use crate::harness::Decoder;
 
     /// The bitfield aliases, which are one encoding wearing seven names. What
-    /// is checked is the *recognition*, because emitting the generic extractor
-    /// for a shift is correct and several times slower, and emitting a shift
-    /// for something that is not one is wrong.
+    /// is checked is the *recognition*, because emitting the general one for a
+    /// shift is correct and slower, and emitting a shift for something that is
+    /// not one is wrong.
     #[test]
-    fn the_shift_aliases_are_recognised_by_their_immr_and_imms() {
-        // `lsr x0, x1, #7` is `ubfm x0, x1, #7, #63`.
-        let is_lsr = |_immr: u32, imms: u32, sf: u32| imms == if sf != 0 { 63 } else { 31 };
-        assert!(is_lsr(7, 63, 1));
-        assert!(is_lsr(7, 31, 0));
-        assert!(
-            !is_lsr(7, 62, 1),
-            "an extract that stops short is a field, not a shift"
-        );
-
-        // `lsl x0, x1, #7` is `ubfm x0, x1, #57, #56`: immr == imms + 1.
-        let is_lsl = |immr: u32, imms: u32, sf: u32| {
-            let size = if sf != 0 { 64u32 } else { 32 };
-            immr == imms + 1 && immr < size
+    fn a_bitfield_is_the_least_that_it_can_be() {
+        use crate::gadgets::*;
+        let (x0, x1) = (slot::dest(0), slot::source(1));
+        // `x0` out of `x1`: the gadget, where it reads and its immediate.
+        let of = |sf: u32, opc: u32, immr: u32, imms: u32| {
+            let mut b = crate::Builder::start(0);
+            bitfield(&mut b.decoder(), 0x1300_0020 | sf << 31 | opc << 29 | sf << 22 | immr << 16 | imms << 10);
+            let &[gadget, ops] = b.code() else { panic!("{:x?}", b.code()) };
+            assert_eq!(ops >> 40 & 0xff, x0 / 8);
+            (gadget, ops as u32 as u64 - x1, ops >> 48)
         };
-        assert!(is_lsl(57, 56, 1), "lsl #7, 64-bit");
-        assert!(is_lsl(25, 24, 0), "lsl #7, 32-bit");
-        assert!(!is_lsl(7, 63, 1), "that is an lsr");
-        // The boundary: `lsl #1` is immr=63, imms=62 and is in range; immr=64
-        // is not encodable at all.
-        assert!(is_lsl(63, 62, 1));
-        assert!(!is_lsl(32, 31, 0), "immr must be under the register width");
+        let is = |g: crate::Gadget, at: u64, imm: u64| (g as usize as u64, at, imm);
+        const S: u32 = 0;
+        const U: u32 = 2;
+        assert_eq!(of(1, U, 7, 63), is(gadget_lsr_imm_64, 0, 7), "lsr x0, x1, #7");
+        assert_eq!(of(0, U, 7, 31), is(gadget_lsr_imm_32, 0, 7));
+        assert_eq!(of(1, U, 57, 56), is(gadget_lsl_imm_64, 0, 7), "lsl x0, x1, #7");
+        assert_eq!(of(0, U, 25, 24), is(gadget_lsl_imm_32, 0, 7));
+        assert_eq!(of(1, U, 63, 62), is(gadget_lsl_imm_64, 0, 1));
+        assert_eq!(of(1, S, 7, 63), is(gadget_asr_imm_64, 0, 7));
+        assert_eq!(of(0, S, 7, 31), is(gadget_asr_imm_32, 0, 7));
+        // Whole bytes of the register, wherever they are.
+        assert_eq!(of(1, U, 0, 7), is(gadget_move_uxtb, 0, 0));
+        assert_eq!(of(1, U, 8, 15), is(gadget_move_uxtb, 1, 0), "ubfx x0, x1, #8, #8");
+        assert_eq!(of(1, U, 32, 63), is(gadget_move_32, 4, 0), "lsr x0, x1, #32");
+        assert_eq!(of(1, S, 0, 31), is(gadget_move_sxtw, 0, 0));
+        assert_eq!(of(0, S, 16, 31), is(gadget_move_sxth_32, 2, 0), "asr w0, w1, #16");
+        assert_eq!(of(0, S, 0, 31), is(gadget_move_32, 0, 0), "asr w0, w1, #0");
+        // And what is none of them: up, and down.
+        assert_eq!(of(1, U, 7, 62), is(gadget_ubfm, 0, 1 | 8 << 8), "ubfx x0, x1, #7, #56");
+        assert_eq!(of(0, U, 28, 7), is(gadget_ubfm, 0, 56 | 52 << 8), "ubfiz w0, w1, #4, #8");
+        assert_eq!(of(0, S, 1, 4), is(gadget_sbfm_32, 0, 27 | 28 << 8), "sbfx w0, w1, #1, #4");
+        assert_eq!(of(1, S, 60, 7), is(gadget_sbfm_64, 0, 56 | 52 << 8), "sbfiz x0, x1, #4, #8");
     }
 
     /// The result of `ADRP` is a register value: a negative page offset from a
@@ -538,7 +442,7 @@ mod tests {
         let adrp_back = 0x9000_0000u32 | (0x7ffff << 5) | (3 << 29);
         assert!(d.decodes(decode, adrp_back));
         let (rd, target) = d.last_pair();
-        assert_eq!(rd, 0);
+        assert_eq!(rd, slot::dest(0));
         assert_eq!(target, 0u64.wrapping_sub(0x1000));
     }
 
@@ -589,23 +493,36 @@ mod tests {
     /// `MOVN` and both operands of `MOVK`.
     #[test]
     fn a_move_wide_is_a_constant_at_its_own_width() {
-        let words = |insn: u32| {
-            let mut b = crate::Builder::start(0);
-            decode(&mut b.decoder(), insn);
-            b.code().get(1..).map(<[u64]>::to_vec).unwrap_or_default()
+        let words = |insns: &[u32]| {
+            crate::harness::with_guest_memory(0, insns, || {
+                let mut b = crate::Builder::start(0);
+                // SAFETY: the harness's memory, which needs no TLB.
+                unsafe { crate::step::gen_step(&mut b, std::ptr::null_mut()) };
+                (b.code().get(1..).map(<[u64]>::to_vec).unwrap_or_default(), b.ip() / 4)
+            })
         };
         let mov = |sf: u32, opc: u32, hw: u32, rd: u32| {
             0x1280_0000 | (sf << 31) | (opc << 29) | (hw << 21) | (0x1234 << 5) | rd
         };
-        assert_eq!(words(mov(1, 2, 3, 7)), [7, 0x1234_0000_0000_0000], "movz x7, lsl #48");
-        assert_eq!(words(mov(0, 2, 1, 7)), [7, 0x1234_0000], "movz w7, lsl #16");
-        assert_eq!(words(mov(1, 0, 0, 7)), [7, 0xffff_ffff_ffff_edcb], "movn x7");
-        assert_eq!(words(mov(0, 0, 1, 7)), [7, 0xedcb_ffff], "movn w7, lsl #16");
-        assert_eq!(words(mov(1, 3, 2, 7)), [7, 0xffff_0000_ffff_ffff, 0x1234_0000_0000], "movk x7, lsl #32");
-        assert_eq!(words(mov(0, 3, 0, 7)), [7, 0xffff_0000, 0x1234], "movk w7");
+        let x7 = slot::dest(7);
+        let one = |insn: u32| words(&[insn]).0;
+        assert_eq!(one(mov(1, 2, 3, 7)), [x7, 0x1234_0000_0000_0000], "movz x7, lsl #48");
+        assert_eq!(one(mov(0, 2, 1, 7)), [x7, 0x1234_0000], "movz w7, lsl #16");
+        assert_eq!(one(mov(1, 0, 0, 7)), [x7, 0xffff_ffff_ffff_edcb], "movn x7");
+        assert_eq!(one(mov(0, 0, 1, 7)), [x7, 0xedcb_ffff], "movn w7, lsl #16");
+        let itself = slot::ops(x7, 0, x7, 0);
+        assert_eq!(one(mov(1, 3, 2, 7)), [itself, 0xffff_0000_ffff_ffff, 0x1234_0000_0000], "movk x7, lsl #32");
+        assert_eq!(one(mov(0, 3, 0, 7)), [itself, 0xffff_0000, 0x1234], "movk w7");
         for opc in [0u32, 2, 3] {
-            assert!(words(mov(1, opc, 0, 31)).is_empty(), "into xzr it is nothing");
+            assert!(one(mov(1, opc, 0, 31)).is_empty(), "into xzr it is nothing");
         }
+
+        // A constant in pieces is one, as far as the pieces are of the same register
+        // at the same width.
+        let pieces = [mov(1, 0, 0, 7), mov(1, 3, 1, 7), mov(1, 3, 3, 7), mov(1, 3, 2, 6)];
+        assert_eq!(words(&pieces), (vec![x7, 0x1234_ffff_1234_edcb], 3));
+        assert_eq!(words(&[mov(1, 2, 0, 7), mov(0, 3, 1, 7)]), (vec![x7, 0x1234], 1), "a movk of w7 clears the rest");
+        assert_eq!(words(&[mov(0, 2, 0, 7), mov(0, 3, 2, 7)]).1, 1, "and one past the end of w7 is no instruction");
     }
 
     /// `N` selects the width for a bitfield and must agree with `sf`, and a

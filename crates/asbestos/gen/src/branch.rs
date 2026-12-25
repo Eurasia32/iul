@@ -234,7 +234,7 @@ mod tests {
             assert_eq!(code.len(), 5, "{insn:#x}");
             assert_eq!(code[1], 0, "the block's own code, not known yet");
             assert_eq!(code[2], AT + 4);
-            assert_eq!(code[3], AT + 4 | 1 << 63);
+            assert_eq!(code[3], (AT + 4) | (1 << 63));
             assert_eq!(at, slots);
         }
     }
