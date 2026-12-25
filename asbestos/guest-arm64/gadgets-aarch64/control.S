@@ -5,10 +5,11 @@
  * place it can go. A slot holds the guest address with bit 63 set until the
  * block cache chains it, and the target block's code from then on.
  *
- * How the operands are packed, here and in math.S (crates/asbestos/gen's `ops`):
+ * How the operands are packed in _ops, here and in the other files
+ * (crates/asbestos/gen's `slot::ops`):
  *
  *   bits  0-31  where the first source is, a byte offset from _cpu, so that
- *               `ldr x, [_cpu, w8, uxtw]` reads it
+ *               `ldr x, [_cpu, w22, uxtw]` reads it
  *   bits 32-39  the second source, in eights: `ldr x, [_cpu, x, lsl #3]`
  *   bits 40-47  the destination, in eights
  *   bits 48-63  an immediate, signed or not
@@ -59,14 +60,14 @@ out_of_blocks:
     b fiber_ret
 
 /*
- * The two ways a condition goes. _pc points at the slot to take when \cond does
- * not hold, and x9 is the word of the other one.
+ * The two ways a condition goes. \branch is what branches if it holds, up to where to.
+ * _pc points at the two slots, the one to take if it does first.
  */
-.macro chain_if cond
-    b.\cond 1f
-    ldr _pc, [_pc]
+.macro chain_if branch:vararg
+    \branch 1f
+    ldr _pc, [_pc, #8]
     chain
-1:  mov _pc, x9
+1:  ldr _pc, [_pc]
     chain
 .endm
 
@@ -86,7 +87,7 @@ out_of_blocks:
  * Code stream: [gadget][slot]
  */
 .gadget branch
-    ldr _pc, [_pc]
+    mov _pc, _ops
     chain
 
 /*
@@ -95,9 +96,12 @@ out_of_blocks:
  */
 .macro make_bcond cond, args:vararg
 .gadget bcond_\cond
-    ldr x9, [_pc], #8
     load_flags
-    chain_if \cond
+    b.\cond 1f
+    ldr _pc, [_pc]
+    chain
+1:  mov _pc, _ops
+    chain
 .endm
 for_each_condition make_bcond
 
@@ -105,25 +109,30 @@ for_each_condition make_bcond
  * SUBS, or CMP, and the B.cond after it: the commonest pair there is.
  * Code stream: [gadget][ops][slot if it holds][slot if not]
  *
- * For an immediate or a register, 64 bits or 32, with the result kept or not.
+ * For an immediate or a register, 64 bits or 32, with the result kept or not. And
+ * for the two registers the other way round, `ger`, so that the one that the
+ * instruction before has made is the one that _value is: a comparison of something
+ * with what was just loaded is as common as of that with something.
  */
 .macro make_compare cond, name, kind, w, keep
 .gadget \name\()_bcond_\cond
-    ldp x8, x9, [_pc], #16
-    ldr x10, [_cpu, w8, uxtw]
+    first
     .ifc \kind,imm
-        asr x11, x8, #48
+        asr x11, _ops, #48
     .else
-        ubfx x11, x8, #32, #8
-        ldr x11, [_cpu, x11, lsl #3]
+        second x11
     .endif
-    subs \w\()10, \w\()10, \w\()11
+    .ifc \kind,ger
+        subs \w\()10, \w\()11, \w\()10
+    .else
+        subs \w\()10, \w\()10, \w\()11
+    .endif
     .if \keep
-        ubfx x12, x8, #40, #8
-        str x10, [_cpu, x12, lsl #3]
+        ubfx x12, _ops, #40, #8
+        str _value, [_cpu, x12, lsl #3]
     .endif
     store_flags
-    chain_if \cond
+    chain_if b.\cond
 .endm
 for_each_condition make_compare, fused_cmp,        imm, x, 0
 for_each_condition make_compare, fused_cmp32,      imm, w, 0
@@ -131,6 +140,8 @@ for_each_condition make_compare, fused_subs,       imm, x, 1
 for_each_condition make_compare, fused_subs32,     imm, w, 1
 for_each_condition make_compare, fused_cmp_reg,    reg, x, 0
 for_each_condition make_compare, fused_cmp32_reg,  reg, w, 0
+for_each_condition make_compare, fused_cmp_ger,    ger, x, 0
+for_each_condition make_compare, fused_cmp32_ger,  ger, w, 0
 for_each_condition make_compare, fused_subs_reg,   reg, x, 1
 for_each_condition make_compare, fused_subs32_reg, reg, w, 1
 
@@ -143,16 +154,15 @@ for_each_condition make_compare, fused_subs32_reg, reg, w, 1
  */
 .macro make_and_compare cond, args:vararg
 .gadget fused_and_cmp32_bcond_\cond
-    ldp x8, x12, [_pc], #16
-    ldr x9, [_pc], #8
-    ldr x10, [_cpu, w8, uxtw]
+    first
+    ldr x12, [_pc], #8
     and x10, x10, x12
-    ubfx x12, x8, #40, #8
-    str x10, [_cpu, x12, lsl #3]
-    lsr x11, x8, #48
+    ubfx x12, _ops, #40, #8
+    str _value, [_cpu, x12, lsl #3]
+    lsr x11, _ops, #48
     cmp w10, w11
     store_flags
-    chain_if \cond
+    chain_if b.\cond
 .endm
 .irp cond, eq, cs, hi, ge, gt
     make_and_compare \cond
@@ -164,13 +174,8 @@ for_each_condition make_compare, fused_subs32_reg, reg, w, 1
  */
 .macro make_cbz name, w
 .gadget \name
-    ldp x8, x9, [_pc], #16
-    ldr \w\()10, [_cpu, x8]
-    cbz x10, 1f
-    ldr _pc, [_pc]
-    chain
-1:  mov _pc, x9
-    chain
+    first
+    chain_if cbz \w\()10,
 .endm
 make_cbz cbz_64, x
 make_cbz cbz_32, w
@@ -180,15 +185,10 @@ make_cbz cbz_32, w
  * Code stream: [gadget][ops, with the bit as the immediate][slot if clear][slot if set]
  */
 .gadget tbz
-    ldp x8, x9, [_pc], #16
-    ldr x10, [_cpu, w8, uxtw]
-    lsr x11, x8, #48
+    first
+    lsr x11, _ops, #48
     lsr x10, x10, x11
-    tbz w10, #0, 1f
-    ldr _pc, [_pc]
-    chain
-1:  mov _pc, x9
-    chain
+    chain_if tbz w10, #0,
 
 /*
  * Calls. What a RET needs to go straight on is in the call's own code stream,
@@ -196,7 +196,8 @@ make_cbz cbz_32, w
  *
  *   [this block's code][return address][slot of the return site]
  *
- * \ret holds the return address already, for x30.
+ * It points at the second of them, as _pc does then. \ret holds the return address
+ * already, for x30.
  */
 .macro remember_call ret
     str \ret, [_cpu, #(CPU_x0 + 30*8)]
@@ -210,9 +211,9 @@ make_cbz cbz_32, w
  * Code stream: [gadget][this block's code][return address][slot of the return site][slot]
  */
 .gadget branch_link
-    ldr x8, [_pc, #8]
+    ldr x8, [_pc]
     remember_call x8
-    ldr _pc, [_pc, #24]
+    ldr _pc, [_pc, #16]
     chain
 
 /*
@@ -272,8 +273,7 @@ to_address:
  * Code stream: [gadget][where Rn is]
  */
 .gadget branch_reg
-    ldr x8, [_pc]
-    ldr x10, [_cpu, x8]
+    first
     chain_to_address
 
 /*
@@ -283,26 +283,26 @@ to_address:
  * Rn is read first, because it may be x30.
  */
 .gadget branch_link_reg
-    ldr x8, [_pc, #8]
-    ldr x9, [_pc, #24]
+    ldr x9, [_pc, #16]
     ldr x10, [_cpu, x9]
+    ldr x8, [_pc]
     remember_call x8
     chain_to_address
 
 /*
  * RET
- * Code stream: [gadget]
+ * Code stream: [gadget][where x30 is]
  *
  * To the call this thread made from there, if it remembers one. A return is not
  * counted: whatever returns for ever also branches.
  */
 .gadget ret
-    ldr x10, [_cpu, #(CPU_x0 + 30*8)]
+    first
     ubfx x12, x10, #4, #12
     add x13, _cpu, x12, lsl #3
     ldr x14, [x13, #LOCAL_ret_cache]
     cbz x14, ret_elsewhere
-    ldp x9, x11, [x14, #8]          // the return address, and its slot
+    ldp x9, x11, [x14]              // the return address, and its slot
     cmp x9, x10
     b.ne ret_elsewhere
     mov _pc, x11
@@ -311,7 +311,7 @@ to_address:
     gret
 ret_unchained:
     // The slot is the calling block's, so that is the one to chain it from.
-    ldr x8, [x14]
+    ldr x8, [x14, #-8]
     str x8, [_cpu, #LOCAL_last_code]
     b unchained
 ret_elsewhere:
@@ -322,40 +322,31 @@ ret_elsewhere:
  * Code stream: [gadget][next pc]
  */
 .gadget svc
-    ldr x8, [_pc]
-    str x8, [_cpu, #CPU_pc]
+    str _ops, [_cpu, #CPU_pc]
     mov w0, #INT_SYSCALL
     b fiber_exit
 
 /*
  * CSEL, CSINC, CSINV and CSNEG: one gadget per operation and condition, as the
- * branches have below and for the same reason -- the decoder knows the
- * condition, so a jump table on it is an indirect branch for nothing.
- * Code stream: [gadget addr][rd | rn<<16 | rm<<32][width]
+ * branches have and for the same reason -- the decoder knows the condition, so a
+ * jump table on it is an indirect branch for nothing. AL and NV are the decoder's.
+ * Code stream: [gadget][ops][the mask of the result, all ones or the low half]
  *
- * The three operands are offsets from _cpu rather than register numbers, so
- * XZR needs no test: a source of 31 names `fiber_frame.zero`, which is what half
- * the uses of this family are (CSET is CSINC Xd, XZR, XZR). A destination of 31,
- * and AL and NV, are the decoder's. `width` is the mask of the result, all ones
- * or the low half; the operation is done at 64 bits either way, since none of the
- * four carries downwards.
+ * The operation is done at 64 bits either way, since none of the four carries
+ * downwards.
  *
  * These were four gadgets of thirty instructions each until 2026-12-25.
  */
 .macro make_select op
 .irp cond, eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le
 .gadget \op\()_\cond
-    ldp x8, x9, [_pc], #16
-    and x10, x8, #0xffff
-    ubfx x11, x8, #16, #16
-    ubfx x12, x8, #32, #16
-    ldr x14, [_cpu, x11]
-    ldr x15, [_cpu, x12]
+    first
+    second x11
+    ldr x13, [_pc], #8
     load_flags
-    \op x14, x14, x15, \cond
-    and x14, x14, x9
-    str x14, [_cpu, x10]
-    gret
+    \op x10, x10, x11, \cond
+    and x10, x10, x13
+    result
 .endr
 .endm
 
@@ -374,7 +365,7 @@ make_select csneg
  * at the return address.
  *
  * Code stream layout:  [&gadget_prebuilt_entry][spec_fn ptr]
- * On entry _pc points at the spec_fn ptr slot (gret post-incremented past us).
+ * On entry _ops is spec_fn, and callee-saved.
  *
  * The prebuilt gadget covers a whole leaf function (entry .. ret), so it resumes
  * the guest at the return address = guest LR (x30), i.e. it emulates the ret.
@@ -384,11 +375,10 @@ make_select csneg
  * spec_fn is called with C ABI args (cpu, tlb-original-ptr).
  */
 .gadget prebuilt_entry
-    ldr x19, [_pc]              // x19 = spec_fn ptr
     save_c                      // preserve host caller-saved regs (x0-x18,lr)
     mov x0, _cpu                // arg0 = cpu_state*
     sub x1, _tlb, #TLB_entries  // arg1 = original tlb* (undo the +TLB_entries)
-    blr x19                     // spec_fn(cpu, tlb)
+    blr _ops                    // spec_fn(cpu, tlb)
     restore_c
     ldr x8, [_cpu, #(CPU_x0 + 30*8)]  // guest x30 (LR) = return address
     str x8, [_cpu, #CPU_pc]     // guest PC = LR (emulate ret)

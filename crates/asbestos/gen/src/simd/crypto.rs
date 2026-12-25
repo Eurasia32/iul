@@ -68,7 +68,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
             return Some(DECODED);
         }
         let gadget = TABLE[op as usize][len as usize - 1][q as usize];
-        g.op(gadget, slot::vector(rn as u32), slot::vector(rm as u32) / 2, slot::vector(rd as u32) / 2, 0);
+        g.start(gadget, slot::ops(slot::vector(rn as u32), slot::vector(rm as u32) / 2, slot::vector(rd as u32) / 2, 0));
         return Some(DECODED);
     }
 

@@ -298,6 +298,13 @@ gadgets! {
     gadget_fused_cmp32_bcond_hi,
     gadget_fused_cmp32_bcond_mi,
     gadget_fused_cmp32_bcond_vs,
+    gadget_fused_cmp32_ger_bcond_cs,
+    gadget_fused_cmp32_ger_bcond_eq,
+    gadget_fused_cmp32_ger_bcond_ge,
+    gadget_fused_cmp32_ger_bcond_gt,
+    gadget_fused_cmp32_ger_bcond_hi,
+    gadget_fused_cmp32_ger_bcond_mi,
+    gadget_fused_cmp32_ger_bcond_vs,
     gadget_fused_cmp32_reg_bcond_cs,
     gadget_fused_cmp32_reg_bcond_eq,
     gadget_fused_cmp32_reg_bcond_ge,
@@ -312,6 +319,13 @@ gadgets! {
     gadget_fused_cmp_bcond_hi,
     gadget_fused_cmp_bcond_mi,
     gadget_fused_cmp_bcond_vs,
+    gadget_fused_cmp_ger_bcond_cs,
+    gadget_fused_cmp_ger_bcond_eq,
+    gadget_fused_cmp_ger_bcond_ge,
+    gadget_fused_cmp_ger_bcond_gt,
+    gadget_fused_cmp_ger_bcond_hi,
+    gadget_fused_cmp_ger_bcond_mi,
+    gadget_fused_cmp_ger_bcond_vs,
     gadget_fused_cmp_reg_bcond_cs,
     gadget_fused_cmp_reg_bcond_eq,
     gadget_fused_cmp_reg_bcond_ge,
@@ -803,6 +817,17 @@ pub static FUSED_CMP_REG_BCOND: [Gadget; 7] = [
     gadget_fused_cmp_reg_bcond_gt,
 ];
 
+/// The same, compared the other way round: the first source is what is subtracted.
+pub static FUSED_CMP_GER_BCOND: [Gadget; 7] = [
+    gadget_fused_cmp_ger_bcond_eq,
+    gadget_fused_cmp_ger_bcond_cs,
+    gadget_fused_cmp_ger_bcond_mi,
+    gadget_fused_cmp_ger_bcond_vs,
+    gadget_fused_cmp_ger_bcond_hi,
+    gadget_fused_cmp_ger_bcond_ge,
+    gadget_fused_cmp_ger_bcond_gt,
+];
+
 /// And with the result kept.
 pub static FUSED_SUBS_REG_BCOND: [Gadget; 7] = [
     gadget_fused_subs_reg_bcond_eq,
@@ -823,6 +848,17 @@ pub static FUSED_CMP32_REG_BCOND: [Gadget; 7] = [
     gadget_fused_cmp32_reg_bcond_hi,
     gadget_fused_cmp32_reg_bcond_ge,
     gadget_fused_cmp32_reg_bcond_gt,
+];
+
+/// The same, compared the other way round: the first source is what is subtracted.
+pub static FUSED_CMP32_GER_BCOND: [Gadget; 7] = [
+    gadget_fused_cmp32_ger_bcond_eq,
+    gadget_fused_cmp32_ger_bcond_cs,
+    gadget_fused_cmp32_ger_bcond_mi,
+    gadget_fused_cmp32_ger_bcond_vs,
+    gadget_fused_cmp32_ger_bcond_hi,
+    gadget_fused_cmp32_ger_bcond_ge,
+    gadget_fused_cmp32_ger_bcond_gt,
 ];
 
 /// And with the result kept.

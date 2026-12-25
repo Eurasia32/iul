@@ -159,6 +159,8 @@ struct State {
     last_insn: u32,
     tlb: *mut ffi::tlb,
     b_follow_depth: u32,
+    /// The place whose value `_value` is when the next gadget starts, if there is one.
+    in_value: Option<u64>,
 }
 
 impl Builder {
@@ -175,6 +177,7 @@ impl Builder {
             last_insn: 0,
             tlb: std::ptr::null_mut(),
             b_follow_depth: 0,
+            in_value: None,
         })
     }
 
@@ -203,6 +206,7 @@ impl Builder {
     #[cfg(test)]
     fn clear(&mut self) {
         self.0.code.clear();
+        self.0.in_value = None;
     }
 
     /// Make the block and hand it over: resolve the jump slots, fill in the
@@ -319,14 +323,51 @@ impl Gen<'_> {
     /// its operand word. See `emu_tlb::access::SlowFn`; the signature is
     /// checked here, where the function becomes a code-stream word.
     pub fn slow_call(&mut self, f: emu_tlb::access::SlowFn, arg: u64) {
-        self.gadget(gadgets::gadget_slow_call);
-        self.emit(f as usize as u64);
+        self.start(gadgets::gadget_slow_call, f as usize as u64);
         self.emit(arg);
     }
 
-    /// A gadget address, which is the common case of [`Gen::emit`].
+    /// A gadget whose first word is one that something else emits, a slot or the
+    /// block's own code. Every gadget has a word: the one before it loads that too.
     pub fn gadget(&mut self, g: Gadget) {
         self.emit(g as usize as u64);
+        self.left_in_value(None);
+    }
+
+    /// A gadget and the first of its words.
+    ///
+    /// If the gadget begins with the load of its first source into `_value`, and that is
+    /// there already, it is entered after the load: see `_value` in `gadgets.h`.
+    pub fn start(&mut self, gadget: Gadget, word: u64) {
+        // SAFETY: it is one.
+        unsafe { self.start_at(gadget as usize as u64, word) };
+    }
+
+    /// The same for a gadget that has no name, which is where it is.
+    ///
+    /// # Safety
+    /// There is a gadget at `gadget`.
+    pub(crate) unsafe fn start_at(&mut self, gadget: u64, word: u64) {
+        // SAFETY: the caller's contract.
+        let there = self.is_in_value(word & 0xffff_ffff) && unsafe { loads_first(gadget) };
+        self.emit(gadget + if there { INSTRUCTION } else { 0 });
+        self.emit(word);
+        self.left_in_value(None);
+    }
+
+    /// The gadget just emitted ends with `_value` being what is at `place`.
+    pub fn left_in_value(&mut self, place: Option<u64>) {
+        self.m().in_value = place;
+    }
+
+    /// The two sources of an operation that has the same answer with them exchanged:
+    /// first the one that is in `_value`.
+    pub fn either_first(&self, first: u64, second: u64) -> (u64, u64) {
+        if self.is_in_value(second) { (second, first) } else { (first, second) }
+    }
+
+    pub fn is_in_value(&self, place: u64) -> bool {
+        self.s().in_value == Some(place)
     }
 
     /// `Xd = value`, for an instruction whose result is known when it is compiled.
@@ -339,25 +380,24 @@ impl Gen<'_> {
 
     /// The same, somewhere that is not a general register.
     pub fn constant_at(&mut self, dest: u64, value: u64) {
-        self.gadget(gadgets::gadget_mov_const);
-        self.emit(dest);
+        self.start(gadgets::gadget_mov_const, dest);
         self.emit(value);
+        self.left_in_value(Some(dest));
     }
 
-    /// A gadget and its operand word: see [`slot::ops`].
+    /// An operation whose result is in a general register: a gadget that ends with
+    /// `result`, and its operand word, for which see [`slot::ops`].
     pub fn op(&mut self, gadget: Gadget, first: u64, second: u64, dest: u64, imm: u16) {
-        self.gadget(gadget);
-        self.emit(slot::ops(first, second, dest, imm));
+        self.start(gadget, slot::ops(first, second, dest, imm));
+        self.left_in_value(Some(dest));
     }
 
     /// End the block with an interrupt, pointing the guest's pc at the
     /// instruction that caused it so a signal handler sees the right address.
     pub fn interrupt(&mut self, which: c_int) {
         let pc = self.orig_ip();
-        self.gadget(gadgets::gadget_set_pc);
-        self.emit(pc);
-        self.gadget(gadgets::gadget_interrupt);
-        self.emit(which as u64);
+        self.start(gadgets::gadget_set_pc, pc);
+        self.start(gadgets::gadget_interrupt, which as u64);
     }
 
     /// End the block by leaving the interpreter, at whatever address the decoder
@@ -365,8 +405,7 @@ impl Gen<'_> {
     /// been invalidated first.
     pub fn exit(&mut self) -> c_int {
         let ip = self.ip();
-        self.gadget(gadgets::gadget_exit);
-        self.emit(ip);
+        self.start(gadgets::gadget_exit, ip);
         BLOCK_ENDS
     }
 
@@ -406,9 +445,12 @@ impl Gen<'_> {
     /// End the block on a condition: `gadget`, its operands, and where it goes
     /// if the condition holds and if not.
     pub fn conditional(&mut self, gadget: Gadget, operands: &[u64], holds: u64, not: u64) -> c_int {
-        self.gadget(gadget);
-        for &w in operands {
-            self.emit(w);
+        match operands.split_first() {
+            Some((&word, more)) => {
+                self.start(gadget, word);
+                more.iter().for_each(|&w| self.emit(w));
+            }
+            None => self.gadget(gadget),
         }
         self.jump_slot(holds);
         self.jump_slot(not);
@@ -454,6 +496,30 @@ impl Gen<'_> {
         st.b_follow_depth += 1;
         true
     }
+}
+
+/// The size of an instruction of the host.
+const INSTRUCTION: u64 = 4;
+
+/// Whether a gadget begins with the load of its first source into `_value`, `first` in
+/// `gadgets.h`, and can so be entered after it.
+///
+/// Its first instruction is what says so, and not a list here: a gadget that is changed
+/// to begin otherwise is then entered at its beginning, and not after something else.
+///
+/// # Safety
+/// There is a gadget at `gadget`, which is code, so an instruction can be read there.
+#[cfg(not(test))]
+unsafe fn loads_first(gadget: u64) -> bool {
+    // LDR X10, [X1, W22, UXTW]
+    const FIRST: u32 = 0xf876_482a;
+    unsafe { (gadget as *const u32).read() == FIRST }
+}
+
+/// The stand-ins for the gadgets have no such instruction, so here they all do.
+#[cfg(test)]
+unsafe fn loads_first(_gadget: u64) -> bool {
+    true
 }
 
 /// An instruction word read through the software TLB, which is

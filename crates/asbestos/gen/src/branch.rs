@@ -35,8 +35,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
     // leaves the block.
     if insn & 0xffe0_001f == 0xd400_0001 {
         let next = g.ip();
-        g.gadget(gadget_svc);
-        g.emit(next);
+        g.start(gadget_svc, next);
         g.interrupt(crate::int::SYSCALL);
         return BLOCK_ENDS;
     }
@@ -164,11 +163,8 @@ fn branch_reg(g: &mut Gen, insn: u32) -> c_int {
             g.emit(slot::source(rn));
         }
         // Only a return through the link register is likely to be to a call.
-        2 if rn == 30 => g.gadget(gadget_ret),
-        0 | 2 => {
-            g.gadget(gadget_branch_reg);
-            g.emit(slot::source(rn));
-        }
+        2 if rn == 30 => g.start(gadget_ret, slot::source(rn)),
+        0 | 2 => g.start(gadget_branch_reg, slot::source(rn)),
         // 4 and 5 are `ERET` and `DRPS`, which are EL1 and above.
         _ => return g.undefined(),
     }

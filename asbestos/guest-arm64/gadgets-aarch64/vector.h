@@ -24,29 +24,29 @@
 .endm
 
 .macro vector_begin
-    ldp x8, x9, [_pc], #16
-    ldr q1, [_cpu, w8, uxtw]
+    ldr q1, [_cpu, w22, uxtw]
 .endm
 .macro vector_second
-    ubfx x11, x8, #32, #8
+    ubfx x11, _ops, #32, #8
     ldr q2, [_cpu, x11, lsl #4]
 .endm
 .macro vector_third
-    lsr x13, x8, #48
+    lsr x13, _ops, #48
     ldr q3, [_cpu, x13, lsl #4]
 .endm
 /* Where v0 goes, and what is there if it is an operand too. */
 .macro vector_kept
-    ubfx x12, x8, #40, #8
+    ubfx x12, _ops, #40, #8
     ldr q0, [_cpu, x12, lsl #4]
 .endm
 .macro vector_end_kept
+    step
     str q0, [_cpu, x12, lsl #4]
     jump x9
     .p2align 4
 .endm
 .macro vector_end
-    ubfx x12, x8, #40, #8
+    ubfx x12, _ops, #40, #8
     vector_end_kept
 .endm
 
@@ -84,14 +84,11 @@
 .macro to_general op:vararg
     vector_begin
     \op
-    ubfx x12, x8, #40, #8
-    str x10, [_cpu, x12, lsl #3]
-    jump x9
+    result
     .p2align 4
 .endm
 .macro from_general op:vararg
-    ldp x8, x9, [_pc], #16
-    ldr x10, [_cpu, w8, uxtw]
+    first
     \op
     vector_end
 .endm
@@ -100,19 +97,19 @@
     vector_second
     \op
     store_flags
-    jump x9
+    gret
     .p2align 4
 .endm
 .macro compare_zero op:vararg
     vector_begin
     \op
     store_flags
-    jump x9
+    gret
     .p2align 4
 .endm
 .macro by_amount op:vararg
     vector_begin
-    lsr x11, x8, #48
+    lsr x11, _ops, #48
     dup v2.16b, w11
     \op
     vector_end
@@ -129,8 +126,7 @@
  */
 .macro make_vector_move bits, r
 .gadget vector_move_\bits
-    ldp x8, x9, [_pc], #16
-    ldr \r\()0, [_cpu, w8, uxtw]
+    ldr \r\()0, [_cpu, w22, uxtw]
     vector_end
 .endm
 make_vector_move 8, b
@@ -145,11 +141,10 @@ make_vector_move 128, q
  */
 .macro make_insert bits, load, store, r
 .gadget vector_insert_\bits
-    ldp x8, x9, [_pc], #16
-    \load \r, [_cpu, w8, uxtw]
-    lsr x12, x8, #48
+    \load \r, [_cpu, w22, uxtw]
+    lsr x12, _ops, #48
     \store \r, [_cpu, x12]
-    jump x9
+    gret
 .endm
 make_insert 8, ldrb, strb, w10
 make_insert 16, ldrh, strh, w10
@@ -159,8 +154,7 @@ make_insert 64, ldr, str, x10
 /* An element into all of them: DUP, and the second operand of an instruction by element. */
 .macro make_replicate arrangement
 .gadget vector_replicate_\arrangement
-    ldp x8, x9, [_pc], #16
-    add x11, _cpu, w8, uxtw
+    add x11, _cpu, w22, uxtw
     ld1r {v0.\arrangement}, [x11]
     vector_end
 .endm
@@ -170,10 +164,9 @@ make_insert 64, ldr, str, x10
 
 /* MOVI, FMOV. Code stream: [gadget][where][the lower half][the upper half] */
 .gadget vector_constant
-    ldp x8, x10, [_pc], #16
-    ldr x11, [_pc], #8
-    add x12, _cpu, x8
-    stp x10, x11, [x12]
+    ldp x8, x11, [_pc], #16
+    add x12, _cpu, _ops
+    stp x8, x11, [x12]
     gret
 
 /*
@@ -182,9 +175,9 @@ make_insert 64, ldr, str, x10
  */
 .macro make_shift_insert arrangement, bytes
 .gadget vector_shift_insert_\arrangement
-    ldp x8, x13, [_pc], #16
-    ldr q1, [_cpu, w8, uxtw]
-    lsr x11, x8, #48
+    ldr x13, [_pc], #8
+    vector_begin
+    lsr x11, _ops, #48
     dup v2.16b, w11
     ushl v1.\arrangement, v1.\arrangement, v2.\arrangement
     dup v2.2d, x13
@@ -201,9 +194,9 @@ make_shift_insert 2s, 8b
 make_shift_insert 4s, 16b
 make_shift_insert 2d, 16b
 .gadget vector_shift_insert_1d
-    ldp x8, x13, [_pc], #16
-    ldr q1, [_cpu, w8, uxtw]
-    lsr x11, x8, #48
+    ldr x13, [_pc], #8
+    vector_begin
+    lsr x11, _ops, #48
     dup v2.16b, w11
     ushl d1, d1, d2
     fmov d2, x13
@@ -225,9 +218,8 @@ make_shift_insert 2d, 16b
 .endm
 .macro make_table_op op, registers, arrangement, list:vararg
 .gadget vector_\op\()_\registers\()_\arrangement
-    ldp x8, x9, [_pc], #16
-    add x10, _cpu, w8, uxtw
-    ld1 {\list}, [x10]
+    add x8, _cpu, w22, uxtw
+    ld1 {\list}, [x8]
     vector_second
     vector_kept
     \op v0.\arrangement, {\list}, v2.\arrangement
@@ -260,11 +252,9 @@ make_table 4, v4.16b, v5.16b, v6.16b, v7.16b
  */
 .irp cond, eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le
 .gadget unless_\cond
-    ldp x8, x9, [_pc], #16
     load_flags
     b.\cond 1f
-    str w8, [_cpu, #CPU_nzcv]
-    ldr x9, [_pc, #8]
+    str w22, [_cpu, #CPU_nzcv]
     add _pc, _pc, #16
-1:  jump x9
+1:  gret
 .endr

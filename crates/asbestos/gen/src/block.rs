@@ -65,6 +65,5 @@ pub(crate) fn gen_end(st: &crate::State) -> Option<std::ptr::NonNull<ffi::fiber_
 /// is a word; the gadget is what calls it.
 pub(crate) fn gen_prebuilt_block(b: &mut crate::Builder, spec_fn: SpecFn) {
     let mut g = b.decoder();
-    g.gadget(gadget_prebuilt_entry);
-    g.emit(spec_fn as usize as u64);
+    g.start(gadget_prebuilt_entry, spec_fn as usize as u64);
 }

@@ -52,9 +52,14 @@ pub(crate) fn subs_imm_bcond(g: &mut Gen, sf: u32, rd: u32, rn: u32, imm: i64) -
 
 /// `CMP`/`SUBS` of two places, followed by `B.cond`.
 pub(crate) fn subs_reg_bcond(g: &mut Gen, wide: bool, first: u64, second: u64, dest: u64) -> Option<i32> {
+    // Without a result there is one for the second register being in `_value`.
+    let turned = g.is_in_value(second) && !g.is_in_value(first) && dest == slot::dest(31);
+    let (first, second) = if turned { (second, first) } else { (first, second) };
     let table = match (wide, dest != slot::dest(31)) {
+        (true, false) if turned => &FUSED_CMP_GER_BCOND,
         (true, false) => &FUSED_CMP_REG_BCOND,
         (true, true) => &FUSED_SUBS_REG_BCOND,
+        (false, false) if turned => &FUSED_CMP32_GER_BCOND,
         (false, false) => &FUSED_CMP32_REG_BCOND,
         (false, true) => &FUSED_SUBS32_REG_BCOND,
     };

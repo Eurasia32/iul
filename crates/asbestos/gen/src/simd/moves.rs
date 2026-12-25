@@ -88,11 +88,11 @@ fn imm5_lane(imm5: u32) -> Option<(u32, u32)> {
 
 /// Part of a register, `1 << log2` bytes at `place`, as the whole of `d`.
 pub(super) fn whole(g: &mut Gen, log2: u32, place: u64, d: u32) {
-    g.op(MOVE[log2 as usize], place, 0, slot::vector(d) / 2, 0);
+    g.start(MOVE[log2 as usize], slot::ops(place, 0, slot::vector(d) / 2, 0));
 }
 
 fn insert(g: &mut Gen, log2: u32, from: u64, to: u64) {
-    g.op(INSERT[log2 as usize], from, 0, 0, to as u16);
+    g.start(INSERT[log2 as usize], slot::ops(from, 0, 0, to as u16));
 }
 
 pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
@@ -124,7 +124,7 @@ fn copies(g: &mut Gen, insn: u32) -> Option<c_int> {
         // `DUP` of an element, and of a general register. There is no `.1d`.
         0 | 1 if size != 3 || q != 0 => {
             let from = if imm4 == 0 { element(n, index) } else { slot::source(n) };
-            g.op(REPLICATE[(2 * size + q).min(6) as usize], from, 0, slot::vector(d) / 2, 0);
+            g.start(REPLICATE[(2 * size + q).min(6) as usize], slot::ops(from, 0, slot::vector(d) / 2, 0));
         }
         // `INS` of a general register.
         3 if q != 0 => insert(g, size, slot::source(n), element(d, index)),
@@ -176,14 +176,13 @@ fn choices(g: &mut Gen, insn: u32) -> Option<c_int> {
         0x1e20_0c00 if cond >= 14 => whole(g, 2 + double, slot::vector(n), d),
         0x1e20_0c00 => {
             let gadget = CHOOSE[double as usize][cond as usize];
-            g.op(gadget, slot::vector(n), slot::vector(m) / 2, slot::vector(d) / 2, 0);
+            g.start(gadget, slot::ops(slot::vector(n), slot::vector(m) / 2, slot::vector(d) / 2, 0));
         }
         0x1e20_0400 => {
             // `FCMP`, or `FCMPE` by the same bit.
             let compare = VECTORS.index.find(0x1e20_2000 | double << 22 | insn & 0x10)?;
             if cond < 14 {
-                g.gadget(UNLESS[cond as usize]);
-                g.emit((insn as u64 & 0xf) << 28);
+                g.start(UNLESS[cond as usize], (insn as u64 & 0xf) << 28);
             }
             VECTORS.run(g, compare, slot::vector(n), slot::vector(m), 0, 0);
         }
