@@ -12,9 +12,13 @@
 //!   the page before, which did not change at all: the first call was right, for it came
 //!   back from the handler to the second page, and the next one faulted.
 //!
+//! - `raced`: four threads branch to the page at once. Each gets the signal with the page's
+//!   address, whichever of them has mapped it by then.
+//!
 //! The handler has no `IC IVAU` to do. Linux makes the caches agree when it maps a page
 //! that may be executed.
 
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
 
 use guest_tests::{Harness, check};
@@ -147,10 +151,69 @@ fn runs_on(at: usize) -> i32 {
     answer(&[(first, 10), (faults, 1), (second, 10), (after, 1), (third, 11), (fourth, 12), (FAULTS.load(SeqCst), 2)])
 }
 
+/// The page is there once the first thread that asks has made it.
+extern "C" fn map_it_once(_s: i32, info: *mut libc::siginfo_t, _c: *mut libc::c_void) {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    static BEGUN: AtomicUsize = AtomicUsize::new(0);
+    // SAFETY: the kernel's siginfo.
+    let at = unsafe { (*info).si_addr() } as usize;
+    if at != AT.load(SeqCst) {
+        // SAFETY: may be called here.
+        unsafe { libc::_exit(101) };
+    }
+    if BEGUN.swap(at, SeqCst) != at {
+        // Made elsewhere and moved, so that no thread finds it half written.
+        // SAFETY: a page of its own, to where nothing can be read.
+        unsafe {
+            let made = libc::mmap(std::ptr::null_mut(), PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as usize;
+            code_page(made, 0, &returns(VALUE.load(SeqCst) as u16));
+            let moved = libc::mremap(made as *mut _, PAGE, PAGE, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, at);
+            assert_eq!(moved as usize, at);
+        }
+        MADE.store(at, SeqCst);
+    }
+    while MADE.load(SeqCst) != at {
+        std::hint::spin_loop();
+    }
+}
+
+fn raced(_: usize) -> i32 {
+    const ROUNDS: usize = 300;
+    // Kept, or the threads' stacks would go there.
+    // SAFETY: a mapping of its own.
+    let at = unsafe { libc::mmap(std::ptr::null_mut(), ROUNDS * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) } as usize;
+    VALUE.store(13, SeqCst);
+    let (start, end) = (Barrier::new(4), Barrier::new(4));
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let (start, end) = (&start, &end);
+                s.spawn(move || {
+                    let mut wrong = 0;
+                    for page in (0..ROUNDS).map(|i| at + i * PAGE) {
+                        if i == 0 {
+                            AT.store(page, SeqCst);
+                        }
+                        start.wait();
+                        wrong += (call(page) != 13) as i32;
+                        end.wait();
+                    }
+                    wrong
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum::<i32>().min(99)
+    })
+}
+
 fn main() {
     let mut t = Harness::new();
-    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 3] =
-        [("unmapped", map_it, unmapped), ("prot-none", let_it_be_read, prot_none), ("runs-on", map_it, runs_on)];
+    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 4] = [
+        ("unmapped", map_it, unmapped),
+        ("prot-none", let_it_be_read, prot_none),
+        ("runs-on", map_it, runs_on),
+        ("raced", map_it_once, raced),
+    ];
     for (name, handler, case) in cases {
         t.group(name);
         let r = in_child(handler, case);
