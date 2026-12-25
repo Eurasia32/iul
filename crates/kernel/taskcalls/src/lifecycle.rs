@@ -93,7 +93,7 @@ pub fn blank_task() -> ffi::task {
         signals: std::cell::UnsafeCell::new(kernel_sigqueue::Signals::default()),
         // Set, so that whatever is put in the queue before the task runs is
         // looked at once.
-        attention: std::sync::atomic::AtomicBool::new(true),
+        signal_mirror: kernel_sighand::SignalMirror::new(),
         pause: ffi::cond_t::default(),
         blocking: std::sync::atomic::AtomicBool::new(false),
         // Overwritten by `task_create_` with the uptime; 0 would date the
@@ -204,7 +204,7 @@ pub(super) unsafe fn forked_task(parent: &ffi::task) -> ffi::task {
             // parent's mask into it.
             signals: std::cell::UnsafeCell::new(kernel_sigqueue::Signals::default()),
             // As `blank_task`'s: what it inherits has not been looked at.
-            attention: std::sync::atomic::AtomicBool::new(true),
+            signal_mirror: kernel_sighand::SignalMirror::new(),
             pause: ffi::cond_t::default(),
             blocking: AtomicBool::new(false),
             // `task_create_`'s: the uptime now, not the parent's age.
@@ -539,6 +539,7 @@ pub unsafe fn task_create_at(parent: *mut ffi::task, want: Option<c_int>) -> Res
         // SAFETY: the new queue is this task's and unpublished; the parent is
         // live under `pids_lock`.
         t.signals.get_mut().inherit(unsafe { &*parent.signals.get() });
+        t.signal_mirror.init_held(t.signals.get_mut().held());
     }
     t.ptrace = Some(Box::new(ptrace));
     install_parked_hook();

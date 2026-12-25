@@ -190,6 +190,35 @@ impl Starting {
     }
 }
 
+/// Test-only deterministic failure injection for host thread creation.
+///
+/// Exhausting real host threads (`kern.num_taskthreads` = 16384 on modern
+/// macOS) to trigger `EAGAIN` can hit XNU's `com.apple.kec.pthread` spinlock
+/// timeout and kernel-panic the host. Flipping this switch makes [`start`]
+/// return `false` cleanly without spawning thousands of OS threads.
+#[cfg(feature = "test-hooks")]
+static FAIL_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Force [`start`] (and therefore `clone`/`clone3` and [`task_start`]) to
+/// behave as if the host refused to create another thread.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_spawn_failure_for_test(fail: bool) {
+    FAIL_SPAWN.store(fail, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature = "test-hooks")]
+#[inline]
+fn spawn_failure_injected() -> bool {
+    FAIL_SPAWN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+fn spawn_failure_injected() -> bool {
+    false
+}
+
 /// Start a task on a host thread of its own. `false` when the host will not
 /// make one -- a process may have only so many, 4096 on a Mac -- with the task
 /// as it was.
@@ -202,8 +231,12 @@ pub(crate) unsafe fn start(task: *mut ffi::task) -> bool {
     // once its thread-locals exist. Restored here whatever happens: a caller
     // that is itself a guest thread still needs to be interruptible.
     let saved = util_hostsig::block(&[libc::SIGUSR1]);
-    let starting = Starting(task);
-    let spawned = std::thread::Builder::new().spawn(move || task_thread(starting.task()));
+    let spawned = if spawn_failure_injected() {
+        Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+    } else {
+        let starting = Starting(task);
+        std::thread::Builder::new().spawn(move || task_thread(starting.task()))
+    };
     util_hostsig::restore(&saved);
     // Detached by dropping the handle: nothing joins a guest thread. What a
     // group exit waits for is crates/kernel/hostthreads' count, notified by

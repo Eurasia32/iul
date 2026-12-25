@@ -123,8 +123,38 @@ pub fn sys_madvise(addr: u64, len: u64, advice: c_uint) -> Result<(), Errno> {
     }
     let (refused, covered) = {
         let held = mem_read();
-        let refused = held.extents(first, pages).find_map(|x| refusal(advice, x.flags).map(|e| (x.start, e)));
-        (refused, held.covered(first, pages))
+        let space = held.space();
+        let end = first.saturating_add(pages);
+        let mut refused = None;
+        let mut covered = true;
+        let mut expect = first;
+        for x in held.extents(first, pages) {
+            if x.start != expect {
+                if refused.is_none() {
+                    refused = space
+                        .first_reservation_refusal(expect, x.start - expect, |flags| refusal(advice, flags));
+                }
+                if covered && !space.reserved(expect, x.start) {
+                    covered = false;
+                }
+            }
+            if refused.is_none()
+                && let Some(e) = refusal(advice, x.flags)
+            {
+                refused = Some((x.start, e));
+            }
+            expect = x.start + x.pages;
+        }
+        if expect < end {
+            if refused.is_none() {
+                refused = space
+                    .first_reservation_refusal(expect, end - expect, |flags| refusal(advice, flags));
+            }
+            if covered && !space.reserved(expect, end) {
+                covered = false;
+            }
+        }
+        (refused, covered)
     };
     let end = refused.map_or(first + pages, |(at, _)| at);
     if end > first {

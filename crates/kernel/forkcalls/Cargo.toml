@@ -57,6 +57,7 @@ kernel-futexcalls = { path = "../futexcalls" }
 [dev-dependencies]
 iul = { path = "../../iul" }
 kernel-boot = { path = "../boot" }
+kernel-taskcalls = { path = "../../kernel/taskcalls", features = ["test-hooks"] }
 realfs = { path = "../../fs/realfs" }
 asbestos-gadgets = { path = "../../asbestos/gadgets" }
 kernel-pidfd = { path = "../pidfd" }

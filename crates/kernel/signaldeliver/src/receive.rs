@@ -33,7 +33,6 @@
 //! `rt_sigreturn` has to put back.
 
 use std::ffi::{CStr, c_int};
-use std::sync::atomic::Ordering;
 
 use kernel_pids::PidsGuard;
 use kernel_sigdisp::{Action, Disposition, SIG_DFL};
@@ -449,7 +448,7 @@ fn force_sigsegv(guard: &mut QueueGuard<'_>, sig: c_int) {
 #[inline]
 pub fn nothing_to_receive() -> bool {
     let quiet = taskview::with_current_task(|t| {
-        !t.attention.load(Ordering::Acquire) && !t.ptrace.as_deref().is_some_and(|p| p.is_traced())
+        !t.signal_mirror.attention() && !t.ptrace.as_deref().is_some_and(|p| p.is_traced())
     });
     quiet != Some(false) && taskview::with_current_group(|g| g.stop.engaged()) != Some(true)
 }

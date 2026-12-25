@@ -120,7 +120,19 @@ pub(crate) fn charged(flags: u32) -> bool {
 impl SpaceMut<'_> {
     /// Unmap whatever of the range is mapped. Cannot fail.
     pub fn unmap_always(&mut self, start: u64, pages: u64) {
+        if pages == 0 {
+            return;
+        }
         self.search_from(start + pages - 1, start);
+        self.clear_range(start, pages);
+    }
+
+    /// Clear existing mappings and reservations in `start..start + pages`
+    /// without advancing `mmap_hint` (used when replacing a range in place).
+    pub(crate) fn clear_range(&mut self, start: u64, pages: u64) {
+        if pages == 0 {
+            return;
+        }
         self.remove_reservations(start, pages);
 
         let mut page = start;
@@ -404,8 +416,8 @@ impl SpaceMut<'_> {
             // That was the primary npm segfault on iPhone 8.
             if flags & (ffi::P_READ | ffi::P_WRITE | ffi::P_EXEC) != 0 {
                 // `map_nothing` charges what it maps. A refusal leaves the
-                // pages reserved-only, which is what they were.
-                let _ = self.map_nothing(page, hole_end - page, flags | ffi::P_ANONYMOUS);
+                // pages reserved-only and returns the error to the caller.
+                self.map_nothing(page, hole_end - page, flags | ffi::P_ANONYMOUS)?;
             } else {
                 // And one taken away. A guard page in a writable reservation
                 // nothing had touched was left writable until 2026-12-25.

@@ -177,6 +177,60 @@ fn execute_only(h: &mut Harness) {
     unmap(at, PAGE);
 }
 
+/// `MADV_REMOVE` on private anonymous reservations is `EINVAL`, zero-length
+/// `madvise` inside a reservation is a no-op, and a `MAP_SHARED | MAP_ANONYMOUS`
+/// page overlaid with `MAP_FIXED` shadows the underlying reservation.
+fn madv_remove_on_reservation(h: &mut Harness) {
+    h.group("madv-remove-on-reservation");
+
+    // 1. PROT_NONE reservation (>= 128 MB)
+    let len_none = 256 * MB;
+    let res = map(0, len_none, libc::PROT_NONE, LAZY);
+    let rc = unsafe { libc::madvise(res as *mut libc::c_void, PAGE, libc::MADV_REMOVE) };
+    check!(
+        h,
+        rc == -1 && sys::errno() == libc::EINVAL,
+        "MADV_REMOVE on PROT_NONE private reservation: rc={rc} errno={}",
+        sys::errno()
+    );
+    let rc_zero = unsafe { libc::madvise((res + PAGE) as *mut libc::c_void, 0, libc::MADV_REMOVE) };
+    check!(
+        h,
+        rc_zero == 0,
+        "zero-length MADV_REMOVE inside reservation: rc={rc_zero} errno={}",
+        sys::errno()
+    );
+    // Overlaying a shared anonymous page with MAP_FIXED shadows the reservation.
+    let overlay = map(
+        res + PAGE,
+        PAGE,
+        RW,
+        libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+    );
+    store(overlay, 0x5a);
+    let rc_shared = unsafe { libc::madvise(overlay as *mut libc::c_void, PAGE, libc::MADV_REMOVE) };
+    check!(
+        h,
+        rc_shared == 0 && load(overlay) == 0,
+        "MADV_REMOVE on MAP_SHARED overlay over private reservation: rc={rc_shared} errno={} byte={:#x}",
+        sys::errno(),
+        load(overlay)
+    );
+    unmap(res, len_none);
+
+    // 2. RW | MAP_NORESERVE reservation (> 256 MB)
+    let len_rw = 300 * MB;
+    let res_rw = map(0, len_rw, RW, LAZY);
+    let rc_rw = unsafe { libc::madvise(res_rw as *mut libc::c_void, PAGE, libc::MADV_REMOVE) };
+    check!(
+        h,
+        rc_rw == -1 && sys::errno() == libc::EINVAL,
+        "MADV_REMOVE on RW MAP_NORESERVE private reservation: rc={rc_rw} errno={}",
+        sys::errno()
+    );
+    unmap(res_rw, len_rw);
+}
+
 /// The vDSO's mapping, whose last byte is padding. The whole of it: Linux will
 /// not split a special mapping, so an `mprotect` of part of it is `EINVAL`.
 fn vdso_range() -> (usize, usize) {
@@ -216,6 +270,7 @@ fn main() {
     protection(&mut h);
     sharing(&mut h);
     execute_only(&mut h);
+    madv_remove_on_reservation(&mut h);
     vdso(&mut h);
     std::process::exit(h.finish());
 }

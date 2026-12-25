@@ -32,7 +32,7 @@ impl SpaceMut<'_> {
             return Err(Errno::ENOMEM);
         }
         if !self.space().is_hole(start, pages) {
-            self.unmap_always(start, pages);
+            self.clear_range(start, pages);
         }
         self.reserve(start, pages, flags | ffi::P_ANONYMOUS);
         Ok(())
@@ -216,12 +216,13 @@ impl Space<'_> {
             hint
         };
 
+        let from_top = start >= hole_start;
         // Twice: once from the hint, and once from the top if the hint was
         // below it. A candidate that overlaps a reservation is retried below
         // that reservation, up to ten times.
         for round in 0..2 {
             if round == 1 {
-                if start >= hole_start {
+                if from_top {
                     break;
                 }
                 start = hole_start;

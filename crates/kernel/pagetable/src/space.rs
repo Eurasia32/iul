@@ -95,6 +95,33 @@ impl<'a> Space<'a> {
         self.reserved_until(start, end) == end
     }
 
+    /// The first reservation overlapping `[start, start + pages)` that `check`
+    /// rejects, in address order, returning `(first_overlapping_page, err)`.
+    pub fn first_reservation_refusal<T>(
+        self,
+        start: u64,
+        pages: u64,
+        mut check: impl FnMut(u32) -> Option<T>,
+    ) -> Option<(u64, T)> {
+        if pages == 0 {
+            return None;
+        }
+        let mut best: Option<(u64, T)> = None;
+        for r in self.reservations {
+            if !r.overlaps(start, pages) {
+                continue;
+            }
+            let at = r.start.max(start);
+            if best.as_ref().is_some_and(|(cur, _)| at >= *cur) {
+                continue;
+            }
+            if let Some(err) = check(r.flags) {
+                best = Some((at, err));
+            }
+        }
+        best
+    }
+
     /// The first page of `[start, end)` that no reservation covers, or `end`.
     pub fn reserved_until(self, start: u64, end: u64) -> u64 {
         let mut page = start;

@@ -9,6 +9,9 @@ publish.workspace = true
 name = "taskcalls"
 crate-type = ["rlib"]
 
+[features]
+test-hooks = []
+
 [dependencies]
 util-hostsig = { path = "../../util/hostsig" }
 util-errno = { path = "../../util/errno" }
