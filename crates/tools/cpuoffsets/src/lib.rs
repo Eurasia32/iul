@@ -92,6 +92,10 @@ pub fn text() -> String {
                 "segfault_was_write",
                 offset_of!(cpu_state, segfault_was_write),
             ),
+            (
+                "segfault_was_align",
+                offset_of!(cpu_state, segfault_was_align),
+            ),
             ("fault_code_pc", offset_of!(cpu_state, fault_code_pc)),
             ("poked_ptr", offset_of!(cpu_state, poked_ptr)),
             ("dit", offset_of!(cpu_state, dit)),

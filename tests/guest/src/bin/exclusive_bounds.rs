@@ -8,7 +8,9 @@
 //! translated.
 //!
 //! An exclusive that crosses a sixteen-byte granule is `SIGBUS`, at the address
-//! it named, as it is for the `LSE` atomics (`xpage_probe`) and for `LDXP`.
+//! it named, as it is for the `LSE` atomics (`xpage_probe`) and for `LDXP`. So is
+//! a sixteen-byte `CASP` that is not sixteen-byte aligned, which was `SIGSEGV` at
+//! an address left over from some earlier fault.
 //! One that is unaligned *inside* a granule is not asked about: that depends on
 //! `FEAT_LSE2`.
 
@@ -126,6 +128,19 @@ fn main() {
         let got = outcome(|| f(at));
         check!(h, got == (libc::SIGBUS, at), "{name} across a granule: {got:x?} (want SIGBUS at {at:#x})");
     }
+
+    h.group("casp-unaligned");
+    let at = base as u64 + 0x808;
+    let got = outcome(|| {
+        let mut old = 0u64;
+        // SAFETY: mapped, writable memory; a fault ends the child.
+        unsafe {
+            asm!(".arch_extension lse", "casp x0, x1, x2, x3, [{p}]", p = in(reg) at,
+                inout("x0") old, inout("x1") 0u64 => _, in("x2") 0u64, in("x3") 0u64);
+        }
+        old
+    });
+    check!(h, got == (libc::SIGBUS, at), "casp eight bytes off: {got:x?} (want SIGBUS at {at:#x})");
 
     h.group("a-byte-lock-in-the-last-byte");
     let last = base as u64 + PAGE as u64 - 1;

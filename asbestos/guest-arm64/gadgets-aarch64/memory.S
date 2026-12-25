@@ -2968,56 +2968,58 @@ ld4r_store_64:
     write_bullshit 64, st1_single_d_1
 
 /*
- * LDXR — Load exclusive with exclusive monitor save
- * Code stream: [gadget addr][rt | (size << 8)]
- * Expects _addr = guest address (from calc_addr_imm)
- * Loads value, saves addr+value to cpu excl_addr/excl_val, stores to Rt
+ * LDXR -- load exclusive, arming the monitor with the address and the value.
+ * Code stream: [gadget addr][rt]
+ * Expects _addr = guest address (from calc_addr_imm).
+ *
+ * One gadget per width, because the width decides two things besides the load:
+ * how near the end of a page the access may start, and whether it is aligned
+ * enough to be one access. There was a single gadget until 2026-12-25, which
+ * asked the first question as if every width were four bytes: a byte at the end
+ * of a page faulted when the next page was not there, and a doubleword four
+ * bytes from the end was read past the page it had translated.
+ *
+ * An access that crosses a sixteen-byte granule is an alignment fault, as it is
+ * in `emu_tlb::access`'s `atomic_aligned`, which has the measurement. That also
+ * covers a page crossing, so `read_prep`'s cross-page arm is never taken here.
  */
-.gadget ldxr
-    ldr x22, [_pc]
+.macro make_ldxr name, bits, load, width
+.gadget \name
+    ldr x22, [_pc]              // rt
     add _pc, _pc, #8
-
-    and x23, x22, #0x1f        // rt
-    ubfx x11, x22, #8, #2      // size (0=8b, 1=16b, 2=32b, 3=64b)
-
-    // Inline TLB read - use read_prep for size 32 (we'll handle actual size in load)
+.if \bits > 8
+    and x8, _addr, #15
+    cmp x8, #(16 - \bits / 8)
+    b.hi ldxr_misaligned
+.endif
     mov x24, _addr
-    read_prep 32, ldxr_1
+    read_prep \bits, \name\()_1
+    \load \width\()0, [_addr]
+    mov _addr, x24              // the guest address again
 
-    // Load based on size
-    cmp x11, #3
-    b.eq ldxr_load64
-    cmp x11, #2
-    b.eq ldxr_load32
-    cmp x11, #1
-    b.eq ldxr_load16
-    // size 0: 8-bit
-    ldrb w0, [_addr]
-    b ldxr_done
-ldxr_load16:
-    ldrh w0, [_addr]
-    b ldxr_done
-ldxr_load32:
-    ldr w0, [_addr]
-    b ldxr_done
-ldxr_load64:
-    ldr x0, [_addr]
-
-ldxr_done:
-    mov _addr, x24              // restore _addr
-
-    // Save to exclusive monitor
     str _addr, [_cpu, #CPU_excl_addr]
-    str _tmp, [_cpu, #CPU_excl_val]    // _tmp = x0 = loaded value
+    str _tmp, [_cpu, #CPU_excl_val]
 
-    // Store to Rt (unless Rt == 31 / XZR)
-    cmp x23, #31
+    cmp x22, #31                // XZR: the monitor is armed all the same
     b.eq 1f
     add x9, _cpu, #CPU_x0
-    str _tmp, [x9, x23, lsl #3]
+    str _tmp, [x9, x22, lsl #3]
 1:  gret
+    read_bullshit \bits, \name\()_1
+.endm
 
-    read_bullshit 32, ldxr_1
+make_ldxr ldxrb, 8, ldrb, w
+make_ldxr ldxrh, 16, ldrh, w
+make_ldxr ldxr32, 32, ldr, w
+make_ldxr ldxr64, 64, ldr, x
+
+// SIGBUS at the address the instruction named, which the miss handler has not
+// been asked about: `segfault_was_align` is what says so to the fault handler.
+ldxr_misaligned:
+    str _addr, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
+    mov w8, #1
+    strb w8, [_cpu, #CPU_segfault_was_align]
+    segfault_exit 0
 
 /*
  * LDXP, STXP and CASP are `slow_call`s into `emu_tlb::access` since

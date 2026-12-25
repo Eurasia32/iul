@@ -339,6 +339,7 @@ impl Tlb<'_> {
     /// and is exactly that.
     fn atomic_cas128(self, addr: u64, exp: [u64; 2], des: [u64; 2]) -> Option<([u64; 2], bool)> {
         if !pair16_ok(addr) {
+            self.note_alignment_fault(addr);
             return None;
         }
         let ptr = self.write_ptr(addr)?;
@@ -699,9 +700,10 @@ slow! {
 /// A sixteen-byte access must be aligned and must not straddle a page.
 ///
 /// Both are refusals rather than fallbacks. Real hardware raises an alignment
-/// fault for an unaligned `CASP` or `STXP`, and answering -1 is how the caller
-/// raises the same thing — while doing it anyway would be worse than slow: an
-/// unaligned 128-bit compare-exchange is **not lock-free**, it takes
+/// fault for an unaligned `CASP` or `STXP`, and so does the caller, which
+/// records one -- until 2026-12-25 it did not, and the guest had a `SIGSEGV` at
+/// whatever address the last miss left. Doing it anyway would be worse than
+/// slow: an unaligned 128-bit compare-exchange is **not lock-free**, it takes
 /// libatomic's global lock, so it would silently lose atomicity against a
 /// correctly aligned one from another thread.
 fn pair16_ok(addr: u64) -> bool {
