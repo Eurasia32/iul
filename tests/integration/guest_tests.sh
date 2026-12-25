@@ -360,6 +360,7 @@ run "mmap and mremap semantics" "$IUL" -r "$ROOTFS" /bin/sh -c \
 run "self-modifying code" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/self_modifying'
 run "fault pc" "$IUL" -r "$ROOTFS" /tmp/fault_pc
 run "instruction semantics" "$IUL" -r "$ROOTFS" /tmp/insn_semantics
+run "a load-exclusive touches its own bytes only" "$IUL" -r "$ROOTFS" /tmp/exclusive_bounds
 run "TIOCSPGRP argument rules" "$IUL" -r "$ROOTFS" /tmp/tty_pgrp
 run "terminal hangup" "$IUL" -r "$ROOTFS" /tmp/tty_hangup
 run "vhangup, and what a hangup reaches" "$IUL" -r "$ROOTFS" /tmp/tty_vhangup

@@ -390,6 +390,21 @@ mod tests {
         }
     }
 
+    /// `ISB` ends the block. The instructions after it are fetched again, and a
+    /// block that ran on through one had translated them already.
+    #[test]
+    fn an_isb_ends_the_block() {
+        let ends = |insn: u32| {
+            let mut b = crate::Builder::start(0);
+            decode(&mut b.decoder(), insn) == BLOCK_ENDS
+        };
+        assert!(ends(0xd503_3fdf), "isb");
+        assert!(ends(0xd503_30df), "isb #0: every option is the same barrier");
+        assert!(!ends(0xd503_3bbf), "dmb ish");
+        assert!(!ends(0xd503_3b9f), "dsb ish");
+        assert!(!ends(0xd50b_7520), "ic ivau, x0");
+    }
+
     /// The ID block reads as zero rather than trapping, and the value matters as
     /// much as the fact: zero is the architecture's "this feature is absent",
     /// which is true of every extension this interpreter does not implement.

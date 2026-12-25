@@ -332,6 +332,42 @@ mod tests {
         }
     }
 
+    /// A retired block's **own** exits go back to guest addresses too. A thread
+    /// may be inside it, and its next exit must not run what was retired with it:
+    /// a store that patches its own page retires the block doing the store and
+    /// the block it branches to, and left the branch chained when the first was
+    /// retired first.
+    #[test]
+    fn a_retired_block_jumps_into_nothing() {
+        const FAKE: u64 = 1 << 63;
+        for a_first in [true, false] {
+            let mut c = Cache::new();
+            let (a, b) = (block(0x1000, 0x101f), block(0x1020, 0x103f));
+            // `a` exits to `b` and to itself, a loop that falls out into `b`.
+            let slots = unsafe { (&raw mut (*a).code).cast::<u64>() };
+            unsafe {
+                for (i, target) in [0x1020u64, 0x1000].into_iter().enumerate() {
+                    let slot = slots.add(i);
+                    *slot = FAKE | target;
+                    (*a).jump_ip[i] = slot;
+                    (*a).old_jump_ip[i] = FAKE | target;
+                }
+                let (ha, hb) = (c.insert(a), c.insert(b));
+                c.try_chain(a, b);
+                c.try_chain(a, a);
+                assert_eq!(*slots, (*b).code.as_ptr() as u64, "chained to b");
+                assert_eq!(*slots.add(1), slots as u64, "and to itself");
+                for h in if a_first { [ha, hb] } else { [hb, ha] } {
+                    c.retire(h);
+                }
+                assert_eq!(*slots, FAKE | 0x1020, "a retired first: {a_first}");
+                assert_eq!(*slots.add(1), FAKE | 0x1000, "the loop, a retired first: {a_first}");
+                assert!(c.preds.is_empty());
+                c.free_jetsam();
+            }
+        }
+    }
+
     #[test]
     fn a_range_bigger_than_the_index_walks_the_index() {
         // asbestos_invalidate_range is called with one page by the store path

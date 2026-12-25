@@ -627,3 +627,27 @@ mod preds_tests {
         assert_eq!(p.len(), 0);
     }
 }
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    /// Instructions are four bytes apart, so a table as long as a run of code
+    /// has a slot for each of them. Indexed by the whole address it used one
+    /// slot in four, and a chain was four times as long as its load factor said.
+    #[test]
+    fn every_slot_of_the_address_table_is_used() {
+        let mut c = Cache::new();
+        let slots = c.by_addr.len();
+        for i in 0..slots as u64 {
+            let addr = 0x5555_0000_0000 + 4 * i;
+            let header = Block { addr, end_addr: addr + 3, ..Default::default() };
+            let b = Block::alloc(header, &[0; 8]).expect("allocation").as_ptr();
+            // SAFETY: a block nothing else has.
+            unsafe { c.insert(b) };
+        }
+        assert_eq!(c.by_addr.len(), slots, "a load of one does not grow it");
+        assert_eq!(c.by_addr.iter().flatten().count(), slots);
+        assert!(!c.lookup(0x5555_0000_0000 + 4 * 17).is_null());
+    }
+}
