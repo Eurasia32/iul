@@ -117,9 +117,17 @@ impl taskview::nsproxy::Inherit for Mounts {
     }
 
     /// Every mount copied: its own id and an idle count, the superblock
-    /// shared ([`ffi::mount::copy`]).
+    /// shared ([`ffi::mount::copy`]). The ids are given out in the order of
+    /// the originals', since a listing is in the order of the ids and the
+    /// table is not.
     fn inherit(&self) -> Arc<Mounts> {
-        let copied = self.with(|t| t.mounts.iter().map(|m| Arc::new(m.copy(next_mount_id()))).collect());
+        let copied = self.with(|t| {
+            let mut ids: Vec<(u32, u32)> = t.mounts.iter().map(|m| (m.id, 0)).collect();
+            ids.sort_unstable();
+            ids.iter_mut().for_each(|(_, new)| *new = next_mount_id());
+            let new = |old| ids[ids.partition_point(|&(id, _)| id < old)].1;
+            t.mounts.iter().map(|m| Arc::new(m.copy(new(m.id)))).collect()
+        });
         Mounts::registered(Table { mounts: copied })
     }
 }

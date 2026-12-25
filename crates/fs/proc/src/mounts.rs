@@ -44,13 +44,23 @@ const SOURCE: &[u8] = b"#";
 /// before the table is read: the task can exit meanwhile, and then this
 /// reader holds the last reference, so it -- and any filesystem teardown it
 /// leads to -- must drop without the lock (`map` consumes `found` first).
+///
+/// By id, which is the order they were mounted in and Linux's: the root comes
+/// first and what covers a mount after it, which is how `umount -a` and `df`
+/// read the file. The table's own order is longest point first, for lookups,
+/// and is what both files listed until 2026-12-26.
 fn with_table<T>(e: &mut ffi::proc_entry, f: impl FnOnce(&[&ffi::mount]) -> T) -> T {
     let theirs = (e.pid != 0)
         .then(|| crate::pidsnap::Found::get(e).map(|found| found.task().task().nsproxy()))
         .flatten();
+    let in_order = |mounts: &[&ffi::mount]| {
+        let mut mounts = mounts.to_vec();
+        mounts.sort_unstable_by_key(|m| m.id);
+        f(&mounts)
+    };
     match theirs {
-        Some(ns) => fs_mounttable::with_mounts_in(&fs_mounttable::mounts_of(&ns.mnt), f),
-        None => fs_mounttable::with_mounts(f),
+        Some(ns) => fs_mounttable::with_mounts_in(&fs_mounttable::mounts_of(&ns.mnt), in_order),
+        None => fs_mounttable::with_mounts(in_order),
     }
 }
 
@@ -210,7 +220,8 @@ pub(crate) fn options(flags: u32) -> String {
 }
 
 /// The id of the mount `point` sits under: the longest *proper* prefix of it
-/// that ends on a component boundary. `None` for the root, which has none.
+/// that ends on a component boundary, and the last of those mounted on one
+/// point, which is the one that shows. `None` for the root, which has none.
 pub(crate) fn parent_of(point: &[u8], all: &[MountRow]) -> Option<u32> {
     let mut best: Option<(usize, u32)> = None;
     for other in all {
@@ -219,7 +230,7 @@ pub(crate) fn parent_of(point: &[u8], all: &[MountRow]) -> Option<u32> {
         }
         // "/a" is under "/", and "/ab" is not under "/a".
         let boundary = other.point == b"/" || point.get(other.point.len()) == Some(&b'/');
-        if boundary && best.is_none_or(|(len, _)| other.point.len() > len) {
+        if boundary && best.is_none_or(|(len, _)| other.point.len() >= len) {
             best = Some((other.point.len(), other.id));
         }
     }

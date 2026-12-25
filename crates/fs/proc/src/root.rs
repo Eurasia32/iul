@@ -336,6 +336,14 @@ mod mountinfo_tests {
         assert_eq!(parent_of(b"/", &t), None);
     }
 
+    /// Two mounts on one point: the later one covers the other, and is what a
+    /// mount below them is on.
+    #[test]
+    fn the_parent_is_the_mount_that_shows() {
+        let t = [row(1, "/", "x", "real", 0, 0), row(2, "/a", "x", "tmpfs", 0, 0), row(3, "/a", "x", "tmpfs", 0, 0), row(4, "/a/b", "x", "tmpfs", 0, 0)];
+        assert_eq!(parent_of(b"/a/b", &t), Some(3));
+    }
+
     /// Ten fields, the `-` between the optional ones and the type, and the
     /// options printed twice -- once for the mount and once for the super
     /// block, which is what every parser splits on.
