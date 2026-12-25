@@ -279,7 +279,7 @@ pub trait FdOps: AsAny + Send + Sync + 'static {
     ///
     /// The default is the descriptor's own `offset`, which is the answer
     /// unless the mount keeps a cursor of its own — the host-passthrough one
-    /// does, because a `DIR *`'s `telldir` is not a byte offset into anything.
+    /// does, because it counts the entries its directory stream has read.
     ///
     fn telldir(&self, fd: &fd) -> c_ulong {
         fd.offset() as c_ulong

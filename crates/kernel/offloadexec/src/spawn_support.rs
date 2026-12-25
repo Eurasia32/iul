@@ -4,12 +4,12 @@ use super::*;
 use std::ffi::{OsStr, OsString};
 
 /// The guest's environment, minus what must not cross, plus what the redirect
-/// dylib needs.
+/// dylib needs -- for a `program` that can load it; see `slices.rs`.
 ///
 /// Every prefix ends with `=`, which is what makes a prefix compare a **name**
 /// compare: `PATH=` must not match `PATHEXT=`.
 #[cfg(target_os = "macos")]
-pub(super) fn build_native_env(envp: &[Vec<u8>]) -> Vec<(OsString, OsString)> {
+pub(super) fn build_native_env(program: &Path, envp: &[Vec<u8>]) -> Vec<(OsString, OsString)> {
     const SKIP: &[&[u8]] = &[
         b"OPENSSL_armcap=",
         b"PYTHONMALLOC=",
@@ -33,6 +33,13 @@ pub(super) fn build_native_env(envp: &[Vec<u8>]) -> Vec<(OsString, OsString)> {
     // Path redirection, which fakefs and realfs both need: a guest absolute
     // path has to reach the rootfs directory on the host.
     if let (Some(root), Some(dylib)) = (root_source(), dylib_path()) {
+        if !slices::takes_arm64_library(program) {
+            printk(&format!(
+                "native_offload: {} cannot load an arm64 library, so its paths are the host's",
+                program.display()
+            ));
+            return out;
+        }
         out.push(("DYLD_INSERT_LIBRARIES".into(), dylib.as_os_str().to_owned()));
         out.push(("FAKEFS_ROOT".into(), root.into_os_string()));
     }

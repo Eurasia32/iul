@@ -48,7 +48,8 @@ pub trait Members {
     /// what the level scan asks. Only called when `host_fd` >= 0.
     fn host_events(fd: &Self::Fd) -> c_short;
     /// The host `poll(2)` events that can make one of the guest's `types` true,
-    /// which is what a wait for them asks.
+    /// which is what a wait for them asks. A kind of hangup has none: the wait
+    /// listens for those unasked.
     fn host_wanted(types: c_int) -> c_short;
     /// Turn host `revents` into guest `POLL_*` bits, or -1 to ask
     /// [`Members::poll`] instead. `wanted` is as there.
@@ -781,7 +782,18 @@ mod tests {
         let _serial = retain_serial();
         use std::os::fd::AsRawFd;
         // (what is wanted, whether there is unread input, whether it is full)
-        for (types, unread, full) in [(1, false, false), (2, false, false), (0, false, false), (0, true, false), (2, true, true), (4, true, true)] {
+        let cases = [
+            (1, false, false),
+            (2, false, false),
+            (0, false, false),
+            (0, true, false),
+            (2, true, true),
+            (4, true, true),
+            // `POLLRDHUP`, which is no event of the host's.
+            (0x2000, false, false),
+            (0x2000, true, false),
+        ];
+        for (types, unread, full) in cases {
             let (mine, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
             if full {
                 mine.set_nonblocking(true).unwrap();

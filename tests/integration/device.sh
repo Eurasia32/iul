@@ -36,13 +36,13 @@ fi
 
 if [ "$UBUNTU" = 1 ]; then
     tests/integration/rootfs.sh ubuntu >/dev/null
-    TARBALL=$(ls -t build/integration/ubuntu-base-*.tar.gz 2>/dev/null | head -n 1)
-    [ -f "$TARBALL" ] || { echo "device.sh: ubuntu-base tarball not found in build/integration" >&2; exit 2; }
+    TARBALL=$(ls -t build/integration.noindex/ubuntu-base-*.tar.gz 2>/dev/null | head -n 1)
+    [ -f "$TARBALL" ] || { echo "device.sh: ubuntu-base tarball not found in build/integration.noindex" >&2; exit 2; }
     ONLY_TEST="-only-testing:IulDeviceTests/IulDeviceTests/testUbuntuFullOnDevice"
 else
     tests/integration/rootfs.sh alpine >/dev/null
-    TARBALL=$(ls -t build/integration/alpine-minirootfs-*.tar.gz 2>/dev/null | head -n 1)
-    [ -f "$TARBALL" ] || { echo "device.sh: alpine-minirootfs tarball not found in build/integration" >&2; exit 2; }
+    TARBALL=$(ls -t build/integration.noindex/alpine-minirootfs-*.tar.gz 2>/dev/null | head -n 1)
+    [ -f "$TARBALL" ] || { echo "device.sh: alpine-minirootfs tarball not found in build/integration.noindex" >&2; exit 2; }
     ONLY_TEST="-only-testing:IulDeviceTests/IulDeviceTests/testSbmApiSuiteOnDevice"
 fi
 cp -f "$TARBALL" build-ios/rootfs.tar.gz

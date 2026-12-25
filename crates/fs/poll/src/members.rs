@@ -36,10 +36,13 @@ fn member_host_events(fd: &ffi::fd) -> c_short {
     }
 }
 
-/// `EPOLLRDHUP` is asked for with the input it is the end of.
+/// `POLLRDHUP` asks for nothing of its own. It is a hangup to the host, and a
+/// wait listens for those whatever it wants. It was asked for as input until
+/// 2026-12-25, so a `poll` for it alone, on a connection with input nobody had
+/// read, was answered at once, by the input, for as long as it waited.
 fn host_wanted(types: c_int) -> c_short {
     let any = |of: c_int, host: c_short| if types & of != 0 { host } else { 0 };
-    any(bits::READ | bits::RDNORM | bits::RDHUP, libc::POLLIN)
+    any(bits::READ | bits::RDNORM, libc::POLLIN)
         | any(bits::WRITE | bits::WRNORM, libc::POLLOUT)
         | any(bits::PRI, libc::POLLPRI)
 }
@@ -298,4 +301,27 @@ pub fn epoll_copy_ready(
 /// watcher may ask for that while delivering.
 pub fn poll_wakeup(fd: &ffi::fd, events: c_int) {
     pollset::poll_watchers_notify(&fd.poll_watchers, events as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a wait asks the host for is what would answer it. Input does not
+    /// answer a wait for the end of it.
+    #[test]
+    fn a_wait_asks_the_host_only_for_what_would_end_it() {
+        for (types, host) in [
+            (bits::READ, libc::POLLIN),
+            (bits::RDNORM | bits::RDHUP, libc::POLLIN),
+            (bits::WRITE, libc::POLLOUT),
+            (bits::WRNORM, libc::POLLOUT),
+            (bits::PRI, libc::POLLPRI),
+            (bits::RDHUP, 0),
+            (bits::RDHUP | bits::WRITE, libc::POLLOUT),
+            (bits::ERR | bits::HUP, 0),
+        ] {
+            assert_eq!(host_wanted(types), host, "waiting for {types:#x}");
+        }
+    }
 }

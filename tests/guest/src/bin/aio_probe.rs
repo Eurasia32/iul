@@ -831,8 +831,12 @@ fn signal_cases() {
     SIGNALS.store(0, Ordering::SeqCst);
     alarm_ms(30);
     let t = Instant::now();
-    say("SIGALRM masked by usig, at 30ms, 100ms timeout", pg(1, [0i64, 100_000_000].as_ptr() as i64, u.as_ptr() as i64));
-    show("  waited the whole timeout", t.elapsed() >= Duration::from_millis(100));
+    // The label is the recording's, from when the timeout was 100 ms. It is
+    // longer than that because macOS may run a 30 ms timer 85 ms late for a
+    // process at a background QoS, which a CI runner's are, and the alarm then
+    // interrupted the next case instead.
+    say("SIGALRM masked by usig, at 30ms, 100ms timeout", pg(1, [0i64, 400_000_000].as_ptr() as i64, u.as_ptr() as i64));
+    show("  waited the whole timeout", t.elapsed() >= Duration::from_millis(400));
     show("  handler ran after", SIGNALS.load(Ordering::SeqCst));
 
     unsafe {

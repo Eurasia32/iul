@@ -448,9 +448,9 @@ impl ffi::FdOps for RealfsFd {
         dir::realfs_readdir(fd)
     }
 
-    /// The host's, not `fd->offset`: a `DIR *`'s `telldir` is not a byte
-    /// offset into anything, which is the case the trait's default is written
-    /// against.
+    /// The stream's, not `fd->offset`: a directory's position is a count of
+    /// entries and not a byte offset into anything, which is the case the
+    /// trait's default is written against.
     fn telldir(&self, fd: &ffi::fd) -> c_ulong {
         dir::realfs_telldir(fd)
     }

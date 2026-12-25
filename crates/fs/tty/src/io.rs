@@ -27,6 +27,9 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
     // the terminal's lock, which is below it in the order.
     let mut signals: u64 = 0;
     let mut wake = false;
+    // A signal character throws away what was queued and an erase takes some of
+    // it back, which is room for somebody else's write.
+    let mut freed = false;
     let mut echo: Vec<u8> = Vec::new();
 
     let mut state = tty.lock();
@@ -46,7 +49,10 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
                     Step::NeedRoom
                 } else {
                     let termios = state.termios;
-                    state.ldisc.input(&termios, ch)
+                    let queued = state.ldisc.buffer.len();
+                    let step = state.ldisc.input(&termios, ch);
+                    freed |= state.ldisc.buffer.len() < queued;
+                    step
                 };
                 match step {
                     Step::Consumed(outcome) => {
@@ -99,9 +105,8 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
     if !echo.is_empty() {
         write_out(tty, &echo, false, 0);
     }
-    if signals != 0 {
-        // A signal character throws away what was queued, which is room.
-        tty.notify_consumed();
+    if freed {
+        tty.made_room();
     }
     if fg_group != 0 {
         for sig in 1..=64 {
@@ -316,7 +321,7 @@ pub fn read(open: &Open, out: &mut [u8], nonblock: bool) -> isize {
         state.ldisc.buffer.read(&mut dummy);
     }
     drop(state);
-    tty.notify_consumed();
+    tty.made_room();
     (prefix + taken) as isize
 }
 
@@ -502,6 +507,11 @@ pub fn poll(open: &Open) -> c_int {
 /// master then slave, and the slave's poll would need the reverse. Failing to
 /// take it answers "writable", which is what the code did unconditionally
 /// before, so a momentary contention costs the old behaviour for one poll.
+///
+/// Room for **two** bytes, whatever the output flags say now. A newline is two
+/// to a terminal with `ONLCR`, and [`feed`] takes both or neither, so with one
+/// byte free this said go ahead and the write answered `EAGAIN`: a program that
+/// believes `poll` asked again, for ever.
 fn has_room(tty: &Arc<Tty>) -> bool {
     if !tty.kind.is_pty() {
         return true; // a console: the write goes to the host and does not queue
@@ -510,7 +520,7 @@ fn has_room(tty: &Arc<Tty>) -> bool {
         return true; // hung up; the write fails rather than blocking
     };
     match other.try_lock() {
-        Some(state) => !state.ldisc.buffer.is_full(),
+        Some(state) => state.ldisc.buffer.room() >= 2,
         None => true,
     }
 }

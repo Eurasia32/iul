@@ -94,10 +94,18 @@ const S_IFIFO: c_uint = 0o10000;
 /// The rules are `crates/kernel/creds`, reached through `setattr_check`, which
 /// reads the caller's ids off the task. There was no check of any kind here
 /// once, which with set-id exec working was a local root.
+/// Whether `fd` was opened with write access (`O_WRONLY` or `O_RDWR`).
+fn fd_writable(fd: &Fd) -> bool {
+    fd.flags() & ffi::O_ACCMODE_ != ffi::O_RDONLY_
+}
+
 fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
     let Some(fs) = fd.fs() else {
         return Err(Errno::EPERM);
     };
+    if fd.mount().is_some_and(ffi::mount::read_only) {
+        return Err(Errno::EROFS);
+    }
     let stat = fd.stat();
     let a = match stat {
         Some(st) => fs_perm::setattr_check(&st, a).map_err(Errno::from_negative_or_eio)?,
@@ -109,6 +117,8 @@ fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
         done(fs_generic::remove_privs(fd))?;
     }
     done(fs.fsetattr(fd, a))?;
+    let what = if matches!(a, ffi::Attr::Size(_)) { inotify::IN_MODIFY } else { inotify::IN_ATTRIB };
+    fs_fdobj::watch::fd_touched(fd, what);
     if !matches!(a, ffi::Attr::Size(_)) {
         fs_generic::privs_changed(fd);
     }
@@ -171,7 +181,7 @@ pub fn sys_ftruncate64(num: c_int, size: i64) -> Result<(), Errno> {
     // reported that it had truncated it. Linux is `EINVAL` for every one of
     // these, where the *path* form is `EISDIR` for a directory; that asymmetry
     // is real and is measured by `tests/guest/src/bin/atcall_probe.rs`.
-    if fd.kind() & S_IFMT != S_IFREG {
+    if fd.kind() & S_IFMT != S_IFREG || !fd_writable(&fd) {
         return Err(Errno::EINVAL);
     }
     set_attr(&fd, ffi::Attr::Size(size))
@@ -236,6 +246,9 @@ fn zero_range(fd: &Fd, mut offset: i64, end: i64) -> Result<(), Errno> {
 pub fn sys_fallocate(num: c_int, mode: c_uint, offset: i64, len: i64) -> Result<(), Errno> {
     strace!("fallocate({num}, {mode:#x}, {offset}, {len})");
     let fd = Fd::get(num)?;
+    if !fd_writable(&fd) {
+        return Err(Errno::EBADF);
+    }
     if offset < 0 || len <= 0 {
         return Err(Errno::EINVAL);
     }
@@ -256,6 +269,9 @@ pub fn sys_fallocate(num: c_int, mode: c_uint, offset: i64, len: i64) -> Result<
         return Err(Errno::EOPNOTSUPP);
     }
 
+    if fd.mount().is_some_and(ffi::mount::read_only) {
+        return Err(Errno::EROFS);
+    }
     let Some(st) = fd.stat() else {
         return Err(Errno::EBADF);
     };

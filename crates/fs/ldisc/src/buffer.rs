@@ -127,6 +127,21 @@ impl LineBuffer {
             .map(|i| i + 1)
     }
 
+    /// How many characters the complete lines hold between them. A line ended
+    /// by end of file has a zero where the others have a terminator, and that
+    /// is nobody's input.
+    pub fn lines_len(&self) -> usize {
+        let (mut done, mut seen) = (0, 0);
+        for slot in (0..self.len).map(|i| self.slot(i)) {
+            let ends = self.get_flag(slot);
+            seen += usize::from(!ends || self.data[slot] != 0);
+            if ends {
+                done = seen;
+            }
+        }
+        done
+    }
+
     /// Copy out up to `out.len()` bytes and drop them from the buffer.
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.len);
@@ -197,6 +212,19 @@ mod tests {
         }
         assert_eq!(b.at(10), Some(0));
         assert_eq!(b.at(109), Some(99));
+    }
+
+    #[test]
+    fn only_finished_lines_count_and_not_their_end_of_file() {
+        let mut b = filled(b"ab");
+        assert_eq!(b.lines_len(), 0);
+        assert!(b.push(b'\n', true));
+        assert_eq!(b.lines_len(), 3);
+        assert!(b.push(0, true) && b.push(b'c', false));
+        assert_eq!(b.lines_len(), 3);
+        // A NUL that was typed is input, unlike the one that marks the end.
+        assert!(b.push(0, false) && b.push(0, true));
+        assert_eq!(b.lines_len(), 5);
     }
 
     #[test]
