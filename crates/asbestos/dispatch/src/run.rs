@@ -319,11 +319,14 @@ impl<'a> Run<'a> {
         unsafe { emu_tlb::access::Tlb::new(self.tlb) }.read_array::<4>(ip).is_some()
     }
 
-    /// A fault with no address, recorded in the frame for `handle_interrupt`.
-    fn fault_at_nothing(&self) {
+    /// The fault of a pc nothing can be compiled from, recorded in the frame for
+    /// `handle_interrupt`. With its address, which was 0 until 2026-12-26 and left for the
+    /// handler to put right if it found the pc unreadable too: another thread's `mmap` may
+    /// have come between, and the guest then got a fault at 0.
+    fn fault_at(&self, pc: u64) {
         // SAFETY: `new`'s contract.
         unsafe {
-            (*self.frame).cpu.segfault_addr = 0;
+            (*self.frame).cpu.segfault_addr = pc;
             (*self.frame).cpu.segfault_was_write = false;
         }
     }
@@ -610,7 +613,7 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
 
         let block = block_for(&run, ip);
         if block.is_null() {
-            run.fault_at_nothing();
+            run.fault_at(ip);
             interrupt = INT_GPF;
             break;
         }
