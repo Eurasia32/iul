@@ -138,13 +138,15 @@ fn after_fork(h: &mut Harness) {
     unsafe { libc::close(go[1]) };
 }
 
-fn heap_is_named(at: usize) -> bool {
+/// The line of `/proc/self/maps` that `at` is in.
+fn region(at: usize) -> String {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    maps.lines().filter(|l| l.ends_with("[heap]")).any(|l| {
+    let holds_it = |l: &&str| {
         let (lo, hi) = l.split_whitespace().next().unwrap().split_once('-').unwrap();
         let addr = |s| usize::from_str_radix(s, 16).unwrap();
         (addr(lo)..addr(hi)).contains(&at)
-    })
+    };
+    maps.lines().find(holds_it).unwrap_or("no line").to_string()
 }
 
 /// The program break's first page, copied by a store while a child shares it
@@ -155,7 +157,11 @@ fn heap(h: &mut Harness) {
     let start = brk(0).next_multiple_of(PAGE);
     check!(h, brk(start + 8 * PAGE) == start + 8 * PAGE, "brk: {}", sys::errno());
     unsafe { std::ptr::write_bytes(start as *mut u8, 1, 8 * PAGE) };
-    check!(h, heap_is_named(start), "a new page of it is in [heap]");
+    let named = |h: &mut Harness, what: &str| {
+        let line = region(start);
+        check!(h, line.ends_with("[heap]"), "{what}: {line}");
+    };
+    named(h, "a new page of it is in [heap]");
     for step in ["stored to", "discarded"] {
         let pid = child(|| {
             unsafe { libc::pause() };
@@ -165,7 +171,7 @@ fn heap(h: &mut Harness) {
             "discarded" => assert_eq!(dontneed(start, 8), 0),
             _ => unsafe { std::ptr::write_volatile(start as *mut u8, 2) },
         }
-        check!(h, heap_is_named(start), "and is once {step} with a child sharing it");
+        named(h, &format!("and is once {step} with a child sharing it"));
         unsafe { libc::kill(pid, libc::SIGKILL) };
         passed(pid);
     }

@@ -50,7 +50,6 @@
 //! to leave its quantum, was a stall of seconds on a phone. That range is a
 //! file nobody has written: it is looked at under the read lock and left.
 
-use std::ffi::CStr;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
@@ -278,7 +277,6 @@ struct Fresh {
     start: u64,
     pages: u64,
     flags: u32,
-    name: Option<&'static CStr>,
 }
 
 impl SpaceMut<'_> {
@@ -296,10 +294,7 @@ impl SpaceMut<'_> {
                     let flags = entry.flags() & !(ffi::P_COW | ffi::P_CODE);
                     match fresh.last_mut() {
                         Some(f) if f.start + f.pages == page && f.flags == flags => f.pages += 1,
-                        _ => {
-                            let name = entry.data().and_then(|d| d.name());
-                            fresh.push(Fresh { start: page, pages: 1, flags, name });
-                        }
+                        _ => fresh.push(Fresh { start: page, pages: 1, flags }),
                     }
                 }
             }
@@ -317,9 +312,6 @@ impl SpaceMut<'_> {
                 }
             } else {
                 self.map_nothing(f.start, f.pages, f.flags).map_err(|_| Errno::EAGAIN)?;
-                if let (Some(name), Some(data)) = (f.name, self.space().pt(f.start).and_then(|e| e.data())) {
-                    data.set_name(name);
-                }
             }
         }
         Ok(())

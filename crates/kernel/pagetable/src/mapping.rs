@@ -76,7 +76,7 @@ impl SpaceMut<'_> {
     /// copy-on-write, moved where its later `mmap`s were placed.
     pub(crate) fn map_copy(&mut self, page: u64, slot: crate::copies::Slot, flags: c_uint) {
         let data = Data::in_slot(slot);
-        // `[heap]` in `/proc/<pid>/maps` is its first page's mapping's name.
+        // A page of the vdso a store has copied is still the vdso's.
         if let Some(name) = self.space().pt(page).and_then(|entry| entry.data()?.name()) {
             data.set_name(name);
         }

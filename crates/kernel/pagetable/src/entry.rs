@@ -95,7 +95,7 @@ pub struct Data {
     /// the last page of one goes, which is what lets a memfd refuse
     /// `F_SEAL_WRITE` with `EBUSY` while one exists.
     shared: AtomicBool,
-    /// `[heap]`, `[vdso]` or `[vvar]`, which `/proc/<pid>/maps` prints. Null,
+    /// `[vdso]` or `[vvar]`, which `/proc/<pid>/maps` prints. Null,
     /// or a `&'static CStr` -- [`Data::set_name`] takes nothing else, which
     /// is what lets [`Data::name`] hand one back safely.
     name: AtomicPtr<c_char>,

@@ -570,9 +570,6 @@ fn dont_unmap(guard: &mut WriteGuard, start: u64, dest: u64, pages: u64) -> Resu
     Ok(())
 }
 
-/// The name `/proc/<pid>/maps` gives the heap, as Linux does.
-static HEAP_NAME: &std::ffi::CStr = c"[heap]";
-
 /// The break, and it **cannot fail**: every failure answers the *current*
 /// break rather than an errno, which is what `brk(2)` does -- a caller compares
 /// the result against what it asked for.
@@ -616,7 +613,6 @@ fn brk_locked(guard: &mut WriteGuard, new_brk: u64) -> i64 {
         if guard.map_nothing(start, size, (P_READ | P_WRITE) as c_uint).is_err() {
             return old_brk as i64;
         }
-        guard.name_region(start, HEAP_NAME);
     } else if new_brk < old_brk {
         // Unmap only the pages entirely above the new break: the page holding
         // it may still have live data below it.
