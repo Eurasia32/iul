@@ -57,14 +57,21 @@ pub struct Notification {
     /// thread it names, and the number is handed to another task once it is
     /// gone. Linux's `it_pid` is a `struct pid` for the same reason.
     pub target: TaskRef,
-    /// How many expirations were missed. Always zero: the timer service
-    /// delivers every expiry rather than coalescing, so there is nothing to
-    /// have missed. Reported because `siginfo_t.si_overrun` has a field for it.
+    /// How many expirations this one signal stands for beyond the first:
+    /// `si_overrun`. See [`Overrun`].
     pub overrun: c_int,
     pub sig_value: u64,
 }
 
-pub type Notify = fn(notification: &Notification);
+/// How a timer's signal is sent, which needs a task.
+#[derive(Clone, Copy)]
+pub struct Notify {
+    /// Send it.
+    pub send: fn(&Notification),
+    /// If the last one this timer sent has not been taken yet, make its
+    /// `si_overrun` this notification's and answer true.
+    pub amend: fn(&Notification) -> bool,
+}
 
 /// One timer's notification, owned by the host timer.
 ///
@@ -82,20 +89,74 @@ pub type Notify = fn(notification: &Notification);
 struct Armed {
     /// `None` for `SIGEV_NONE`, which creates a timer that notifies nothing.
     notify: Option<Notify>,
+    /// Its `overrun` is not kept here; see [`Overrun`].
     notification: Notification,
+    overrun: Mutex<Overrun>,
+}
+
+/// What `timer_getoverrun` reports, which is the reason it exists.
+///
+/// A timer has **one signal in flight**. An expiration while that one has not
+/// been taken sends nothing and is counted instead, and the count is what the
+/// signal says in `si_overrun` and `timer_getoverrun` answers once it has been
+/// taken: a program ticking on a signal it was slow to take learns how many
+/// ticks that was. This was 0 always, on the argument that every expiry was
+/// delivered -- but a second pending `SIGALRM` is not a second signal, and a
+/// real-time one queued without limit.
+#[derive(Default)]
+struct Overrun {
+    /// A signal has been sent. Whether it is still pending is the queue's to
+    /// say, not this.
+    sent: bool,
+    /// Expirations merged into the signal last sent.
+    current: c_int,
+    /// And into the one before, which is the last *taken* while that one is
+    /// pending.
+    last: c_int,
+}
+
+impl Armed {
+    fn lock(&self) -> MutexGuard<'_, Overrun> {
+        self.overrun.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn saying(&self, overrun: c_int) -> Notification {
+        Notification { overrun, ..self.notification }
+    }
+
+    /// Linux's `timer_getoverrun`: of the last signal *taken*.
+    fn last_taken(&self) -> c_int {
+        let Some(notify) = self.notify else {
+            return 0;
+        };
+        let o = self.lock();
+        if o.sent && (notify.amend)(&self.saying(o.current)) { o.last } else { o.current }
+    }
 }
 
 impl util_timer::Expire for Armed {
-    fn expired(&self) {
-        if let Some(notify) = self.notify {
-            notify(&self.notification);
+    fn expired(&self, count: u64) {
+        let Some(notify) = self.notify else {
+            return;
+        };
+        // `DELAYTIMER_MAX`, where the count stays: `i32::MAX` on Linux.
+        let count = c_int::try_from(count).unwrap_or(c_int::MAX);
+        let mut o = self.lock();
+        let merged = o.current.saturating_add(count);
+        if o.sent && (notify.amend)(&self.saying(merged)) {
+            o.current = merged;
+            return;
         }
+        // One of them is the signal itself.
+        *o = Overrun { sent: true, current: count - 1, last: o.current };
+        (notify.send)(&self.saying(o.current));
     }
 }
 
 struct Slot {
     handle: u64,
     clockid: c_int,
+    armed: Arc<Armed>,
 }
 
 /// A slot taken out of the table, whose host timer has yet to be destroyed.
@@ -162,6 +223,7 @@ impl Timers {
                 overrun: 0,
                 sig_value,
             },
+            overrun: Mutex::default(),
         });
         // `armed.clone()` rather than `Arc::clone(&armed)`: the argument
         // coerces to `Arc<dyn Expire>`, and the associated-function form makes
@@ -171,7 +233,7 @@ impl Timers {
         if handle == 0 {
             return ENOMEM;
         }
-        slots[id] = Some(Slot { handle, clockid });
+        slots[id] = Some(Slot { handle, clockid, armed });
         id as c_int
     }
 
@@ -194,6 +256,11 @@ impl Timers {
                 // slot remembers it: the service takes a relative value.
                 spec.value = until(spec.value, util_timer::now(slot.clockid));
             }
+            // A new arming has overrun nothing yet. What it sent before may
+            // still be pending, and is still its one signal.
+            let mut o = slot.armed.lock();
+            *o = Overrun { sent: o.sent, ..Overrun::default() };
+            drop(o);
             util_timer::timer_set(slot.handle, spec, Some(old))
         })
         .unwrap_or(EINVAL)
@@ -204,10 +271,12 @@ impl Timers {
             .unwrap_or(EINVAL)
     }
 
-    /// Always zero; see [`Notification::overrun`]. Answers `EINVAL` for an id
-    /// that is not a timer, which is the part a caller can observe.
+    /// How many expirations the last signal taken stood for beyond the first;
+    /// see [`Overrun`]. `EINVAL` for an id that is not a timer.
     pub fn overrun(&self, id: c_int) -> c_int {
-        self.with(id, |_| 0).unwrap_or(EINVAL)
+        // Asked with the table's lock dropped: the answer looks at the
+        // target's pending signals, which takes locks of its own.
+        self.with(id, |slot| Arc::clone(&slot.armed)).map_or(EINVAL, |armed| armed.last_taken())
     }
 
     fn take(&self, id: c_int) -> Option<Retired> {

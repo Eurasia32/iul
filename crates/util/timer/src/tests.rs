@@ -13,17 +13,28 @@ use std::sync::atomic::{AtomicI64, Ordering};
 /// now, so there is nothing to leak and nothing to cast: `Arc::strong_count`
 /// below is a check the old shape could not express at all.
 #[derive(Default)]
-struct Counter(AtomicI64);
+struct Counter {
+    calls: AtomicI64,
+    expirations: AtomicI64,
+}
 
 impl Expire for Counter {
-    fn expired(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+    fn expired(&self, count: u64) {
+        assert!(count > 0, "a call with nothing to report");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.expirations.fetch_add(count.min(1 << 40) as i64, Ordering::SeqCst);
     }
 }
 
 impl Counter {
+    /// How often it was called.
     fn get(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// How many expirations those calls reported.
+    fn total(&self) -> i64 {
+        self.expirations.load(Ordering::SeqCst)
     }
 }
 
@@ -244,4 +255,125 @@ fn a_timer_armed_while_the_service_is_idle_still_fires_on_time() {
         }
     }
     timer_free(id);
+}
+
+/// Catching up is arithmetic, not a call per interval: an hour behind at ten
+/// milliseconds was 360,000 callbacks, which is what an app resumed after an
+/// hour ran before anything else its timers were for.
+#[test]
+fn a_timer_left_behind_catches_up_in_one_call() {
+    let fired = counter();
+    let id = timer_new(MONOTONIC, fired.clone());
+    let spec = Spec { value: Timespec { sec: -3600, nsec: 0 }, interval: ms(10) };
+    let started = std::time::Instant::now();
+    assert_eq!(timer_set(id, spec, None), 0);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    timer_free(id);
+    let since = started.elapsed().as_millis() as i64 / 10;
+    let (calls, total) = (fired.get(), fired.total());
+    assert!((360_000..=360_002 + since).contains(&total), "every expiration is counted: {total}");
+    assert!(calls <= since + 2, "in one call and then one per interval, not {calls}");
+}
+
+/// An interval shorter than a pass of the service: it was due again before its
+/// callback had returned, for ever, on a processor of its own, and still
+/// counted a fifth of what went by.
+#[test]
+fn an_interval_shorter_than_the_service_costs_a_bounded_number_of_calls() {
+    let fired = counter();
+    let id = timer_new(MONOTONIC, fired.clone());
+    let every = Timespec { sec: 0, nsec: 100 };
+    let started = std::time::Instant::now();
+    timer_set(id, Spec { value: every, interval: every }, None);
+    let mut left = Spec::default();
+    while started.elapsed() < std::time::Duration::from_millis(200) {
+        timer_get(id, &mut left);
+        assert!(left.value.is_positive(), "the time left is never negative: {:?}", left.value);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let owed = started.elapsed().as_nanos() as i64 / 100;
+    let (calls, total) = (fired.get(), fired.total());
+    let most = started.elapsed().as_nanos() as i64 / MIN_GAP as i64 + 1;
+    timer_free(id);
+    // At least half: what is missing is what the service has yet to look at,
+    // on a machine that may be busy.
+    assert!(total <= owed + owed / 100 && total * 2 >= owed, "{total} expirations of {owed}");
+    assert!(calls <= most, "{calls} calls in the time for {most}");
+}
+
+/// What a timer owes is counted against the deadline, so being served late
+/// moves nothing.
+#[test]
+fn expiring_moves_the_deadline_by_whole_intervals() {
+    let at = |ns: i128| Timespec::of_nanos(now(MONOTONIC).nanos() + ns);
+    let mut t = Timer {
+        clockid: MONOTONIC,
+        target: counter(),
+        active: true,
+        end: at(-1_050_000_000),
+        interval: ms(100),
+        rested: Timespec { sec: i64::MIN, nsec: 0 },
+        armed: 1,
+    };
+    let end = t.end;
+    assert_eq!(t.expire(), Some(11), "the deadline and ten intervals since");
+    assert_eq!(t.end.nanos() - end.nanos(), 1_100_000_000);
+    assert_eq!(t.expire(), None, "and the next is in the future");
+    assert!(t.active);
+
+    // A single shot is one expiration however late, and then nothing.
+    t.interval = Timespec::default();
+    t.end = at(-5_000_000_000);
+    t.rested = Timespec { sec: i64::MIN, nsec: 0 };
+    assert_eq!(t.left(), Timespec { sec: 0, nsec: 1 }, "due and not yet served");
+    assert_eq!(t.expire(), Some(1));
+    assert!(!t.active);
+    assert_eq!(t.left(), Timespec::default());
+}
+
+/// Setting a timer again takes back an expiry that was found and not yet
+/// delivered: here two are found together and the first one's callback re-arms
+/// the second.
+#[test]
+fn an_expiry_found_before_a_timer_was_set_again_is_not_delivered() {
+    struct Resets(std::sync::Mutex<Option<u64>>);
+    impl Expire for Resets {
+        fn expired(&self, _: u64) {
+            if let Some(other) = *self.0.lock().unwrap() {
+                timer_set(other, Spec { value: ms(60_000), interval: Timespec::default() }, None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let resets = Arc::new(Resets(std::sync::Mutex::new(None)));
+    let first = timer_new(MONOTONIC, resets.clone());
+    let fired = counter();
+    let second = timer_new(MONOTONIC, fired.clone());
+    *resets.0.lock().unwrap() = Some(second);
+    // Both due when the service next looks, in the order of their ids. Set
+    // under one hold of the service, so that it cannot look in between.
+    with(|svc| {
+        for id in [first, second] {
+            let t = svc.timers.get_mut(&id).unwrap();
+            (t.active, t.end) = (true, now(MONOTONIC));
+        }
+    });
+    WAKE.notify_all();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(fired.get(), 0, "the deadline it expired at had been replaced");
+    timer_free(first);
+    timer_free(second);
+}
+
+/// `hrtimer_forward`'s arithmetic, which `timerfd_settime` also uses for a
+/// deadline already in the past.
+#[test]
+fn what_is_overdue_is_the_deadline_and_every_interval_since() {
+    const S: u128 = 1_000_000_000;
+    assert_eq!(overdue(10 * S, 0), (1, 0), "a single shot is one, and done");
+    assert_eq!(overdue(0, 0), (1, 0), "a deadline of exactly now has expired");
+    assert_eq!(overdue(10 * S + S / 2, S), (11, S / 2));
+    assert_eq!(overdue(3 * S, S), (4, S), "on a boundary the next is a whole interval away");
+    assert_eq!(overdue(S / 4, S), (1, 3 * S / 4));
+    assert_eq!(overdue(u128::MAX, 1).0, u64::MAX);
 }
