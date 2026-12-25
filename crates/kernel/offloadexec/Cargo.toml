@@ -18,6 +18,7 @@ fs-fakedb = { path = "../../fs/fakedb" }
 kernel-sighand = { path = "../sighand" }
 kernel-pids = { path = "../pids" }
 util-logline = { path = "../../util/logline" }
+util-fchdir = { path = "../../util/fchdir" }
 fs-fake = { path = "../../fs/fake" }
 # The walk that says where a guest path leads, and the mount it leads to.
 fs-generic = { path = "../../fs/generic" }

@@ -29,42 +29,22 @@
 //! of a path names a directory — so `scan_dir_for_new_files` would have
 //! registered a guest path as pointing at a host file it does not name. A
 //! `PathBuf` cannot truncate.
-//!
-//! # The cwd is process-wide, and this is a multithreaded process
-//!
-//! An in-process handler resolves its own relative paths, so it needs the
-//! host's working directory changed under it — and there is nothing to pass it
-//! instead, since it is an arbitrary function. Two offloads at once used to
-//! interleave: the second read the *first's* changed cwd as its "original", and
-//! restoring afterwards left the process in the fakefs data directory
-//! permanently. [`CWD_LOCK`] serialises them.
-//!
-//! What remains, and is recorded rather than closed: another thread's
-//! *relative* host path resolves against the handler's cwd while it runs. The
-//! engine's own file operations do not — realfs opens through
-//! `openat(mount->root_fd, …)` — so this is a hazard for work an embedder does
-//! on its own threads.
-//!
-//! The spawn path needs none of it: `posix_spawn_file_actions_addchdir_np`
-//! gives the child its own cwd and never touches the parent's.
-
 
 use std::ffi::{CStr, CString, OsStr, c_char, c_int};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 // The shared Rust types and constants are re-exported by kernel-taskview.
 use taskview::ffi;
 
-use guest_errno::c_int_::ENOEXEC;
+use guest_errno::c_int_::{EINTR, ENOEXEC};
 
 use logline::printk;
 mod registration;
 use registration::{contains, register_new_files};
+mod cwd;
 mod paths;
-use paths::host_cwd;
 mod pipes;
 use pipes::{host_thread, outputs};
 mod signals;
@@ -244,36 +224,6 @@ impl Stdio {
     }
 }
 
-/// The host working directory, held for the length of an in-process handler's
-/// run. See the module comment.
-static CWD_LOCK: Mutex<()> = Mutex::new(());
-
-/// A temporary change of the host process's working directory, put back when
-/// it goes out of scope.
-struct Chdir {
-    saved: Option<PathBuf>,
-}
-
-impl Chdir {
-    fn to(dir: &Path) -> Chdir {
-        let Ok(saved) = std::env::current_dir() else {
-            return Chdir { saved: None };
-        };
-        if std::env::set_current_dir(dir).is_err() {
-            return Chdir { saved: None };
-        }
-        Chdir { saved: Some(saved) }
-    }
-}
-
-impl Drop for Chdir {
-    fn drop(&mut self) {
-        if let Some(saved) = self.saved.take() {
-            let _ = std::env::set_current_dir(saved);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The in-process handler
 // ---------------------------------------------------------------------------
@@ -305,9 +255,16 @@ fn exec_handler(
         };
         translated.push(CString::new(given).unwrap_or_default());
     }
-    let Some(cwd) = host_cwd() else {
+    let Some(pwd) = paths::host_pwd() else {
         return not_on_the_host("the working directory");
     };
+    let cwd = match cwd::Cwd::take(pwd.host().expect("a directory of the host's")) {
+        Ok(Some(cwd)) => cwd,
+        // Killed, which it finds on its way back to the guest.
+        Ok(None) => return EINTR,
+        Err(e) => return not_on_the_host(&format!("the working directory ({e})")),
+    };
+    drop(pwd);
     let mut ptrs: Vec<*mut c_char> = translated
         .iter()
         .map(|s| s.as_ptr() as *mut c_char)
@@ -330,22 +287,34 @@ fn exec_handler(
 
     apply_exec_semantics(guest_file);
 
-    let ret = {
-        let _cwd_guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _chdir = Chdir::to(&cwd);
-
-        // Publish which offload this task is running, so a signal can find the
-        // abort callback while the handler is in flight, and only then. The
-        // entry is leaked by the registry, which outlives every task.
-        let _offload = taskview::enter_native_offload(entry);
-        handler(
-            argv.len() as c_int,
-            ptrs.as_mut_ptr(),
-            handler_stdin,
-            out_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
-            err_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
-        )
+    // Publish which offload this task is running, so a signal can find the
+    // abort callback while the handler is in flight, and only then. The
+    // entry is leaked by the registry, which outlives every task.
+    let offload = taskview::enter_native_offload(entry);
+    // Whoever kills this process looks for that entry with the same lock held.
+    // So either the handler is asked to stop, or it had been killed already and
+    // the handler is not started.
+    let killed = {
+        let _pids = kernel_pids::PidsGuard::take();
+        taskview::current_must_leave()
     };
+    let status = match killed {
+        Some(status) => status as c_int,
+        None => {
+            let ret = handler(
+                argv.len() as c_int,
+                ptrs.as_mut_ptr(),
+                handler_stdin,
+                out_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
+                err_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
+            );
+            printk(&format!("native_offload: [builtin] {name} exited with code {ret}"));
+            // The part of it `exit` keeps.
+            (ret & 0xff) << 8
+        }
+    };
+    drop(offload);
+    drop(cwd);
 
     // The write ends, so the forwarding threads see EOF.
     drop((out_wr, err_wr));
@@ -354,9 +323,8 @@ fn exec_handler(
     }
     drop(stdio);
 
-    printk(&format!("native_offload: [builtin] {name} exited with code {ret}"));
     register_new_files(argv);
-    exit_with(ret << 8)
+    exit_with(status)
 }
 
 /// `do_exit`, which never returns.

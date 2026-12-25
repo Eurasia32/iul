@@ -422,6 +422,12 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
  * host equivalent of the guest's; `stdin_fd` may be -1 when the guest's stdin
  * is not readable; and a handler takes priority over host-binary lookup.
  *
+ * That working directory is the application's own while a handler runs, so
+ * another thread's relative path means something else then. Handlers the guest
+ * started in one directory run at the same time; one from another directory waits
+ * for them, or for the signal that kills it. Until 2026-12-25 only one handler
+ * ran at a time, wherever it was started.
+ *
  * An argument that is an absolute path, or has a `..` in it, comes as the host
  * path of the file the guest's own `open` would reach: through its symlinks, the
  * root `fs_chroot` gave the session, bind mounts, and no further up than that

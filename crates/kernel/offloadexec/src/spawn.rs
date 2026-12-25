@@ -25,7 +25,8 @@ pub(super) fn exec_posix_spawn(
     use std::os::unix::process::ExitStatusExt;
 
     let program = Path::new(OsStr::from_bytes(native_path.to_bytes()));
-    let Some(cwd) = host_cwd() else {
+    let path = |pwd: fs_fdobj::Owned| rustix::fs::getpath(pwd.host()?).ok();
+    let Some(cwd) = paths::host_pwd().and_then(path) else {
         printk("native_offload: the working directory is no directory of the host's");
         return ENOEXEC;
     };
@@ -75,8 +76,8 @@ pub(super) fn exec_posix_spawn(
     command.stderr(err_wr.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
 
     // The child gets its own working directory and the parent's is never
-    // touched, which is why the spawn path needs none of CWD_LOCK.
-    command.current_dir(cwd);
+    // touched, which is why the spawn path needs none of `cwd.rs`.
+    command.current_dir(OsStr::from_bytes(cwd.to_bytes()));
 
     // The write ends belong to the child once it is spawned, and `Command`
     // closes this side's copies when it drops -- on a failed spawn too, which

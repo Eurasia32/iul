@@ -169,11 +169,10 @@ pub(super) fn host_root() -> Option<PathBuf> {
     Place::of(b"/").ok()?.host()
 }
 
-/// The host directory the calling task's working directory is, which a native
-/// program is started in. By its open descriptor, so that a directory renamed
-/// since is still the one.
-pub(super) fn host_cwd() -> Option<PathBuf> {
+/// The calling task's working directory, if it is a host directory, for a native
+/// program to run in. By its open descriptor, so that a directory renamed since
+/// is still the one.
+pub(super) fn host_pwd() -> Option<fs_fdobj::Owned> {
     let pwd = taskview::with_current_fs(|fs| fs.pwd()).flatten()?;
-    let path = rustix::fs::getpath(pwd.host()?).ok()?;
-    Some(PathBuf::from(std::ffi::OsString::from_vec(path.into_bytes())))
+    pwd.host().is_some().then_some(pwd)
 }
