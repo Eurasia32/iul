@@ -8846,106 +8846,76 @@ make_vec_aba uaba, uaba
     gret
 
 /*
- * SHL (vector, immediate) - shift left immediate
- * Code stream: [gadget addr][rd | rn<<8 | shift<<16 | esize<<24 | Q<<28]
+ * SHL, USHR, SSHR, USRA, SSRA, SLI and SRI (vector, immediate).
  *
- * Each element is shifted left by the immediate value.
+ * No instruction shifts by an immediate that is not in it, but USHL and SSHL
+ * shift each lane by the signed byte at the bottom of another register's lane:
+ * left by a positive amount, right by a negative one, and by the whole width of
+ * the lane or more to nothing (or to the sign). So the decoder hands over the
+ * amount as the register holds it, one signed byte to a lane, and a gadget is one
+ * host shift. SLI and SRI also take a mask of the bits the shift defines, and the
+ * destination keeps the rest.
+ *
+ * One gadget per arrangement, which the decoder knows too. The 64-bit ones clear
+ * the top half of the destination, as the instructions do.
+ *
+ * Code stream: [gadget addr][rd | rn<<16, as offsets from _cpu][amounts][mask]
+ * with the mask for SLI and SRI only.
+ *
+ * SHL of bytes and halfwords was a jump table over the amount here, and the rest
+ * a loop over the lanes behind `slow_call`, until 2026-12-25.
  */
-.gadget shl_imm_vec
-    ldr x8, [_pc]
-    add _pc, _pc, #8
+.macro shift_imm_operands
+    ldr x8, [_pc], #8
+    ld1r {v1.2d}, [_pc], #8
+    and x10, x8, #0xffff
+    lsr x11, x8, #16
+    ldr q0, [_cpu, x11]
+.endm
 
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x11, x8, #16, #8   // shift amount
-    ubfx x12, x8, #24, #4   // esize (0=8, 1=16, 2=32, 3=64)
-    ubfx x17, x8, #28, #1   // Q
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14       // &Vd
-    lsl x15, x10, #4
-    add x15, x13, x15       // &Vn
-
-    // Load source
-    ldr q0, [x15]
-
-    // 8- and 16-bit elements only: the wider ones are `slow_shl`, in Rust.
-    cbnz x12, .Lshl_imm_16
-
-.Lshl_imm_8:
-    // Use a jump table for 8-bit SHL (0-7 shift values)
-    adr x3, .Lshl8_table
-    and x19, x11, #7        // shift & 7
-    add x3, x3, x19, lsl #3
-    br x3
-    .align 3
-.Lshl8_table:
-    shl v0.16b, v0.16b, #0
-    b .Lshl_store
-    shl v0.16b, v0.16b, #1
-    b .Lshl_store
-    shl v0.16b, v0.16b, #2
-    b .Lshl_store
-    shl v0.16b, v0.16b, #3
-    b .Lshl_store
-    shl v0.16b, v0.16b, #4
-    b .Lshl_store
-    shl v0.16b, v0.16b, #5
-    b .Lshl_store
-    shl v0.16b, v0.16b, #6
-    b .Lshl_store
-    shl v0.16b, v0.16b, #7
-    b .Lshl_store
-
-.Lshl_imm_16:
-    adr x3, .Lshl16_table
-    and x19, x11, #15
-    add x3, x3, x19, lsl #3
-    br x3
-    .align 3
-.Lshl16_table:
-    shl v0.8h, v0.8h, #0
-    b .Lshl_store
-    shl v0.8h, v0.8h, #1
-    b .Lshl_store
-    shl v0.8h, v0.8h, #2
-    b .Lshl_store
-    shl v0.8h, v0.8h, #3
-    b .Lshl_store
-    shl v0.8h, v0.8h, #4
-    b .Lshl_store
-    shl v0.8h, v0.8h, #5
-    b .Lshl_store
-    shl v0.8h, v0.8h, #6
-    b .Lshl_store
-    shl v0.8h, v0.8h, #7
-    b .Lshl_store
-    shl v0.8h, v0.8h, #8
-    b .Lshl_store
-    shl v0.8h, v0.8h, #9
-    b .Lshl_store
-    shl v0.8h, v0.8h, #10
-    b .Lshl_store
-    shl v0.8h, v0.8h, #11
-    b .Lshl_store
-    shl v0.8h, v0.8h, #12
-    b .Lshl_store
-    shl v0.8h, v0.8h, #13
-    b .Lshl_store
-    shl v0.8h, v0.8h, #14
-    b .Lshl_store
-    shl v0.8h, v0.8h, #15
-    b .Lshl_store
-
-.Lshl_store:
-    cbnz x17, .Lshl_store_16b
-    str d0, [x14]
-    str xzr, [x14, #8]
+// t: the arrangement; bytes: the same register width in bytes, for BSL.
+.macro make_shift_imm t, bytes
+.gadget ushl_imm_\t                // SHL, USHR
+    shift_imm_operands
+    ushl v0.\t, v0.\t, v1.\t
+    str q0, [_cpu, x10]
     gret
-.Lshl_store_16b:
-    str q0, [x14]
+.gadget sshl_imm_\t                // SSHR
+    shift_imm_operands
+    sshl v0.\t, v0.\t, v1.\t
+    str q0, [_cpu, x10]
     gret
+.gadget usra_imm_\t
+    shift_imm_operands
+    ldr q2, [_cpu, x10]
+    ushl v0.\t, v0.\t, v1.\t
+    add v0.\t, v0.\t, v2.\t
+    str q0, [_cpu, x10]
+    gret
+.gadget ssra_imm_\t
+    shift_imm_operands
+    ldr q2, [_cpu, x10]
+    sshl v0.\t, v0.\t, v1.\t
+    add v0.\t, v0.\t, v2.\t
+    str q0, [_cpu, x10]
+    gret
+.gadget ins_shl_imm_\t             // SLI, SRI
+    shift_imm_operands
+    ld1r {v3.2d}, [_pc], #8
+    ldr q2, [_cpu, x10]
+    ushl v0.\t, v0.\t, v1.\t
+    bsl v3.\bytes, v0.\bytes, v2.\bytes
+    str q3, [_cpu, x10]
+    gret
+.endm
+
+make_shift_imm 8b, 8b
+make_shift_imm 16b, 16b
+make_shift_imm 4h, 8b
+make_shift_imm 8h, 16b
+make_shift_imm 2s, 8b
+make_shift_imm 4s, 16b
+make_shift_imm 2d, 16b
 
 /*
  * SRSHR/URSHR/SRSRA/URSRA (vector, immediate) - Rounding shift right (and accumulate)

@@ -622,7 +622,6 @@ gadgets! {
     gadget_sha256su1,
     gadget_shadd_vec,
     gadget_shl_imm_scalar,
-    gadget_shl_imm_vec,
     gadget_shll2_vec_b_to_h,
     gadget_shll2_vec_h_to_s,
     gadget_shll2_vec_s_to_d,
@@ -880,6 +879,41 @@ gadgets! {
     gadget_uxtw,
     gadget_uzp1_vec,
     gadget_uzp2_vec,
+    gadget_ins_shl_imm_16b,
+    gadget_ins_shl_imm_2d,
+    gadget_ins_shl_imm_2s,
+    gadget_ins_shl_imm_4h,
+    gadget_ins_shl_imm_4s,
+    gadget_ins_shl_imm_8b,
+    gadget_ins_shl_imm_8h,
+    gadget_sshl_imm_16b,
+    gadget_sshl_imm_2d,
+    gadget_sshl_imm_2s,
+    gadget_sshl_imm_4h,
+    gadget_sshl_imm_4s,
+    gadget_sshl_imm_8b,
+    gadget_sshl_imm_8h,
+    gadget_ssra_imm_16b,
+    gadget_ssra_imm_2d,
+    gadget_ssra_imm_2s,
+    gadget_ssra_imm_4h,
+    gadget_ssra_imm_4s,
+    gadget_ssra_imm_8b,
+    gadget_ssra_imm_8h,
+    gadget_ushl_imm_16b,
+    gadget_ushl_imm_2d,
+    gadget_ushl_imm_2s,
+    gadget_ushl_imm_4h,
+    gadget_ushl_imm_4s,
+    gadget_ushl_imm_8b,
+    gadget_ushl_imm_8h,
+    gadget_usra_imm_16b,
+    gadget_usra_imm_2d,
+    gadget_usra_imm_2s,
+    gadget_usra_imm_4h,
+    gadget_usra_imm_4s,
+    gadget_usra_imm_8b,
+    gadget_usra_imm_8h,
     gadget_writeback_addr,
     gadget_xtn_vec,
     gadget_zip1_vec,
@@ -1100,4 +1134,63 @@ pub static SELECT: [[Gadget; 14]; 4] = [
         gadget_csneg_gt,
         gadget_csneg_le,
     ],
+];
+
+/// The vector shifts by an immediate, by arrangement: `8b`, `16b`, `4h`, `8h`,
+/// `2s`, `4s`, `2d`, which is `2 * esize + q` with the missing `1d` left out.
+pub type ByArrangement = [Gadget; 7];
+
+/// SHL and USHR.
+pub static USHL_IMM: ByArrangement = [
+    gadget_ushl_imm_8b,
+    gadget_ushl_imm_16b,
+    gadget_ushl_imm_4h,
+    gadget_ushl_imm_8h,
+    gadget_ushl_imm_2s,
+    gadget_ushl_imm_4s,
+    gadget_ushl_imm_2d,
+];
+
+/// SSHR.
+pub static SSHL_IMM: ByArrangement = [
+    gadget_sshl_imm_8b,
+    gadget_sshl_imm_16b,
+    gadget_sshl_imm_4h,
+    gadget_sshl_imm_8h,
+    gadget_sshl_imm_2s,
+    gadget_sshl_imm_4s,
+    gadget_sshl_imm_2d,
+];
+
+/// USRA.
+pub static USRA_IMM: ByArrangement = [
+    gadget_usra_imm_8b,
+    gadget_usra_imm_16b,
+    gadget_usra_imm_4h,
+    gadget_usra_imm_8h,
+    gadget_usra_imm_2s,
+    gadget_usra_imm_4s,
+    gadget_usra_imm_2d,
+];
+
+/// SSRA.
+pub static SSRA_IMM: ByArrangement = [
+    gadget_ssra_imm_8b,
+    gadget_ssra_imm_16b,
+    gadget_ssra_imm_4h,
+    gadget_ssra_imm_8h,
+    gadget_ssra_imm_2s,
+    gadget_ssra_imm_4s,
+    gadget_ssra_imm_2d,
+];
+
+/// SLI and SRI.
+pub static INS_SHL_IMM: ByArrangement = [
+    gadget_ins_shl_imm_8b,
+    gadget_ins_shl_imm_16b,
+    gadget_ins_shl_imm_4h,
+    gadget_ins_shl_imm_8h,
+    gadget_ins_shl_imm_2s,
+    gadget_ins_shl_imm_4s,
+    gadget_ins_shl_imm_2d,
 ];
