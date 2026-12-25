@@ -271,6 +271,35 @@ pub fn watch_record_memptr(addr: u64) {
     record(addr, 0, 2);
 }
 
+/// A store gadget is about to store to a page that is watched. Called from the assembly
+/// of a build with `-DENABLE_WRITE_WATCHPOINT=1`, which did not link until 2026-12-26:
+/// this stayed behind when the C went, and [`dump_watch_hits`] printed registers that
+/// nothing recorded.
+///
+/// `_code` is where the thread is in the block's code, which `block_pc` names already.
+///
+/// # Safety
+/// `cpu` is the running frame's.
+#[cfg_attr(iul_enable_write_watchpoint, unsafe(no_mangle))]
+pub unsafe extern "C" fn jit_watch_write_hit(cpu: *const emu_abi::cpu_state, addr: u64, _code: u64) {
+    // The tag of a tagged pointer is no part of where it points.
+    let addr = addr & 0x00ff_ffff_ffff_ffff;
+    // SAFETY: the caller's contract; only this thread writes them.
+    let (pc, regs) = unsafe { ((*cpu).pc, (*cpu).regs) };
+    record(addr, pc, 0);
+    // The widest store is of sixteen bytes, and how wide this one is is not said.
+    let field = g_watch_field.load(Relaxed);
+    if field == 0 || !(addr..addr + 16).contains(&field) {
+        return;
+    }
+    let Ok(mut f) = FIELD_REGS.lock() else { return };
+    if f.hits == 0 {
+        (f.first, f.first_pc) = (regs, pc);
+    }
+    (f.last, f.last_pc) = (regs, pc);
+    f.hits += 1;
+}
+
 // `c_watch_write_hit` was here, recording a store made by a C helper rather
 // than a gadget. Its only caller was `emu/tlb.h`'s `ENABLE_C_WRITE_WATCHPOINT`
 // block, which went with the inline lookup on 2026-09-02; the `(C)` tag a
