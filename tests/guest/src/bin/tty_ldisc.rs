@@ -654,6 +654,42 @@ fn t_a_short_write_says_so(h: &mut Harness) {
     check!(h, short && got == want, "and with ONLCR: {} of {}, first difference at {differs:?}", got.len(), want.len());
 }
 
+/// One write larger than a terminal's buffer, to a reader already waiting. The
+/// writer filled the buffer and waited for room without telling the reader
+/// there was anything to read.
+fn t_a_long_write_reaches_a_waiting_reader(h: &mut Harness) {
+    h.group("long-write");
+    const TOTAL: usize = 50_000;
+    let Some(pty) = Pty::open(false) else {
+        check!(h, false, "opening a pty");
+        return;
+    };
+    let (master, slave) = (pty.master, pty.slave);
+    let (say, hear) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut got, mut buf) = (0, [0u8; 4096]);
+        while got < TOTAL {
+            let n = sys::read(slave, &mut buf);
+            if n <= 0 {
+                break;
+            }
+            got += n as usize;
+        }
+        say.send(got).ok();
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let writer = std::thread::spawn(move || sys::write(master, &[b'x'; TOTAL]));
+    let got = hear.recv_timeout(Duration::from_secs(5));
+    check!(h, got == Ok(TOTAL), "every byte arrives: {got:?}");
+    if got.is_err() {
+        // Both threads are stuck in the terminal; leaving ends them.
+        std::mem::forget(pty);
+        return;
+    }
+    let n = writer.join().unwrap_or(-1);
+    check!(h, n == TOTAL as isize, "and the write is whole: {n}");
+}
+
 fn main() -> std::process::ExitCode {
     let mut h = Harness::new();
     t_new_pty_state_is_clean(&mut h);
@@ -669,5 +705,6 @@ fn main() -> std::process::ExitCode {
     t_input_flags_without_icanon(&mut h);
     t_vmin_and_vtime(&mut h);
     t_a_short_write_says_so(&mut h);
+    t_a_long_write_reaches_a_waiting_reader(&mut h);
     std::process::ExitCode::from(h.finish() as u8)
 }

@@ -727,6 +727,140 @@ fn a_session_leader_leaving_the_console_hangs_it_up() {
     tty::release(&console);
 }
 
+/// A pair with the slave in raw mode, both ends open.
+fn raw_pair() -> (Arc<Tty>, tty::Open, tty::Open) {
+    let (master, slave) = pair();
+    let settings = tty::termios(&slave);
+    slave.lock().termios = Termios { iflags: 0, oflags: 0, lflags: 0, ..settings };
+    let (m, s) = (tty::Open::of(&master), tty::Open::of(&slave));
+    (master, m, s)
+}
+
+/// It answered the whole length whatever became of the bytes, so a program that
+/// writes the rest again after a short write never knew there was a rest.
+#[test]
+fn a_nonblocking_write_answers_what_went() {
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    let bytes: Vec<u8> = (0..6000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(tty::write(&m, &bytes[..3000], true), 3000);
+    let room = ldisc::SIZE - 3000;
+    assert_eq!(tty::write(&m, &bytes[3000..], true), room as isize, "what there was room for");
+    assert_eq!(tty::write(&m, &bytes[3000 + room..], true), tty::EAGAIN as isize);
+    let mut out = vec![0u8; ldisc::SIZE];
+    assert_eq!(tty::read(&s, &mut out, true), ldisc::SIZE as isize);
+    assert_eq!(out, bytes[..ldisc::SIZE], "and it is what arrived");
+    tty::release(&master);
+}
+
+/// With output processing the count is still the program's, and a newline goes
+/// as its two bytes or not at all.
+#[test]
+fn a_short_write_never_splits_a_newline() {
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    s.tty().lock().termios.oflags = tty::OPOST | tty::ONLCR;
+    assert_eq!(tty::write(&s, &vec![b'x'; ldisc::SIZE - 1], true), ldisc::SIZE as isize - 1);
+    assert_eq!(tty::write(&s, b"\nab", true), tty::EAGAIN as isize, "one byte of room is not a newline's");
+    assert_eq!(tty::write(&s, b"a\nb", true), 1);
+    let mut out = vec![0u8; ldisc::SIZE];
+    assert_eq!(tty::read(&m, &mut out[..3], true), 3);
+    assert_eq!(tty::write(&s, b"\nb", true), 2, "three bytes of room, for three");
+    assert_eq!(tty::read(&m, &mut out, true), ldisc::SIZE as isize);
+    assert!(out.ends_with(b"xa\r\nb"), "{:?}", &out[ldisc::SIZE - 5..]);
+    tty::release(&master);
+}
+
+/// A reader waiting for input and a write longer than the buffer: the writer
+/// filled it and waited for the reader, which nobody had told.
+#[test]
+fn a_write_longer_than_the_buffer_wakes_the_reader_it_waits_for() {
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    const TOTAL: usize = 3 * ldisc::SIZE + 7;
+    let (done, finished) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let (mut got, mut buf) = (0, vec![0u8; ldisc::SIZE]);
+        while got < TOTAL {
+            match tty::read(&s, &mut buf, false) {
+                n if n > 0 => got += n as usize,
+                _ => break,
+            }
+        }
+        done.send(got).ok();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let writer = std::thread::spawn(move || tty::write(&m, &[b'x'; TOTAL], false));
+    let got = finished.recv_timeout(std::time::Duration::from_secs(5));
+    if got.is_err() {
+        // Ends both, so that the failure is this one.
+        tty::hangup(&master.other().expect("its slave"));
+    }
+    assert_eq!(got, Ok(TOTAL));
+    assert_eq!(writer.join().unwrap(), TOTAL as isize);
+    reader.join().unwrap();
+    tty::release(&master);
+}
+
+#[test]
+fn vmin_and_vtime_are_four_different_reads() {
+    use std::time::{Duration, Instant};
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    let set = |min: u8, time: u8| {
+        let mut state = s.tty().lock();
+        state.termios.cc[tty::VMIN] = min;
+        state.termios.cc[tty::VTIME] = time;
+    };
+    let mut out = [0u8; 8];
+    // No minimum: the time is for the first byte. It answered 0 at once.
+    set(0, 1);
+    let start = Instant::now();
+    assert_eq!(tty::read(&s, &mut out, false), 0);
+    assert!(start.elapsed() >= Duration::from_millis(95), "{:?}", start.elapsed());
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize, "non-blocking does not wait");
+    tty::write(&m, b"k", true);
+    assert_eq!(tty::read(&s, &mut out, false), 1);
+    // Neither: a poll, whichever way the description is open.
+    set(0, 0);
+    assert_eq!(tty::read(&s, &mut out, false), 0);
+    assert_eq!(tty::read(&s, &mut out, true), 0);
+    // Both: the time is between bytes, so two of three are given up on.
+    set(3, 1);
+    tty::write(&m, b"ab", true);
+    let start = Instant::now();
+    assert_eq!(tty::read(&s, &mut out, false), 2);
+    assert!(start.elapsed() >= Duration::from_millis(95), "{:?}", start.elapsed());
+    // A minimum: no more than the caller has room for, and what is there is an
+    // answer when nothing more can come.
+    set(5, 0);
+    tty::write(&m, b"xyz", true);
+    assert_eq!(tty::read(&s, &mut out[..2], false), 2);
+    assert_eq!(tty::read(&s, &mut out, true), 1);
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize);
+    tty::release(&master);
+}
+
+/// An embedder's terminal that takes ten bytes at a time.
+fn ten_at_a_time(_: &Tty, buf: &[u8], _: bool) -> c_int {
+    buf.len().min(10) as c_int
+}
+
+#[test]
+fn a_driver_that_takes_part_of_a_write_is_believed() {
+    let _serial = setup();
+    let raw = super::abi::tty_open_external(ten_at_a_time).expect("external tty");
+    let terminal = unsafe { &*raw };
+    terminal.lock().termios.oflags = tty::OPOST | tty::ONLCR;
+    // The tenth byte out would be half of a newline.
+    let shared = tty::User::get(Kind::PtySlave, terminal.num).expect("it is listed");
+    let open = tty::Open::of(shared.tty());
+    assert_eq!(tty::write(&open, b"123456789\nabc", false), 9);
+    assert_eq!(tty::write(&open, b"12345678\nabc", false), 9, "ten bytes out are nine in");
+    assert_eq!(tty::write(&open, b"short", false), 5);
+    unsafe { super::abi::tty_release(raw) };
+}
+
 #[test]
 fn a_console_write_goes_to_the_host() {
     let _serial = setup();

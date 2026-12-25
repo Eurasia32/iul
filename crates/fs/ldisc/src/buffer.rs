@@ -62,6 +62,11 @@ impl LineBuffer {
         self.len == SIZE
     }
 
+    /// How many more bytes it holds.
+    pub fn room(&self) -> usize {
+        SIZE - self.len
+    }
+
     fn slot(&self, i: usize) -> usize {
         (self.head + i) & MASK
     }

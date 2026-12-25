@@ -9,7 +9,7 @@ use pollset::{WakeSet, Watchers};
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ttyreg::Registry;
 use util_guestlock::{GuestGuard, GuestLock, Woke};
 
@@ -230,6 +230,10 @@ fn default_termios(kind: Kind) -> Termios {
 /// callback. What is installed here is always `crates/fs/ttydev`'s
 /// `external_write`, which loads the embedder's own `extern "C"` pointer out
 /// of `tty_driver_ops` and calls that; no C hands a value to this type.
+///
+/// Answers how many bytes it took, or a negative errno; fewer than all is a
+/// short write to the program, which writes the rest again. `whole_bytes` in
+/// `io.rs` says what 0 means.
 ///
 /// A `&Tty` and a slice since 2026-10-17; it was an `unsafe fn` over a raw
 /// terminal, a `*const c_void` and a length, whose one caller had all three

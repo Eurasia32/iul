@@ -6,12 +6,21 @@ use super::*;
 // Input.
 
 /// Feed bytes in from the driver side: the console's reader thread, or the
-/// other end of a pty.
+/// other end of a pty. Answers how many were taken.
 ///
 /// The loop is here and the decisions are in `crates/fs/ldisc`. What is left
 /// is the two things the discipline cannot do: wait for room in a way a guest
 /// signal can interrupt, and signal a process group.
 pub fn input(tty: &Arc<Tty>, bytes: &[u8], blocking: bool) -> isize {
+    feed(tty, bytes, blocking, |byte| ([byte, 0], 1))
+}
+
+/// [`input`], with each byte becoming what `expand` makes of it on the way: up
+/// to two, and how many. The answer counts what the *caller* gave.
+///
+/// The two are taken together or not at all, so a write that stops at a
+/// newline has not sent half of it.
+fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u8; 2], usize)) -> isize {
     let mut done = 0usize;
     let mut err = 0isize;
     // Accumulated rather than sent: sending needs pids_lock, and this holds
@@ -19,23 +28,28 @@ pub fn input(tty: &Arc<Tty>, bytes: &[u8], blocking: bool) -> isize {
     let mut signals: u64 = 0;
     let mut wake = false;
     let mut echo: Vec<u8> = Vec::new();
-    let fg_group;
 
-    {
-        let mut state = tty.lock();
-        // Hung up and not opened since: there is no reader, and what arrives
-        // is dropped -- a master writing into a slave `vhangup` took away
-        // gets its count back and the bytes go nowhere, as on Linux.
-        if state.hung_up || tty.is_external_closed() {
-            return bytes.len() as isize;
-        }
-        let generation = state.generation;
-        'bytes: for &byte in bytes {
+    let mut state = tty.lock();
+    // Hung up and not opened since: there is no reader, and what arrives
+    // is dropped -- a master writing into a slave `vhangup` took away
+    // gets its count back and the bytes go nowhere, as on Linux.
+    if state.hung_up || tty.is_external_closed() {
+        return bytes.len() as isize;
+    }
+    let generation = state.generation;
+    'bytes: for &byte in bytes {
+        let (made, n) = expand(byte);
+        for (i, &ch) in made[..n].iter().enumerate() {
             loop {
-                let termios = state.termios;
-                match state.ldisc.input(&termios, byte) {
+                // Room for both of two before the first of them goes in.
+                let step = if n == 2 && i == 0 && state.ldisc.buffer.room() < 2 {
+                    Step::NeedRoom
+                } else {
+                    let termios = state.termios;
+                    state.ldisc.input(&termios, ch)
+                };
+                match step {
                     Step::Consumed(outcome) => {
-                        done += 1;
                         if outcome.signal != 0 && state.jobctl.fg_group() != 0 {
                             signals |= 1u64 << (outcome.signal.clamp(1, 64) - 1);
                         }
@@ -49,7 +63,16 @@ pub fn input(tty: &Arc<Tty>, bytes: &[u8], blocking: bool) -> isize {
                         if !blocking {
                             break 'bytes;
                         }
-                        if state.wait(CONSUMED, None) == Woke::Interrupted {
+                        if std::mem::take(&mut wake) {
+                            // And has to be told there is something: it may be
+                            // waiting for exactly that. This waited for it
+                            // without saying so, and a write longer than the
+                            // buffer and the read it was for stopped each other.
+                            drop(state);
+                            tty.notify_produced();
+                            tty.wake_pollers(POLL_READ);
+                            state = tty.lock();
+                        } else if state.wait(CONSUMED, None) == Woke::Interrupted {
                             err = EINTR as isize;
                             break 'bytes;
                         }
@@ -60,19 +83,25 @@ pub fn input(tty: &Arc<Tty>, bytes: &[u8], blocking: bool) -> isize {
                 }
             }
         }
-        // Taken under the lock and written without it: for a pty the write is
-        // the *other* end's input path, which takes the other end's lock, and
-        // doing that under this one deadlocked.
-        echo.append(&mut state.ldisc.take_echo());
-        fg_group = state.jobctl.fg_group();
+        done += 1;
     }
+    // Taken under the lock and written without it: for a pty the write is
+    // the *other* end's input path, which takes the other end's lock, and
+    // doing that under this one deadlocked.
+    echo.append(&mut state.ldisc.take_echo());
+    let fg_group = state.jobctl.fg_group();
+    drop(state);
 
     if wake {
         tty.notify_produced();
         tty.wake_pollers(POLL_READ);
     }
     if !echo.is_empty() {
-        write_out(tty, &echo, false);
+        write_out(tty, &echo, false, 0);
+    }
+    if signals != 0 {
+        // A signal character throws away what was queued, which is room.
+        tty.notify_consumed();
     }
     if fg_group != 0 {
         for sig in 1..=64 {
@@ -85,15 +114,20 @@ pub fn input(tty: &Arc<Tty>, bytes: &[u8], blocking: bool) -> isize {
     if done > 0 { done as isize } else { err }
 }
 
-/// Send bytes to whatever is on the other side of this terminal.
-fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool) -> isize {
+/// Send bytes to whatever is on the other side of this terminal, through its
+/// output processing. Answers how many **of `bytes`** went, which is not how
+/// many arrived: a newline is two on the way out.
+fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, oflags: u32) -> isize {
+    let driver = |write: &dyn Fn(&[u8]) -> isize| {
+        let made: Vec<u8> = bytes.iter().flat_map(|&b| { let (made, n) = output(oflags, b); made.into_iter().take(n) }).collect();
+        whole_bytes(oflags, bytes, made.len(), write(&made))
+    };
     if let Some(write) = tty.external {
-        return write(tty, bytes, blocking) as isize;
+        return driver(&|made| write(tty, made, blocking) as isize);
     }
     match tty.kind {
         Kind::Console => match console() {
-            // SAFETY: `bytes` is a live slice.
-            Some(console) => console.write(tty.num, bytes),
+            Some(console) => driver(&|made| console.write(tty.num, made)),
             // No console driver bound: the bytes are accepted and dropped,
             // which is what a build with no host terminal does.
             None => bytes.len() as isize,
@@ -104,8 +138,44 @@ fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool) -> isize {
             // before getting here, so one that has already passed the hung-up
             // check can arrive afterwards.
             None => EIO as isize,
-            Some(other) => input(&other, bytes, blocking),
+            Some(other) => feed(&other, bytes, blocking, |byte| output(oflags, byte)),
         },
+    }
+}
+
+/// What a driver's answer is in the caller's bytes: it took `sent` of the
+/// `made` bytes `bytes` became.
+///
+/// A newline it took half of has not gone. Nothing at all is **all of it**,
+/// which is what every answer that was not an error meant to the drivers
+/// written before this counted: an embedder's `write` that has no room says so
+/// with an errno.
+fn whole_bytes(oflags: u32, bytes: &[u8], made: usize, sent: isize) -> isize {
+    let Ok(sent) = usize::try_from(sent) else {
+        return sent;
+    };
+    if sent == 0 || sent >= made {
+        return bytes.len() as isize;
+    }
+    let mut out = 0;
+    let went = bytes.iter().take_while(|&&byte| {
+        out += output(oflags, byte).1;
+        out <= sent
+    });
+    went.count() as isize
+}
+
+/// Output processing, a byte at a time: what one becomes, and how many of the
+/// two that is.
+fn output(oflags: u32, byte: u8) -> ([u8; 2], usize) {
+    if oflags & OPOST == 0 {
+        return ([byte, 0], 1);
+    }
+    match byte {
+        b'\r' if oflags & ONLRET != 0 => ([0, 0], 0),
+        b'\r' if oflags & OCRNL != 0 => ([b'\n', 0], 1),
+        b'\n' if oflags & ONLCR != 0 => (*b"\r\n", 2),
+        other => ([other, 0], 1),
     }
 }
 
@@ -285,6 +355,13 @@ fn read_canonical(
     Ok(state.ldisc.buffer.read(&mut out[..take]))
 }
 
+/// A read of a terminal that is not in canonical mode: `VMIN` and `VTIME`,
+/// termios(3)'s four cases.
+///
+/// `VTIME`, in tenths of a second, is two things. With a minimum it is the most
+/// there may be *between* bytes, and there is no limit on the first. Without
+/// one it is how long to wait for that first byte, which is how an editor polls
+/// for a key: this answered 0 at once, and the editor asked again.
 fn read_raw(
     tty: &Arc<Tty>,
     state: &mut GuestGuard<'_, State>,
@@ -293,35 +370,52 @@ fn read_raw(
     generation: u64,
 ) -> Result<usize, c_int> {
     let min = state.termios.cc[VMIN] as usize;
-    // VTIME is in tenths of a second, and there is no timeout on the first
-    // character.
     let time = state.termios.cc[VTIME] as u64;
-    let timeout = (time != 0).then(|| Duration::from_millis(time * 100));
+    let time = (time != 0).then(|| Duration::from_millis(time * 100));
+    // Never more than the caller has room for: a read of one byte with a
+    // minimum of five is done when there is one.
+    let enough = min.min(out.len()).max(1);
 
-    while state.ldisc.buffer.len() < min {
+    // What the time runs from: the last byte to arrive, or the call.
+    let mut since = (state.ldisc.buffer.len(), Instant::now());
+    let ended = loop {
+        let len = state.ldisc.buffer.len();
+        if len >= enough {
+            break None;
+        }
         if tty.half_closed_master() {
-            return Err(EIO);
+            break Some(EIO);
+        }
+        if min == 0 && time.is_none() {
+            break None;
         }
         if nonblock {
-            return Err(EAGAIN);
+            break Some(EAGAIN);
         }
-        let waiting = if state.ldisc.buffer.is_empty() {
-            None
-        } else {
-            timeout
+        if len != since.0 {
+            since = (len, Instant::now());
+        }
+        let left = match time {
+            Some(time) if min == 0 || len > 0 => match time.checked_sub(since.1.elapsed()) {
+                Some(left) if !left.is_zero() => Some(left),
+                _ => break None,
+            },
+            _ => None,
         };
-        match state.wait(PRODUCED, waiting) {
-            Woke::TimedOut => break,
-            Woke::Interrupted => return Err(EINTR),
-            Woke::Notified => {
-                if state.generation != generation {
-                    return Ok(0);
-                }
-            }
+        let woke = state.wait(PRODUCED, left);
+        if state.generation != generation {
+            return Ok(0);
         }
-    }
+        if woke == Woke::Interrupted {
+            break Some(EINTR);
+        }
+    };
+    // Whatever ended the wait, bytes that are here are the answer.
     let take = out.len().min(state.ldisc.buffer.len());
-    Ok(state.ldisc.buffer.read(&mut out[..take]))
+    match ended {
+        Some(err) if take == 0 => Err(err),
+        _ => Ok(state.ldisc.buffer.read(&mut out[..take])),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -353,30 +447,11 @@ pub fn write(open: &Open, bytes: &[u8], nonblock: bool) -> isize {
         }
     }
 
-    // Output processing, then the driver, with the terminal's lock dropped:
-    // for a pty the driver's write is the other end's input path.
-    let processed = process_output(oflags, bytes);
-    let sent = write_out(tty, &processed, !nonblock);
-    if sent < 0 { sent } else { bytes.len() as isize }
-}
-
-fn process_output(oflags: u32, bytes: &[u8]) -> Vec<u8> {
-    if oflags & OPOST == 0 {
-        return bytes.to_vec();
-    }
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        match byte {
-            b'\r' if oflags & ONLRET != 0 => continue,
-            b'\r' if oflags & OCRNL != 0 => out.push(b'\n'),
-            b'\n' if oflags & ONLCR != 0 => {
-                out.push(b'\r');
-                out.push(b'\n');
-            }
-            other => out.push(other),
-        }
-    }
-    out
+    // With the terminal's lock dropped: for a pty the driver's write is the
+    // other end's input path. What it answers is how much went, and it may be
+    // less than was asked -- the whole length was reported whatever happened,
+    // so a program that handles a short write correctly lost the rest anyway.
+    write_out(tty, bytes, !nonblock, oflags)
 }
 
 // ---------------------------------------------------------------------------

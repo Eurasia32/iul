@@ -108,7 +108,22 @@ impl Discipline {
     }
 
     /// Feeds one byte.
+    ///
+    /// The input flags first, in either mode: `c_iflag` is about the line and
+    /// `ICANON` about how it is read, and Linux's `n_tty_receive_char_special`
+    /// does this before it looks at that. Only canonical input was translated
+    /// here, so after `stty -icanon` -- curses' `cbreak()` -- the Enter key was
+    /// a carriage return to a program that had left `ICRNL` on.
+    ///
+    /// `IGNCR` is about the byte that arrived: the carriage return `INLCR`
+    /// makes out of a newline is delivered.
     pub fn input(&mut self, t: &Termios, ch: u8) -> Step {
+        let ch = match ch {
+            b'\r' if t.iflags & IGNCR != 0 => return Step::Consumed(Outcome::default()),
+            b'\r' if t.iflags & ICRNL != 0 => b'\n',
+            b'\n' if t.iflags & INLCR != 0 => b'\r',
+            other => other,
+        };
         if t.lflags & ICANON != 0 {
             self.canonical(t, ch)
         } else {
@@ -141,18 +156,6 @@ impl Discipline {
     }
 
     fn canonical(&mut self, t: &Termios, ch: u8) -> Step {
-        // Input translation comes first, and IGNCR drops the byte outright.
-        let ch = if t.iflags & INLCR != 0 && ch == b'\n' {
-            b'\r'
-        } else if t.iflags & ICRNL != 0 && ch == b'\r' {
-            b'\n'
-        } else {
-            ch
-        };
-        if t.iflags & IGNCR != 0 && ch == b'\r' {
-            return Step::Consumed(Outcome::default());
-        }
-
         // A c_cc entry of 0 disables it, so NUL is an ordinary character and
         // must not match any of the comparisons below.
         if ch != 0 {
@@ -257,6 +260,30 @@ impl Discipline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What one byte becomes under some input flags, in both modes.
+    #[test]
+    fn the_input_flags_apply_whatever_the_mode() {
+        for (iflags, fed, want) in [
+            (ICRNL, &b"a\rb"[..], &b"a\nb"[..]),
+            (INLCR, b"a\nb", b"a\rb"),
+            (IGNCR, b"a\rb", b"ab"),
+            (IGNCR | ICRNL, b"a\rb", b"ab"),
+            // Measured: the carriage return INLCR makes is not the one IGNCR
+            // ignores.
+            (INLCR | IGNCR, b"a\n\rb", b"a\rb"),
+            (0, b"a\r\nb", b"a\r\nb"),
+        ] {
+            for mode in [raw_mode(), cooked()] {
+                let t = Termios { iflags, ..mode };
+                let mut d = Discipline::new();
+                feed(&mut d, &t, fed);
+                let mut out = [0u8; 8];
+                let n = d.buffer.read(&mut out);
+                assert_eq!(&out[..n], want, "iflags {iflags:#x} lflags {:#x}", t.lflags);
+            }
+        }
+    }
 
     /// `struct termios2`'s layout, which is the wire format `TCGETS2` carries.
     ///
@@ -621,9 +648,13 @@ mod tests {
         assert_eq!(d.buffer.len(), 1, "no line ending needed");
     }
 
+    /// `cfmakeraw`'s raw mode, which takes the input flags off as well as
+    /// `ICANON`. This left `ICRNL` on and pinned the byte arriving
+    /// untranslated, which was the defect `the_input_flags_apply_whatever_the_mode`
+    /// is about.
     #[test]
     fn raw_mode_does_not_translate_or_erase() {
-        let t = raw_mode();
+        let t = Termios { iflags: 0, ..raw_mode() };
         let mut d = Discipline::new();
         feed(&mut d, &t, b"a\r");
         feed(&mut d, &t, &[0x7f]);
