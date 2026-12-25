@@ -1468,26 +1468,34 @@
     gret
     read_bullshit 128, ldp64_1
 
-// LDP Wn, Wm, [addr] - 32-bit load pair (inline TLB)
-.gadget ldp32
+// LDP Wn, Wm, [addr] and LDPSW Xn, Xm, [addr]: a pair of words (inline TLB).
+// They differ in the load alone, which is why the load is the parameter: LDPSW
+// was decoded as the first until 2026-12-25, and a negative word widened to a
+// positive doubleword.
+.macro make_ldp32 name, load, width
+.gadget \name
     ldr x22, [_pc]
     add _pc, _pc, #8
     mov x24, _addr
-    read_prep 64, ldp32_1       // 8 bytes total (2x4): cross-page if offset > 0xff8
-    ldr w23, [_addr]            // val1 (32-bit, zero-extended to x23)
-    ldr w25, [_addr, #4]        // val2 (32-bit, zero-extended to x25)
+    read_prep 64, \name\()_1     // 8 bytes total (2x4): cross-page if offset > 0xff8
+    \load \width\()23, [_addr]
+    \load \width\()25, [_addr, #4]
     and x8, x22, #0x1f          // rt
     ubfx x9, x22, #8, #5        // rt2
     add x10, _cpu, #CPU_x0
     cmp x8, #31
     b.eq 1f
-    str x23, [x10, x8, lsl #3]  // store zero-extended 64-bit
+    str x23, [x10, x8, lsl #3]
 1:  cmp x9, #31
     b.eq 2f
     str x25, [x10, x9, lsl #3]
 2:  mov _addr, x24
     gret
-    read_bullshit 64, ldp32_1
+    read_bullshit 64, \name\()_1
+.endm
+
+make_ldp32 ldp32, ldr, w        // zero-extends
+make_ldp32 ldpsw, ldrsw, x      // sign-extends
 
 // STP Xn, Xm, [addr] - 64-bit store pair (inline TLB)
 .gadget stp64
@@ -2172,8 +2180,10 @@
     gret
     read_bullshit 128, ldp64_imm_1
 
-// Fused LDP Wt, Wt2, [Xn, #imm] - 32-bit load pair with signed offset
-.gadget ldp32_imm
+// Fused LDP Wt, Wt2, [Xn, #imm] and LDPSW Xt, Xt2, [Xn, #imm]: a pair of words
+// with a signed offset, sharing everything but the load. See make_ldp32.
+.macro make_ldp32_imm name, load, width
+.gadget \name
     ldr x22, [_pc]
     add _pc, _pc, #8
     ubfx x9, x22, #16, #5
@@ -2187,21 +2197,25 @@
 2:  add _addr, x12, x10
     and _addr, _addr, #0x00ffffffffffffff
     mov x24, _addr
-    read_prep 64, ldp32_imm_1       // 8 bytes (2x4)
-    ldr w23, [_addr]                // val1 (zero-extended)
-    ldr w25, [_addr, #4]            // val2 (zero-extended)
+    read_prep 64, \name\()_1       // 8 bytes (2x4)
+    \load \width\()23, [_addr]
+    \load \width\()25, [_addr, #4]
     and x8, x22, #0x1f
     ubfx x9, x22, #8, #5
     add x10, _cpu, #CPU_x0
     cmp x8, #31
     b.eq 3f
-    str x23, [x10, x8, lsl #3]     // store zero-extended 64-bit
+    str x23, [x10, x8, lsl #3]
 3:  cmp x9, #31
     b.eq 4f
     str x25, [x10, x9, lsl #3]
 4:  mov _addr, x24
     gret
-    read_bullshit 64, ldp32_imm_1
+    read_bullshit 64, \name\()_1
+.endm
+
+make_ldp32_imm ldp32_imm, ldr, w
+make_ldp32_imm ldpsw_imm, ldrsw, x
 
 // Fused STP Xt, Xt2, [Xn, #imm] - 64-bit store pair with signed offset
 .gadget stp64_imm

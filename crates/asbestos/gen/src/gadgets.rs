@@ -436,6 +436,8 @@ gadgets! {
     gadget_ldp_simd_d,
     gadget_ldp_simd_q,
     gadget_ldp_simd_s,
+    gadget_ldpsw,
+    gadget_ldpsw_imm,
     gadget_ldr32_imm_postidx_fast,
     gadget_ldr32_imm_preidx_fast,
     gadget_ldr64_imm_postidx_fast,
