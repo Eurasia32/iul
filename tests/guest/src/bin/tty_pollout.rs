@@ -210,6 +210,45 @@ fn t_a_queue_is_one_ends(h: &mut Harness) {
     }
 }
 
+/// A newline is two bytes to a slave with output processing, and both or
+/// neither go in. With room for one, `poll` said go ahead and the write said
+/// `EAGAIN`, for as long as anybody asked.
+fn t_a_newline_goes_too(h: &mut Harness) {
+    h.group("writable-means-a-newline");
+    let Some((master, slave)) = open_pty() else {
+        check!(h, false, "opening a pty");
+        return;
+    };
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(slave, &mut t);
+        t.c_oflag |= libc::OPOST | libc::ONLCR;
+        libc::tcsetattr(slave, libc::TCSANOW, &t);
+    }
+    // To the last byte, one at a time.
+    let mut total = fill(slave);
+    while unsafe { libc::write(slave, b"x".as_ptr().cast(), 1) } == 1 {
+        total += 1;
+    }
+    let (mut said, mut refused) = (0, 0);
+    // One byte of room, two, and so on until it is all read.
+    for _ in 0..total {
+        read_some(master, 1);
+        if pollout(slave) {
+            said += 1;
+            if unsafe { libc::write(slave, b"\n".as_ptr().cast(), 1) } != 1 {
+                refused += 1;
+            }
+        }
+    }
+    check!(h, said > 0, "reading {total} bytes one at a time makes room");
+    check!(h, refused == 0, "a newline goes whenever there is POLLOUT: {refused} of {said} did not");
+    unsafe {
+        libc::close(slave);
+        libc::close(master);
+    }
+}
+
 fn main() {
     let mut h = Harness::new();
     unsafe { libc::alarm(100) };
@@ -273,6 +312,7 @@ fn main() {
 
     unsafe { libc::close(slave); libc::close(master); }
     t_woken_when_there_is_room(&mut h);
+    t_a_newline_goes_too(&mut h);
     t_a_queue_is_one_ends(&mut h);
     std::process::exit(h.finish());
 }

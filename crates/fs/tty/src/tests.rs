@@ -910,6 +910,23 @@ fn fionread_counts_what_the_end_it_names_can_read() {
     }
 }
 
+/// `POLLOUT` is an invitation, and a program takes it with whatever comes next.
+#[test]
+fn a_newline_goes_whenever_there_is_pollout() {
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    s.tty().lock().termios.oflags = tty::OPOST | tty::ONLCR;
+    assert_eq!(tty::write(&s, &[b'x'; ldisc::SIZE], true), ldisc::SIZE as isize);
+    let mut one = [0u8];
+    assert!(!writable(&s));
+    assert_eq!(tty::read(&m, &mut one, true), 1);
+    assert!(!writable(&s), "one byte of room is not a newline's");
+    assert_eq!(tty::read(&m, &mut one, true), 1);
+    assert!(writable(&s));
+    assert_eq!(tty::write(&s, b"\n", true), 1);
+    tty::release(&master);
+}
+
 /// A reader waiting for input and a write longer than the buffer: the writer
 /// filled it and waited for the reader, which nobody had told.
 #[test]

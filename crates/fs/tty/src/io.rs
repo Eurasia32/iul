@@ -507,6 +507,11 @@ pub fn poll(open: &Open) -> c_int {
 /// master then slave, and the slave's poll would need the reverse. Failing to
 /// take it answers "writable", which is what the code did unconditionally
 /// before, so a momentary contention costs the old behaviour for one poll.
+///
+/// Room for **two** bytes, whatever the output flags say now. A newline is two
+/// to a terminal with `ONLCR`, and [`feed`] takes both or neither, so with one
+/// byte free this said go ahead and the write answered `EAGAIN`: a program that
+/// believes `poll` asked again, for ever.
 fn has_room(tty: &Arc<Tty>) -> bool {
     if !tty.kind.is_pty() {
         return true; // a console: the write goes to the host and does not queue
@@ -515,7 +520,7 @@ fn has_room(tty: &Arc<Tty>) -> bool {
         return true; // hung up; the write fails rather than blocking
     };
     match other.try_lock() {
-        Some(state) => !state.ldisc.buffer.is_full(),
+        Some(state) => state.ldisc.buffer.room() >= 2,
         None => true,
     }
 }
