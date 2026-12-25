@@ -86,7 +86,7 @@ pub fn resolve_scoped(
     // Both under one hold, and retained before it is dropped. No task, no
     // context: an embedder resolving a path before its first process exists
     // gets neither, which the `None` arms below answer.
-    let (pwd_fd, root_fd) = taskview::with_current_fs(fsinfo::FsInfo::pwd_and_root).unwrap_or((None, None));
+    let bases = taskview::with_current_fs(fsinfo::FsInfo::bases).unwrap_or_default();
     // `at` is a *borrow* of one of these, or the descriptor the caller passed,
     // which the caller owns -- so nothing is released through it, and the two
     // being the same descriptor (a task chrooted to its own working directory)
@@ -96,42 +96,42 @@ pub fn resolve_scoped(
     // descriptor the caller named. `None` here is "there is no such
     // directory", which the `if let Some` below is what used to be a null
     // test.
-    let at: Option<&ffi::fd> = if absolute && !scope.in_root {
-        root_fd.as_deref()
+    let from_root = absolute && !scope.in_root;
+    let at: Option<&ffi::fd> = if from_root {
+        bases.root.as_deref()
     } else {
         match at {
-            ffi::At::Pwd => pwd_fd.as_deref(),
+            ffi::At::Pwd => bases.pwd.as_deref(),
             ffi::At::Fd(fd) => Some(fd),
         }
     };
 
     let mut at_path = [0u8; PATH_BUF];
     let mut root_path = [0u8; PATH_BUF];
-    root_path[0] = b'/';
 
     // What is wanted after the two are released is not the base but whether
     // there was one, so the question is asked here and the answer outlives the
     // borrow.
     let have_at = at.is_some();
 
-    let mut err = 0;
-    if let Some(at) = at {
+    // Where an absolute symlink target starts from, and the floor `..` cannot
+    // climb past: the task's root -- or the starting directory itself, under
+    // `RESOLVE_IN_ROOT`. An absolute path starts there too, and is not a second
+    // question about it.
+    let mut err = if scope.in_root { 0 } else { root_path_of(&bases, &mut root_path) };
+    if from_root {
+        at_path = root_path;
+    } else if err >= 0
+        && let Some(at) = at
+    {
         err = crate::generic_getpath(at, &mut at_path);
     }
-    // Where an absolute symlink target starts from, and the floor `..` cannot
-    // climb past. "/" for a task rooted at the machine's own, which is every
-    // task until something chroots -- and the starting directory itself under
-    // `RESOLVE_IN_ROOT`.
     if scope.in_root {
         root_path = at_path;
-    } else if err >= 0
-        && let Some(root) = &root_fd
-    {
-        err = crate::generic_getpath(root, &mut root_path);
     }
     // Both released here, by going out of scope; `at` borrowed one of them and
     // is dead by now.
-    drop((pwd_fd, root_fd));
+    drop(bases);
     if err < 0 {
         return Err(err);
     }
@@ -146,6 +146,20 @@ pub fn resolve_scoped(
     let resolved = path::normalize_scoped(at, terminated(&root_path), input, flags, scope)?;
     debug_assert!(is_normalized(&resolved.path));
     Ok(resolved)
+}
+
+/// The machine-absolute path of the task's root, as [`crate::generic_getpath`] has it.
+/// "/" for a task at the machine's own, which is every task until something chroots, and
+/// which is asked for once.
+pub fn root_path_of(bases: &fsinfo::Bases, buf: &mut [u8]) -> c_int {
+    let Some(root) = bases.root.as_ref().filter(|_| !bases.root_is_top) else {
+        return ffi::fill_path(buf, b"/");
+    };
+    let err = crate::generic_getpath(root, buf);
+    if err >= 0 && ffi::path_bytes(buf) == b"/" {
+        taskview::with_current_fs(|fs| fs.root_is_top(root));
+    }
+    err
 }
 
 /// A normalised path is a sequence of `/name`: no empty component and no

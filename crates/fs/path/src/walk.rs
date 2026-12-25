@@ -611,7 +611,7 @@ fn split_component(path: &[u8]) -> (&[u8], &[u8]) {
 /// the mount looked for and did not find, which the caller needs to tell apart
 /// for a component the path continues through.
 fn lstat_component(path: &[u8]) -> Option<std::result::Result<ffi::statbuf, c_int>> {
-    with_mount(path, |mount, trimmed| Ok(mount.fs.and_then(|fs| fs.stat(mount, trimmed))))
+    with_mount(path, |mount, trimmed| Ok(mount.fs.and_then(|fs| fs.stat_on_the_way(mount, trimmed))))
         .ok()
         .flatten()
 }
@@ -738,7 +738,7 @@ pub fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bo
 fn stat_of(path: &[u8]) -> Option<ffi::statbuf> {
     with_mount(path, |mount, trimmed| {
         // As `lstat_component`: neither way of not answering is an error.
-        let answer = mount.fs.and_then(|fs| fs.stat(mount, trimmed));
+        let answer = mount.fs.and_then(|fs| fs.stat_on_the_way(mount, trimmed));
         Ok(answer.and_then(std::result::Result::ok))
     })
     // No mount for it is the same answer as no such name: the operation
@@ -754,7 +754,7 @@ fn stat_of(path: &[u8]) -> Option<ffi::statbuf> {
 /// creating it, and the operation itself reports ENOENT if not.
 fn check_traversable(path: &[u8]) -> Result<()> {
     with_mount(path, |mount, trimmed| {
-        let answer = mount.fs.and_then(|fs| fs.stat(mount, trimmed));
+        let answer = mount.fs.and_then(|fs| fs.stat_on_the_way(mount, trimmed));
         // A filesystem that cannot stat and one whose stat failed are the same
         // answer: nothing here refuses the traversal.
         let Some(Ok(stat)) = answer else {

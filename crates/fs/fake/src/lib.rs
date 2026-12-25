@@ -641,6 +641,9 @@ impl ffi::FsOps for Fakefs {
     ) -> Option<Result<ffi::statbuf, c_int>> {
         Some(fakefs_rs_stat(mount, path))
     }
+    fn stat_on_the_way(&self, mount: &ffi::mount, path: &CStr) -> Option<Result<ffi::statbuf, c_int>> {
+        Some(stat::known_attributes(mount, path).map_or_else(|| fakefs_rs_stat(mount, path), Ok))
+    }
     fn fstat(&self, fd: &ffi::fd) -> Option<Result<ffi::statbuf, c_int>> {
         Some(fakefs_rs_fstat(fd))
     }

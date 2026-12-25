@@ -12,7 +12,7 @@ pub fn sys_getcwd(buf_addr: u64, size: u64) -> Result<i64, Errno> {
     // is called: that dispatches into a filesystem's own getpath, and holding
     // fs->lock across a call into an arbitrary mount is how lock-order
     // inversions get made.
-    let (wd, root_fd) = with_context(fsinfo::FsInfo::pwd_and_root);
+    let bases = with_context(fsinfo::FsInfo::bases);
 
     let mut pwd = [0u8; MAX_PATH + 1];
     let mut root = [0u8; MAX_PATH + 1];
@@ -28,17 +28,15 @@ pub fn sys_getcwd(buf_addr: u64, size: u64) -> Result<i64, Errno> {
     // `become_first_process` sets one and `chdir` replaces it -- so `ENOENT`
     // here is Linux's answer for a cwd that no longer resolves rather than a
     // case anything reaches.
-    let Some(wd_fd) = wd.as_deref() else {
+    let Some(wd_fd) = bases.pwd.as_deref() else {
         return Err(Errno::ENOENT);
     };
     let mut err = fs_generic::generic_getpath(wd_fd, &mut pwd);
-    if err >= 0
-        && let Some(root_dir) = root_fd.as_deref()
-    {
-        err = fs_generic::generic_getpath(root_dir, &mut root);
+    if err >= 0 {
+        err = fs_generic::normalize::root_path_of(&bases, &mut root);
     }
     // Both released here, by going out of scope, on this path and the `?` below.
-    drop((wd, root_fd));
+    drop(bases);
     done(err)?;
 
     let out = fsinfo::relative_to_root(ffi::path_bytes(&pwd), ffi::path_bytes(&root));
