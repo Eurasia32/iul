@@ -16,7 +16,7 @@
 //! reach `mmu.changes` only through its atomic view.
 
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use taskview::ffi;
 
@@ -291,7 +291,7 @@ impl<'a> SpaceMut<'a> {
     /// Bump the change generation, so another thread's TLB coherence check
     /// forces a re-translate.
     pub(crate) fn changed(&self) {
-        self.changes.fetch_add(1, Ordering::Release);
+        emu_tlb::space_changed(self.changes);
     }
 
     /// Any compiled blocks for `page` are about to be wrong.
@@ -348,7 +348,7 @@ impl ReadHeld {
     /// the W^X clear, whose flag is atomic.
     pub(crate) fn changed(&self) {
         // SAFETY: the live address space this handle names; one atomic field.
-        unsafe { (*self.0).mmu.changes.fetch_add(1, Ordering::Release) };
+        emu_tlb::space_changed(unsafe { &(*self.0).mmu.changes });
     }
 
     /// As [`SpaceMut::invalidate`], which the read lock also permits: the

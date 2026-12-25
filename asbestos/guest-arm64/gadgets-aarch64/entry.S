@@ -91,7 +91,7 @@ fiber_ret_chain:
     ldr x8, [_tlb, #(-TLB_entries+TLB_mem_changes)]
     ldr x9, [_tlb, #(-TLB_entries+TLB_mmu)]
     ldr x9, [x9, #MMU_changes]
-    cmp w8, w9                              // compare as 32-bit (mem_changes is unsigned)
+    cmp x8, x9
     b.ne poke
     // Record last_block for block chaining in main loop
     sub x8, _pc, #FIBER_BLOCK_code

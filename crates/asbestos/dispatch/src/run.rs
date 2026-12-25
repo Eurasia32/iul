@@ -221,9 +221,7 @@ impl<'a> Run<'a> {
     #[inline]
     fn mappings_moved(&self) -> bool {
         // SAFETY: `new`'s contract; the TLB's address space is live with it.
-        // Thirty-two bits of it, which is what the TLB records and the gadgets
-        // compare.
-        unsafe { (*self.tlb).mem_changes != (*(*self.tlb).mmu).changes.load(Ordering::Acquire) as u32 }
+        unsafe { (*self.tlb).mem_changes != (*(*self.tlb).mmu).changes.load(Ordering::Acquire) }
     }
 
     /// Note that the address space has moved on. **Nothing is thrown away**:
@@ -730,7 +728,7 @@ mod tests {
     /// empties the block caches.
     #[test]
     fn a_remap_elsewhere_throws_no_cache_away() {
-        with_run(0, |run, mmu| {
+        with_run(emu_tlb::next_generation(), |run, mmu| {
             // Pointers, as everything on the frame and the TLB is reached.
             let (frame, tlb) = (run.frame, run.tlb);
             let block: *mut Block = std::ptr::dangling_mut();
@@ -741,7 +739,7 @@ mod tests {
                 (*tlb).entries[7].page = 0x7000;
             }
 
-            mmu.changes.fetch_add(1, Ordering::Release);
+            emu_tlb::space_changed(&mmu.changes);
             assert!(run.mappings_moved());
             run.note_mappings_moved();
             assert!(!run.mappings_moved(), "and is not asked about again");
@@ -762,8 +760,8 @@ mod tests {
         });
     }
 
-    /// The TLB keeps thirty-two bits of a counter that has sixty-four. Compared
-    /// whole, the two never agreed again once it passed the first.
+    /// The TLB kept thirty-two bits of a generation that has sixty-four.
+    /// Compared whole, the two never agreed again once it passed the first.
     #[test]
     fn a_generation_past_thirty_two_bits_can_still_be_current() {
         with_run((1 << 32) + 5, |run, _| assert!(!run.mappings_moved()));
@@ -773,7 +771,7 @@ mod tests {
     /// wants every branch in the loop -- and then with one that never matches.
     #[test]
     fn an_indirect_branch_asks_about_this_address_space() {
-        with_run(0, |run, _| {
+        with_run(emu_tlb::next_generation(), |run, _| {
             // SAFETY: the quantum's frame, with no gadget running.
             let asked = unsafe { (*run.frame).invalidate_gen };
             assert!(std::ptr::eq(asked, &run.asbestos.invalidate_gen));

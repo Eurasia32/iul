@@ -6,7 +6,9 @@ use super::{addr_t, cpu_state, page_t};
 #[derive(Debug, Default)]
 pub struct mmu {
     pub asbestos: *mut asbestos,
-    /// Every mapping change, counted. Written by the thread that changes the
+    /// The generation: a new number for every mapping change, from
+    /// `emu_tlb::next_generation`, so never one that another address space has
+    /// had, and never 0. Written by the thread that changes the
     /// mapping and read by every thread's TLB, so atomic -- an `AtomicU64`
     /// since 2026-10-16, where it was a `u64` that every Rust access reached
     /// through `AtomicU64::from_ptr`. The gadgets read it with a plain `ldr`.
@@ -83,7 +85,9 @@ const _: () = {
 pub struct tlb {
     pub mmu: *mut mmu,
     pub dirty_page: page_t,
-    pub mem_changes: std::ffi::c_uint,
+    /// The generation of `mmu` this thread last noted, all of it: thirty-two
+    /// bits until 2026-12-26, beside four of padding.
+    pub mem_changes: u64,
     /// One of the return values of `tlb_handle_miss`, `tlb_read`/`tlb_write`
     /// and the two cross-page helpers, carried in the struct because the
     /// assembly's calling convention has nowhere else to put it. `emu/tlb.h`

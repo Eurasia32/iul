@@ -137,7 +137,7 @@ impl Tlb<'_> {
     /// the old host page readable through its lingering refcount, so a stale
     /// pointer does not fault — it silently reads the wrong bytes.
     #[inline]
-    fn cached(self, addr: u64, writable: bool) -> Option<*mut u8> {
+    pub(crate) fn cached(self, addr: u64, writable: bool) -> Option<*mut u8> {
         // SAFETY: `new`'s contract; only this thread writes the entries, and
         // not during this call.
         let entry = unsafe { &(*self.raw()).entries[index(addr)] };

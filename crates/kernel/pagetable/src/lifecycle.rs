@@ -20,7 +20,7 @@ pub unsafe fn mem_init(mem: *mut ffi::mem) {
         locked.mmap_hint = 0;
         locked.reservations = Vec::new();
         (*mem).mmu.asbestos = asbestos_blockcache::Asbestos::create(&raw mut (*mem).mmu);
-        (*mem).mmu.changes = std::sync::atomic::AtomicU64::new(0);
+        (*mem).mmu.changes = std::sync::atomic::AtomicU64::new(emu_tlb::next_generation());
         // `lock` is ready from `Default` and writer-preferring, which Apple's
         // rwlock is. The MMU keeps the *address* of its writers-waiting
         // counter, so the JIT's dispatch loop can see a writer waiting without

@@ -165,7 +165,35 @@ unsafe fn generation(mmu: *mut ffi::mmu) -> u64 {
     unsafe { (*mmu).changes.load(Ordering::Acquire) }
 }
 
-/// Point a TLB at an address space, flushing it if anything has changed.
+/// The generations [`next_generation`] has given out.
+static GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A number for `mmu.changes`, which no address space has ever had and none
+/// will have again. Never 0.
+///
+/// Each space counted from 0 until 2026-12-26. An entry left from the space
+/// before an `execve` could then carry the number the new one had reached, so
+/// the table was filled with nothing -- 256 KB of stores, for every `execve` and
+/// for every new thread, and that much memory kept for one that does nothing.
+/// Numbers used once refuse the old space's entries as they refuse this one's
+/// old entries. And a zeroed entry is refused with them, 0 being nobody's, so a
+/// new thread's table is the zeroes it was allocated as.
+pub fn next_generation() -> u64 {
+    // Relaxed: what is published with the number is published by storing it in
+    // `mmu.changes`.
+    GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The address space has changed: no translation taken before this is good.
+///
+/// A swap and not a store, so that a thread which reads the last of several
+/// numbers stored at once also sees what the others were stored for. They need
+/// not end in order, only differ.
+pub fn space_changed(changes: &std::sync::atomic::AtomicU64) {
+    changes.swap(next_generation(), Ordering::Release);
+}
+
+/// Point a TLB at an address space.
 ///
 /// An `execve` gives a thread a *different* `mmu`, which invalidates more than
 /// the entries: the block cache and the reusable frame both describe code in
@@ -175,26 +203,26 @@ unsafe fn generation(mmu: *mut ffi::mmu) -> u64 {
 /// `tlb` and `mmu` are live and this is the thread that owns `tlb`.
 pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
     unsafe {
-        if (*tlb).mmu == mmu && (*tlb).mem_changes as u64 == generation(mmu) {
+        if (*tlb).mmu == mmu && (*tlb).mem_changes == generation(mmu) {
             return;
         }
-        // A new address space is flushed whole: its generations count from
-        // where its own counter is, so an old entry's stamp could match one.
-        // The same address space moving on needs nothing more than the new
-        // generation recorded -- every entry carries the generation it was
-        // filled at, and the lookups (here, `cached`, and the gadgets' inline
-        // one) refuse one that is not current. Flushing on that too wrote all
-        // 256 KB of the table on every mmap, munmap and mprotect, in every
-        // thread of the process.
+        // The entries are left as they are, for a new address space as for the
+        // same one moving on: every entry carries the generation it was filled
+        // at, no generation is used twice, and the lookups (here, `cached`, and
+        // the gadgets' inline one) refuse one that is not current. Flushing
+        // wrote all 256 KB of the table.
         if (*tlb).mmu != mmu {
-            (*tlb).block_cache.fill(std::ptr::null_mut());
-            (*tlb).block_cache_gen = 0;
-            (*tlb).frame = None;
+            // A cached block has no such stamp. A table that has had no address
+            // space yet is still the zeroes `tlb_new` got, and not written.
+            if !(*tlb).mmu.is_null() {
+                (*tlb).block_cache.fill(std::ptr::null_mut());
+                (*tlb).block_cache_gen = 0;
+                (*tlb).frame = None;
+            }
             (*tlb).mmu = mmu;
-            tlb_flush(tlb);
         }
         (*tlb).dirty_page = EMPTY;
-        (*tlb).mem_changes = generation(mmu) as _;
+        (*tlb).mem_changes = generation(mmu);
     }
 }
 
@@ -213,13 +241,14 @@ const CLEAR: ffi::tlb_entry = ffi::tlb_entry {
     gen_: 0,
 };
 
-/// Forget every cached translation.
+/// Forget every cached translation, current ones too: for a host fault inside a
+/// gadget, which says that one of them is wrong.
 ///
 /// # Safety
 /// As [`tlb_refresh`].
 pub unsafe fn tlb_flush(tlb: *mut ffi::tlb) {
     unsafe {
-        (*tlb).mem_changes = generation((*tlb).mmu) as _;
+        (*tlb).mem_changes = generation((*tlb).mmu);
         (*tlb).entries.fill(CLEAR);
     }
 }
@@ -251,14 +280,13 @@ pub fn tlb_live_count() -> usize {
 /// What is given up is the compiler naming a field nobody initialised, which is
 /// why the paragraph below exists.
 ///
-/// **All-zero is not a usable TLB, and never was.** A zeroed entry says guest
-/// page 0 is cached at host address 0, and `dirty_page` names page 0 rather
-/// than "none" — `EMPTY` is 1 for exactly that reason. What makes it usable is
-/// [`tlb_refresh`], which every caller runs before the first guest access:
-/// `task_run_current`'s loop does it at the top of every iteration, and the
-/// first one always flushes because a fresh TLB's `mmu` is null and the address
-/// space's is not. That was as true of the `calloc` as it is of this; it was
-/// nowhere written down.
+/// **All-zero is not quite a usable TLB.** The entries are: one says guest page 0
+/// is cached at host address 0, and at generation 0, which no address space is
+/// ever at ([`next_generation`]). But `dirty_page` names page 0 rather than
+/// "none" — `EMPTY` is 1 for exactly that reason — and there is no address
+/// space. [`tlb_refresh`] sets both, and every caller runs it before the first
+/// guest access: `task_run_current`'s loop does it at the top of every
+/// iteration.
 pub fn tlb_new() -> *mut ffi::tlb {
     // SAFETY: all-zero is a valid `tlb` -- every field is a pointer, an
     // integer, an array of those, or the frame's `Option<Box>`, whose `None`
@@ -307,7 +335,7 @@ pub unsafe extern "C" fn tlb_handle_miss(
         at = unsafe { generation(mmu) };
         // No flush when the generation has moved: the entry is stamped below
         // and a stale one is refused by its stamp. See `tlb_refresh`.
-        unsafe { (*tlb).mem_changes = at as _ };
+        unsafe { (*tlb).mem_changes = at };
         ptr = unsafe { (translator().translate)(mmu, page, kind) };
         if unsafe { generation(mmu) } == at {
             break;
@@ -316,7 +344,7 @@ pub unsafe extern "C" fn tlb_handle_miss(
             // Take the post-translate generation, so the entry stamped below is
             // at least self-consistent with this last translation.
             at = unsafe { generation(mmu) };
-            unsafe { (*tlb).mem_changes = at as _ };
+            unsafe { (*tlb).mem_changes = at };
             break;
         }
         attempt += 1;
@@ -403,6 +431,80 @@ mod tests {
             assert_ne!(page_base(addr), EMPTY);
             assert_eq!(page_base(addr) & 0xfff, 0);
         }
+    }
+
+    /// A table on an address space nobody has mapped anything in: what a lookup
+    /// answers comes from the table alone.
+    fn with_tlb(f: impl FnOnce(*mut ffi::tlb, access::Tlb<'_>)) {
+        let mut mmu = ffi::mmu { changes: next_generation().into(), ..Default::default() };
+        let tlb = tlb_new();
+        // SAFETY: this thread's, and live until it is freed here.
+        unsafe {
+            tlb_refresh(tlb, &raw mut mmu);
+            f(tlb, access::Tlb::new(tlb));
+            tlb_free(tlb);
+        }
+    }
+
+    /// Put a translation of `page` in the table, as a miss does.
+    ///
+    /// # Safety
+    /// `tlb` is live, and this thread's.
+    unsafe fn fill(tlb: *mut ffi::tlb, page: u64) {
+        unsafe {
+            let gen_ = generation((*tlb).mmu) as usize;
+            (*tlb).entries[index(page)] = ffi::tlb_entry { page, page_if_writable: page, data_minus_addr: 0, gen_ };
+        }
+    }
+
+    /// The zeroes it was allocated as, which say that page 0 is at host address
+    /// 0, are refused; and nothing has been written over them, which is the
+    /// memory a thread that touches little keeps.
+    #[test]
+    fn a_new_table_is_empty_as_it_is() {
+        with_tlb(|tlb, handle| {
+            for page in [0, 0x1000, 0x7f_f000] {
+                assert_eq!(handle.cached(page, false), None);
+                assert_eq!(handle.cached(page, true), None);
+            }
+            // SAFETY: `with_tlb`'s.
+            assert!(unsafe { (*tlb).entries.iter() }.all(|e| (e.page, e.page_if_writable, e.gen_) == (0, 0, 0)));
+        });
+    }
+
+    /// An `execve` leaves the entries of the address space before it.
+    #[test]
+    fn another_address_space_finds_none_of_this_ones_translations() {
+        with_tlb(|tlb, handle| {
+            // SAFETY: `with_tlb`'s; `other` outlives its use here.
+            unsafe {
+                fill(tlb, 0x4000);
+                assert_eq!(handle.cached(0x4000, true), Some(0x4000 as *mut u8));
+                let mut other = ffi::mmu { changes: next_generation().into(), ..Default::default() };
+                let was = (*tlb).mmu;
+                tlb_refresh(tlb, &raw mut other);
+                assert_eq!(handle.cached(0x4000, false), None, "the old space's");
+                // Nor however far this one counts.
+                for _ in 0..100 {
+                    space_changed(&other.changes);
+                    assert_eq!(handle.cached(0x4000, false), None);
+                }
+                tlb_refresh(tlb, was);
+            }
+        });
+    }
+
+    #[test]
+    fn no_generation_is_given_out_twice() {
+        let mut all: Vec<u64> = std::thread::scope(|s| {
+            let each = || (0..1000).map(|_| next_generation()).collect::<Vec<_>>();
+            let threads: Vec<_> = (0..4).map(|_| s.spawn(each)).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 4000);
+        assert_ne!(all[0], 0, "a zeroed entry's");
     }
 
     #[test]

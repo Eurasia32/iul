@@ -140,7 +140,7 @@ pub fn file_shrunk(dev: u64, ino: u64, size: u64) {
     SHRINKS.fetch_add(1, Ordering::AcqRel);
     for space in SPACES.lock().unwrap_or_else(PoisonError::into_inner).iter() {
         // SAFETY: see `SPACES`.
-        unsafe { (*space.0).changes.fetch_add(1, Ordering::Release) };
+        emu_tlb::space_changed(unsafe { &(*space.0).changes });
     }
 }
 

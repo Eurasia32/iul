@@ -49,7 +49,6 @@
 //! separate types here, so the free is a `Drop` and the level is in the type.
 
 use std::ffi::{c_int, c_uint, c_void};
-use std::sync::atomic::Ordering;
 
 pub mod memlock;
 
@@ -161,7 +160,7 @@ pub fn mem_changed_current() {
 /// `mem` is live.
 pub unsafe fn mem_changed_pub(mem: *mut ffi::mem) {
     // SAFETY: the caller's contract; one atomic field.
-    unsafe { (*mem).mmu.changes.fetch_add(1, Ordering::Release) };
+    emu_tlb::space_changed(unsafe { &(*mem).mmu.changes });
 }
 
 // ---------------------------------------------------------------------------
