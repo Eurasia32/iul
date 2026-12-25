@@ -114,6 +114,8 @@ fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
         done(fs_generic::remove_privs(fd))?;
     }
     done(fs.fsetattr(fd, a))?;
+    let what = if matches!(a, ffi::Attr::Size(_)) { inotify::IN_MODIFY } else { inotify::IN_ATTRIB };
+    fs_fdobj::watch::fd_touched(fd, what);
     if !matches!(a, ffi::Attr::Size(_)) {
         fs_generic::privs_changed(fd);
     }

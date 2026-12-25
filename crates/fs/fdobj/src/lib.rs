@@ -21,14 +21,13 @@
 //! 1. every epoll set watching this description loses its registration — the
 //!    transient poll sets need nothing, because each holds a reference to the
 //!    wake channel and it outlives the description if it has to;
-//! 2. the BSD lock, which belongs to the **description** and not to a
-//!    descriptor sharing it, which is why it is here and not in a close;
-//! 3. the driver's `close`, then the mount's if it is a different function;
-//! 4. `IN_CLOSE_WRITE`, which is what most inotify watchers actually wait for —
+//! 2. `IN_CLOSE_WRITE`, which is what most inotify watchers actually wait for —
 //!    an editor writes a file and closes it, and that event is what says the
-//!    file is complete. Reported here rather than per write, because a write
-//!    would have to ask the filesystem for the path every time and this asks
-//!    once, when the path is already known;
+//!    file is complete. Before the driver's close, because the descriptor is
+//!    what knows the file's name;
+//! 3. the BSD lock, which belongs to the **description** and not to a
+//!    descriptor sharing it, which is why it is here and not in a close;
+//! 4. the driver's `close`, then the mount's if it is a different function;
 //! 5. the inode, the mount, the wake channel and the pthread objects.
 //!
 //! # `f_get` hands its reference to the syscall, not to the caller
@@ -158,6 +157,10 @@ fn fd_finalize(m: &mut ffi::fd) -> c_int {
         // ordinary dependency. What made it look like a cycle was that the
         // *wrapper* lives in `crates/fs/poll`, which does depend on this crate.
         pollset::poll_watchers_closed(&m.poll_watchers);
+        // While the descriptor can still say what it is open on.
+        if m.flags() & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0 {
+            watch::fd_touched(m, inotify::IN_CLOSE_WRITE);
+        }
         if let Some(locks) = FD_LOCKS.get() {
             locks.flock_release(m);
         }
@@ -188,12 +191,6 @@ fn fd_finalize(m: &mut ffi::fd) -> c_int {
             }
         }
 
-        if let Some(path) = m.inotify_path.take() {
-            // Through the hook `crates/kernel/inotifycalls` installs: a direct
-            // call would be this layer depending on the syscall layer, which
-            // is a dependency cycle and the wrong direction.
-            inotify::notify_path(path.to_bytes(), inotify::IN_CLOSE_WRITE, 0);
-        }
         if let Some(inode) = m.inode.take() {
             // What this descriptor held of the inode's writer count goes back
             // before the reference does: a write-capable open took one, an
@@ -663,6 +660,7 @@ pub fn f_close(f: c_int) -> c_int {
 
 #[path = "status.rs"]
 pub mod status;
+pub mod watch;
 
 /// The `S_IFMT` bits: what kind of thing this description is open on.
 ///

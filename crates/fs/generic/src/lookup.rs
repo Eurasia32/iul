@@ -93,8 +93,12 @@ pub fn generic_linkat(
     if let Err(e) = fs_perm::link_check(&src_stat) {
         return e;
     }
-    fs.link(
-mount.get(), src.as_cstr(), dst.as_cstr())
+    let err = fs.link(
+mount.get(), src.as_cstr(), dst.as_cstr());
+    if err >= 0 {
+        notify_made(mount.get(), &dst, true);
+    }
+    err
 }
 
 pub fn generic_unlinkat(at: ffi::At<'_>, name: &CStr) -> c_int {
@@ -106,10 +110,7 @@ pub fn generic_unlinkat(at: ffi::At<'_>, name: &CStr) -> c_int {
         return errno::EISDIR;
     }
     let mut path = entry.path;
-    // The guest path an inotify watch is keyed on, kept before the mount lookup
-    // rewrites the buffer.
-    let full = path.clone_buf();
-    if let Err(e) = sticky_check(&full) {
+    if let Err(e) = sticky_check(&path) {
         return e;
     }
     let mount = Mount::of(&mut path);
@@ -121,11 +122,11 @@ pub fn generic_unlinkat(at: ffi::At<'_>, name: &CStr) -> c_int {
             Ok(_) => errno::ENOTDIR,
         };
     }
+    let watched = doomed(&mount, &path);
     let err = mount.fs().unlink(
 mount.get(), path.as_cstr());
     if err >= 0 {
-        notify(&full, inotify::IN_DELETE, 0);
-        notify(&full, inotify::IN_DELETE_SELF, 0);
+        notify_removed(&mount, &path, watched);
     }
     err
 }

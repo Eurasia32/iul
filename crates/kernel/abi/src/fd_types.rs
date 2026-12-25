@@ -190,16 +190,6 @@ pub struct fd {
     /// until 2026-09-11. `None` is a descriptor with no driver yet, which is
     /// what `fd_create` makes and what `Default` gives.
     pub ops: Option<&'static dyn crate::FdOps>,
-    /// The guest path this was opened by, kept only for a writable descriptor
-    /// and only so close can report `IN_CLOSE_WRITE` without asking the
-    /// filesystem to reconstruct it. `None` otherwise, which is every
-    /// read-only descriptor.
-    ///
-    /// Written by `generic_openat` before the description is published, so a
-    /// plain field. It was an `AtomicPtr` to a `strdup`, which the criterion
-    /// on this struct's atomics does not ask for, and which `fd_finalize`
-    /// `free`d by hand.
-    pub inotify_path: Option<std::ffi::CString>,
     /// Everything watching this description for readiness: the transient
     /// `poll()`/`select()` sets and the durable watchers — epoll. Rust-owned
     /// and independently refcounted, so neither side has to be alive for the

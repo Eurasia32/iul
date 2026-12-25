@@ -512,6 +512,25 @@ fn t_who_hears_what(h: &mut Harness, dir: &str) {
     let other = other.into_inner();
     check!(h, other.len() == 1 && other[0].mask == IN_IGNORED, "the one that asked for writes only: {other:?}");
     let _ = std::fs::remove_dir_all(&top);
+
+    // The root directory is a directory. Its watch was kept under one spelling
+    // of the path and asked for under another.
+    let fd = init();
+    let wd = add(fd, "/", IN_CREATE | IN_DELETE);
+    sys::mkdir("/inoev_in_root", 0o755);
+    sys::rmdir("/inoev_in_root");
+    let got: Vec<_> = drain(fd).into_iter().filter(|e| e.name == "inoev_in_root").map(|e| (e.wd, e.mask)).collect();
+    check!(h, got == [(wd, IN_CREATE | IN_ISDIR), (wd, IN_DELETE | IN_ISDIR)], "in the root directory: {got:x?}");
+    sys::close(fd);
+
+    // Two names of one file are one thing to watch.
+    let (a, b) = (format!("{dir}/one"), format!("{dir}/two"));
+    let _ = std::fs::write(&a, b"x");
+    let _ = std::fs::remove_file(&b);
+    let _ = std::fs::hard_link(&a, &b);
+    let fd = init();
+    check!(h, add(fd, &a, IN_MODIFY) == add(fd, &b, IN_MODIFY), "a second name gets the same watch");
+    sys::close(fd);
 }
 
 fn t_poll(h: &mut Harness, dir: &str) {

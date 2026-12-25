@@ -56,6 +56,7 @@ pub fn generic_xattr(
         && let Ok(st) = mount.stat(&path)
     {
         fs_inode::privs_changed_at(mount.get(), st.inode);
+        notify_touched(&mount, &path, inotify::IN_ATTRIB);
     }
     r
 }
@@ -77,6 +78,7 @@ pub fn generic_fxattr(fd: &ffi::fd, call: ffi::XattrCall) -> isize {
     let r = fs.fxattr(fd, call);
     if changes && r >= 0 {
         super::killpriv::privs_changed(fd);
+        fd_touched(fd, inotify::IN_ATTRIB);
     }
     r
 }

@@ -20,38 +20,43 @@ pub fn generic_renameat(
     let (src_full, dst_full) = (src.path.clone_buf(), dst.path.clone_buf());
     let mount = Mount::of(&mut src.path);
     let dst_mount = Mount::of(&mut dst.path);
-    match may_rename(&mount, &src, &src_full, &dst_mount, &dst, &dst_full, flags) {
-        Ok(true) => {}
-        Ok(false) => return 0,
+    let what = match may_rename(&mount, &src, &src_full, &dst_mount, &dst, &dst_full, flags) {
+        Ok(Some(what)) => what,
+        Ok(None) => return 0,
         Err(e) => return e,
-    }
+    };
     let err = mount
             .fs()
             .rename(
 mount.get(), src.path.as_cstr(), dst.path.as_cstr(), flags);
-    if err >= 0 {
-        // One cookie for both halves, so a watcher can pair them.
-        let cookie = inotify::next_cookie();
-        notify(&src_full, inotify::IN_MOVED_FROM, cookie);
-        notify(&dst_full, inotify::IN_MOVED_TO, cookie);
-        notify(&src_full, inotify::IN_MOVE_SELF, 0);
+    if err >= 0 && inotify::wanted(inotify::IN_IGNORED) {
+        let from = name_on(mount.get(), src.path.bytes());
+        let to = name_on(mount.get(), dst.path.bytes());
+        let moved = file_on(mount.get(), &what.src);
         // An exchange moves *both* names, so vfs_rename calls fsnotify_move
         // twice, the second in the opposite direction and with its own cookie.
         // A watcher pairing by cookie sees two complete moves rather than one
         // move and two unpaired halves.
-        if flags & ffi::RENAME_EXCHANGE_ != 0 {
-            let back = inotify::next_cookie();
-            notify(&dst_full, inotify::IN_MOVED_FROM, back);
-            notify(&src_full, inotify::IN_MOVED_TO, back);
-            notify(&dst_full, inotify::IN_MOVE_SELF, 0);
+        let exchange = flags & ffi::RENAME_EXCHANGE_ != 0;
+        let replaced = what.dst.filter(|_| !exchange).map(|st| last_name(&mount, &st));
+        inotify::report(&inotify::Change::Moved { from, to, file: moved, replaced });
+        if exchange && let Some(st) = &what.dst {
+            let file = file_on(mount.get(), st);
+            inotify::report(&inotify::Change::Moved { from: to, to: from, file, replaced: None });
         }
     }
     err
 }
 
+/// What a rename is about to move, and what it finds in its place.
+struct Renamed {
+    src: ffi::statbuf,
+    dst: Option<ffi::statbuf>,
+}
+
 /// Whether the two names may be renamed, in the order Linux's `do_renameat2`
 /// asks. `src` and `dst` are relative to their mounts and the two `_full` paths
-/// are the guest's. `Ok(false)` is a rename that has nothing to do.
+/// are the guest's. `Ok(None)` is a rename that has nothing to do.
 ///
 /// Measured by `fs_conformance`'s `last-component` and `rename-kinds`, and by
 /// `path_probe`.
@@ -63,7 +68,7 @@ fn may_rename(
     dst: &Entry,
     dst_full: &PathBuf,
     flags: c_uint,
-) -> Result<bool, c_int> {
+) -> Result<Option<Renamed>, c_int> {
     if mount.as_ptr() != dst_mount.as_ptr() {
         return Err(errno::EXDEV);
     }
@@ -109,7 +114,7 @@ fn may_rename(
     let one_file = dst_stat.is_ok_and(|st| (st.dev, st.inode) == (src_stat.dev, src_stat.inode));
     let linked_twice = !is_dir(&src_stat) && src_stat.nlink > 1;
     if one_file && (src.path.bytes() == dst.path.bytes() || linked_twice) {
-        return Ok(false);
+        return Ok(None);
     }
     // The source leaves its directory and a name goes into the destination's,
     // so **both** parents need write permission -- the destination either way,
@@ -124,12 +129,14 @@ fn may_rename(
     sticky_check(dst_full)?;
     // Linux's `may_delete`: only a directory replaces a directory, and only an
     // empty one is replaced, which the filesystem knows.
-    match dst_stat {
-        Ok(_) if exchange => Ok(true),
-        Ok(st) if is_dir(&src_stat) && !is_dir(&st) => Err(errno::ENOTDIR),
-        Ok(st) if !is_dir(&src_stat) && is_dir(&st) => Err(errno::EISDIR),
-        _ => Ok(true),
+    if !exchange && let Ok(st) = &dst_stat {
+        match (is_dir(&src_stat), is_dir(st)) {
+            (true, false) => return Err(errno::ENOTDIR),
+            (false, true) => return Err(errno::EISDIR),
+            _ => {}
+        }
     }
+    Ok(Some(Renamed { src: src_stat, dst: dst_stat.ok() }))
 }
 
 pub fn symlink_at(
@@ -141,14 +148,13 @@ pub fn symlink_at(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let full = link.clone_buf();
     let mount = Mount::of(&mut link);
     // Stored verbatim rather than walked: it means whatever it means when
     // the guest follows it.
     let err = mount.fs().symlink(
 mount.get(), target, link.as_cstr());
     if err >= 0 {
-        notify(&full, inotify::IN_CREATE, 0);
+        notify_made(mount.get(), &link, false);
     }
     err
 }
@@ -208,8 +214,12 @@ pub fn mknod_at(
         Err(e) => return e,
     };
     let mount = Mount::of(&mut path);
-    mount.fs().mknod(
-mount.get(), path.as_cstr(), mode, dev)
+    let err = mount.fs().mknod(
+mount.get(), path.as_cstr(), mode, dev);
+    if err >= 0 {
+        notify_made(mount.get(), &path, false);
+    }
+    err
 }
 
 /// `iul.h`'s `generic_mknodat`, which is [`mknod_at`] with the base converted.
@@ -305,6 +315,8 @@ pub fn generic_setattrat(
         && is(stat.mode & S_IFMT, S_IFREG)
         && u64::try_from(size) == Ok(stat.size)
     {
+        // Told all the same: `notify_change` ran.
+        notify_touched(&mount, &path, inotify::IN_MODIFY);
         return 0;
     }
     let err = mount.fs().setattr(
@@ -326,8 +338,12 @@ mount.get(), path.as_cstr(), attr);
             mount.fs().setattr(mount.get(), path.as_cstr(), mode_attr);
         }
     }
-    if err >= 0 && !matches!(attr, ffi::Attr::Size(_)) {
-        fs_inode::privs_changed_at(mount.get(), stat.inode);
+    if err >= 0 {
+        let size = matches!(attr, ffi::Attr::Size(_));
+        if !size {
+            fs_inode::privs_changed_at(mount.get(), stat.inode);
+        }
+        notify_touched(&mount, &path, if size { inotify::IN_MODIFY } else { inotify::IN_ATTRIB });
     }
     err
 }
@@ -355,10 +371,14 @@ pub fn generic_utime(
     if let Err(e) = mount.writable(&path) {
         return e;
     }
-    mount
+    let err = mount
             .fs()
             .utime(
-mount.get(), path.as_cstr(), atime, mtime, follow_links)
+mount.get(), path.as_cstr(), atime, mtime, follow_links);
+    if err >= 0 {
+        notify_touched(&mount, &path, inotify::IN_ATTRIB);
+    }
+    err
 }
 
 pub fn generic_readlinkat(
@@ -384,12 +404,11 @@ pub fn mkdir_at(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let full = path.clone_buf();
     let mount = Mount::of(&mut path);
     let err = mount.fs().mkdir(
 mount.get(), path.as_cstr(), mode);
     if err >= 0 {
-        notify(&full, inotify::IN_CREATE | inotify::IN_ISDIR, 0);
+        notify_made(mount.get(), &path, false);
     }
     err
 }
@@ -436,16 +455,15 @@ pub fn generic_rmdirat(at: ffi::At<'_>, name: &CStr) -> c_int {
     if fs_mounttable::contains_mount_point(path.as_cstr()) {
         return errno::EBUSY;
     }
-    let full = path.clone_buf();
-    if let Err(e) = sticky_check(&full) {
+    if let Err(e) = sticky_check(&path) {
         return e;
     }
     let mount = Mount::of(&mut path);
+    let watched = doomed(&mount, &path);
     let err = mount.fs().rmdir(
 mount.get(), path.as_cstr());
     if err >= 0 {
-        notify(&full, inotify::IN_DELETE | inotify::IN_ISDIR, 0);
-        notify(&full, inotify::IN_DELETE_SELF, 0);
+        notify_removed(&mount, &path, watched);
     }
     err
 }

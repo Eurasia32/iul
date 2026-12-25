@@ -228,15 +228,7 @@ fn open_inner(
     // `fail(fd, e)` closure called from nine places.
     let mut fd = fs_fdobj::NewFd::from(fd);
     if creating {
-        notify(&full, inotify::IN_CREATE, 0);
-    }
-    // Remembered so close can report IN_CLOSE_WRITE, and so a write can report
-    // IN_MODIFY without asking the filesystem for the path again.
-    if flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int != 0 {
-        fd.inotify_path = Some(full.as_cstr().to_owned());
-        if flags & ffi::O_TRUNC_ as c_int != 0 {
-            notify(&full, inotify::IN_MODIFY, 0);
-        }
+        notify_made(mount.get(), &path, false);
     }
 
     // The mount's reference moves to the descriptor, which releases it on
@@ -390,6 +382,7 @@ fn open_inner(
         if err < 0 {
             return Err(Errno::from_negative_or_eio(err));
         }
+        fd_touched(&fd, inotify::IN_MODIFY);
     }
     Ok(fd)
 }
@@ -449,14 +442,13 @@ pub fn generic_link_unnamed(fd: &ffi::fd, dst_at: ffi::At<'_>, dst_name: &CStr) 
         Ok(p) => p,
         Err(e) => return e,
     };
-    let full = dst.clone_buf();
     let dst_mount = Mount::of(&mut dst);
     if fd.mount().map(std::ptr::from_ref) != Some(std::ptr::from_ref(dst_mount.get())) {
         return errno::EXDEV;
     }
     let err = dst_mount.fs().link_unnamed(fd, dst_mount.get(), dst.as_cstr());
     if err >= 0 {
-        notify(&full, inotify::IN_CREATE, 0);
+        notify_made(dst_mount.get(), &dst, true);
     }
     err
 }
