@@ -105,28 +105,37 @@ pub fn fakefs_bind_mount_translate_path(path: &CStr) -> Option<std::ffi::CString
     bindmount::bindmount_translate(path, fs_context(), ffi::MAX_PATH as usize).map(|(host, _)| host)
 }
 
-/// Where a bind mount sends this path, and whether the embedder's hook was what
-/// answered.
+#[inline]
+pub(crate) fn owner_of(mount: &ffi::mount) -> usize {
+    mount.id().as_ptr() as usize
+}
+
+/// Where a bind mount on `mount` sends this path, and whether the embedder's
+/// hook was what answered.
 ///
 /// **The hook flag is load-bearing.** A hook-routed path must not be written to
 /// `meta.db`: the `paths` table is keyed by guest path globally, while the hook
 /// can map one guest path to a different host file per context, so storing it
 /// would be one row for N files.
-pub fn translate(path: &CStr) -> Option<(Vec<u8>, bool)> {
-    bindmount::bindmount_translate(path, fs_context(), PATH_MAX).map(|(host, via_hook)| (host.into_bytes(), via_hook))
+pub fn translate(mount: &ffi::mount, path: &CStr) -> Option<(Vec<u8>, bool)> {
+    bindmount::bindmount_translate_for(owner_of(mount), path, fs_context(), PATH_MAX)
+        .map(|(host, via_hook)| (host.into_bytes(), via_hook))
 }
 
-/// Whether this path is under any bind mount.
-pub(crate) fn is_under_bind_mount(path: &CStr) -> bool {
-    bindmount::bindmount_is_under(path)
+/// Whether this path is under any bind mount owned by `mount`.
+pub(crate) fn is_under_bind_mount(mount: &ffi::mount, path: &CStr) -> bool {
+    bindmount::bindmount_is_under_for(owner_of(mount), path)
 }
 
-/// Whether a write to `path` must be refused with `EROFS`.
+/// Whether a write to `path` on `mount` must be refused with `EROFS`.
 ///
 /// Root bypasses the `access_check` path, so the `meta.db` 0555 mode bits alone
 /// are not enough to stop a write under a read-only mount.
-pub(crate) fn is_under_readonly_bind_mount(path: &CStr) -> bool {
-    bindmount::bindmount_is_read_only(path)
+///
+/// Asked by every operation that changes something, one by one: a new one has
+/// to ask. `tests/read_only_bind.rs` goes through them.
+pub(crate) fn is_under_readonly_bind_mount(mount: &ffi::mount, path: &CStr) -> bool {
+    bindmount::bindmount_is_read_only_for(owner_of(mount), path)
 }
 
 /// Why the guest may not take the name `path` away, if a bind mount is at it:
@@ -135,8 +144,8 @@ pub(crate) fn is_under_readonly_bind_mount(path: &CStr) -> bool {
 ///
 /// The path is translated like any under the mount, so an operation that did
 /// not ask went to the host's directory: `rmdir` removed it.
-pub(crate) fn mount_point_refusal(path: &CStr) -> Option<c_int> {
-    if !bindmount::bindmount_is_point(path) {
+pub(crate) fn mount_point_refusal(mount: &ffi::mount, path: &CStr) -> Option<c_int> {
+    if !bindmount::bindmount_is_point_for(owner_of(mount), path) {
         return None;
     }
     let bytes = path.to_bytes();
@@ -145,8 +154,44 @@ pub(crate) fn mount_point_refusal(path: &CStr) -> Option<c_int> {
         Some(at) => &bytes[..at],
     };
     let parent = std::ffi::CString::new(parent).expect("part of a C string");
-    Some(if is_under_readonly_bind_mount(&parent) { EROFS } else { EBUSY })
+    Some(if is_under_readonly_bind_mount(mount, &parent) { EROFS } else { EBUSY })
 }
+
+/// The same for a description: whether the path it was opened by is under a
+/// read-only bind mount *now*. `open` records the path for every file under a
+/// bind mount, one opened to read included, because the mode, the times and
+/// the attributes are changed through one of those too.
+pub(crate) fn opened_read_only(fd: &ffi::fd) -> bool {
+    match (fd.mount(), fd.change_path.as_deref()) {
+        (Some(mount), Some(path)) => is_under_readonly_bind_mount(mount, path),
+        _ => false,
+    }
+}
+
+/// Whether a rename or a hard link from `a` to `b` on `mount` would leave the
+/// mount it starts on, which is `EXDEV` as between any two mounts -- of one
+/// filesystem or not.
+///
+/// `a_to` and `b_to` are what [`translate`] answered for them. The embedder's
+/// hook does not say which of its routes a path took, so two hook-routed paths
+/// are one mount as far as anything here can tell, and one of each is not.
+///
+/// For a hard link this is a permission rule as well: a second name outside a
+/// read-only bind mount is a name the file can be written through.
+pub(crate) fn leaves_its_mount(
+    mount: &ffi::mount,
+    a: &CStr,
+    a_to: &Routed,
+    b: &CStr,
+    b_to: &Routed,
+) -> bool {
+    let hooked = |to: &Routed| matches!(to, Some((_, true)));
+    hooked(a_to) != hooked(b_to)
+        || (!hooked(a_to) && !bindmount::bindmount_is_one_for(owner_of(mount), a, b))
+}
+
+/// What [`translate`] answers.
+type Routed = Option<(Vec<u8>, bool)>;
 
 /// The `meta.db` this mount is backed by.
 ///
@@ -327,7 +372,7 @@ fn ensure_inode(mount: &ffi::mount, path: &CStr) -> u64 {
     // What the host has there. **lstat, not stat**: stat follows the link, so
     // the S_ISLNK test below was never true for a bind path and every host
     // symlink was recorded as a regular file.
-    let host_stat = match translate(path) {
+    let host_stat = match translate(mount, path) {
         Some((host, _)) => match host_lstat(&host, false) {
             Some(s) => s,
             None => return 0,
@@ -602,7 +647,19 @@ impl ffi::FsOps for Fakefs {
         mtime: ffi::timespec,
         follow_links: bool,
     ) -> c_int {
+        if is_under_readonly_bind_mount(mount, path) {
+            return EROFS;
+        }
         realfs::realfs_utime(mount, path, atime, mtime, follow_links)
+    }
+    fn futime(
+        &self,
+        fd: &ffi::fd,
+        _atime: Option<ffi::timespec>,
+        _mtime: Option<ffi::timespec>,
+        _touch: bool,
+    ) -> Option<c_int> {
+        opened_read_only(fd).then_some(EROFS)
     }
 
     /// Extended attributes go on the host file, like the contents do: a fakefs
@@ -617,9 +674,15 @@ impl ffi::FsOps for Fakefs {
         call: ffi::XattrCall,
         follow_links: bool,
     ) -> isize {
+        if call.changes() && is_under_readonly_bind_mount(mount, path) {
+            return EROFS as isize;
+        }
         realfs::xattr::realfs_xattr(mount, path, call, follow_links)
     }
     fn fxattr(&self, fd: &ffi::fd, call: ffi::XattrCall) -> isize {
+        if call.changes() && opened_read_only(fd) {
+            return EROFS as isize;
+        }
         realfs::xattr::realfs_fxattr(fd, call)
     }
 

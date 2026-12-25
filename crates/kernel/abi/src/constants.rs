@@ -251,6 +251,10 @@ pub const N_SYMLINK_NOFOLLOW: u32 = 2;
 pub const N_PARENT_DIR_WRITE: u32 = 4;
 pub const N_PARENT_DIR_WRITE_CREATE: u32 = 8;
 pub const N_PARENT_DIR_WRITE_DELETE: u32 = 16;
+/// The last component is a name the call works on, as the calls that make,
+/// remove and rename one do: not followed if it is a symlink, whether or not a
+/// slash comes after it. See `crates/fs/generic`'s `entry`.
+pub const N_NAME: u32 = 32;
 pub const F_RDLCK_: u32 = 0;
 pub const F_WRLCK_: u32 = 1;
 pub const F_UNLCK_: u32 = 2;

@@ -348,12 +348,14 @@ fn t_timerfd(h: &mut Harness) {
         libc::syscall(libc::SYS_timerfd_settime, fd, 0, &spec, std::ptr::null_mut::<libc::itimerspec>())
     };
     check!(h, r == 0, "arming a periodic timer");
-    std::thread::sleep(std::time::Duration::from_millis(130));
+    // Long enough for a first expiry macOS ran 85 ms late, which it may for a
+    // process at a background QoS.
+    std::thread::sleep(std::time::Duration::from_millis(400));
     match efd_read(fd) {
         Some(n) => check!(
             h,
             n >= 2,
-            "a periodic timer accumulates expirations, got {n} after 130ms of a 20ms period"
+            "a periodic timer accumulates expirations, got {n} after 400ms of a 20ms period"
         ),
         None => check!(h, false, "reading a periodic timer: errno {}", sys::errno()),
     }

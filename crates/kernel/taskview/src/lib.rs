@@ -163,7 +163,7 @@ pub unsafe fn bind_current(task: *mut ffi::task) {
 /// the edge genuinely runs both ways, because a wait has to ask whether a
 /// signal is pending and delivering a signal has to end a wait. Cargo refuses
 /// the cycle, and the answer this tree gives to that is the leaf crate holding
-/// a hook the upper layer installs — `inotify::set_notify_hook` and
+/// a hook the upper layer installs — `inotify::set_report_hook` and
 /// `kernel_pidfd::set_wake_hook` are the same pattern.
 ///
 /// **Why it replaced three `extern "C"` declarations.** Those were the same

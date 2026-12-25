@@ -26,15 +26,15 @@ fn remove(mount: &ffi::mount,
     what: Remove,
 ) -> c_int {
     let path_c = path;
-    if let Some(e) = mount_point_refusal(path_c) {
+    if let Some(e) = mount_point_refusal(mount, path_c) {
         // An `unlink` is told that it is a directory before that it is busy.
-        let dir = || translate(path_c).is_some_and(|(host, _)| Path::new(OsStr::from_bytes(&host)).is_dir());
+        let dir = || translate(mount, path_c).is_some_and(|(host, _)| Path::new(OsStr::from_bytes(&host)).is_dir());
         return if e == EBUSY && matches!(what, Remove::Unlink) && dir() { EISDIR } else { e };
     }
-    if is_under_readonly_bind_mount(path_c) {
+    if is_under_readonly_bind_mount(mount, path_c) {
         return EROFS;
     }
-    let bind = translate(path_c);
+    let bind = translate(mount, path_c);
     // A hook-routed path has no meta.db row to remove.
     if let Some((host, true)) = &bind {
         if let Err(e) = what.host(host) {
@@ -47,7 +47,7 @@ fn remove(mount: &ffi::mount,
     // A path under a bind mount may have no row yet -- the host tree is
     // grafted in rather than copied -- and removing a name with no row would
     // leave the database with nothing to take out.
-    if is_under_bind_mount(path_c) {
+    if is_under_bind_mount(mount, path_c) {
         ensure_inode(mount, path_c);
     }
 

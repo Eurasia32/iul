@@ -112,7 +112,7 @@ pub fn lock_at(l: &lock_t, file: &'static str, line: u32) {
 
 /// This thread's `pthread_t` as a word — the shape [`lock_t::owner`] keeps,
 /// because Darwin's is a pointer and Linux's is a `c_ulong`.
-fn this_thread() -> usize {
+pub fn this_thread() -> usize {
     // SAFETY: `pthread_self` reads this thread's own identity and takes nothing.
     unsafe { libc::pthread_self() as usize }
 }

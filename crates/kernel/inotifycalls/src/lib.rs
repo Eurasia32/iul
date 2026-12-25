@@ -33,7 +33,6 @@
 
 use std::ffi::{CStr, c_int, c_uint};
 use std::sync::{Mutex, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use strace::strace;
 
@@ -41,8 +40,6 @@ use strace::strace;
 use taskview::ffi;
 
 mod notify;
-#[cfg(test)]
-pub(crate) use notify::inotify_next_cookie;
 
 use guest_errno::Errno;
 
@@ -72,18 +69,6 @@ impl Entry {
 }
 
 static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-
-/// Whether anything is watching at all.
-///
-/// Read without the lock on the hot path: a filesystem mutation should cost
-/// nothing measurable when nobody is watching, which is the usual case, and a
-/// mutation racing the very first `inotify_add_watch` is a mutation the watcher
-/// had not asked about yet.
-///
-/// Left true once anything has ever watched. Clearing it would mean deciding
-/// that no instance holds a watch, which is a walk, and the flag only exists to
-/// keep the cost off the mutation path in the case where nothing ever watched.
-static ANYONE_WATCHING: AtomicBool = AtomicBool::new(false);
 
 fn with_registry<T>(f: impl FnOnce(&mut Vec<Entry>) -> T) -> T {
     let mut guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -208,7 +193,12 @@ fn inotify_poll(fd: &ffi::fd) -> c_int {
 }
 
 fn inotify_close(fd: &mut ffi::fd) -> c_int {
-    with_registry(|entries| entries.retain(|e| !e.names(fd)));
+    with_registry(|entries| {
+        entries.retain(|e| !e.names(fd));
+        // Only here does what is wanted shrink: a watch that is removed while
+        // its instance lives costs the changes it asked for a lookup each.
+        inotify::set_wanted(entries.iter().fold(0, |all, e| all | e.instance.wants()));
+    });
     0
 }
 
@@ -232,7 +222,7 @@ pub fn sys_inotify_init1(flags: c_int) -> Result<i64, Errno> {
     // The hook the descriptor layer and the VFS raise events through. Set on
     // every init and taken the first time: nothing can be watching before the
     // first instance exists, so there is no event to miss.
-    inotify::set_notify_hook(notify::notify);
+    inotify::set_report_hook(notify::report);
 
     // No brackets: Linux's `inotify_init1` names its inode "inotify" where
     // every other kind is "[name]", and `/proc/<pid>/fd` shows the difference.
@@ -303,25 +293,14 @@ pub fn sys_inotify_add_watch(
         return Err(Errno::ENOTDIR);
     }
 
-    // Watches are keyed on the normalized path, because that is what a
-    // filesystem mutation reports and the two have to be the same string.
-    let follow_flag = if follow {
-        ffi::N_SYMLINK_FOLLOW
-    } else {
-        ffi::N_SYMLINK_NOFOLLOW
-    };
-    let resolved = fs_generic::normalize::resolve(ffi::At::Pwd, name.to_bytes(), follow_flag as c_int)
-        .map_err(Errno::from_negative_or_eio)?;
-    let path = resolved.path.as_slice();
-
     with_registry(|entries| {
         let Some(entry) = entries.iter_mut().find(|e| e.names(fd)) else {
             return Err(Errno::EBADF);
         };
         let inode = inotify::Inode { ino: stat.inode, dev: stat.dev };
-        let wd = entry.instance.add_watch(path, mask, inode);
+        let wd = entry.instance.add_watch(inode, mask);
         if wd >= 0 {
-            ANYONE_WATCHING.store(true, Ordering::Relaxed);
+            inotify::want_also(mask);
         }
         Errno::split(wd as i64)
     })
@@ -361,36 +340,6 @@ fn wake(fd: &ffi::fd) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The split `notify` does, which is the whole of its
-    /// argument handling and the part that has to agree with what a watch was
-    /// keyed on.
-    fn split(path: &[u8]) -> Option<(&[u8], &[u8])> {
-        let slash = path.iter().rposition(|&b| b == b'/')?;
-        Some((&path[..slash.max(1)], &path[slash + 1..]))
-    }
-
-    #[test]
-    fn a_path_splits_into_the_directory_watched_and_the_name_reported() {
-        assert_eq!(split(b"/a/b/c"), Some((&b"/a/b"[..], &b"c"[..])));
-        // A file in the root: the directory is "/" and not "", because that is
-        // the string a watch on the root is keyed by.
-        assert_eq!(split(b"/c"), Some((&b"/"[..], &b"c"[..])));
-        // The root itself has no name half.
-        assert_eq!(split(b"/"), Some((&b"/"[..], &b""[..])));
-        // Not a normalized path: nothing can be watching it by this name.
-        assert_eq!(split(b"relative"), None);
-        assert_eq!(split(b""), None);
-    }
-
-    /// A cookie is never zero and never repeats twice in a row, which is all a
-    /// watcher needs to pair the halves of one rename.
-    #[test]
-    fn a_rename_cookie_moves_every_time() {
-        let a = inotify_next_cookie();
-        let b = inotify_next_cookie();
-        assert_ne!(a, b);
-    }
 
     /// `inotify_init1` takes exactly two flags.
     ///

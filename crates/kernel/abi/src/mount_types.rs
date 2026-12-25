@@ -59,7 +59,8 @@ pub struct mount {
     pub source: std::ffi::CString,
     /// The options string, as `/proc/mounts` reports it.
     pub info: std::ffi::CString,
-    /// `MS_*`: read-only, `nosuid`, and the rest.
+    /// `MS_*`: read-only, `nosuid`, and the rest, which the four questions
+    /// below ask.
     pub flags: ::std::os::raw::c_int,
     /// What `statx(STATX_MNT_ID)` reports for a file on this mount, and what
     /// `name_to_handle_at` answers as its mount id: a small number, unique for
@@ -209,6 +210,32 @@ impl mount {
     /// nothing else has seen.
     pub fn sb_mut(&mut self) -> &mut Superblock {
         std::sync::Arc::get_mut(&mut self.sb).expect("a mount being made is the only copy of its superblock")
+    }
+
+    fn has(&self, flag: u32) -> bool {
+        self.flags as u32 & flag != 0
+    }
+
+    /// `MS_RDONLY`: nothing on it is made, removed or changed, by path or
+    /// through a descriptor. `EROFS`.
+    pub fn read_only(&self) -> bool {
+        self.has(crate::MS_READONLY_)
+    }
+
+    /// `MS_NOSUID`: a program on it runs as whoever runs it, whatever its
+    /// set-id bits and capabilities say.
+    pub fn nosuid(&self) -> bool {
+        self.has(crate::MS_NOSUID_)
+    }
+
+    /// `MS_NODEV`: a device node on it is a name and not a device. `EACCES`.
+    pub fn nodev(&self) -> bool {
+        self.has(crate::MS_NODEV_)
+    }
+
+    /// `MS_NOEXEC`: no file on it is run, nor mapped to be.
+    pub fn noexec(&self) -> bool {
+        self.has(crate::MS_NOEXEC_)
     }
 
     /// The filesystem this mount is a copy of: see [`Superblock::id`].

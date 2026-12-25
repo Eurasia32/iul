@@ -135,7 +135,7 @@ static void guest_exited(int pid, int code) {
 //
 // Built in a temporary directory rather than in the rootfs, so a run leaves the
 // tree on disk exactly as it found it. Without a /dev at all — which is what
-// `iul -r` gives a guest today, see issue #8 — a command redirecting to
+// `iul -r` gives a guest today — a command redirecting to
 // /dev/null does not write to a device, it creates a regular file at that path,
 // and the next run inherits it.
 
@@ -243,7 +243,7 @@ static int boot(const char *rootfs) {
     // A session's slave is /dev/pts/N, and devptsfs is what makes that path
     // exist. It is a mount rather than a device node, which is why this works
     // on a realfs root at all: realfs cannot mknod without host root, so the
-    // rest of /dev is missing here — see issue #8.
+    // rest of /dev is missing here.
     // /proc before /dev: the /dev/std* symlinks point into it.
     generic_mkdirat(AT_PWD, "/proc", 0755);
     err = do_mount(&procfs, "proc", "/proc", "", 0);
@@ -609,7 +609,7 @@ TEST(a_signalled_command_is_reported) {
 }
 
 // The device nodes a fakefs /dev can hold and a realfs one cannot. This is the
-// half of issue #8 that an embedder does not suffer from: ServerBox mounts a
+// half of that gap an embedder does not suffer from: ServerBox mounts a
 // fakefs here, so its guests have these, while `iul -r` guests do not — a
 // redirect to /dev/null there creates a regular file.
 TEST(the_device_nodes_work) {

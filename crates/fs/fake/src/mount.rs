@@ -105,6 +105,28 @@ impl FakefsMount {
         // SAFETY: as `root`: the reference held keeps the mount live.
         unsafe { &*self.0.as_ptr() }.state().fakefs()
     }
+
+    /// Stable superblock identity used to scope bind mounts to this fakefs.
+    pub fn id(&self) -> usize {
+        // SAFETY: as `root`: the reference held keeps the mount live.
+        unsafe { &*self.0.as_ptr() }.id().as_ptr() as usize
+    }
+
+    /// Translate a normalised full guest path into this fakefs's mount-relative
+    /// normalised path (identical to `guest` when mounted at `/`).
+    pub fn relative_path(&self, guest: &str) -> String {
+        // SAFETY: as `root`: the reference held keeps the mount live.
+        let point = unsafe { &*self.0.as_ptr() }.point.to_str().unwrap_or("");
+        let point = point.trim_end_matches('/');
+        if point.is_empty() {
+            return guest.to_string();
+        }
+        match guest.strip_prefix(point) {
+            Some("") => "/".to_string(),
+            Some(rest) if rest.starts_with('/') => rest.to_string(),
+            _ => guest.to_string(),
+        }
+    }
 }
 
 /// Whether any fakefs is mounted at all.
@@ -198,31 +220,16 @@ pub fn fakefs_rs_mount(mount: &mut ffi::mount) -> c_int {
     mount.sb_mut().state = ffi::mount_state::Fakefs(db);
 
     registry().get_or_insert_with(HashSet::new).insert(mount.id());
-    // The table's own lock is inside it.
-    bindmount::bindmount_clear();
     0
 }
 
 /// The last copy of a fakefs mount has gone: `ffi::Superblock`'s drop.
 pub fn fakefs_rs_umount(sb: &mut ffi::Superblock) {
-    // The bind-mount state goes before the mount does. The superblock is
-    // freed straight after this returns, and nothing here used to clear the
-    // global or deactivate the table -- so a later fakefs_bind_unmount called
-    // unlinkat through a dangling pointer, and translation kept handing out
-    // routes to a closed root.
+    // The bind-mount state for this fakefs goes before its superblock does.
     {
         let mut set = registry();
         if set.as_mut().is_some_and(|s| s.remove(&sb.id())) {
-            // The table's own lock is inside it.
-            //
-            // Every bind mount goes, not only this mount's: the table is one
-            // and its entries are guest paths, so there is nothing in it that
-            // names which fakefs a route was registered against. Unmounting
-            // any fakefs therefore clears them all, which is what it did when
-            // there was one slot and is now visibly more than is needed --
-            // stated rather than fixed, because narrowing it means keeping the
-            // mount beside each route and that is a change to `fs/bindmount`.
-            bindmount::bindmount_clear();
+            bindmount::bindmount_clear_owner(sb.id().as_ptr() as usize);
         }
     }
     // The database closes here, after the bind-mount state above rather than

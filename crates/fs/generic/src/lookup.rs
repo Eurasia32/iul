@@ -16,13 +16,26 @@ pub fn generic_accessat(at: ffi::At<'_>, name: &CStr, mode: c_int, follow: bool)
     };
     let full = path.clone_buf();
     let mount = Mount::of(&mut path);
-    match mount.stat(&path) {
-        Err(e) => e,
-        Ok(st) => match path::access(full.as_cstr().to_bytes(), &st, mode) {
-            Ok(()) => 0,
-            Err(e) => e,
-        },
+    const X_OK: c_int = 1;
+    const W_OK: c_int = 2;
+    let st = match mount.stat(&path) {
+        Ok(st) => st,
+        Err(e) => return e,
+    };
+    // What the mount says of every file on it: Linux asks about `noexec` before
+    // the mode and about `ro` after it. A device or a FIFO is written to
+    // without writing to the mount.
+    if mode & X_OK != 0 && is(st.mode, S_IFREG) && mount.get().noexec() {
+        return errno::EACCES;
     }
+    if let Err(e) = path::access(full.as_cstr().to_bytes(), &st, mode) {
+        return e;
+    }
+    let on_the_mount = matches!(st.mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK);
+    if mode & W_OK != 0 && on_the_mount && mount.get().read_only() {
+        return errno::EROFS;
+    }
+    0
 }
 
 pub fn generic_linkat(
@@ -60,11 +73,7 @@ pub fn generic_linkat(
         Ok(p) => p,
         Err(e) => return e,
     };
-    let mut dst = match normalize(
-        dst_at,
-        dst_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut dst = match crate::ops::new_name(dst_at, dst_name, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -84,35 +93,40 @@ pub fn generic_linkat(
     if let Err(e) = fs_perm::link_check(&src_stat) {
         return e;
     }
-    fs.link(
-mount.get(), src.as_cstr(), dst.as_cstr())
+    let err = fs.link(
+mount.get(), src.as_cstr(), dst.as_cstr());
+    if err >= 0 {
+        notify_made(mount.get(), &dst, true);
+    }
+    err
 }
 
 pub fn generic_unlinkat(at: ffi::At<'_>, name: &CStr) -> c_int {
-    // N_PARENT_DIR_WRITE_DELETE so the walk checks write permission on the
-    // parent directory. That is what makes a read-only bind mount -- whose
-    // top-level directory is mode 0555 in meta.db -- refuse `rm` with EACCES
-    // without any special case in fakefs.
-    let mut path = match normalize(
-        at,
-        name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_DELETE) as c_int,
-    ) {
-        Ok(p) => p,
+    let entry = match Entry::resolve(at, name, ffi::N_PARENT_DIR_WRITE_DELETE) {
+        Ok(e) => e,
         Err(e) => return e,
     };
-    // The guest path an inotify watch is keyed on, kept before the mount lookup
-    // rewrites the buffer.
-    let full = path.clone_buf();
-    if let Err(e) = sticky_check(&full) {
+    if entry.last != path::Last::Name {
+        return errno::EISDIR;
+    }
+    let mut path = entry.path;
+    if let Err(e) = sticky_check(&path) {
         return e;
     }
     let mount = Mount::of(&mut path);
+    // Spelled as a directory: refused if it is one, and refused if it is not.
+    if entry.slash {
+        return match mount.stat(&path) {
+            Err(e) => e,
+            Ok(st) if is(st.mode, S_IFDIR) => errno::EISDIR,
+            Ok(_) => errno::ENOTDIR,
+        };
+    }
+    let watched = doomed(&mount, &path);
     let err = mount.fs().unlink(
 mount.get(), path.as_cstr());
     if err >= 0 {
-        notify(&full, inotify::IN_DELETE, 0);
-        notify(&full, inotify::IN_DELETE_SELF, 0);
+        notify_removed(&mount, &path, watched);
     }
     err
 }

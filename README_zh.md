@@ -7,8 +7,8 @@
 
 English: **[README.md](README.md)**
 
-本仓库不含 app，交付的是嵌入方链接的引擎——一个静态库 `libiul.a`，每次推送到 `main`
-都会以 `vX.Y.Z` release 发布。
+本仓库不含 app，交付的是嵌入方链接的引擎——一个静态库 `libiul.a`，推送 `vX.Y.Z` tag 时
+作为 release 发布。
 
 ## 构建
 

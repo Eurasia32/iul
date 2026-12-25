@@ -199,7 +199,7 @@ pub fn realfs_xattr(mount: &ffi::mount,
         // EACCES, and that errno if the retry fails too: a directory opened
         // for writing is EISDIR, which would be the wrong answer.
         if opened.as_ref().is_err_and(|&e| e == guest_errno::c_int_::EACCES)
-            && matches!(call, ffi::XattrCall::Set { .. } | ffi::XattrCall::Remove { .. })
+            && call.changes()
         {
             let write_only = (open_flags & !OFlags::RDONLY) | OFlags::WRONLY;
             if let Ok(fd) = open(write_only) {

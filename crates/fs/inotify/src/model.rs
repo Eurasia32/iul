@@ -90,15 +90,18 @@ impl Event {
 
 #[derive(Debug)]
 struct Watch {
-    path: Vec<u8>,
     mask: u32,
     inode: Inode,
 }
 
-/// The file a watch was placed on, as `stat` named it when it was: Linux's
-/// mark is on the inode, so this is what `/proc/<pid>/fdinfo` reports even
-/// after the path has moved on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// A file, as `stat` names it.
+///
+/// **What a watch is on**, as Linux's mark is on the inode: the watch follows
+/// the file through a rename of it or of anything above it, hears about it by
+/// any of its names, and ends with it. Until 2026-12-25 a watch was on a path,
+/// so a moved file took nothing with it and a new file at the old name
+/// inherited its watch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Inode {
     pub ino: u64,
     /// `st_dev`, in `stat`'s encoding.
@@ -115,14 +118,68 @@ pub struct Listed {
     pub inode: Inode,
 }
 
+/// A name: the directory it is in, if anybody could tell, and what it is
+/// there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Name<'a> {
+    pub dir: Option<Inode>,
+    pub name: &'a [u8],
+}
+
+impl Name<'_> {
+    /// No name, or none anybody could tell: no directory's watch hears.
+    pub const NONE: Name<'static> = Name { dir: None, name: b"" };
+}
+
+/// The file something happened to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct File {
+    pub inode: Inode,
+    pub is_dir: bool,
+}
+
+/// Something that happened, as the filesystem calls know it. Which watches hear
+/// of it, under what masks and in what order, is [`Instance::report`]'s: a
+/// caller that chose the masks told a directory's watch that the directory had
+/// been deleted, and the file's own watch nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change<'a> {
+    /// A name was made. `linked`: for a file that had one already.
+    Made { at: Name<'a>, file: File, linked: bool },
+    /// A name was removed. `gone`: it was the last, so the file is gone too.
+    /// Linux says so once the file is closed as well; here that is not waited
+    /// for.
+    Removed { at: Name<'a>, file: File, gone: bool },
+    /// A name was moved, over `replaced` if there was something there, which is
+    /// `gone` if that was its last name. An exchange is two of these.
+    Moved { from: Name<'a>, to: Name<'a>, file: File, replaced: Option<(File, bool)> },
+    /// The file itself: `IN_MODIFY`, `IN_ATTRIB` or `IN_CLOSE_WRITE`.
+    Touched { at: Name<'a>, file: File, mask: u32 },
+}
+
+/// Pairs the two halves of a rename.
+///
+/// Linux uses one cookie per rename so a watcher can match `IN_MOVED_FROM` with
+/// `IN_MOVED_TO`; any value will do as long as it does not repeat while both
+/// halves are still queued.
+fn next_cookie() -> u32 {
+    static COOKIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    loop {
+        let c = COOKIE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if c != 0 {
+            return c;
+        }
+    }
+}
+
 /// One inotify descriptor.
 #[derive(Debug, Default)]
 pub struct Instance {
     watches: HashMap<i32, Watch>,
-    /// Reverse index, so adding a watch for a path already watched updates it
+    /// Reverse index, so adding a watch for a file already watched updates it
     /// rather than handing out a second descriptor — which is what Linux does
     /// and what the caller relies on to avoid duplicate events.
-    by_path: HashMap<Vec<u8>, i32>,
+    by_inode: HashMap<Inode, i32>,
     next_wd: i32,
     queue: Vec<Event>,
     overflowed: bool,
@@ -167,21 +224,20 @@ impl Instance {
         }
     }
 
-    /// Adds or updates a watch on `inode`, found at `path`. Answers the watch
-    /// descriptor, or a negative errno. An update keeps the watch's inode, as
-    /// Linux's mark stays on the one it was placed on.
-    pub fn add_watch(&mut self, path: &[u8], mask: u32, inode: Inode) -> c_int {
+    /// Adds or updates a watch on `inode`. Answers the watch descriptor, or a
+    /// negative errno.
+    pub fn add_watch(&mut self, inode: Inode, mask: u32) -> c_int {
         if let Err(e) = check_mask(mask) {
             return e;
         }
-        if let Some(&wd) = self.by_path.get(path) {
+        if let Some(&wd) = self.by_inode.get(&inode) {
             if mask & IN_MASK_CREATE != 0 {
                 return EEXIST;
             }
             let watch = self
                 .watches
                 .get_mut(&wd)
-                .expect("by_path names a live watch");
+                .expect("by_inode names a live watch");
             watch.mask = if mask & IN_MASK_ADD != 0 {
                 watch.mask | (mask & !IN_MASK_ADD)
             } else {
@@ -193,22 +249,15 @@ impl Instance {
         // Never reused, so a stale descriptor is refused rather than silently
         // naming whatever was watched next.
         self.next_wd += 1;
-        self.watches.insert(
-            wd,
-            Watch {
-                path: path.to_vec(),
-                mask,
-                inode,
-            },
-        );
-        self.by_path.insert(path.to_vec(), wd);
+        self.watches.insert(wd, Watch { mask, inode });
+        self.by_inode.insert(inode, wd);
         wd
     }
 
     pub fn rm_watch(&mut self, wd: i32) -> c_int {
         match self.watches.remove(&wd) {
             Some(watch) => {
-                self.by_path.remove(&watch.path);
+                self.by_inode.remove(&watch.inode);
                 // Linux reports the removal to the reader.
                 self.push_raw(Event {
                     wd,
@@ -245,54 +294,95 @@ impl Instance {
         self.queue.push(event);
     }
 
-    /// Reports `mask` happening to `name` inside `dir`, and to `dir` itself if
-    /// it is being watched. Answers how many watches were interested, so the
-    /// caller can tell whether anything was recorded.
-    pub fn notify(&mut self, dir: &[u8], name: &[u8], mask: u32, cookie: u32) -> usize {
-        let mut hits = 0;
-        // A watch on the containing directory hears about the child, by name.
-        if let Some(&wd) = self.by_path.get(dir) {
-            let watch = &self.watches[&wd];
-            if watch.mask & mask & IN_ALL_EVENTS != 0 {
-                let oneshot = watch.mask & IN_ONESHOT != 0;
-                self.push_raw(Event {
-                    wd,
-                    mask,
-                    cookie,
-                    name: name.to_vec(),
-                });
-                hits += 1;
-                if oneshot {
-                    self.rm_watch(wd);
+    /// Queue `mask` for the watch on `inode`, if there is one and it asked.
+    fn deliver(&mut self, inode: Inode, mask: u32, cookie: u32, name: &[u8]) {
+        let Some(&wd) = self.by_inode.get(&inode) else {
+            return;
+        };
+        let asked = self.watches[&wd].mask;
+        if asked & mask & IN_ALL_EVENTS == 0 {
+            return;
+        }
+        self.push_raw(Event { wd, mask, cookie, name: name.to_vec() });
+        if asked & IN_ONESHOT != 0 {
+            self.rm_watch(wd);
+        }
+    }
+
+    /// To the watch on the directory `at` is in, with the name.
+    fn tell_directory(&mut self, at: Name<'_>, mask: u32, cookie: u32) {
+        if let Some(dir) = at.dir {
+            self.deliver(dir, mask, cookie, at.name);
+        }
+    }
+
+    /// To the watch on the file itself, which knows what it is watching: no
+    /// name.
+    fn tell_file(&mut self, file: File, mask: u32) {
+        self.deliver(file.inode, mask, 0, b"");
+    }
+
+    /// The file is gone, and its watch with it -- `IN_IGNORED`, whether or not
+    /// the watch had asked to hear why.
+    fn end(&mut self, file: File) {
+        self.tell_file(file, IN_DELETE_SELF);
+        if let Some(&wd) = self.by_inode.get(&file.inode) {
+            self.rm_watch(wd);
+        }
+    }
+
+    /// Tells every watch that a change is about. Answers whether any was, so
+    /// that the caller knows to wake the reader.
+    ///
+    /// Two watches can be interested in one change: the one on the directory,
+    /// which hears about a name, and the one on the file. The masks and their
+    /// order are Linux 7.4's, measured by `inotify_events`' `who-hears-what`.
+    pub fn report(&mut self, change: &Change<'_>) -> bool {
+        let before = (self.queue.len(), self.overflowed);
+        // `IN_ISDIR` goes with an event about a directory, except that it was
+        // removed or moved, which its own watch already knows.
+        let isdir = |file: File| if file.is_dir { IN_ISDIR } else { 0 };
+        match *change {
+            Change::Made { at, file, linked } => {
+                if linked {
+                    self.tell_file(file, IN_ATTRIB);
+                }
+                self.tell_directory(at, IN_CREATE | isdir(file), 0);
+            }
+            Change::Removed { at, file, gone } => {
+                // Its link count changed. A directory's is not reported.
+                if !file.is_dir {
+                    self.tell_file(file, IN_ATTRIB);
+                }
+                if gone {
+                    self.end(file);
+                }
+                self.tell_directory(at, IN_DELETE | isdir(file), 0);
+            }
+            Change::Moved { from, to, file, replaced } => {
+                let cookie = next_cookie();
+                self.tell_directory(from, IN_MOVED_FROM | isdir(file), cookie);
+                self.tell_directory(to, IN_MOVED_TO | isdir(file), cookie);
+                if let Some((old, _)) = replaced {
+                    self.tell_file(old, IN_ATTRIB | isdir(old));
+                }
+                self.tell_file(file, IN_MOVE_SELF);
+                if let Some((old, true)) = replaced {
+                    self.end(old);
                 }
             }
-        }
-        // A watch on the thing itself hears about it without a name.
-        let mut full = dir.to_vec();
-        if !name.is_empty() {
-            if full.last() != Some(&b'/') {
-                full.push(b'/');
-            }
-            full.extend_from_slice(name);
-        }
-        if let Some(&wd) = self.by_path.get(&full) {
-            let watch = &self.watches[&wd];
-            // A watch on a file hears IN_MODIFY and IN_ATTRIB about itself;
-            // being removed or moved is IN_DELETE_SELF/IN_MOVE_SELF, which the
-            // caller reports separately.
-            let self_mask = mask
-                & (IN_MODIFY | IN_ATTRIB | IN_ACCESS | IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE);
-            if watch.mask & self_mask != 0 {
-                self.push_raw(Event {
-                    wd,
-                    mask: self_mask,
-                    cookie,
-                    name: Vec::new(),
-                });
-                hits += 1;
+            Change::Touched { at, file, mask } => {
+                self.tell_directory(at, mask | isdir(file), 0);
+                self.tell_file(file, mask | isdir(file));
             }
         }
-        hits
+        before != (self.queue.len(), self.overflowed)
+    }
+
+    /// Everything any watch here asked for, for [`crate::wanted`]. A watch
+    /// always wants `IN_IGNORED`, which it is told without asking.
+    pub fn wants(&self) -> u32 {
+        self.watches.values().fold(0, |all, w| all | w.mask | IN_IGNORED)
     }
 
     /// The watches, newest first: Linux puts each new mark at the head of
@@ -314,14 +404,6 @@ impl Instance {
 
     pub fn has_events(&self) -> bool {
         !self.queue.is_empty()
-    }
-
-    pub fn is_watching(&self, path: &[u8]) -> bool {
-        self.by_path.contains_key(path)
-            || self
-                .by_path
-                .keys()
-                .any(|w| path.starts_with(w) && path.get(w.len()) == Some(&b'/'))
     }
 
     /// Fills `cap` bytes with whole records, removing them from the queue.
@@ -360,10 +442,9 @@ mod tests {
     fn the_listing_is_newest_first_with_the_marks_own_bits() {
         let mut inst = Instance::new();
         let a = Inode { ino: 7, dev: 0x2d };
-        inst.add_watch(b"/one", IN_CREATE | IN_ONLYDIR, a);
-        inst.add_watch(b"/two", IN_MODIFY | IN_ONESHOT, Inode { ino: 9, dev: 0x2d });
-        // An update keeps the inode the watch was placed on.
-        inst.add_watch(b"/one", IN_DELETE | IN_MASK_ADD, Inode { ino: 8, dev: 0 });
+        inst.add_watch(a, IN_CREATE | IN_ONLYDIR);
+        inst.add_watch(Inode { ino: 9, dev: 0x2d }, IN_MODIFY | IN_ONESHOT);
+        inst.add_watch(a, IN_DELETE | IN_MASK_ADD);
         let got = inst.listing();
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].wd, got[0].mask, got[0].inode.ino), (2, IN_MODIFY | IN_ONESHOT, 9));
@@ -447,12 +528,39 @@ mod tests {
         assert_eq!(u32::from_le_bytes(out[12..16].try_into().unwrap()), 0);
     }
 
+    fn ino(ino: u64) -> Inode {
+        Inode { ino, dev: 1 }
+    }
+    const DIR: u64 = 1;
+    const FILE: u64 = 2;
+
+    fn at(name: &str) -> Name<'_> {
+        Name { dir: Some(ino(DIR)), name: name.as_bytes() }
+    }
+    fn file(n: u64) -> File {
+        File { inode: ino(n), is_dir: false }
+    }
+    fn made(name: &str) -> Change<'_> {
+        Change::Made { at: at(name), file: file(FILE), linked: false }
+    }
+    fn written(name: &str) -> Change<'_> {
+        Change::Touched { at: at(name), file: file(FILE), mask: IN_MODIFY }
+    }
+
+    /// `(wd, mask, name)` for everything queued.
+    fn heard(inst: &mut Instance) -> Vec<(i32, u32, String)> {
+        std::mem::take(&mut inst.queue)
+            .into_iter()
+            .map(|e| (e.wd, e.mask, String::from_utf8(e.name).unwrap()))
+            .collect()
+    }
+
     #[test]
     fn records_follow_one_another_by_the_length_a_reader_computes() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/w", IN_CREATE, Inode::default());
+        inst.add_watch(ino(DIR), IN_CREATE);
         for name in ["a", "bbbbbbbbbbbbbbb", "c"] {
-            inst.notify(b"/w", name.as_bytes(), IN_CREATE, 0);
+            inst.report(&made(name));
         }
         let buf = read_all(&mut inst);
         let mut at = 0usize;
@@ -469,78 +577,172 @@ mod tests {
     }
 
     #[test]
-    fn a_watch_hears_about_its_children() {
+    fn a_directorys_watch_hears_about_its_names_and_only_what_it_asked() {
         let mut inst = Instance::new();
-        let wd = inst.add_watch(b"/dir", IN_CREATE | IN_DELETE, Inode::default());
-        assert_eq!(wd, 1);
-        assert_eq!(inst.notify(b"/dir", b"f", IN_CREATE, 0), 1);
-        assert_eq!(inst.notify(b"/dir", b"f", IN_DELETE, 0), 1);
-        // Not asked for.
-        assert_eq!(inst.notify(b"/dir", b"f", IN_MODIFY, 0), 0);
-        // Another directory.
-        assert_eq!(inst.notify(b"/other", b"f", IN_CREATE, 0), 0);
+        assert_eq!(inst.add_watch(ino(DIR), IN_CREATE | IN_DELETE), 1);
+        assert!(inst.report(&made("f")));
+        assert!(!inst.report(&written("f")), "not asked for");
+        assert!(inst.report(&Change::Removed { at: at("f"), file: file(FILE), gone: true }));
+        let elsewhere = Name { dir: Some(ino(9)), name: b"f" };
+        assert!(!inst.report(&Change::Made { at: elsewhere, file: file(FILE), linked: false }));
+        assert_eq!(heard(&mut inst), [(1, IN_CREATE, "f".into()), (1, IN_DELETE, "f".into())]);
     }
 
     #[test]
-    fn a_watch_on_a_file_hears_about_itself_without_a_name() {
+    fn a_files_watch_hears_about_itself_without_a_name() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/dir/f", IN_MODIFY, Inode::default());
-        assert_eq!(inst.notify(b"/dir", b"f", IN_MODIFY, 0), 1);
+        inst.add_watch(ino(FILE), IN_MODIFY);
+        // By a descriptor whose name nobody could tell, too.
+        assert!(inst.report(&Change::Touched { at: Name::NONE, file: file(FILE), mask: IN_MODIFY }));
         let buf = read_all(&mut inst);
         assert_eq!(buf.len(), 16, "no name field");
         assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), IN_MODIFY);
     }
 
+    /// The defect: the directory was told `IN_DELETE_SELF` and `IN_MOVE_SELF`,
+    /// with the file's name, and the file's own watch was told nothing.
     #[test]
-    fn watching_the_same_path_twice_updates_the_watch() {
+    fn being_removed_or_moved_is_told_to_the_file_and_not_to_its_directory() {
         let mut inst = Instance::new();
-        let a = inst.add_watch(b"/dir", IN_CREATE, Inode::default());
-        let b = inst.add_watch(b"/dir", IN_DELETE, Inode::default());
-        assert_eq!(a, b, "the same descriptor");
+        inst.add_watch(ino(DIR), IN_ALL_EVENTS);
+        inst.add_watch(ino(FILE), IN_ALL_EVENTS);
+        inst.report(&Change::Moved { from: at("a"), to: at("b"), file: file(FILE), replaced: None });
         assert_eq!(
-            inst.notify(b"/dir", b"f", IN_CREATE, 0),
-            0,
-            "replaced, not added"
+            heard(&mut inst),
+            [(1, IN_MOVED_FROM, "a".into()), (1, IN_MOVED_TO, "b".into()), (2, IN_MOVE_SELF, String::new())]
         );
-        assert_eq!(inst.notify(b"/dir", b"f", IN_DELETE, 0), 1);
+        inst.report(&Change::Removed { at: at("b"), file: file(FILE), gone: true });
+        assert_eq!(
+            heard(&mut inst),
+            [
+                (2, IN_ATTRIB, String::new()),
+                (2, IN_DELETE_SELF, String::new()),
+                (2, IN_IGNORED, String::new()),
+                (1, IN_DELETE, "b".into()),
+            ]
+        );
+        assert_eq!(inst.rm_watch(2), EINVAL, "the watch went with the file");
+        // A new file is a new file, whatever it is called.
+        inst.report(&Change::Touched { at: Name::NONE, file: file(3), mask: IN_MODIFY });
+        assert!(!inst.has_events());
+    }
+
+    /// What a watcher needs to pair the halves of one rename and not of two.
+    #[test]
+    fn the_two_halves_of_a_rename_share_a_cookie_nothing_else_has() {
+        let mut inst = Instance::new();
+        inst.add_watch(ino(DIR), IN_ALL_EVENTS);
+        for (a, b) in [("a", "b"), ("b", "a")] {
+            inst.report(&Change::Moved { from: at(a), to: at(b), file: file(FILE), replaced: None });
+        }
+        let cookies: Vec<u32> = inst.queue.iter().map(|e| e.cookie).collect();
+        assert_eq!(cookies.len(), 4);
+        assert!(cookies[0] == cookies[1] && cookies[2] == cookies[3], "{cookies:?}");
+        assert!(cookies[0] != cookies[2] && !cookies.contains(&0), "{cookies:?}");
+    }
+
+    #[test]
+    fn a_file_with_another_name_keeps_its_watch() {
+        let mut inst = Instance::new();
+        inst.add_watch(ino(FILE), IN_DELETE_SELF | IN_ATTRIB);
+        inst.report(&Change::Removed { at: at("a"), file: file(FILE), gone: false });
+        inst.report(&Change::Touched { at: at("b"), file: file(FILE), mask: IN_ATTRIB });
+        assert_eq!(heard(&mut inst).len(), 1, "the same event twice in a row is one");
+        assert_eq!(inst.rm_watch(1), 0);
+    }
+
+    #[test]
+    fn a_replaced_file_ends_and_the_one_that_took_its_name_goes_on() {
+        let mut inst = Instance::new();
+        inst.add_watch(ino(FILE), IN_ALL_EVENTS);
+        inst.add_watch(ino(3), IN_MODIFY);
+        inst.report(&Change::Moved { from: at("new"), to: at("f"), file: file(FILE), replaced: Some((file(3), true)) });
+        assert_eq!(heard(&mut inst), [(1, IN_MOVE_SELF, String::new()), (2, IN_IGNORED, String::new())]);
+        inst.report(&written("f"));
+        assert_eq!(heard(&mut inst), [(1, IN_MODIFY, String::new())]);
+    }
+
+    #[test]
+    fn a_directory_says_so() {
+        let mut inst = Instance::new();
+        inst.add_watch(ino(DIR), IN_ALL_EVENTS);
+        inst.add_watch(ino(5), IN_ALL_EVENTS);
+        let sub = File { inode: ino(5), is_dir: true };
+        inst.report(&Change::Moved { from: at("a"), to: at("b"), file: sub, replaced: None });
+        inst.report(&Change::Touched { at: at("b"), file: sub, mask: IN_ATTRIB });
+        inst.report(&Change::Removed { at: at("b"), file: sub, gone: true });
+        let masks: Vec<_> = heard(&mut inst).into_iter().map(|e| (e.0, e.1)).collect();
+        assert_eq!(
+            masks,
+            [
+                (1, IN_MOVED_FROM | IN_ISDIR),
+                (1, IN_MOVED_TO | IN_ISDIR),
+                (2, IN_MOVE_SELF),
+                (1, IN_ATTRIB | IN_ISDIR),
+                (2, IN_ATTRIB | IN_ISDIR),
+                (2, IN_DELETE_SELF),
+                (2, IN_IGNORED),
+                (1, IN_DELETE | IN_ISDIR),
+            ]
+        );
+    }
+
+    #[test]
+    fn watching_the_same_file_twice_updates_the_watch() {
+        let mut inst = Instance::new();
+        let a = inst.add_watch(ino(DIR), IN_CREATE);
+        let b = inst.add_watch(ino(DIR), IN_MODIFY);
+        assert_eq!(a, b, "the same descriptor");
+        assert!(!inst.report(&made("f")), "replaced, not added");
+        assert!(inst.report(&written("f")));
     }
 
     #[test]
     fn in_mask_add_unions_instead_of_replacing() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/dir", IN_CREATE, Inode::default());
-        inst.add_watch(b"/dir", IN_DELETE | IN_MASK_ADD, Inode::default());
-        assert_eq!(inst.notify(b"/dir", b"f", IN_CREATE, 0), 1);
-        assert_eq!(inst.notify(b"/dir", b"f", IN_DELETE, 0), 1);
+        inst.add_watch(ino(DIR), IN_CREATE);
+        inst.add_watch(ino(DIR), IN_MODIFY | IN_MASK_ADD);
+        assert!(inst.report(&made("f")));
+        assert!(inst.report(&written("f")));
     }
 
     #[test]
     fn in_mask_create_refuses_an_existing_watch() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/dir", IN_CREATE, Inode::default());
-        assert_eq!(inst.add_watch(b"/dir", IN_CREATE | IN_MASK_CREATE, Inode::default()), EEXIST);
-        assert_eq!(inst.add_watch(b"/new", IN_CREATE | IN_MASK_CREATE, Inode::default()), 2);
+        inst.add_watch(ino(DIR), IN_CREATE);
+        assert_eq!(inst.add_watch(ino(DIR), IN_CREATE | IN_MASK_CREATE), EEXIST);
+        assert_eq!(inst.add_watch(ino(9), IN_CREATE | IN_MASK_CREATE), 2);
+    }
+
+    /// What the filesystem calls ask before they look anything up.
+    #[test]
+    fn what_is_wanted_is_what_the_watches_asked_for() {
+        let mut inst = Instance::new();
+        assert_eq!(inst.wants(), 0);
+        inst.add_watch(ino(DIR), IN_CREATE);
+        inst.add_watch(ino(FILE), IN_MODIFY);
+        assert_eq!(inst.wants(), IN_CREATE | IN_MODIFY | IN_IGNORED);
     }
 
     #[test]
     fn a_mask_naming_no_bit_this_kernel_knows_is_refused() {
         let mut inst = Instance::new();
-        assert_eq!(inst.add_watch(b"/dir", 0, Inode::default()), EINVAL);
+        assert_eq!(inst.add_watch(ino(DIR), 0), EINVAL);
         assert_eq!(
-            inst.add_watch(b"/dir", 0x0001_0000, Inode::default()),
+            inst.add_watch(ino(DIR), 0x0001_0000),
             EINVAL,
             "a bit that is neither an event nor a modifier"
         );
         // A modifier on its own is a watch, not an error -- Linux's rule, and
         // `inotify_probe` is where it came from. It gets a descriptor and never
         // reports anything.
-        assert!(inst.add_watch(b"/dir", IN_MASK_ADD, Inode::default()) > 0);
+        assert!(inst.add_watch(ino(DIR), IN_MASK_ADD) > 0);
     }
 
     #[test]
     fn removing_a_watch_reports_it_and_then_refuses_the_descriptor() {
         let mut inst = Instance::new();
-        let wd = inst.add_watch(b"/dir", IN_CREATE, Inode::default());
+        let wd = inst.add_watch(ino(DIR), IN_CREATE);
         assert_eq!(inst.rm_watch(wd), 0);
         let buf = read_all(&mut inst);
         assert_eq!(
@@ -549,31 +751,36 @@ mod tests {
         );
         assert_eq!(inst.rm_watch(wd), EINVAL);
         // And it hears nothing more.
-        assert_eq!(inst.notify(b"/dir", b"f", IN_CREATE, 0), 0);
+        assert!(!inst.report(&made("f")));
     }
 
     #[test]
     fn a_descriptor_is_never_reused() {
         let mut inst = Instance::new();
-        let a = inst.add_watch(b"/one", IN_CREATE, Inode::default());
+        let a = inst.add_watch(ino(DIR), IN_CREATE);
         inst.rm_watch(a);
-        let b = inst.add_watch(b"/two", IN_CREATE, Inode::default());
+        let b = inst.add_watch(ino(9), IN_CREATE);
         assert_ne!(a, b, "a stale wd must not name a new watch");
     }
 
     #[test]
-    fn oneshot_fires_once() {
+    fn oneshot_fires_once_and_ends() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/dir", IN_CREATE | IN_ONESHOT, Inode::default());
-        assert_eq!(inst.notify(b"/dir", b"a", IN_CREATE, 0), 1);
-        assert_eq!(inst.notify(b"/dir", b"b", IN_CREATE, 0), 0);
+        inst.add_watch(ino(DIR), IN_CREATE | IN_ONESHOT);
+        inst.add_watch(ino(FILE), IN_MODIFY | IN_ONESHOT);
+        for _ in 0..2 {
+            inst.report(&made("a"));
+            inst.report(&written("a"));
+        }
+        let masks: Vec<_> = heard(&mut inst).into_iter().map(|e| (e.0, e.1)).collect();
+        assert_eq!(masks, [(1, IN_CREATE), (1, IN_IGNORED), (2, IN_MODIFY), (2, IN_IGNORED)]);
     }
 
     #[test]
     fn a_buffer_too_small_for_the_first_event_is_einval() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/dir", IN_CREATE, Inode::default());
-        inst.notify(b"/dir", b"name", IN_CREATE, 0);
+        inst.add_watch(ino(DIR), IN_CREATE);
+        inst.report(&made("name"));
         assert_eq!(inst.read_into(8), Err(EINVAL));
         // Not zero: zero from a read means end of file, and this never ends.
         assert!(inst.read_into(32).unwrap().len() == 32);
@@ -582,9 +789,9 @@ mod tests {
     #[test]
     fn a_read_returns_whole_records_only() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/dir", IN_CREATE, Inode::default());
-        inst.notify(b"/dir", b"a", IN_CREATE, 0);
-        inst.notify(b"/dir", b"b", IN_CREATE, 0);
+        inst.add_watch(ino(DIR), IN_CREATE);
+        inst.report(&made("a"));
+        inst.report(&made("b"));
         // Room for one and a bit.
         let buf = inst.read_into(40).unwrap();
         assert_eq!(buf.len(), 32, "one whole record, not one and a fragment");
@@ -602,9 +809,9 @@ mod tests {
     #[test]
     fn a_repeated_event_is_coalesced() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/dir", IN_MODIFY, Inode::default());
+        inst.add_watch(ino(DIR), IN_MODIFY);
         for _ in 0..100 {
-            inst.notify(b"/dir", b"f", IN_MODIFY, 0);
+            inst.report(&written("f"));
         }
         assert_eq!(read_all(&mut inst).len(), 32, "one record, not a hundred");
     }
@@ -613,23 +820,13 @@ mod tests {
     #[test]
     fn a_full_queue_overflows_once() {
         let mut inst = Instance::new();
-        inst.add_watch(b"/dir", IN_CREATE, Inode::default());
+        inst.add_watch(ino(DIR), IN_CREATE);
         for i in 0..MAX_QUEUED + 100 {
-            inst.notify(b"/dir", format!("f{i}").as_bytes(), IN_CREATE, 0);
+            inst.report(&made(&format!("f{i}")));
         }
         assert_eq!(inst.queue.len(), MAX_QUEUED + 1, "the cap plus one marker");
         let last = inst.queue.last().unwrap();
         assert_eq!(last.mask, IN_Q_OVERFLOW);
         assert_eq!(last.wd, -1);
-    }
-
-    #[test]
-    fn is_watching_covers_a_directory_and_what_is_under_it() {
-        let mut inst = Instance::new();
-        inst.add_watch(b"/a/b", IN_CREATE, Inode::default());
-        assert!(inst.is_watching(b"/a/b"));
-        assert!(inst.is_watching(b"/a/b/c"));
-        assert!(!inst.is_watching(b"/a"));
-        assert!(!inst.is_watching(b"/a/bc"), "a prefix is not a parent");
     }
 }

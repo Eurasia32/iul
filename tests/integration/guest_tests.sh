@@ -359,6 +359,8 @@ run "mmap and mremap semantics" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -f /tmp/mremap-probe; /tmp/mmap_semantics /tmp'
 run "self-modifying code" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/self_modifying'
 run "fault pc" "$IUL" -r "$ROOTFS" /tmp/fault_pc
+run "repeated and declined faults" "$IUL" -r "$ROOTFS" /tmp/fault_repeat
+run "a signal against a thread about to block" "$IUL" -r "$ROOTFS" /tmp/signal_wake_race
 run "instruction semantics" "$IUL" -r "$ROOTFS" /tmp/insn_semantics
 run "TIOCSPGRP argument rules" "$IUL" -r "$ROOTFS" /tmp/tty_pgrp
 run "terminal hangup" "$IUL" -r "$ROOTFS" /tmp/tty_hangup
@@ -487,7 +489,9 @@ run "post-5.6 filesystem calls: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
 # Whether inotify reports anything. inotify_args checks that a watch validates
 # its arguments and passed throughout while the implementation said outright
 # that nothing generated events.
-run "inotify events" "$IUL" -r "$ROOTFS" /bin/sh -c \
+run "inotify events: realfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'rm -rf /tmp/inoev; /tmp/inotify_events /tmp/inoev'
+run "inotify events: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
     'rm -rf /tmp/inoev; /tmp/inotify_events /tmp/inoev'
 
 # FUTEX_WAIT_BITSET's absolute deadline is a CLOCK_MONOTONIC one unless
@@ -554,6 +558,10 @@ run "setattr permission" "$IUL" -f "$FAKEFS" /bin/sh -c 'rm -rf /tmp/setattr; /t
 # does chroot last: if it succeeds -- which was the defect -- every later path
 # resolves against a different root and the mount checks report the wrong errno.
 run "privileged operations" "$IUL" -r "$ROOTFS" /tmp/priv_ops
+# What mount(2) may be asked for -- not a host directory -- and what ro, nosuid,
+# nodev and noexec then refuse. On fakefs, which is the root an app ships: the
+# file a set-id test runs has to belong to another user.
+run "mount types and mount flags" "$IUL" -f "$FAKEFS" /tmp/mount_rules
 
 # setpriority has two different refusals with two different errnos: EPERM for
 # another user's process, EACCES for lowering a nice value.
@@ -1141,7 +1149,8 @@ run "mprotect partway, and pages past the end of a file: fakefs" "$IUL" -f "$FAK
 run "file mappings follow the file, and tmpfs files map: realfs" "$IUL" -r "$ROOTFS" /tmp/mm_file_follow /tmp
 run "file mappings follow the file, and tmpfs files map: fakefs" "$IUL" -f "$FAKEFS" /tmp/mm_file_follow /tmp
 run "setfsuid and setfsgid" "$IUL" -r "$ROOTFS" /tmp/fsuid_abi
-run "changing a directory needs write permission on it" "$IUL" -r "$ROOTFS" /tmp/dir_write_perm
+run "changing a directory needs write permission on it: realfs" "$IUL" -r "$ROOTFS" /tmp/dir_write_perm
+run "changing a directory needs write permission on it: fakefs" "$IUL" -f "$FAKEFS" /tmp/dir_write_perm
 run "hardlinks, the sticky bit and a file just created" "$IUL" -r "$ROOTFS" /tmp/perm_rules
 run "O_PATH names a file without opening it" "$IUL" -r "$ROOTFS" /tmp/o_path
 

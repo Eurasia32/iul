@@ -12,10 +12,9 @@ crate-type = ["rlib"]
 [dependencies]
 util-errno = { path = "../../util/errno" }
 fs-generic = { path = "../generic" }
-# The four filesystems this kernel is built with, whose `fs_ops` tables the
-# registry holds. They were `extern "C"` statics until 2026-09-09; see the
-# comment above `FILESYSTEMS`.
-realfs = { path = "../realfs" }
+# The filesystems a guest may name to mount(2), whose tables the registry
+# holds. They were `extern "C"` statics until 2026-09-09; see the comment above
+# `FILESYSTEMS`. Not realfs, which takes a host path: see the module comment.
 proc = { path = "../proc" }
 devpts = { path = "../devpts" }
 tmpfs = { path = "../tmpfs" }

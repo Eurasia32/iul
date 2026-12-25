@@ -3,8 +3,8 @@
 use std::ffi::{CStr, c_int};
 
 use crate::{
-    EBUSY, EINVAL, EROFS, EXDEV, fakefs_paths_changed_pub, ffi,
-    is_under_readonly_bind_mount, mount_db, mount_point_refusal, translate,
+    EBUSY, EINVAL, EROFS, EXDEV, fakefs_paths_changed_pub, ffi, is_under_readonly_bind_mount,
+    leaves_its_mount, mount_db, mount_point_refusal, owner_of, translate,
 };
 
 // ------------------------------------------------------------------ rename
@@ -37,14 +37,15 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
     {
         return EINVAL;
     }
-    if let Some(e) = mount_point_refusal(src).or_else(|| mount_point_refusal(dst)) {
+    if let Some(e) = mount_point_refusal(mount, src).or_else(|| mount_point_refusal(mount, dst)) {
         return e;
     }
     // Nor a directory with a mount below it. On Linux the mount goes along; the
     // table here names its point by path, so what was read-only under the old
     // name would not be under the new one. `EBUSY`, as `generic_renameat` says
     // for a mount in the mount table.
-    if bindmount::bindmount_holds_point(src) || exchange && bindmount::bindmount_holds_point(dst) {
+    let holds_point = |path| bindmount::bindmount_holds_point_for(owner_of(mount), path);
+    if holds_point(src) || exchange && holds_point(dst) {
         return EBUSY;
     }
     // A rename moves guest paths, including those of directories somebody has
@@ -55,16 +56,11 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
     fakefs_paths_changed_pub();
 
     let (src_c, dst_c) = (src, dst);
-    if is_under_readonly_bind_mount(src_c) || is_under_readonly_bind_mount(dst_c) {
+    if is_under_readonly_bind_mount(mount, src_c) || is_under_readonly_bind_mount(mount, dst_c) {
         return EROFS;
     }
-    let (src_t, dst_t) = (translate(src_c), translate(dst_c));
-    // Both sides must be the same kind of path. A rename between a bind mount
-    // and the fakefs proper is a move between two filesystems, and so is one
-    // between a hook-routed path and anything else.
-    if src_t.is_some() != dst_t.is_some()
-        || matches!(src_t, Some((_, true))) != matches!(dst_t, Some((_, true)))
-    {
+    let (src_t, dst_t) = (translate(mount, src_c), translate(mount, dst_c));
+    if leaves_its_mount(mount, src_c, &src_t, dst_c, &dst_t) {
         return EXDEV;
     }
 
@@ -99,6 +95,18 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
 
     let db = mount_db(mount);
     let mut tx = db.write();
+    // Two names of one file: the host's rename does nothing and answers 0, and
+    // moving the row all the same left the source a host file with no row --
+    // not there to the guest, and in the way of making it again.
+    // `RENAME_NOREPLACE` still fails with `EEXIST` when `dst` exists.
+    let inode = tx.path_inode(src_c.to_bytes());
+    if inode != 0 && inode == tx.path_inode(dst_c.to_bytes()) {
+        tx.rollback();
+        if flags & ffi::RENAME_NOREPLACE_ != 0 {
+            return guest_errno::c_int_::EEXIST;
+        }
+        return 0;
+    }
     if exchange {
         tx.exchange(src_c.to_bytes(), dst_c.to_bytes());
     } else {
