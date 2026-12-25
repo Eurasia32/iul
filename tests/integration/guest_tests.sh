@@ -359,6 +359,8 @@ run "mmap and mremap semantics" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -f /tmp/mremap-probe; /tmp/mmap_semantics /tmp'
 run "self-modifying code" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/self_modifying'
 run "fault pc" "$IUL" -r "$ROOTFS" /tmp/fault_pc
+run "repeated and declined faults" "$IUL" -r "$ROOTFS" /tmp/fault_repeat
+run "a signal against a thread about to block" "$IUL" -r "$ROOTFS" /tmp/signal_wake_race
 run "instruction semantics" "$IUL" -r "$ROOTFS" /tmp/insn_semantics
 run "TIOCSPGRP argument rules" "$IUL" -r "$ROOTFS" /tmp/tty_pgrp
 run "terminal hangup" "$IUL" -r "$ROOTFS" /tmp/tty_hangup

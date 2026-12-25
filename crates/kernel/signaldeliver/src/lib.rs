@@ -327,6 +327,31 @@ fn blockable(sig: c_int) -> bool {
 // Recording
 // ---------------------------------------------------------------------------
 
+/// Linux's `force_sig_fault` / `force_sig_info_to_task` for a synchronous
+/// fault raised by the calling thread's own instruction (`SIGSEGV`, `SIGBUS`,
+/// `SIGILL`, `SIGTRAP`, `SIGSYS`).
+///
+/// Atomically resets `SIG_IGN` or a blocked mask back to unblocked `SIG_DFL`
+/// and queues `info` under one `sighand` lock acquisition, and clears init's
+/// `unkillable` flag when no user handler is installed.
+pub fn force_deliver_signal(sig: c_int, info: SigInfo) {
+    if current().is_null() {
+        return;
+    }
+    let Some((arrival, unhandled)) = taskview::with_current_queue(|queue| {
+        queue.force_deliver(sig, info, blockable(sig))
+    }) else {
+        return;
+    };
+    if unhandled && matches!(sig, 4 | 5 | 7 | 8 | 11 | 31) {
+        taskview::with_current_group(|g| g.set_unkillable(false));
+    }
+    if arrival.queued {
+        signalfdcalls::signalfd_notify(sig);
+    }
+    Target::Me.poke();
+}
+
 /// The emulator's own faults and the exit path: a `SIGSEGV` for an address the
 /// guest cannot reach, a `SIGKILL` for a group on its way out. The disposition
 /// is not consulted, because these are not a process's to decline.

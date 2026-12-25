@@ -6,8 +6,8 @@
 #                                  [-s cc,node,go,rust,postgres,git,sqlite,redis,nginx,ssh]
 #
 # Everything here needs the network, which is why it is not the pull-request
-# gate — see tests/integration/smoke.sh. Run it by hand or from the nightly
-# workflow, and read a failure as "this suite has an opinion", not "the branch
+# gate — see tests/integration/smoke.sh. Run it by hand,
+# and read a failure as "this suite has an opinion", not "the branch
 # is broken", until the log says which.
 #
 # ## What is under test
