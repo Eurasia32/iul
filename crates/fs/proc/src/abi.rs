@@ -41,6 +41,7 @@ use taskview::ffi::{mode_t_, off_t, pid_t_, sdword_t};
 
 type ProcRead = fn(entry: &mut proc_entry, buf: &mut [u8], off: off_t) -> isize;
 type ProcWrite = fn(entry: &mut proc_entry, buf: &[u8], off: off_t) -> isize;
+type ProcLookup = fn(entry: &proc_entry, name: &[u8]) -> Option<proc_entry>;
 type ProcMagic = fn(entry: &mut proc_entry) -> Result<Option<crate::ffi::FdOwned>, std::ffi::c_int>;
 
 /// One open thing in `/proc`: which entry it is, and which pid or descriptor it
@@ -168,6 +169,11 @@ pub struct proc_dir_entry {
     /// so nothing is copied that was not being written anyway.
     pub readdir:
         Option<fn(entry: &mut proc_entry, index: &mut std::ffi::c_ulong) -> Option<proc_entry>>,
+    /// The entry by this name in such a directory, for one that can be asked.
+    /// Without it a name is looked for by listing: an open of
+    /// `/proc/self/fd/1000` listed a thousand descriptors first, and copied
+    /// the whole table for each of them.
+    pub lookup: Option<ProcLookup>,
     pub inode: std::ffi::c_int,
     /// Who may use this entry beyond what its mode says: `0` or a negative
     /// guest errno. Asked on every lookup in a directory and on opening it,

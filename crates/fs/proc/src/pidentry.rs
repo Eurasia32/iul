@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use crate::ffi;
 use crate::pidsnap::{Found, general_of};
-use crate::root::{Children, Entry, blank};
+use crate::root::{Children, Entry, blank, number_from_name, pid_from_name};
 
 use guest_errno::c_int_::{EACCES, ENOENT, ESRCH};
 
@@ -66,29 +66,33 @@ fn task_getname(entry: &mut ffi::proc_entry, buf: &mut [u8]) {
 /// descriptors away under `pids_lock`, and the group-exit valve can take them
 /// from a thread stuck in a host call. Dereferencing it anyway was half of the
 /// crash the module comment records.
-fn take_files(entry: &mut ffi::proc_entry) -> Option<Arc<ffi::fdtable>> {
+fn take_files(entry: &ffi::proc_entry) -> Option<Arc<ffi::fdtable>> {
     // Cloned under pids_lock, which `found` holds until the end of this
     // statement -- after the clone, which is the order that matters.
     Found::get(entry)?.task().files()
 }
 
 fn fd_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ffi::proc_entry> {
-    let files = take_files(entry)?;
-    // One complete snapshot, taken under the table's mutex. It was a sizing
-    // call and a filling one, with a retry loop for the table changing
-    // between the two.
-    let numbers = files.numbers().ok()?;
-    drop(files);
-
-    let at = numbers.iter().position(|&f| (f as c_ulong) >= *index)?;
-    let f = numbers[at];
+    let f = take_files(entry)?.next_open(usize::try_from(*index).ok()?)?;
     *index = f as c_ulong + 1;
-    Some(ffi::proc_entry {
-        meta: Some(&PROC_PID_FD.0),
+    Some(numbered(entry, &PROC_PID_FD, f))
+}
+
+/// The descriptor called `name`, if it is a number and that one is open.
+fn fd_lookup(entry: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    let f = number_from_name(name)?;
+    take_files(entry)?.cloexec(f)?;
+    Some(numbered(entry, &PROC_PID_FD, f))
+}
+
+/// An entry about descriptor `f` of the task `entry` is about.
+fn numbered(entry: &ffi::proc_entry, meta: &'static Entry, f: c_int) -> ffi::proc_entry {
+    ffi::proc_entry {
+        meta: Some(&meta.0),
         pid: entry.pid,
         fd: f,
         ..ffi::proc_entry::default()
-    })
+    }
 }
 
 /// `generic_getpath` on a descriptor, as the **reader** names it: relative
@@ -143,6 +147,12 @@ fn fd_readlink(entry: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
 /// `/proc/<pid>/fdinfo`: the same numbers as `fd`, each a file.
 fn fdinfo_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ffi::proc_entry> {
     let mut next = fd_readdir(entry, index)?;
+    next.meta = Some(&PROC_PID_FDINFO.0);
+    Some(next)
+}
+
+fn fdinfo_lookup(entry: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    let mut next = fd_lookup(entry, name)?;
     next.meta = Some(&PROC_PID_FDINFO.0);
     Some(next)
 }
@@ -345,11 +355,24 @@ fn task_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ffi:
         return None;
     }
     *index = i + 1;
-    Some(ffi::proc_entry {
+    Some(thread_entry(tid))
+}
+
+fn thread_entry(tid: c_int) -> ffi::proc_entry {
+    ffi::proc_entry {
         meta: Some(&PROC_PID_TASK.0),
         pid: tid,
         ..ffi::proc_entry::default()
-    })
+    }
+}
+
+/// The thread called `name`, if the process has it: what the listing shows.
+fn task_lookup(entry: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    let tid = pid_from_name(name)?;
+    let found = Found::get(entry)?;
+    let task = found.task();
+    let there = if task.is_zombie() { tid == task.pid() } else { found.group().threads().any(|t| t.pid() == tid) };
+    there.then(|| thread_entry(tid))
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +501,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"fd"),
         mode: libc::S_IFDIR | 0o500,
         readdir: Some(fd_readdir),
+        lookup: Some(fd_lookup),
         own_group_passes: true,
         ..blank()
     },
@@ -488,6 +512,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"fdinfo"),
         mode: libc::S_IFDIR | 0o555,
         readdir: Some(fdinfo_readdir),
+        lookup: Some(fdinfo_lookup),
         guard: Some(ptrace_guard),
         ..blank()
     },
@@ -507,6 +532,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"map_files"),
         mode: libc::S_IFDIR | 0o500,
         readdir: Some(crate::mapfiles::map_files_readdir),
+        lookup: Some(crate::mapfiles::map_files_lookup),
         guard: Some(ptrace_guard),
         own_group_passes: true,
         process_only: true,
@@ -630,6 +656,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"task"),
         mode: libc::S_IFDIR,
         readdir: Some(task_readdir),
+        lookup: Some(task_lookup),
         links: ffi::Links::Threads,
         process_only: true,
         ..blank()

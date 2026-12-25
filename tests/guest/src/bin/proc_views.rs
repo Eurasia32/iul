@@ -165,6 +165,51 @@ fn t_statm(h: &mut Harness) {
     }
 }
 
+/// What a name in `/proc/self/fd` costs to find does not follow how many
+/// descriptors there are: a shell, `lsof` and every reopening of `/dev/fd/N`
+/// look one up, and each used to list the directory up to it, copying the
+/// table for every step.
+fn t_many_descriptors(h: &mut Harness) {
+    h.group("many descriptors");
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+    // The best of many: what it can cost and not what else was running.
+    let cost = |fd: i32| {
+        let path = cpath(&format!("/proc/self/fd/{fd}"));
+        let once = || {
+            let start = std::time::Instant::now();
+            let mut b = [0u8; 64];
+            let n = unsafe { libc::readlink(path.as_ptr(), b.as_mut_ptr().cast(), b.len()) };
+            (start.elapsed().as_nanos(), &b[..n.max(0) as usize] == b"/dev/null")
+        };
+        let runs: Vec<_> = (0..50).map(|_| once()).collect();
+        (runs.iter().map(|r| r.0).min().unwrap(), runs.iter().all(|r| r.1))
+    };
+    let few = unsafe { libc::fcntl(null, libc::F_DUPFD, 40) };
+    let (small, ok) = cost(few);
+    check!(h, ok, "the link of descriptor {few}");
+    let mut opened = vec![null, few];
+    let last = limit.rlim_cur.min(1000) as i32 - 1;
+    for fd in few + 1..=last {
+        opened.push(unsafe { libc::dup2(null, fd) });
+    }
+    let (large, ok) = cost(last);
+    check!(h, ok, "the link of descriptor {last}");
+    println!("  one name: {small} ns with {few} descriptors, {large} ns with {last}");
+    check!(h, large < small * 8 + 20_000, "finding a name costs what it did with fewer: {small} ns, then {large} ns");
+    let listed = std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count()) as i32;
+    // The directory's own descriptor is one of them.
+    check!(h, listed >= last - few + 2, "and all of them are listed: {listed}");
+    for bad in ["1000000", "01", "-1", "x", "+3"] {
+        let r = unsafe { libc::access(cpath(&format!("/proc/self/fd/{bad}")).as_ptr(), libc::F_OK) };
+        check!(h, r == -1 && guest_tests::sys::errno() == libc::ENOENT, "{bad} is no descriptor's name");
+    }
+    for fd in opened {
+        unsafe { libc::close(fd) };
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut h = Harness::new();
@@ -187,5 +232,6 @@ fn main() {
     t_names(&mut h, &dir);
     t_states(&mut h);
     t_statm(&mut h);
+    t_many_descriptors(&mut h);
     std::process::exit(h.finish());
 }

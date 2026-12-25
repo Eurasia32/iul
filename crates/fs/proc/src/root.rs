@@ -125,6 +125,7 @@ pub(crate) const fn blank() -> ffi::proc_dir_entry {
         unlink: None,
         children: None,
         readdir: None,
+        lookup: None,
         inode: 0,
         guard: None,
         open: None,
@@ -242,28 +243,26 @@ fn root_readdir(
 pub static proc_root: Entry = Entry(ffi::proc_dir_entry {
     mode: libc::S_IFDIR,
     readdir: Some(root_readdir),
+    lookup: Some(root_lookup),
     links: ffi::Links::One,
     ..blank()
 });
 
-/// A `/proc/<n>` the listing does not show: a thread's, named by its tid.
+/// A name in `/proc`: one of the fixed entries, or a task.
 ///
-/// `/proc` lists processes, and a thread is reached through its process's
-/// `task` -- but Linux's `proc_pid_lookup` finds *any* task by number, so
-/// `/proc/<tid>/status` answers for a thread named directly, which is how
+/// *Any* task, where the listing is of processes: a thread is reached through
+/// its process's `task`, but Linux's `proc_pid_lookup` finds it by number too,
+/// so `/proc/<tid>/status` answers for a thread named directly -- which is how
 /// `gdb`, `perf` and a runtime reading its own threads' stacks reach one.
-/// This kernel's lookup walks a directory's listing, so what the listing
-/// hides it could not find; this is the fall-through for the root.
-///
-/// Answers only for the root directory, only for a name that is a pid as
-/// Linux's `name_to_int` reads one -- digits, no leading zero, non-zero --
-/// and only for a task that is there, zombie included.
-pub(crate) fn lookup_hidden_pid(dir: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
-    if !dir.meta.is_some_and(|m| std::ptr::eq(m, &proc_root.0)) {
-        return None;
+/// Zombies included, as in the listing.
+pub(crate) fn root_lookup(_dir: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    if let Some(fixed) = ROOT_ENTRIES.0.iter().find(|e| e.name.is_some_and(|n| n.to_bytes() == name)) {
+        return Some(ffi::proc_entry {
+            meta: Some(fixed),
+            ..ffi::proc_entry::default()
+        });
     }
     let pid = pid_from_name(name)?;
-    // A zombie counts, as it does in the listing.
     PidsGuard::take().find(pid)?;
     Some(ffi::proc_entry {
         meta: Some(&crate::pidentry::proc_pid.0),
@@ -272,9 +271,14 @@ pub(crate) fn lookup_hidden_pid(dir: &ffi::proc_entry, name: &[u8]) -> Option<ff
     })
 }
 
+/// [`number_from_name`], and then `proc_pid_lookup`'s refusal of zero.
+pub(crate) fn pid_from_name(name: &[u8]) -> Option<c_int> {
+    number_from_name(name).filter(|&n| n != 0)
+}
+
 /// Linux's `name_to_int`: decimal digits, no leading zero, and a value that
-/// fits -- and then `proc_pid_lookup`'s refusal of zero.
-fn pid_from_name(name: &[u8]) -> Option<c_int> {
+/// fits.
+pub(crate) fn number_from_name(name: &[u8]) -> Option<c_int> {
     if name.is_empty() || name.len() > 10 || !name.iter().all(u8::is_ascii_digit) {
         return None;
     }
@@ -282,7 +286,7 @@ fn pid_from_name(name: &[u8]) -> Option<c_int> {
         return None;
     }
     let n: i64 = std::str::from_utf8(name).ok()?.parse().ok()?;
-    (n > 0 && n <= c_int::MAX as i64).then_some(n as c_int)
+    c_int::try_from(n).ok()
 }
 
 #[cfg(test)]
@@ -441,22 +445,25 @@ mod tests {
         assert_eq!(pid_from_name(b"99999999999"), None, "does not fit");
     }
 
-    /// Only the root falls through to a pid; `/proc/<pid>/fd/<n>` for a
-    /// closed descriptor is still ENOENT.
     #[test]
-    fn only_the_root_looks_a_hidden_pid_up() {
-        let not_root = ffi::proc_entry {
-            meta: Some(&crate::pidentry::proc_pid.0),
-            ..ffi::proc_entry::default()
-        };
-        assert!(lookup_hidden_pid(&not_root, b"1").is_none());
-        // The root asks the pid table, which the stub answers empty.
-        let root = ffi::proc_entry {
-            meta: Some(&proc_root.0),
-            ..ffi::proc_entry::default()
-        };
-        assert!(lookup_hidden_pid(&root, b"1").is_none());
-        assert!(lookup_hidden_pid(&root, b"self").is_none());
+    fn a_descriptors_name_may_be_zero() {
+        assert_eq!(number_from_name(b"0"), Some(0));
+        assert_eq!(number_from_name(b"2147483647"), Some(c_int::MAX));
+        assert_eq!(number_from_name(b"2147483648"), None);
+        assert_eq!(number_from_name(b"00"), None);
+    }
+
+    /// Every fixed name is found as the entry the listing shows by it, and the
+    /// pid table -- empty here -- is what is left to ask.
+    #[test]
+    fn the_root_finds_what_it_lists() {
+        let root = ffi::proc_entry { meta: Some(&proc_root.0), ..ffi::proc_entry::default() };
+        for e in &ROOT_ENTRIES.0 {
+            let found = root_lookup(&root, e.name.unwrap().to_bytes()).and_then(|f| f.meta);
+            assert!(found.is_some_and(|m| std::ptr::eq(m, e)), "{:?}", e.name);
+        }
+        assert!(root_lookup(&root, b"1").is_none());
+        assert!(root_lookup(&root, b"nothing").is_none());
     }
 
     /* Three `#[no_mangle]` doubles were here — `mounts_at`, `mount_point_of`
