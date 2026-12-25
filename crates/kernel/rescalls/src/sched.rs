@@ -1,5 +1,7 @@
 //! Scheduling, affinity, priority, and processor queries.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use kernel_pids::{Group, Task};
 
@@ -540,6 +542,17 @@ pub fn sys_sched_rr_get_interval(pid: c_int, interval_addr: u64) -> Result<(), E
     Ok(())
 }
 
+/// The processor a thread is said to be on: the `n`th allowed one, going round.
+/// A mask of 0 has never been set and allows them all.
+fn nth_allowed(mask: u64, cpus: c_uint, n: u32) -> u32 {
+    let mask = if mask == 0 { u64::MAX } else { mask } & super::mask_for(cpus);
+    let mut left = mask;
+    for _ in 0..n % mask.count_ones().max(1) {
+        left &= left - 1;
+    }
+    if left == 0 { 0 } else { left.trailing_zeros() }
+}
+
 /// Which processor this thread is on, for a guest that shards by it.
 ///
 /// **There is no honest answer**: a guest thread is a host thread and the host
@@ -557,26 +570,12 @@ pub fn sys_sched_rr_get_interval(pid: c_int, interval_addr: u64) -> Result<(), E
 /// shard zero.
 pub fn sys_getcpu(cpu_addr: u64, node_addr: u64, _tcache: u64) -> Result<(), Errno> {
     strace!("getcpu({cpu_addr:#x}, {node_addr:#x})");
-    let mask = PidsGuard::take().me().map_or(0, |t| t.cpu_affinity());
-    let pid = taskview::current_pid();
-    let mask = if mask == 0 {
-        sched_all_cpus_mask()
-    } else {
-        mask
-    };
-
-    let cpus = sched_online_cpus();
-    // The nth allowed processor, counting from the thread id.
-    let allowed = (0..cpus).filter(|i| mask & (1u64 << i) != 0).count() as u32;
-    let want = if allowed == 0 {
-        0
-    } else {
-        (pid as u32) % allowed
-    };
-    let cpu = (0..cpus)
-        .filter(|i| mask & (1u64 << i) != 0)
-        .nth(want as usize)
-        .unwrap_or(0);
+    // Two loads and no lock: an allocator with an arena for each processor
+    // asks this on every call. It took `pids_lock` for the mask, which every
+    // fork and exit in the guest holds, and asked the host how many
+    // processors it has once or twice each time.
+    let mask = taskview::with_current_task(|t| t.cpu_affinity.load(Ordering::Relaxed)).unwrap_or(0);
+    let cpu = nth_allowed(mask, sched_online_cpus(), taskview::current_pid() as u32);
 
     if cpu_addr != 0 && GuestMem.write(cpu_addr, &cpu.to_le_bytes()) != 0 {
         return Err(Errno::EFAULT);
@@ -586,4 +585,20 @@ pub fn sys_getcpu(cpu_addr: u64, node_addr: u64, _tcache: u64) -> Result<(), Err
         return Err(Errno::EFAULT);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nth_allowed;
+
+    /// Threads are spread over the processors they may run on, and only those.
+    #[test]
+    fn a_thread_is_on_a_processor_it_may_run_on() {
+        let on = |mask, cpus| (0..6).map(|n| nth_allowed(mask, cpus, n)).collect::<Vec<_>>();
+        assert_eq!(on(0, 4), [0, 1, 2, 3, 0, 1], "a mask that was never set allows them all");
+        assert_eq!(on(0b1010, 4), [1, 3, 1, 3, 1, 3]);
+        assert_eq!(on(0b1010, 3), [1; 6], "one of the two is not there");
+        assert_eq!(on(0b1000, 2), [0; 6], "and with neither there is still an answer");
+        assert_eq!(nth_allowed(u64::MAX, 64, 63), 63);
+    }
 }

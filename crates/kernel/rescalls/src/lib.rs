@@ -95,6 +95,11 @@ const CPU_MASK_BITS: u32 = 64;
 ///
 /// `IUL_FAKE_NCPU` overrides it, which is how a guest can be shown a different
 /// machine without one being found.
+///
+/// The host is asked once. How many processors are awake varies on a phone,
+/// and a guest that was told eight and sized everything by it gains nothing
+/// from hearing six; `/proc/cpuinfo` and `/proc/stat` have always answered the
+/// first number.
 pub fn sched_online_cpus() -> c_uint {
     // `IUL_FAKE_NCPU`, or 0. A C accessor in `util/ish_env.c` until
     // 2026-09-04, written because this crate had no view of the struct.
@@ -103,8 +108,9 @@ pub fn sched_online_cpus() -> c_uint {
         fake as i64
     } else {
         // `std`'s answer is `sysconf(_SC_NPROCESSORS_ONLN)` on Apple targets,
-        // which is what this was.
-        std::thread::available_parallelism().map_or(1, |n| n.get() as i64)
+        // which is what this was: a system call, every time.
+        static HOST: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *HOST.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get() as i64))
     };
     online_from(cpus)
 }
