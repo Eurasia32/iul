@@ -2091,6 +2091,7 @@ dependencies = [
  "kernel-taskview",
  "kernel-usercopy",
  "util-errno",
+ "util-guestlock",
  "util-logline",
  "util-strace",
 ]
