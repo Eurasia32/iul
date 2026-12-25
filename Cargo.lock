@@ -1282,10 +1282,13 @@ dependencies = [
 name = "kernel-forkcalls"
 version = "0.1.2"
 dependencies = [
+ "asbestos-gadgets",
  "fdtable",
  "fs-fdobj",
  "fs-generic",
  "fs-mounttable",
+ "iul",
+ "kernel-boot",
  "kernel-creds",
  "kernel-fdcalls",
  "kernel-fsinfo",
@@ -1294,6 +1297,7 @@ dependencies = [
  "kernel-mmapcalls",
  "kernel-observe",
  "kernel-pagetable",
+ "kernel-pidfd",
  "kernel-pidfdcalls",
  "kernel-pids",
  "kernel-proctree",
@@ -1307,6 +1311,7 @@ dependencies = [
  "kernel-usercopy",
  "kernel-vforkhandoff",
  "libc",
+ "realfs",
  "util-errno",
  "util-strace",
 ]
@@ -1327,6 +1332,8 @@ dependencies = [
  "kernel-sigqueue",
  "util-errno",
  "util-guestlock",
+ "util-synctypes",
+ "util-waitfor",
 ]
 
 [[package]]
@@ -1506,10 +1513,13 @@ dependencies = [
 name = "kernel-mmapcalls"
 version = "0.1.2"
 dependencies = [
+ "asbestos-gadgets",
  "fs-fdobj",
+ "iul",
  "kernel-memfdcalls",
  "kernel-mmapabi",
  "kernel-pagetable",
+ "kernel-taskcalls",
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
@@ -1979,7 +1989,10 @@ name = "kernel-syscalldispatch"
 version = "0.1.2"
 dependencies = [
  "asbestos-diag",
+ "asbestos-gadgets",
  "fs-fdobj",
+ "iul",
+ "kernel-boot",
  "kernel-creds",
  "kernel-exitcalls",
  "kernel-groupexit",
@@ -1991,6 +2004,7 @@ dependencies = [
  "kernel-proctree",
  "kernel-ptrace",
  "kernel-seccomp",
+ "kernel-sigdisp",
  "kernel-sighand",
  "kernel-signaldeliver",
  "kernel-sigqueue",
@@ -2001,6 +2015,7 @@ dependencies = [
  "kernel-usercopy",
  "libc",
  "proc",
+ "realfs",
  "util-errno",
  "util-iulenv",
  "util-logline",

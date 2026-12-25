@@ -18,3 +18,6 @@ util-guestlock = { path = "../../util/guestlock" }
 [dev-dependencies]
 kernel-sighand = { path = "../sighand" }
 kernel-sigqueue = { path = "../sigqueue" }
+# `tests/wakes_only_the_chosen.rs` counts wakeups through the wait's own hook.
+util-waitfor = { path = "../../util/waitfor" }
+util-synctypes = { path = "../../util/synctypes" }

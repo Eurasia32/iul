@@ -145,5 +145,29 @@ fn main() {
         "which is also added to RUSAGE_CHILDREN: {}us + {}us <= {}us",
         cu2 + cs2, one, cu3 + cs3);
 
+    h.group("grandchildren");
+    // A child that only waits for one of its own: `sh -c 'a; b'` under `time`.
+    // What it reaped is part of what it is reaped with, in wait4's rusage and
+    // in the accumulator both.
+    let ticks3 = times_children();
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        burn_a_child(300);
+        unsafe { libc::_exit(0) };
+    }
+    let mut r5: libc::rusage = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::wait4(pid, &mut status, 0, &mut r5) };
+    check!(h, got == pid, "wait4 reaped the child: {got}");
+    let used = micros(r5.ru_utime) + micros(r5.ru_stime);
+    // A third of what the grandchild ran for: a loaded machine gives it less
+    // than the wall clock, and the idle child on its own is a few hundred
+    // microseconds.
+    check!(h, used > 100_000, "wait4's rusage includes the grandchild's 300ms: {used}us");
+    let (cu4, cs4) = children();
+    check!(h, cu4 + cs4 >= cu3 + cs3 + used,
+        "and so does RUSAGE_CHILDREN: {}us + {used}us <= {}us", cu3 + cs3, cu4 + cs4);
+    let ticks4 = times_children();
+    check!(h, ticks4 - ticks3 >= 10, "and times()'s cutime: {ticks3} -> {ticks4}");
+
     std::process::exit(h.finish());
 }
