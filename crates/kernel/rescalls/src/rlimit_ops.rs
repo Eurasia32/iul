@@ -115,7 +115,7 @@ pub fn sys_prlimit64(
         let task = if pid == 0 {
             guard.me()
         } else {
-            let Some(t) = guard.find_live(pid) else {
+            let Some(t) = guard.find(pid) else {
                 return Err(Errno::ESRCH);
             };
             // Another task: `check_prlimit_permission`, which compares tasks

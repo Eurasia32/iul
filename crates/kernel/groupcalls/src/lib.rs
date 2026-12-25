@@ -78,8 +78,11 @@ pub fn sys_setpgid(mut id: Pid, mut pgid: Pid) -> Result<(), Errno> {
     let Some(me) = pids.me() else {
         return Err(Errno::ESRCH);
     };
+    // The process, and not the thread that asks: `setpgid(0, 0)` from any but
+    // the first thread was `EINVAL` for naming a thread until 2026-12-25, and
+    // naming the process by its pid was `ESRCH` for naming no child.
     if id == 0 {
-        id = me.pid();
+        id = me.tgid();
     }
     if pgid == 0 {
         pgid = id;
@@ -109,7 +112,7 @@ pub fn sys_setpgid(mut id: Pid, mut pgid: Pid) -> Result<(), Errno> {
     let state = Setpgid {
         id,
         pgid,
-        is_caller: task.raw() == me.raw(),
+        is_caller: group.id() == caller_group.id(),
         is_leader: task.is_leader(),
         sid: group.sid(),
         caller_sid: caller_group.sid(),
@@ -140,12 +143,15 @@ pub fn sys_setpgid(mut id: Pid, mut pgid: Pid) -> Result<(), Errno> {
 /// was ignored and every caller got its own session. Right for `getsid(0)`,
 /// which is what almost everything passes, and silently wrong for the rest,
 /// which is why nothing noticed.
+///
+/// Of a zombie too, which is in its group and its session until it is reaped:
+/// a shell asks about a child it has not yet waited for.
 fn group_number(pid: Pid, of: impl FnOnce(GroupRef) -> Pid) -> Result<Pid, Errno> {
     let pids = PidsGuard::take();
     let group = if pid == 0 {
         GroupRef::current(pids.held())
     } else {
-        pids.find_live(pid).and_then(|t| t.group())
+        pids.find(pid).and_then(|t| t.group())
     };
     group.map(of).ok_or(Errno::ESRCH)
 }

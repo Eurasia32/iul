@@ -10,11 +10,13 @@ use kernel_pids::{Group, Task};
 /// `SCHED_OTHER` for a process that does not exist and `sched_getparam(-1, p)`
 /// wrote a priority into it. A syscall that reports success for a target that
 /// is not there is the silent kind of wrong answer.
+///
+/// A zombie is there until it is reaped, and answers what it was given.
 fn target(guard: &PidsGuard, pid: c_int) -> Result<Task<'_>, Errno> {
     if pid < 0 {
         return Err(Errno::EINVAL);
     }
-    let found = if pid == 0 { guard.me() } else { guard.find_live(pid) };
+    let found = if pid == 0 { guard.me() } else { guard.find(pid) };
     found.ok_or(Errno::ESRCH)
 }
 
