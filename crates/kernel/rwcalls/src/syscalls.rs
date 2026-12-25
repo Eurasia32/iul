@@ -412,7 +412,7 @@ fn writev_chunked(
     Ok(done as i64)
 }
 
-pub fn readv(fd_no: c_int, iovec_addr: u64, count: u64) -> Result<i64, Errno> {
+pub fn readv(fd_no: c_int, iovec_addr: u64, count: c_uint) -> Result<i64, Errno> {
     strace!("readv({fd_no}, {iovec_addr:#x}, {count})");
     let fd = read_fd(fd_no)?;
     let (vectors, io_size) = read_iovec(iovec_addr, count)?;
@@ -430,7 +430,7 @@ pub fn readv(fd_no: c_int, iovec_addr: u64, count: u64) -> Result<i64, Errno> {
     }
 }
 
-pub fn writev(fd_no: c_int, iovec_addr: u64, count: u64) -> Result<i64, Errno> {
+pub fn writev(fd_no: c_int, iovec_addr: u64, count: c_uint) -> Result<i64, Errno> {
     strace!("writev({fd_no}, {iovec_addr:#x}, {count})");
     let (vectors, io_size) = read_iovec(iovec_addr, count)?;
     let cap = rwabi::bounce_clamp(io_size as u64);
@@ -464,7 +464,7 @@ pub fn writev(fd_no: c_int, iovec_addr: u64, count: u64) -> Result<i64, Errno> {
 pub fn preadv(
     fd_no: c_int,
     iovec_addr: u64,
-    count: u64,
+    count: c_uint,
     pos_l: u64,
     _pos_h: u64,
 ) -> Result<i64, Errno> {
@@ -498,7 +498,7 @@ pub fn preadv(
 fn pwritev(
     fd_no: c_int,
     iovec_addr: u64,
-    count: u64,
+    count: c_uint,
     pos_l: u64,
     _pos_h: u64,
 ) -> Result<i64, Errno> {
@@ -510,7 +510,7 @@ fn pwritev(
 pub fn pwritev_placed(
     fd_no: c_int,
     iovec_addr: u64,
-    count: u64,
+    count: c_uint,
     off: i64,
     append: rwabi::Append,
 ) -> Result<i64, Errno> {
@@ -572,7 +572,7 @@ pub fn nowait_read(fd_no: c_int) -> Result<(), Errno> {
 fn preadv2(
     fd_no: c_int,
     iovec_addr: u64,
-    count: u64,
+    count: c_uint,
     pos_l: u64,
     pos_h: u64,
     flags: c_uint,
@@ -592,7 +592,7 @@ fn preadv2(
 fn pwritev2(
     fd_no: c_int,
     iovec_addr: u64,
-    count: u64,
+    count: c_uint,
     pos_l: u64,
     _pos_h: u64,
     flags: c_uint,
@@ -674,26 +674,26 @@ pub fn sys_pwrite(fd_no: c_int, buf_addr: u64, size: u64, off: i64) -> Result<i6
     counted(Side::Write, false, pwrite(fd_no, buf_addr, size, off))
 }
 
-pub fn sys_readv(fd_no: c_int, iovec_addr: u64, count: u64) -> Result<i64, Errno> {
+pub fn sys_readv(fd_no: c_int, iovec_addr: u64, count: c_uint) -> Result<i64, Errno> {
     counted(Side::Read, true, readv(fd_no, iovec_addr, count))
 }
 
-pub fn sys_writev(fd_no: c_int, iovec_addr: u64, count: u64) -> Result<i64, Errno> {
+pub fn sys_writev(fd_no: c_int, iovec_addr: u64, count: c_uint) -> Result<i64, Errno> {
     counted(Side::Write, true, writev(fd_no, iovec_addr, count))
 }
 
-pub fn sys_preadv(fd_no: c_int, iovec_addr: u64, count: u64, pos_l: u64, pos_h: u64) -> Result<i64, Errno> {
+pub fn sys_preadv(fd_no: c_int, iovec_addr: u64, count: c_uint, pos_l: u64, pos_h: u64) -> Result<i64, Errno> {
     counted(Side::Read, true, preadv(fd_no, iovec_addr, count, pos_l, pos_h))
 }
 
-pub fn sys_pwritev(fd_no: c_int, iovec_addr: u64, count: u64, pos_l: u64, pos_h: u64) -> Result<i64, Errno> {
+pub fn sys_pwritev(fd_no: c_int, iovec_addr: u64, count: c_uint, pos_l: u64, pos_h: u64) -> Result<i64, Errno> {
     counted(Side::Write, true, pwritev(fd_no, iovec_addr, count, pos_l, pos_h))
 }
 
 pub fn sys_preadv2(
     fd_no: c_int,
     iovec_addr: u64,
-    count: u64,
+    count: c_uint,
     pos_l: u64,
     pos_h: u64,
     flags: c_uint,
@@ -704,7 +704,7 @@ pub fn sys_preadv2(
 pub fn sys_pwritev2(
     fd_no: c_int,
     iovec_addr: u64,
-    count: u64,
+    count: c_uint,
     pos_l: u64,
     pos_h: u64,
     flags: c_uint,

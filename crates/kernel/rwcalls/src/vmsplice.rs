@@ -45,9 +45,7 @@ pub fn sys_vmsplice(fd_no: c_int, iov_addr: u64, nr_segs: u64, flags: c_uint) ->
         m if m == ffi::O_RDONLY_ => false,
         _ => return Err(Errno::EBADF),
     };
-    // `import_iovec`'s `unsigned int`, which `readv` and its family do not go
-    // through with a register they have not checked: see the module comment.
-    let (vectors, total) = read_iovec(iov_addr, u64::from(nr_segs as u32))?;
+    let (vectors, total) = read_iovec(iov_addr, nr_segs as c_uint)?;
     if total == 0 {
         return Ok(0);
     }

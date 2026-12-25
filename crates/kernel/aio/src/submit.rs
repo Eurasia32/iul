@@ -167,16 +167,16 @@ fn transfer(fd: &fs_fdobj::FdRef, fd_no: c_int, cb: &Iocb, op: Opcode) -> Result
         match (vectored, positional) {
             (false, true) => rwcalls::pwrite_placed(fd_no, cb.buf, cb.nbytes, at, append),
             (false, false) => rwcalls::write(fd_no, cb.buf, cb.nbytes),
-            (true, true) => rwcalls::pwritev_placed(fd_no, cb.buf, cb.nbytes, at, append),
-            (true, false) => rwcalls::writev(fd_no, cb.buf, cb.nbytes),
+            (true, true) => rwcalls::pwritev_placed(fd_no, cb.buf, cb.nbytes as u32, at, append),
+            (true, false) => rwcalls::writev(fd_no, cb.buf, cb.nbytes as u32),
         }
     } else {
         let ready = if rwf.nowait { rwcalls::nowait_read(fd_no) } else { Ok(()) };
         ready.and_then(|()| match (vectored, positional) {
             (false, true) => rwcalls::pread(fd_no, cb.buf, cb.nbytes, cb.offset),
             (false, false) => rwcalls::read(fd_no, cb.buf, cb.nbytes),
-            (true, true) => rwcalls::preadv(fd_no, cb.buf, cb.nbytes, cb.offset as u64, 0),
-            (true, false) => rwcalls::readv(fd_no, cb.buf, cb.nbytes),
+            (true, true) => rwcalls::preadv(fd_no, cb.buf, cb.nbytes as u32, cb.offset as u64, 0),
+            (true, false) => rwcalls::readv(fd_no, cb.buf, cb.nbytes as u32),
         })
     };
     // `aio_rw_done`: an interrupted transfer is an `EINTR` event, not a
