@@ -11,7 +11,7 @@ use rustix::io::Errno as HostErrno;
 
 use crate::receive::{Ask, receive};
 use crate::{
-    AddrFor, Errno, Sock, get_u32, host, netlink_send, put_addr, put_u32, read_addr_for, rx_err,
+    AddrFor, Errno, HostAddr, Sock, get_u32, host, netlink_send, put_addr, put_u32, read_addr_for, rx_err,
     write_host_addr,
 };
 
@@ -77,7 +77,7 @@ pub(crate) fn send_err(e: HostErrno, flags: c_int) -> Errno {
 
 /// Reads the address argument of a send: the same as a `connect`'s, without
 /// the part that only a `bind` may do.
-pub(crate) fn read_addr(addr: u64, len: u32) -> Result<(Vec<u8>, u32), Errno> {
+pub(crate) fn read_addr(addr: u64, len: u32) -> Result<HostAddr, Errno> {
     read_addr_for(addr, len, AddrFor::Other)
 }
 
@@ -124,7 +124,7 @@ pub fn sys_sendto(
         None
     };
 
-    let to = addr.as_ref().map(|(bytes, n)| &bytes[..*n as usize]);
+    let to = addr.as_ref().map(|a| &a.bytes[..]);
     match host::send_to(sock.real()?, &buffer, real_flags, to) {
         Ok(n) => Ok(n as i64),
         Err(e) => Err(send_err(e, flags)),
@@ -163,7 +163,9 @@ pub fn sys_recvfrom(
     // somewhere to put it.
     let name = sockaddr_addr != 0 && sockaddr_len_addr != 0;
     let ask = Ask { flags: real_flags, name, control: false, report: false };
-    let got = receive(&sock, &mut [IoSliceMut::new(&mut buffer)], ask)?;
+    // Any descriptors that came with the message are closed: this call has
+    // nowhere to say so.
+    let (got, _) = receive(&sock, &mut [IoSliceMut::new(&mut buffer)], ask)?;
     // The datagram's whole length under `MSG_TRUNC`; see `receive`.
     let answer = got.full_len;
 

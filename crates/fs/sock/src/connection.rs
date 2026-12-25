@@ -27,12 +27,12 @@ pub fn sys_bind(sock_fd: c_int, addr: u64, len: c_uint) -> Result<(), Errno> {
     if autobind_on_named_socket(&sock, addr, len) {
         return Ok(());
     }
-    let (bytes, host_len) = read_addr_for(addr, len, AddrFor::Bind(&sock))?;
+    let name = read_addr_for(addr, len, AddrFor::Bind(&sock))?;
     if let Err(e) = bind_service(&sock, addr) {
         sock.drop_names();
         return Err(e);
     }
-    if let Err(e) = sock.real().and_then(|h| host::bind(h, &bytes[..host_len as usize]).map_err(rx_err)) {
+    if let Err(e) = sock.real().and_then(|h| host::bind(h, &name.bytes).map_err(rx_err)) {
         // The address reading already put the inode and the abstract name on
         // the socket; the real bind then failing -- AF_UNIX bind on a sandboxed
         // /tmp is EPERM -- must give both back. Clearing as well as releasing is
@@ -83,9 +83,9 @@ pub fn sys_connect(sock_fd: c_int, addr: u64, len: c_uint) -> Result<(), Errno> 
             return host::disconnect(sock.real()?).map_err(rx_err);
         }
     }
-    let (bytes, host_len) = read_addr_for(addr, len, AddrFor::Connect(&sock))?;
+    let name = read_addr_for(addr, len, AddrFor::Connect(&sock))?;
 
-    if let Err(e) = host::connect(sock.real()?, &bytes[..host_len as usize]) {
+    if let Err(e) = host::connect(sock.real()?, &name.bytes) {
         let ce = e.raw_os_error();
         // The connect that reports a *completed* non-blocking connect.
         //

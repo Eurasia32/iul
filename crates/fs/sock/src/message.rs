@@ -2,7 +2,7 @@
 
 use std::ffi::c_int;
 use std::io::IoSliceMut;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 
 use sockabi::guest;
 use strace::strace;
@@ -10,60 +10,21 @@ use usercopy::GuestMem;
 
 use crate::receive::{Ask, receive};
 use crate::{
-    Errno, SOCKADDR_MAX, Sock, host, netlink_send, put_u32, read_addr, send_err, send_flags,
-    to_real_flags, write_host_addr,
+    Errno, SOCKADDR_MAX, Sock, host, netlink_send, put_u32, read_addr, rights, rx_err, send_err,
+    send_flags, to_real_flags, write_host_addr,
 };
 
-// Descriptors in flight over a unix socket.
+// Descriptors in flight over a unix socket wait in `crates/fs/unixpeer`'s
+// table, with a reference taken, and the message on the wire says which entry:
+// see `crate::rights`.
 //
-// A host unix socket cannot carry this kernel's descriptors, so what goes over
-// the wire is one *placeholder* host descriptor and the real ones travel beside
-// it, in the receiving endpoint's queue. What sits in that queue is a
-// `unixpeer::ControlMessage`: the `struct fd`s with a reference taken, which
-// the receiver installs in its own table.
-//
-// **The queue owns them, since 2026-09-16.** `Table::queue` takes the
+// **The table owns them, since 2026-09-16.** `Table::queue` takes the
 // `Vec<Owned>` and hands back a `ScmId`; every way a message can end -- taken
 // by the receiver, taken back by a failed send, dropped when the endpoint
 // closes -- is that value going out of scope and releasing what it holds.
-//
-// There was a `type Scm`, a `scm_into_raw` and a `scm_free` here, with the
-// `Box::into_raw` address stored in the queue as a `usize` and doing double
-// duty as the message's identity. Four of the five uses of that pair were a
-// free, and one was `scm_free(scm_into_raw(scm))` -- an allocation made in
-// order to be freed on the next line, because dropping the value was the thing
-// wanted and there was no way to say it. The C had an intrusive `struct list`
-// in the message too, left from when the queue was a list of these.
 
 /// Linux's limit on the descriptors one `SCM_RIGHTS` message may carry.
 const SCM_MAX_FD: usize = 253;
-
-/// Held from queuing an SCM onto the peer until the `sendmsg` carrying it
-/// returns.
-///
-/// The receiver takes the head of the peer's queue when it sees an `SCM_RIGHTS`
-/// control message, so the queue order has to be the order the messages reach
-/// the wire — two threads sending descriptors on one socket could otherwise
-/// queue in one order and send in the other, handing each message the other's
-/// descriptors.
-///
-/// Not one of the fd locks: the receiver holds the peer's while it pops, and a
-/// `sendmsg` blocking on a full buffer with that held would wait for a reader
-/// that is waiting for it.
-static SCM_SEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// The one host descriptor that stands in for however many are really being
-/// sent. Opened once; a host unix socket refuses an `SCM_RIGHTS` with nothing
-/// in it, so there has to be something.
-fn placeholder_fd() -> BorrowedFd<'static> {
-    static FD: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
-    FD.get_or_init(|| {
-        std::fs::File::open(".")
-            .expect("no descriptor for the SCM_RIGHTS placeholder")
-            .into()
-    })
-    .as_fd()
-}
 
 /// Reads the guest's iovec array and gives back `(guest base, length)` per
 /// entry, with the running total checked against the crate's bound.
@@ -185,11 +146,8 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
         }
     }
 
-    // The descriptors, if any, and the placeholder message that stands in for
-    // them on the wire.
-    let mut queued: Option<unixpeer::ScmId> = None;
-    let mut carry_placeholder = false;
-    let _send_guard;
+    // The descriptors, if any, and what stands in for them on the wire.
+    let mut passed = None;
     if sock.is_unix() && !control.is_empty() {
         // A malformed message is an error here rather than at a second pass,
         // and both leave with the buffers already allocated: a guest could
@@ -210,28 +168,19 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
                 let sent = fs_fdobj::f_get(*num).ok_or(Errno::EBADF)?;
                 fds.push(sent.retain());
             }
-
-            carry_placeholder = true;
-
-            // Taken before the queue and dropped after the sendmsg, so the
-            // order of this peer's queue is the order the messages reach the
-            // wire. See SCM_SEND.
-            _send_guard = SCM_SEND.lock().unwrap_or_else(|p| p.into_inner());
-            // To the peer's receive queue, or -- if nobody has accepted this
-            // connection yet -- onto this socket's own list, which accept
-            // splices onto the socket it creates. The message goes out on the
-            // wire either way.
-            //
-            // This used to wait until a peer appeared. That wait is bounded by
-            // the connection hanging up, which a listener that simply stops
-            // accepting never does, so `sendmsg` hung for ever. Linux does not
-            // wait here either.
-            match unixpeer::with_table(|t| t.queue(sock.peer(), fds)) {
-                Some(where_) => queued = Some(where_.id()),
-                // Nowhere to put it: `queue` took the descriptors and released
-                // them, and the message goes out without them.
-                None => carry_placeholder = false,
-            }
+            // Before the message goes, so that whoever receives it finds them.
+            // If nobody has accepted this connection yet they wait on this
+            // socket's own list, which accept moves to the socket it creates.
+            // This used to wait until a peer appeared, which a listener that
+            // simply stops accepting never ends. Linux does not wait either.
+            let to = name.as_ref().and_then(|name| name.unix_id);
+            let queued = unixpeer::with_table(|t| t.queue(sock.peer(), to, fds));
+            let id = queued.map_err(|_| Errno::ENOMEM)?.id();
+            let ticket = rights::ticket(id).map_err(|e| {
+                take_back(id);
+                rx_err(e)
+            })?;
+            passed = Some((id, ticket));
         }
     }
 
@@ -240,18 +189,24 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
     // msg_flags in the guest's struct is an output field. Linux never reads it
     // on a send, and this did: a guest that left junk there had its message
     // refused, because a flag with no host equivalent came back negative.
-    let to = name.as_ref().map(|(bytes, n)| &bytes[..*n as usize]);
-    let rights = carry_placeholder.then(placeholder_fd);
-    match sock.real().and_then(|h| host::send_msg(h, &bufs, to, rights, real_flags).map_err(|e| send_err(e, flags))) {
+    let to = name.as_ref().map(|name| &name.bytes[..]);
+    let ticket = passed.as_ref().map(|(_, ticket)| ticket.as_fd());
+    match sock.real().and_then(|h| host::send_msg(h, &bufs, to, ticket, real_flags).map_err(|e| send_err(e, flags))) {
         Ok(n) => Ok((n as i64, n == bufs.iter().map(Vec::len).sum())),
         Err(e) => {
-            // Taken back out and dropped here, which releases the descriptors.
-            if let Some(id) = queued {
-                unixpeer::with_table(|t| t.unqueue(id));
+            if let Some((id, _)) = passed {
+                take_back(id);
             }
             Err(e)
         }
     }
+}
+
+/// Release the descriptors of a message that did not go after all.
+fn take_back(id: unixpeer::ScmId) {
+    // Out of the table first: closing one can come back to it.
+    let message = unixpeer::with_table(|t| t.unqueue(id));
+    drop(message);
 }
 
 pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64, Errno> {
@@ -281,7 +236,7 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
         bufs.push(b);
     }
 
-    let got = {
+    let (got, passed) = {
         let mut iov: Vec<IoSliceMut<'_>> = bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
         let ask = Ask { flags: real_flags, name: hdr.name != 0, control: hdr.controllen != 0, report: true };
         receive(&sock, &mut iov, ask)?
@@ -301,87 +256,50 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     // `wrote` is what this call put there, which is what gets written back --
     // one field asking two questions is how the capacity used to be lost before
     // the answer needed it.
-    let mut ctrunc = false;
+    //
+    // A peek at a message with descriptors is given duplicates of them on Linux.
+    // The host does not say which they are, so this says that there are some.
+    let mut ctrunc = got.rights_unseen;
     let mut wrote_controllen = 0u32;
-    // The placeholder, closed as this binding drops -- on every path out,
-    // which the explicit `close` it replaced was not on the ones that
-    // returned early.
-    if sock.is_unix() && got.rights.is_some() {
-
-        // MSG_PEEK leaves the message -- placeholder and all -- in the socket,
-        // so consuming the queued scm here would hand its descriptors over and
-        // leave the next read of that same message with nothing to find. Linux
-        // does not deliver ancillary data on a peek either. The placeholder is
-        // closed regardless; only the queue is left alone.
-        if real_flags & libc::MSG_PEEK == 0 {
-            // The peer sends the placeholder and queues the scm separately, so
-            // an empty queue here means the two disagree. That is a bug, but
-            // not one worth aborting over: drop the control message and let the
-            // data through.
-            let scm = unixpeer::with_table(|t| t.take(sock.peer()));
-
-            if let Some(scm) = scm {
-                // How many the guest has room to be *told* about. Working this
-                // out first is what Linux's scm_detach_fds does, and what this
-                // did not: it installed every descriptor and then truncated the
-                // buffer, so the guest was left holding descriptors whose
-                // numbers it had no way to learn and therefore no way to close.
-                let room = cmsg::rights_capacity(hdr.controllen as usize);
-                let to_install = scm.fds.len().min(room);
-                if to_install < scm.fds.len() {
-                    ctrunc = true;
-                }
-
-                // MSG_CMSG_CLOEXEC is the caller asking for these to arrive
-                // with close-on-exec already set, so that no window exists
-                // between the descriptor appearing and an fcntl closing it -- a
-                // fork on another thread in that window leaks it into the child.
-                let install_flags = if flags & MSG_CMSG_CLOEXEC != 0 {
-                    O_CLOEXEC_GUEST
-                } else {
-                    0
-                };
-                let mut installed = Vec::with_capacity(to_install);
-                let mut scm = scm;
-                // Everything past the guest's control-buffer room is this
-                // side's to release, and `drain` below only reaches what is
-                // left -- so the tail is released by this binding going out of
-                // scope rather than by a second loop over an index that the
-                // error path below moves.
-                let _no_room = scm.fds.split_off(to_install);
-                for fd in scm.fds.drain(..) {
-                    // `f_install` consumes the reference **however it ends**:
-                    // it installs, or it releases and answers a negative errno.
-                    let n = fs_fdobj::f_install(fd, install_flags);
-                    if n < 0 {
-                        // The fd table is full. Report the ones that made it and
-                        // flag the control message truncated, which is what
-                        // Linux's scm_detach_fds does -- the negative errno used
-                        // to go into the array and reach the guest as a
-                        // descriptor number.
-                        //
-                        // **The ones after it are released by the drain**, which
-                        // drops whatever it has not yielded. This used to set
-                        // `to_install = i` and then release from index `i`
-                        // onward -- including the one `f_install` had just
-                        // released, a double release of a live description.
-                        ctrunc = true;
-                        break;
-                    }
-                    strace!(" receiving fd {n}");
-                    installed.push(n);
-                }
-
-                let whole = cmsg::build_rights(&installed);
-                let write_len = whole.len().min(hdr.controllen as usize);
-                if whole.len() > write_len {
-                    ctrunc = true;
-                }
-                if write_len > 0 && GuestMem.write(hdr.control, &whole[..write_len]) != 0 {
-                    return Err(Errno::EFAULT);
-                }
-                wrote_controllen = write_len as u32;
+    // The descriptors the message brought. Whatever is not installed below is
+    // closed as it goes out of scope, on every path.
+    if !passed.is_empty() {
+        // How many the guest has room to be *told* about. Working this out
+        // first is what Linux's scm_detach_fds does, and what this did not: it
+        // installed every descriptor and then truncated the buffer, so the
+        // guest was left holding descriptors whose numbers it had no way to
+        // learn and therefore no way to close. With no buffer at all that is
+        // none of them, and still MSG_CTRUNC.
+        let room = cmsg::rights_capacity(hdr.controllen as usize);
+        // MSG_CMSG_CLOEXEC is the caller asking for these to arrive with
+        // close-on-exec already set, so that no window exists between the
+        // descriptor appearing and an fcntl closing it -- a fork on another
+        // thread in that window leaks it into the child.
+        let install_flags = if flags & MSG_CMSG_CLOEXEC != 0 { O_CLOEXEC_GUEST } else { 0 };
+        let sent = passed.len();
+        let mut installed = Vec::with_capacity(sent.min(room));
+        for fd in passed.into_iter().take(room) {
+            // `f_install` consumes the reference **however it ends**: it
+            // installs, or it releases and answers a negative errno.
+            let n = fs_fdobj::f_install(fd, install_flags);
+            if n < 0 {
+                // The fd table is full. Report the ones that made it and flag
+                // the control message truncated, which is what Linux's
+                // scm_detach_fds does -- the negative errno used to go into the
+                // array and reach the guest as a descriptor number.
+                break;
             }
+            strace!(" receiving fd {n}");
+            installed.push(n);
+        }
+        ctrunc |= installed.len() < sent;
+        if !installed.is_empty() {
+            let whole = cmsg::build_rights(&installed);
+            let write_len = whole.len().min(hdr.controllen as usize);
+            if GuestMem.write(hdr.control, &whole[..write_len]) != 0 {
+                return Err(Errno::EFAULT);
+            }
+            wrote_controllen = write_len as u32;
         }
     }
 
@@ -458,18 +376,3 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
 const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 /// The guest's `O_CLOEXEC`. 0o2000000 on aarch64.
 const O_CLOEXEC_GUEST: c_int = 0o2000000;
-
-/// Everything this endpoint is still holding, on the way out.
-///
-/// What it never received, and what it sent to a connection nobody accepted;
-/// nothing will collect either now. Called from `sock_close` before the
-/// endpoint goes, because an `Scm` holds retained descriptors.
-///
-/// # Safety
-///
-/// Called once per socket, from its close path.
-pub(crate) fn sock_rs_drain_scm(handle: u64) {
-    // Each one drops as the loop goes round, which is what releases its
-    // descriptors -- it was `scm_free` on a raw pointer until 2026-09-16.
-    while unixpeer::with_table(|t| t.drain_one(handle)).is_some() {}
-}

@@ -296,6 +296,7 @@ impl Received {
             flags: 0,
             name: AddrBuf { len: 0, ..AddrBuf::new() },
             rights: None,
+            rights_unseen: false,
             control: Vec::new(),
         }
     }
@@ -307,7 +308,7 @@ pub(crate) struct Received {
     pub(crate) bytes: usize,
     /// The message's whole length, when the caller asked for it with
     /// `datagram_len`: Linux's answer to `MSG_TRUNC` on a message socket,
-    /// which Darwin does not give ([`pending_datagram_len`]). `bytes`
+    /// which Darwin does not give ([`pending_len`]). `bytes`
     /// otherwise.
     pub(crate) full_len: usize,
     /// The host's `msg_flags`, untranslated.
@@ -315,26 +316,31 @@ pub(crate) struct Received {
     /// The sender, as the host wrote it; see [`AddrBuf::is_some`].
     pub(crate) name: AddrBuf,
     /// The descriptor an `SCM_RIGHTS` carried, owned -- so it closes however
-    /// the caller ends, which is what the placeholder is for.
+    /// the caller ends. See `crate::rights`.
     pub(crate) rights: Option<OwnedFd>,
+    /// There is such a descriptor, and this was a peek: what Darwin puts where
+    /// its number goes is then zeros, or on an older one the kernel's own
+    /// pointer. Taken for a number, the first was the host's standard input, and
+    /// it was closed.
+    pub(crate) rights_unseen: bool,
     /// Every other control message, in the host's terms; see
     /// `crate::ancillary`.
     pub(crate) control: Vec<HostCmsg>,
 }
 
-/// The size of the datagram at the head of the receive queue: Darwin's
-/// `SO_NREAD`, which for a message socket is the first message's length --
-/// not the queue's total, which `FIONREAD` answers. 0 for an empty queue and
-/// for a zero-length datagram alike.
+/// What there is to receive: Darwin's `SO_NREAD`. A stream's bytes; and for a
+/// message socket the first message's length -- not the queue's total, which
+/// `FIONREAD` answers. 0 for an empty queue and for a zero-length datagram
+/// alike.
 ///
-/// For `MSG_TRUNC` on a message socket, where Linux answers the datagram's
+/// The second is for `MSG_TRUNC` on a message socket, where Linux answers the datagram's
 /// full length and Darwin answers what fitted (measured: a 1000-byte datagram
 /// into 10 bytes is 10 here, 1000 there). Read **under the caller's peek or
 /// receive of that same message** -- see [`recv_msg`]'s `trunc` -- because the
 /// head can change between this and the receive on a socket another thread
 /// also reads; then the answer is the length of whichever message was taken,
 /// as long as nothing else took it first.
-pub(crate) fn pending_datagram_len(fd: BorrowedFd<'_>) -> HostResult<usize> {
+pub(crate) fn pending_len(fd: BorrowedFd<'_>) -> HostResult<usize> {
     let mut n: c_int = 0;
     let mut len = size_of::<c_int>() as libc::socklen_t;
     // SAFETY: `n` is a local `c_int` and `len` says so.
@@ -404,7 +410,7 @@ pub(crate) fn recv_msg(
     // between, which a guest sharing one datagram socket between threads
     // has asked for; the answer is then the next message's length, never
     // less than what was copied (`max` below).
-    let pending = if datagram_len { Some(pending_datagram_len(fd)?) } else { None };
+    let pending = if datagram_len { Some(pending_len(fd)?) } else { None };
     let mut empty = [0u8; 1];
     let mut iov: Vec<libc::iovec> = bufs
         .iter_mut()
@@ -450,12 +456,16 @@ pub(crate) fn recv_msg(
     let mut control = parse_host_cmsgs(&raw);
     // The descriptors an `SCM_RIGHTS` carried are this process's now and
     // nothing else has their numbers: owned at once, so each closes however
-    // the caller ends. The first is the placeholder; a second cannot arrive,
-    // and would be closed.
-    let mut rights = None;
+    // the caller ends. One is all that is ever sent; a second would be
+    // closed.
+    let (mut rights, mut rights_unseen) = (None, false);
     control.retain(|m| {
         if m.level != libc::SOL_SOCKET || m.ty != libc::SCM_RIGHTS {
             return true;
+        }
+        if flags & libc::MSG_PEEK != 0 {
+            rights_unseen = true;
+            return false;
         }
         for raw in m.data.as_chunks::<4>().0 {
             // SAFETY: a descriptor the host just installed in this process for
@@ -471,6 +481,7 @@ pub(crate) fn recv_msg(
         flags: msg_flags,
         name,
         rights,
+        rights_unseen,
         control,
     })
 }

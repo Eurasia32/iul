@@ -63,15 +63,16 @@ pub use buffer::{sys_recvfrom, sys_sendto};
 
 mod receive;
 
+mod rights;
+
 mod message;
-use message::sock_rs_drain_scm;
 pub use message::{sys_recvmsg, sys_sendmsg};
 
 mod io;
 use io::{sock_read, sock_write};
 
 mod unix;
-pub(crate) use unix::{AddrFor, autobind_on_named_socket, read_addr_for};
+pub(crate) use unix::{AddrFor, HostAddr, autobind_on_named_socket, read_addr_for};
 
 mod proc;
 pub use proc::{NetInfo, net_info};

@@ -27,7 +27,7 @@ use rustix::net::sockopt::Timeout;
 use sockabi::guest;
 
 use crate::wait::Wait;
-use crate::{Errno, Sock, host, rx_err};
+use crate::{Errno, Sock, host, rights, rx_err};
 
 /// What to ask the host for besides the bytes.
 #[derive(Clone, Copy)]
@@ -42,9 +42,22 @@ pub(crate) struct Ask {
     pub(crate) report: bool,
 }
 
-/// Receive into `bufs`. The answer's `bytes` is what landed in them.
-pub(crate) fn receive(sock: &Sock<'_>, bufs: &mut [IoSliceMut<'_>], ask: Ask) -> Result<host::Received, Errno> {
-    collect(sock.real()?, sock.ty() == guest::SOCK_STREAM, sock.nonblocking(), bufs, ask)
+/// Receive into `bufs`: the answer's `bytes` is what landed in them, and with
+/// it any descriptors that came with them.
+///
+/// The descriptors are the caller's whether it asked for control messages or
+/// not, since the bytes they came with are gone from the socket. One that has no
+/// use for them drops them, which is Linux's close.
+pub(crate) fn receive(
+    sock: &Sock<'_>,
+    bufs: &mut [IoSliceMut<'_>],
+    ask: Ask,
+) -> Result<(host::Received, Vec<fs_fdobj::Owned>), Errno> {
+    let ask = Ask { control: ask.control || sock.is_unix(), ..ask };
+    let got = collect(sock.real()?, sock.ty() == guest::SOCK_STREAM, sock.nonblocking(), bufs, ask)?;
+    let id = got.rights.as_ref().and_then(rights::redeem);
+    let message = id.and_then(|id| unixpeer::with_table(|t| t.take(sock.peer(), id)));
+    Ok((got, message.map_or_else(Vec::new, |m| m.fds)))
 }
 
 /// [`receive`], given what it asks a socket.
@@ -92,9 +105,15 @@ fn collect(
     let mut rest = bufs;
     let mut got: Option<host::Received> = None;
     loop {
-        // Before the peek it is about: bytes that beat the end of the stream
-        // are then in it.
-        let ended = whole && peek && host::at_end(real);
+        // Before the peek they are about: bytes that beat the end of the stream
+        // are then in it, and so is everything that was there -- unless a
+        // message with descriptors begins among it, which one receive does not
+        // see past.
+        let (ended, there) = if whole && peek {
+            (host::at_end(real), host::pending_len(real).unwrap_or(0))
+        } else {
+            (false, 0)
+        };
         let ask = Ask { name: ask.name && got.is_none(), ..ask };
         match once(rest, ask) {
             Ok(new) => {
@@ -103,12 +122,17 @@ fn collect(
                     Some(got) if !peek => {
                         got.bytes += n;
                         got.full_len = got.bytes;
+                        got.rights = new.rights;
                         got.bytes
                     }
                     got => got.insert(new).bytes,
                 };
+                // One receive answers for one message's descriptors, so it ends
+                // with that message, as Linux's does.
+                let passed = got.as_ref().is_some_and(|got| got.rights.is_some() || got.rights_unseen);
+                let blocked = n < there.min(total);
                 // Nothing more is the end of the stream, and a short answer.
-                if !whole || n == 0 || have == total || ended {
+                if !whole || n == 0 || have == total || ended || passed || blocked {
                     break;
                 }
                 if peek {
@@ -143,6 +167,8 @@ mod tests {
     use std::io::Write;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use unixpeer::ScmId;
 
     fn pair() -> (TcpStream, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -210,5 +236,58 @@ mod tests {
         a.write_all(b"hello").unwrap();
         while !host::readable_now(b.as_fd()) {}
         assert_eq!(take(&b, &[10], now).unwrap(), b"hello");
+    }
+
+    /// A message sent beside table entry `id`, if it has one.
+    fn pass(to: &UnixStream, data: &[u8], id: Option<u64>) {
+        let ticket = id.map(|n| rights::ticket(ScmId::from_number(n)).unwrap());
+        let n = host::send_msg(to.as_fd(), &[data.to_vec()], None, ticket.as_ref().map(AsFd::as_fd), 0);
+        assert_eq!(n, Ok(data.len()));
+    }
+
+    /// The bytes of one receive, and the entry that came with them.
+    fn passed(from: &UnixStream, room: usize, flags: c_int) -> (Vec<u8>, Option<u64>) {
+        let mut buf = vec![0; room];
+        let ask = Ask { flags, name: false, control: true, report: false };
+        let got = collect(from.as_fd(), true, false, &mut [IoSliceMut::new(&mut buf)], ask).unwrap();
+        buf.truncate(got.bytes);
+        (buf, got.rights.as_ref().and_then(rights::redeem).map(ScmId::number))
+    }
+
+    /// One descriptor stood in for every message's, so the most a receiver
+    /// could tell was that there was something.
+    #[test]
+    fn a_ticket_says_which_message_it_came_with() {
+        let (a, b) = UnixStream::pair().unwrap();
+        pass(&a, b"aa", Some(1));
+        pass(&a, b"b", Some(1 << 40));
+        assert_eq!(passed(&b, 1, 0), (b"a".to_vec(), Some(1)), "with the first of its bytes");
+        // Whether the host ends a receive where the next message begins is its
+        // business; which bytes that message's number comes with is not.
+        let (mut rest, mut second) = passed(&b, 8, 0);
+        if second.is_none() {
+            assert_eq!(rest, b"a");
+            (rest, second) = passed(&b, 8, 0);
+        }
+        assert_eq!((rest.last(), second), (Some(&b'b'), Some(1 << 40)));
+        // Another process's descriptor is not one.
+        assert_eq!(rights::redeem(&a), None);
+    }
+
+    /// Two messages' descriptors cannot be told apart in one answer.
+    #[test]
+    fn a_receive_ends_with_the_message_whose_descriptors_it_has() {
+        let (a, b) = UnixStream::pair().unwrap();
+        pass(&a, b"plain", None);
+        pass(&a, b"AB", Some(3));
+        pass(&a, b"C", Some(4));
+        assert_eq!(passed(&b, 64, libc::MSG_WAITALL), (b"plainAB".to_vec(), Some(3)));
+        assert_eq!(passed(&b, 1, libc::MSG_WAITALL), (b"C".to_vec(), Some(4)));
+        // Nor seen past by a peek, which waited for the rest for ever.
+        pass(&a, b"plain", None);
+        pass(&a, b"AB", Some(5));
+        let (seen, _) = passed(&b, 64, libc::MSG_WAITALL | libc::MSG_PEEK);
+        assert!(b"plainAB".starts_with(&seen) && seen.len() >= 5, "{seen:?}");
+        assert_eq!(passed(&b, 64, libc::MSG_WAITALL), (b"plainAB".to_vec(), Some(5)), "and it took nothing");
     }
 }
