@@ -380,7 +380,7 @@ static PROC_PID_TASK: Entry = Entry(ffi::proc_dir_entry {
     ..blank()
 });
 
-const PID_LEN: usize = 28;
+const PID_LEN: usize = 29;
 /// The thread directory has every entry but the `process_only` ones.
 const TID_LEN: usize = thread_len(&PID_ENTRIES);
 
@@ -544,6 +544,14 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
     ffi::proc_dir_entry {
         name: Some(c"mounts"),
         show: Some(crate::root::proc_mounts_show),
+        ..blank()
+    },
+    // The network of the task's namespace, and there is one: `/proc/net` is a
+    // link to `self/net` on Linux, and programs name either.
+    ffi::proc_dir_entry {
+        name: Some(c"net"),
+        mode: libc::S_IFDIR,
+        children: Some(crate::root::proc_net_children.as_slice()),
         ..blank()
     },
     // dr-x--x--x: anyone may look a name up, the links ask the rest.

@@ -350,6 +350,7 @@ run "scheduling and I/O hints" "$IUL" -r "$ROOTFS" /bin/sh -c \
 run "inotify arguments" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/inotify_args'
 run "floating-point modes" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/fpu_modes'
 run "TCP, UDP and socketpair" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/sock_net'
+run "netlink queries, and /proc/net/dev and if_inet6 beside them" "$IUL" -r "$ROOTFS" /tmp/netlink_queries
 run "socket semantics" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /tmp/socks; /tmp/sock_semantics /tmp/socks'
 run "tty line discipline" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/tty_ldisc'

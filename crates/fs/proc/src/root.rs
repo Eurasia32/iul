@@ -72,24 +72,6 @@ pub(crate) fn show_devices(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -
 }
 
 // ---------------------------------------------------------------------------
-// /proc/net
-// ---------------------------------------------------------------------------
-
-fn show_net_dev(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -> c_int {
-    out(
-        buf,
-        "Inter-|   Receive                                                |  Transmit\n\
-         \x20face |bytes    packets errs drop fifo frame compressed multicast|bytes    \
-         packets errs drop fifo colls carrier compressed\n\
-         \x20   lo:       0       0    0    0    0     0          0         0        \
-         0       0    0    0    0     0       0          0\n\
-         \x20 eth0:       0       0    0    0    0     0          0         0        \
-         0       0    0    0    0     0       0          0\n",
-    );
-    0
-}
-
-// ---------------------------------------------------------------------------
 // The tables
 // ---------------------------------------------------------------------------
 
@@ -158,9 +140,10 @@ const fn file(name: &'static std::ffi::CStr, show: ShowFn) -> ffi::proc_dir_entr
 /// answered `netstat: /proc/net/tcp: No such file or directory` -- every tool
 /// that lists connections reads the other five.
 #[unsafe(no_mangle)]
-pub static proc_net_children: Children<10> = Children([
+pub static proc_net_children: Children<11> = Children([
         file(c"arp", crate::net::SHOWS[8].1),
-        file(c"dev", Some(show_net_dev)),
+        file(c"dev", Some(crate::net::show_net_dev)),
+        file(c"if_inet6", Some(crate::net::show_if_inet6)),
         file(c"raw", crate::net::SHOWS[5].1),
         file(c"raw6", crate::net::SHOWS[6].1),
         file(c"route", crate::net::SHOWS[7].1),

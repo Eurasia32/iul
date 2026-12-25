@@ -41,8 +41,8 @@ mod format;
 use format::address;
 pub(crate) use format::{
     Inet, SS_CONNECTED, SS_UNCONNECTED, TCP_CLOSE, TCP_ESTABLISHED, TCP_LISTEN,
-    UNIX_FLAG_LISTENING, Unix, arp_header, arp_line, inet_header, inet_line, route_header,
-    route_line, unix_header, unix_line,
+    UNIX_FLAG_LISTENING, Unix, arp_header, arp_line, dev_header, dev_line, if_inet6_line,
+    inet_header, inet_line, route_header, route_line, unix_header, unix_line,
 };
 
 use crate::ffi;
@@ -271,6 +271,35 @@ fn show_net_raw6(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -> c_int {
     0
 }
 
+/// `/proc/net/dev`: the interfaces netlink and the `SIOCGIF*` ioctls name.
+///
+/// The same list as theirs, because `ifconfig` takes the names from here and
+/// then asks the ioctls about each. This said `lo` and `eth0` whatever the
+/// host had until 2026-12-25, long after the other two stopped, so it listed
+/// one that was not there and none of the others.
+///
+/// The counts are not kept: the host counts for the whole machine, and a guest
+/// that watches them for its own traffic would be told about somebody else's.
+pub(crate) fn show_net_dev(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -> c_int {
+    let mut text = String::from(dev_header());
+    for i in netlink::host_ifaces() {
+        text.push_str(&dev_line(&i.name));
+    }
+    crate::root::out(buf, &text);
+    0
+}
+
+/// `/proc/net/if_inet6`: where Java and `ifconfig` read an interface's IPv6
+/// addresses, neither of which netlink or an ioctl gives them.
+pub(crate) fn show_if_inet6(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -> c_int {
+    for i in netlink::host_ifaces() {
+        for (_, prefix, addr) in i.addrs.iter().filter(|(_, _, addr)| addr.len() == 16) {
+            crate::root::out(buf, &if_inet6_line(&i.name, i.index, *prefix, addr));
+        }
+    }
+    0
+}
+
 /// `/proc/net/route`: the host's IPv4 table, which is the guest's, because a
 /// guest's sockets *are* host sockets and the host does the routing.
 ///
@@ -341,6 +370,27 @@ mod tests {
         let mut loopback = [0u8; 16];
         loopback[15] = 1;
         assert_eq!(address(&loopback, true), "00000000000000000000000001000000");
+    }
+
+    /// Byte for byte a Linux container's, which counted nothing on `lo`.
+    #[test]
+    fn an_interface_with_nothing_counted_is_linuxs_line() {
+        assert_eq!(
+            dev_line("lo"),
+            "    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n"
+        );
+        let widths: Vec<usize> = dev_header().lines().map(str::len).collect();
+        assert_eq!(widths, [78, 123]);
+    }
+
+    #[test]
+    fn an_ipv6_address_is_linuxs_line() {
+        let mut lo = [0u8; 16];
+        lo[15] = 1;
+        assert_eq!(if_inet6_line("lo", 1, 128, &lo), "00000000000000000000000000000001 01 80 10 80       lo\n");
+        let mut link_local = [0u8; 16];
+        (link_local[0], link_local[1], link_local[15]) = (0xfe, 0x80, 2);
+        assert_eq!(if_inet6_line("eth0", 12, 64, &link_local), "fe800000000000000000000000000002 0c 40 20 80     eth0\n");
     }
 
     #[test]

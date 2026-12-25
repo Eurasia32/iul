@@ -219,6 +219,37 @@ pub(crate) fn arp_line(n: &netlink::route::Neighbour) -> String {
     )
 }
 
+/// `/proc/net/dev`'s two header lines, byte for byte.
+pub(crate) fn dev_header() -> &'static str {
+    concat!(
+        "Inter-|   Receive                                                |  Transmit\n",
+        " face |bytes    packets errs drop fifo frame compressed multicast|",
+        "bytes    packets errs drop fifo colls carrier compressed\n",
+    )
+}
+
+/// One interface of `/proc/net/dev`, with nothing counted.
+pub(crate) fn dev_line(name: &str) -> String {
+    format!(
+        "{name:>6}: {0:>7} {0:>7} {0:>4} {0:>4} {0:>4} {0:>5} {0:>10} {0:>9} {0:>8} {0:>7} {0:>4} {0:>4} {0:>4} {0:>5} {0:>7} {0:>10}\n",
+        0
+    )
+}
+
+/// One address of `/proc/net/if_inet6`: the address, and in hex the
+/// interface's index, the prefix length, the scope and the flags.
+pub(crate) fn if_inet6_line(name: &str, index: u32, prefix: u8, addr: &[u8]) -> String {
+    // `IPV6_ADDR_LOOPBACK`, `IPV6_ADDR_LINKLOCAL` and global, which are this
+    // file's own numbers and not the `RT_SCOPE_*` netlink gives for the same.
+    let scope = match netlink::scope_of(libc::AF_INET6 as u8, addr) {
+        netlink::RT_SCOPE_HOST => 0x10,
+        netlink::RT_SCOPE_LINK => 0x20,
+        _ => 0x00,
+    };
+    let hex: String = addr.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex} {index:02x} {prefix:02x} {scope:02x} {:02x} {name:>8}\n", netlink::IFA_F_PERMANENT)
+}
+
 /// The width Linux writes this file at, and the newline after it.
 fn pad127(s: &str) -> String {
     let mut out = s.to_string();
