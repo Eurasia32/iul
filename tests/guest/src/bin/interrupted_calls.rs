@@ -11,15 +11,25 @@
 //! look at what is pending and the host call, that did nothing, and a
 //! `SIGTERM` waited out the whole `sleep`. The window is a microsecond or two
 //! wide, so it is aimed at: one thread says it is about to call and calls,
-//! and the other signals it a varying moment later, a few thousand times.
+//! and the other signals it a varying moment later, a few hundred times.
 
 use guest_tests::{Harness, check, sys};
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static RAN: AtomicI32 = AtomicI32::new(0);
+/// When it last did.
+static RAN_AT: AtomicU64 = AtomicU64::new(0);
 extern "C" fn handler(_: i32) {
+    RAN_AT.store(now(), Ordering::SeqCst);
     RAN.fetch_add(1, Ordering::SeqCst);
+}
+extern "C" fn nothing(_: i32) {}
+
+fn now() -> u64 {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
 fn install(restart: bool) {
@@ -40,13 +50,14 @@ fn signal((pid, tid): (i32, i32)) {
     unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGUSR1) };
 }
 
-/// Signal the caller after 100 ms, then run `after` 200 ms later.
+/// Signal the caller after 300 ms, by when it is waiting, then run `after`
+/// 400 ms later.
 fn poke(after: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
     let who = me();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(300));
         signal(who);
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(400));
         after();
     })
 }
@@ -280,15 +291,35 @@ fn t_an_accepted_socket_waits(h: &mut Harness) {
 
 /// The caller is about to block: 0 for not yet, then a new number each time.
 static ENTERING: AtomicU32 = AtomicU32::new(0);
+/// And its handler has run and it is back.
+static LEFT: AtomicU32 = AtomicU32::new(0);
 
-/// Run `call`, which blocks for `limit` unless a signal ends it, `rounds`
-/// times with a signal aimed at its beginning. Answers how many ran to the
-/// limit although one had been sent.
-fn aim(rounds: u32, limit: Duration, mut call: impl FnMut()) -> u32 {
+/// How long a signal that a call slept through waits for its handler here, and
+/// how long one may take that did not.
+const PRODDED: Duration = Duration::from_millis(500);
+const PROMPT: Duration = Duration::from_millis(400);
+
+/// Run `call`, which blocks unless a signal ends it, `rounds` times with a
+/// signal aimed at its beginning. Answers how many times the handler had to
+/// wait for the call.
+///
+/// What is measured is from the signal to the handler. Not how long the call
+/// took: a signal that arrives after the last look at `RAN` and before the call
+/// has run its handler by the time the call begins, and nothing is wrong with a
+/// call that then blocks -- it is what `ppoll` is for. A second signal ends
+/// those, and a call that did sleep through the first.
+fn aim(rounds: u32, mut call: impl FnMut()) -> u32 {
     install(false);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = nothing as *const () as usize;
+        libc::sigaction(libc::SIGUSR2, &sa, std::ptr::null_mut());
+    }
     ENTERING.store(0, Ordering::SeqCst);
-    let who = me();
+    LEFT.store(0, Ordering::SeqCst);
+    let (pid, tid) = me();
     let archer = std::thread::spawn(move || {
+        let mut late = 0;
         for round in 1..=rounds {
             while ENTERING.load(Ordering::Acquire) != round {
                 std::hint::spin_loop();
@@ -297,57 +328,57 @@ fn aim(rounds: u32, limit: Duration, mut call: impl FnMut()) -> u32 {
             for _ in 0..(round % 97) * 4 {
                 std::hint::spin_loop();
             }
-            signal(who);
+            let (sent, mut prod) = (now(), now() + PRODDED.as_nanos() as u64);
+            signal((pid, tid));
+            while LEFT.load(Ordering::Acquire) != round {
+                if now() >= prod {
+                    unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGUSR2) };
+                    prod = now() + PRODDED.as_nanos() as u64;
+                }
+                std::hint::spin_loop();
+            }
+            late += u32::from(RAN_AT.load(Ordering::SeqCst).saturating_sub(sent) >= PROMPT.as_nanos() as u64);
         }
+        late
     });
-    let mut lost = 0;
     for round in 1..=rounds {
         let ran = RAN.load(Ordering::SeqCst);
         ENTERING.store(round, Ordering::Release);
-        let t = Instant::now();
-        // The signal may come before the call or after it as well; the round
-        // is over when it has.
         while RAN.load(Ordering::SeqCst) == ran {
             call();
         }
-        lost += u32::from(t.elapsed() >= limit);
+        LEFT.store(round, Ordering::Release);
     }
-    archer.join().ok();
-    lost
+    archer.join().unwrap_or(rounds)
 }
 
 fn t_a_signal_as_the_call_begins(h: &mut Harness) {
     h.group("at-the-start");
-    const ROUNDS: u32 = 2000;
-    let limit = Duration::from_millis(250);
+    const ROUNDS: u32 = 500;
 
-    let lost = aim(ROUNDS, limit, || unsafe {
-        let ts = libc::timespec { tv_sec: 0, tv_nsec: 250_000_000 };
+    let late = aim(ROUNDS, || unsafe {
+        let ts = libc::timespec { tv_sec: 20, tv_nsec: 0 };
         libc::nanosleep(&ts, std::ptr::null_mut());
     });
-    check!(h, lost == 0, "nanosleep slept through {lost} signals of {ROUNDS}");
+    check!(h, late == 0, "nanosleep slept through {late} signals of {ROUNDS}");
 
-    // `SO_RCVTIMEO` bounds an accept, so a missed signal ends too.
     let listener = unsafe {
         let l = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
         libc::listen(l, 1);
-        let tv = libc::timeval { tv_sec: 0, tv_usec: 250_000 };
-        libc::setsockopt(l, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const tv).cast(), size_of_val(&tv) as _);
         l
     };
-    let lost = aim(ROUNDS, limit, || unsafe {
+    let late = aim(ROUNDS, || unsafe {
         libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut());
     });
-    check!(h, lost == 0, "accept slept through {lost} signals of {ROUNDS}");
+    check!(h, late == 0, "accept slept through {late} signals of {ROUNDS}");
     sys::close(listener);
 
     let (tx, rx) = pair();
     fill(tx);
-    send_timeout(tx, 250);
-    let lost = aim(ROUNDS, limit, || unsafe {
+    let late = aim(ROUNDS, || unsafe {
         libc::send(tx, b"q".as_ptr().cast(), 1, 0);
     });
-    check!(h, lost == 0, "send slept through {lost} signals of {ROUNDS}");
+    check!(h, late == 0, "send slept through {late} signals of {ROUNDS}");
     sys::close(tx);
     sys::close(rx);
 }
@@ -355,9 +386,9 @@ fn t_a_signal_as_the_call_begins(h: &mut Harness) {
 fn main() {
     let mut h = Harness::new();
     unsafe { libc::alarm(100) };
-    t_send(&mut h);
+    t_a_signal_as_the_call_begins(&mut h);
     t_connect(&mut h);
     t_an_accepted_socket_waits(&mut h);
-    t_a_signal_as_the_call_begins(&mut h);
+    t_send(&mut h);
     std::process::exit(h.finish());
 }

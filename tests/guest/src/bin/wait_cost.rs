@@ -102,10 +102,17 @@ fn tcp_pair() -> [i32; 2] {
     }
 }
 
-/// Write until the socket takes no more, so that it is not writable.
+/// Write until the socket takes no more and goes on taking no more, so that it
+/// is not writable. A TCP socket that has just refused has room again as soon as
+/// the other end has what was on its way, and a receive buffer that grows.
 fn fill(fd: i32) {
     let b = [0u8; 16384];
-    while unsafe { libc::send(fd, b.as_ptr().cast(), b.len(), libc::MSG_DONTWAIT) } > 0 {}
+    for _ in 0..500 {
+        while unsafe { libc::send(fd, b.as_ptr().cast(), b.len(), libc::MSG_DONTWAIT) } > 0 {}
+        if poll(fd, libc::POLLOUT, 100).0 == 0 {
+            return;
+        }
+    }
 }
 
 fn epoll_with(fd: i32, events: u32) -> i32 {
@@ -193,18 +200,29 @@ fn t_epoll_other_interest(h: &mut Harness) {
         ("EPOLLRDHUP", libc::EPOLLRDHUP as u32),
     ] {
         for (kind, sv) in [("unix", unix_pair()), ("TCP", tcp_pair())] {
-            fill(sv[0]);
+            // The input first: what the other end sends acknowledges what this
+            // one had sent, and Darwin's send buffer grows by some 16 KB then.
             sys::write(sv[1], b"x");
             std::thread::sleep(Duration::from_millis(20));
+            fill(sv[0]);
             let ep = epoll_with(sv[0], events);
-            sleeps(h, &format!("epoll_wait({name}) on a {kind} socket with unread input"), || {
-                epoll_wait(ep, WAIT_MS).0
-            });
+            // What it said, if it said anything, and whether that was so.
+            let mut said = None;
+            let mut wait = |ms| {
+                let (n, events) = epoll_wait(ep, ms);
+                if n > 0 {
+                    let sent = unsafe { libc::send(sv[0], b"z".as_ptr().cast(), 1, libc::MSG_DONTWAIT) };
+                    said = Some(format!("events {events:#x}, and a send then answers {sent} errno {}", sys::errno()));
+                }
+                n
+            };
+            sleeps(h, &format!("epoll_wait({name}) on a {kind} socket with unread input"), || wait(WAIT_MS));
             // More input is not a reason to report anything either.
             sys::write(sv[1], b"y");
-            sleeps(h, &format!("epoll_wait({name}) on a {kind} socket after more of it"), || {
-                epoll_wait(ep, WAIT_MS / 2).0
-            });
+            std::thread::sleep(Duration::from_millis(20));
+            fill(sv[0]);
+            sleeps(h, &format!("epoll_wait({name}) on a {kind} socket after more of it"), || wait(WAIT_MS / 2));
+            check!(h, said.is_none(), "epoll_wait({name}) on a {kind} socket: {}", said.unwrap_or_default());
             if kind == "unix" {
                 let peer = sv[1];
                 let closer = std::thread::spawn(move || {

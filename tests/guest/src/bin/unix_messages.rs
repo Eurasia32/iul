@@ -41,7 +41,7 @@ fn address(path: &str) -> (libc::sockaddr_un, libc::socklen_t) {
 }
 
 /// `sendmsg` of `data` with `fds` beside it, to `to` if one is given.
-fn send(sock: i32, data: &[u8], fds: &[i32], to: Option<&str>) -> isize {
+fn send(sock: i32, data: &[u8], fds: &[i32], to: Option<&str>, flags: i32) -> isize {
     let mut control = [0u64; 8];
     let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
     let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -65,7 +65,7 @@ fn send(sock: i32, data: &[u8], fds: &[i32], to: Option<&str>) -> isize {
                 libc::CMSG_DATA(c).cast::<i32>().add(i).write_unaligned(*fd);
             }
         }
-        libc::sendmsg(sock, &m, 0)
+        libc::sendmsg(sock, &m, flags)
     }
 }
 
@@ -145,11 +145,11 @@ fn t_descriptors_stay_with_their_message(h: &mut Harness) {
         for (name, take) in takers() {
             let (tx, rx) = pair(ty);
             let (a, b) = (marked(A), marked(B));
-            send(tx, b"a", &[a], None);
+            send(tx, b"a", &[a], None, 0);
             let mut buf = [0u8; 1];
             let n = take(rx, &mut buf);
             check!(h, n == 1 && buf[0] == b'a', "{kind}, {name}: the first message's byte: {n} {:?}", buf[0]);
-            send(tx, b"b", &[b], None);
+            send(tx, b"b", &[b], None, 0);
             let (data, fds) = receive(rx, 1);
             let got = mark(&fds);
             check!(h, data == b"b" && got == Some(B),
@@ -167,25 +167,25 @@ fn t_a_partial_read_takes_the_descriptors(h: &mut Harness) {
     h.group("partial");
     let (tx, rx) = pair(libc::SOCK_STREAM);
     let (a, b) = (marked(A), marked(B));
-    send(tx, b"aaaa", &[a], None);
+    send(tx, b"aaaa", &[a], None, 0);
     let (data, fds) = receive(rx, 2);
     check!(h, data == b"aa" && mark(&fds) == Some(A), "the first half brings them: {data:?} {fds:?}");
     let (data, fds) = receive(rx, 8);
     check!(h, data == b"aa" && fds.is_empty(), "the second has none: {data:?} {fds:?}");
 
-    send(tx, b"aaaa", &[a], None);
+    send(tx, b"aaaa", &[a], None, 0);
     let mut two = [0u8; 2];
     sys::read(rx, &mut two);
     let (data, fds) = receive(rx, 8);
     check!(h, data == b"aa" && fds.is_empty(), "read took and dropped them: {data:?} {fds:?}");
-    send(tx, b"b", &[b], None);
+    send(tx, b"b", &[b], None, 0);
     let (data, fds) = receive(rx, 8);
     let got = mark(&fds);
     check!(h, data == b"b" && got == Some(B), "and the next message is unaffected: {data:?} {got:?}");
 
     // Plain bytes first: they are not the message, and a peek takes nothing.
-    send(tx, b"p", &[], None);
-    send(tx, b"b", &[b], None);
+    send(tx, b"p", &[], None, 0);
+    send(tx, b"b", &[b], None, 0);
     let mut one = [0u8; 1];
     unsafe { libc::recv(rx, one.as_mut_ptr().cast(), 1, libc::MSG_PEEK) };
     sys::read(rx, &mut one);
@@ -203,7 +203,7 @@ fn t_an_ignored_descriptor_is_closed(h: &mut Harness) {
     let (tx, rx) = pair(libc::SOCK_STREAM);
     let mut p = [-1; 2];
     unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_NONBLOCK) };
-    send(tx, b"x", &[p[1]], None);
+    send(tx, b"x", &[p[1]], None, 0);
     sys::close(p[1]);
     let mut b = [0u8; 1];
     check!(h, sys::read(p[0], &mut b) == -1, "the writer in flight keeps the pipe open");
@@ -222,14 +222,16 @@ fn t_a_blocked_sender_blocks_nobody_else(h: &mut Harness) {
     let a = marked(A);
     let filler = [0u8; 16384];
     while unsafe { libc::send(tx, filler.as_ptr().cast(), filler.len(), libc::MSG_DONTWAIT) } > 0 {}
-    let blocked = std::thread::spawn(move || send(tx, &[1u8; 16384], &[a], None));
+    let n = send(tx, b"x", &[a], None, libc::MSG_DONTWAIT);
+    check!(h, n == -1 && sys::errno() == libc::EAGAIN, "no room is EAGAIN to a sender that may not wait: {n} errno {}", sys::errno());
+    let blocked = std::thread::spawn(move || (send(tx, &[1u8; 16384], &[a], None, 0), sys::errno()));
     std::thread::sleep(Duration::from_millis(100));
 
     let (say, hear) = mpsc::channel();
     let other = std::thread::spawn(move || {
         let (tx, rx) = pair(libc::SOCK_STREAM);
         let b = marked(B);
-        send(tx, b"b", &[b], None);
+        send(tx, b"b", &[b], None, 0);
         let got = mark(&receive(rx, 1).1);
         for fd in [tx, rx, b] {
             sys::close(fd);
@@ -253,8 +255,8 @@ fn t_a_blocked_sender_blocks_nobody_else(h: &mut Harness) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    let sent = blocked.join().unwrap_or(-1);
-    check!(h, sent == 16384, "the blocked send completes: {sent}");
+    let (sent, e) = blocked.join().unwrap_or((-1, 0));
+    check!(h, sent == 16384, "the blocked send completes: {sent} errno {e}");
     check!(h, mark(&fds) == Some(A), "with its descriptor: {fds:?} after {bytes} bytes");
     other.join().ok();
     for fd in [tx, rx, a] {
@@ -284,12 +286,12 @@ fn t_datagram_connect_sends_nothing(h: &mut Harness, dir: &str) {
 
     // Descriptors over a named datagram socket, connected and not.
     let (a, b) = (marked(A), marked(B));
-    let n = send(client, b"a", &[a], None);
+    let n = send(client, b"a", &[a], None, 0);
     let (data, fds) = receive(server, 8);
     let got = mark(&fds);
     check!(h, n == 1 && data == b"a" && got == Some(A), "a connected one passes a descriptor: {data:?} {got:?}");
     let other = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
-    let n = send(other, b"b", &[b], Some(&path));
+    let n = send(other, b"b", &[b], Some(&path), 0);
     let (data, fds) = receive(server, 8);
     let got = mark(&fds);
     check!(h, n == 1 && data == b"b" && got == Some(B), "and so does one that names it: {data:?} {got:?}");
@@ -311,7 +313,7 @@ fn t_a_full_receiver(h: &mut Harness) {
     let e = sys::errno();
     check!(h, e == libc::EAGAIN, "a full receiver is EAGAIN to a sender that may not wait: errno {e} after {queued}");
     let reader = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(500));
         let mut b = [0u8; 2000];
         (0..=queued).filter(|_| sys::read(rx, &mut b) == 1000).count()
     });

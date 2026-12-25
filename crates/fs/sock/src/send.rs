@@ -214,7 +214,7 @@ mod tests {
         assert!(n > 0 && n < LOTS, "out of time: {n}");
         let (a, b) = UnixStream::pair().unwrap();
         let peer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(500));
             drop(b);
         });
         let n = go(&a, &data, true, With::default()).unwrap();

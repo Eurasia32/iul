@@ -198,7 +198,7 @@ mod tests {
     fn in_two_halves(mut to: TcpStream, rest: &'static [u8]) -> std::thread::JoinHandle<()> {
         to.write_all(b"hello").unwrap();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(400));
             to.write_all(rest).unwrap();
             to.shutdown(Shutdown::Write).unwrap();
         })

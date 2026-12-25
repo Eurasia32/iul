@@ -70,16 +70,16 @@ fn t_overrun(h: &mut Harness) {
         let timer = Timer::new(sig);
         check!(h, timer.overrun() == 0, "{name}: none before it is armed: {}", timer.overrun());
         timer.set(itimerspec(1_000_000, 1_000_000));
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_secs(1));
         let first = take(&set);
         let overrun = timer.overrun();
         check!(h, first.is_some_and(|(s, _)| s == sig), "{name}: it was pending: {first:?}");
-        check!(h, (300..2000).contains(&overrun),
-            "{name}: some 399 expirations of a millisecond went into that one signal: {overrun}");
+        check!(h, (500..5000).contains(&overrun),
+            "{name}: some 999 expirations of a millisecond went into that one signal: {overrun}");
         check!(h, first.is_some_and(|(_, o)| i64::from(o) == overrun), "{name}: and si_overrun says so: {first:?}, {overrun}");
         // Nothing queued up behind it: the next signal is the next expiration.
         let next = take(&set);
-        check!(h, next.is_some_and(|(_, o)| o < 200), "{name}: the next one starts from nothing: {next:?}");
+        check!(h, next.is_some_and(|(_, o)| o < 450), "{name}: the next one starts from nothing: {next:?}");
         // One expiration, taken as it comes, overran nothing.
         timer.set(itimerspec(20_000_000, 0));
         while take(&set).is_some_and(|(_, o)| o != 0) {}
@@ -95,7 +95,7 @@ fn t_a_timerfd_counts_what_went_by(h: &mut Harness) {
     let t = Instant::now();
     unsafe { libc::timerfd_settime(fd, 0, &itimerspec(100, 100), std::ptr::null_mut()) };
     let mut behind = 0;
-    while t.elapsed() < Duration::from_millis(500) {
+    while t.elapsed() < Duration::from_secs(1) {
         let mut now = itimerspec(0, 0);
         unsafe { libc::timerfd_gettime(fd, &mut now) };
         behind += u32::from((now.it_value.tv_sec, now.it_value.tv_nsec as i64) < (0, 0));

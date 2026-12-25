@@ -108,6 +108,9 @@ fn t_waitall(h: &mut Harness) {
 
     // The end of the stream and a non-blocking call are both a short answer.
     sys::write(tx, b"hello");
+    // Written is not arrived.
+    let mut p = libc::pollfd { fd: rx, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut p, 1, 2000) };
     let (n, got) = recvmsg(rx, &[10], libc::MSG_WAITALL | libc::MSG_DONTWAIT);
     check!(h, n == 5 && got == b"hello", "MSG_DONTWAIT does not wait for the rest: {n} {}", text(&got));
     let w = later(tx, &[(0, b"bye"), (100, b"!")], true);
@@ -125,15 +128,15 @@ fn t_one_timeout_for_the_whole_call(h: &mut Harness) {
     h.group("waitall-timeout");
     for (name, peek) in [("recv", 0), ("a peek", libc::MSG_PEEK)] {
         let (tx, rx) = connected(libc::SOCK_STREAM);
-        let tv = libc::timeval { tv_sec: 0, tv_usec: 500_000 };
+        let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
         unsafe { libc::setsockopt(rx, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const tv).cast(), size_of_val(&tv) as _) };
-        let w = later(tx, &[(0, b"a"), (300, b"b"), (300, b"c"), (300, b"d")], false);
+        let w = later(tx, &[(0, b"a"), (500, b"b"), (1000, b"c")], false);
         let mut buf = [0u8; 10];
         let t = Instant::now();
         let n = unsafe { libc::recv(rx, buf.as_mut_ptr().cast(), 10, libc::MSG_WAITALL | peek) };
         let took = t.elapsed();
-        check!(h, n == 2 && &buf[..2] == b"ab", "{name}: what had arrived in half a second: {n} {}", text(&buf));
-        check!(h, took > Duration::from_millis(450) && took < Duration::from_millis(850), "{name}: {took:?}");
+        check!(h, n == 2 && &buf[..2] == b"ab", "{name}: what had arrived in a second: {n} {}", text(&buf));
+        check!(h, took > Duration::from_millis(950) && took < Duration::from_millis(1450), "{name}: {took:?}");
         w.join().ok();
         sys::close(tx);
         sys::close(rx);

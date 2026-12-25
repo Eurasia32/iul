@@ -286,7 +286,7 @@ fn an_interval_shorter_than_the_service_costs_a_bounded_number_of_calls() {
     let started = std::time::Instant::now();
     timer_set(id, Spec { value: every, interval: every }, None);
     let mut left = Spec::default();
-    while started.elapsed() < std::time::Duration::from_millis(200) {
+    while started.elapsed() < std::time::Duration::from_secs(1) {
         timer_get(id, &mut left);
         assert!(left.value.is_positive(), "the time left is never negative: {:?}", left.value);
         std::thread::sleep(std::time::Duration::from_millis(1));
