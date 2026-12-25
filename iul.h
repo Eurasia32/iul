@@ -419,14 +419,29 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
  *
  * Then a guest `execve("/usr/bin/mytool", ...)` calls `my_tool_main` instead of
  * emulating the ELF. Notes for handler authors: the working directory is the
- * host equivalent of the guest's; `stdin_fd` may be -1 when the guest's stdin
- * is not readable; and a handler takes priority over host-binary lookup.
+ * host equivalent of the guest's; and a handler takes priority over host-binary
+ * lookup.
  *
  * That working directory is the application's own while a handler runs, so
  * another thread's relative path means something else then. Handlers the guest
  * started in one directory run at the same time; one from another directory waits
  * for them, or for the signal that kills it. Until 2026-12-25 only one handler
  * ran at a time, wherever it was started.
+ *
+ * `stdin_fd` is the host descriptor behind the guest's stdin, when that is a
+ * file or a socket, and it is -1 when there is none: **the guest's
+ * pipes and terminals have none**, so `cat x | mytool` gives the handler -1. This
+ * said "may be -1 when the guest's stdin is not readable" until 2026-12-26. An
+ * engine that read ahead for the handler would take what it leaves unread from
+ * whoever reads next, as in `while read x; do mytool $x; done`. A host program
+ * has `/dev/null` in the same place.
+ *
+ * `stdout_fd` and `stderr_fd` are pipes, or -1 for a stream the guest has
+ * closed. All three are the engine's: use them until the handler returns, and do
+ * not close them. A write fails with EPIPE once the guest's reader has gone.
+ *
+ * The other threads of the process are gone when the handler is called, as
+ * `execve` says, and the status is the low 8 bits of what it returns.
  *
  * An argument that is an absolute path, or has a `..` in it, comes as the host
  * path of the file the guest's own `open` would reach: through its symlinks, the

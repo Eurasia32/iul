@@ -1,6 +1,9 @@
 //! Pipe forwarding between native processes and guest file descriptors.
 
 use super::*;
+use std::convert::Infallible;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Forwarding a pipe to where the guest's output goes
@@ -16,7 +19,6 @@ pub(super) enum Sink {
 
 /// What a thread is to do.
 pub(super) type Work = Box<dyn FnOnce() + Send>;
-type Thread = std::thread::JoinHandle<()>;
 
 /// A host thread for `work`, if the host has one: a process may have only so
 /// many, and every guest thread is one. `std::thread::spawn` panics when it has
@@ -24,16 +26,22 @@ type Thread = std::thread::JoinHandle<()>;
 ///
 /// What asks for one takes this as a parameter, so that a test can refuse
 /// without using up the machine's.
-pub(super) fn host_thread(work: Work) -> std::io::Result<Thread> {
-    std::thread::Builder::new().name("iul-offload".into()).spawn(work)
+pub(super) fn host_thread(work: Work) -> std::io::Result<()> {
+    std::thread::Builder::new().name("iul-offload".into()).spawn(work).map(drop)
 }
 
 /// Read a pipe until EOF and write everything to `sink`, converting a bare
 /// `\r` to `\n` so progress-bar output does not overwrite itself.
 ///
-/// Consumes `pipe_rd` however it ends.
-fn forward(pipe_rd: OwnedFd, sink: Sink) -> Work {
+/// Or until `sink` takes no more, which is how a program finds that its reader
+/// has gone: the read end closes, and its next write is a `SIGPIPE` or, in this
+/// process, where that is ignored, an `EPIPE`. Every error was passed over until
+/// 2026-12-26, so `yes | head -1` with `yes` offloaded did not end.
+///
+/// Consumes `pipe_rd` however it ends, and lets go of `running` last.
+fn forward(pipe_rd: OwnedFd, sink: Sink, running: Sender<Infallible>) -> Work {
     Box::new(move || {
+        let _running = running;
         let sink = sink;
         let mut pipe = std::fs::File::from(pipe_rd);
         let mut buf = [0u8; 4096];
@@ -48,45 +56,84 @@ fn forward(pipe_rd: OwnedFd, sink: Sink) -> Work {
                     buf[i] = b'\n';
                 }
             }
-            write_all(&sink, &buf[..n]);
+            if !write_all(&sink, &buf[..n]) {
+                break;
+            }
         }
         // The read end closes with `pipe`, and a `Sink::Guest`'s reference
         // goes with `sink`.
     })
 }
 
-fn write_all(sink: &Sink, mut bytes: &[u8]) {
+/// Whether all of it was taken.
+fn write_all(sink: &Sink, mut bytes: &[u8]) -> bool {
+    use guest_errno::isize_::{EAGAIN, EINTR};
+    let Sink::Guest(fd) = sink;
+    let Some(ops) = fd.ops.filter(|ops| ops.caps().write) else {
+        return false;
+    };
+    let mut most = usize::MAX;
     while !bytes.is_empty() {
-        let w = match sink {
-            Sink::Guest(fd) => match fd.ops.filter(|ops| ops.caps().write) {
-                Some(ops) => ops.write(fd, bytes),
-                None => break,
-            },
-        };
-        if w <= 0 {
-            break;
+        let n = most.min(bytes.len());
+        match ops.write(fd, &bytes[..n]) {
+            w if w > 0 => {
+                bytes = &bytes[w as usize..];
+                most = usize::MAX;
+            }
+            // The guest made its stdout non-blocking, which the program here has
+            // no way to know: its own is not. A pipe with a little room answers
+            // this to a write that needs more, so less is offered before there
+            // is nothing for it but to wait.
+            EAGAIN if n > 1 => most = n / 2,
+            EAGAIN => std::thread::sleep(Duration::from_millis(5)),
+            EINTR => {}
+            _ => return false,
         }
-        bytes = &bytes[w as usize..];
+    }
+    true
+}
+
+/// The end of a forwarding thread.
+pub(super) struct Ended(Receiver<Infallible>);
+
+impl Ended {
+    /// Wait until everything the program wrote is where the guest's output goes,
+    /// which has to be before anybody is told that it has exited.
+    ///
+    /// Unless it was killed, `killed` says, and then for a second at most: the
+    /// rest may be waiting for a reader that never reads, and a process that has
+    /// been killed goes all the same. What is on its way still arrives then, as
+    /// it does from a pipe whose writer is gone.
+    pub(super) fn wait(self, killed: impl Fn() -> bool) {
+        const SLICE: Duration = Duration::from_millis(100);
+        let mut slices = 10;
+        while slices > 0 {
+            match self.0.recv_timeout(SLICE) {
+                Err(RecvTimeoutError::Timeout) => slices -= i32::from(killed()),
+                _ => return,
+            }
+        }
     }
 }
 
 /// A standard stream of a native program: the write end it is given, and the
-/// thread that carries what it writes to where the guest's own goes. `None` for
-/// a stream the guest has closed.
-pub(super) type Output = Option<(OwnedFd, Thread)>;
+/// end of the thread that carries what it writes to where the guest's own goes.
+/// `None` for a stream the guest has closed.
+pub(super) type Output = Option<(OwnedFd, Ended)>;
 
 /// The guest's stdout and stderr as a native program has them. An error is the
 /// guest's to be told: the host has no pipe or no thread for one, and then
 /// neither is left behind.
 pub(super) fn outputs(
     stdio: &Stdio,
-    mut thread: impl FnMut(Work) -> std::io::Result<Thread>,
+    mut thread: impl FnMut(Work) -> std::io::Result<()>,
 ) -> Result<(Output, Output), c_int> {
     let mut output = |to: &Option<fs_fdobj::Owned>| -> Result<Output, c_int> {
         let Some(to) = to else { return Ok(None) };
         let (rd, wr) = make_pipe().ok_or(guest_errno::c_int_::EMFILE)?;
-        let thread = thread(forward(rd, Sink::Guest(to.clone()))).map_err(|_| guest_errno::c_int_::EAGAIN)?;
-        Ok(Some((wr, thread)))
+        let (running, ended) = channel();
+        thread(forward(rd, Sink::Guest(to.clone()), running)).map_err(|_| guest_errno::c_int_::EAGAIN)?;
+        Ok(Some((wr, Ended(ended))))
     };
     Ok((output(&stdio.stdout)?, output(&stdio.stderr)?))
 }

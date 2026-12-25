@@ -1,6 +1,7 @@
 //! Tests for native offload path and signal forwarding setup.
 
 use super::*;
+
 #[test]
 fn a_url_is_not_a_path() {
     // ffmpeg is routinely handed an http:// source, and translating it as a
@@ -109,8 +110,96 @@ fn a_refused_thread_is_eagain_and_leaves_nothing() {
         assert_eq!((holders(&stdio.stdout), holders(&stdio.stderr)), (1, 1));
     }
 
-    // And a stream the guest has closed asks for none.
+    // A stream the guest has closed asks for none.
     let closed = Stdio { stdin: None, stdout: None, stderr: None };
     let both = pipes::outputs(&closed, |_| panic!("a thread for nothing")).unwrap();
     assert!(both.0.is_none() && both.1.is_none());
+}
+
+/// A guest descriptor that takes three bytes at a time, answers `EAGAIN` now and
+/// then as a non-blocking pipe does, and has no reader once it has ten.
+struct Reluctant {
+    taken: std::sync::Mutex<Vec<u8>>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+static RELUCTANT: Reluctant =
+    Reluctant { taken: std::sync::Mutex::new(Vec::new()), asked: std::sync::atomic::AtomicUsize::new(0) };
+
+impl ffi::FdOps for &'static Reluctant {
+    fn caps(&self) -> ffi::Caps {
+        ffi::Caps::STREAM
+    }
+    fn write(&self, _: &ffi::fd, buf: &[u8]) -> isize {
+        let mut taken = self.taken.lock().unwrap();
+        if taken.len() == 10 {
+            return guest_errno::isize_::EPIPE;
+        }
+        // Not even one byte, every other time.
+        if self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(2) || buf.len() > 3 {
+            return guest_errno::isize_::EAGAIN;
+        }
+        let n = buf.len().min(10 - taken.len());
+        taken.extend_from_slice(&buf[..n]);
+        n as isize
+    }
+}
+
+/// Nothing is lost to a guest descriptor that is non-blocking, and a program
+/// whose reader has gone is told: the pipe it writes to breaks. Both were passed
+/// over until 2026-12-26 -- what an `EAGAIN` refused was dropped, and a program
+/// that writes for as long as it is read never ended.
+#[test]
+fn output_waits_for_room_and_stops_when_nobody_reads() {
+    static OPS: &Reluctant = &RELUCTANT;
+    let out = Some(fs_fdobj::NewFd::new(Some(&OPS)).into_owned());
+    let stdio = Stdio { stdin: None, stdout: out, stderr: None };
+    let (out, _) = pipes::outputs(&stdio, pipes::host_thread).unwrap();
+    let (pipe, ended) = out.unwrap();
+
+    assert_eq!(rustix::io::write(&pipe, b"0123456789"), Ok(10));
+    // Not one byte more, and the write after it finds the pipe broken. `std` has
+    // SIGPIPE ignored in a test, as the engine has.
+    let mut refused = Ok(1);
+    for _ in 0..500 {
+        refused = rustix::io::write(&pipe, b"x");
+        if refused.is_err() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(refused, Err(rustix::io::Errno::PIPE));
+    ended.wait(|| false);
+    assert_eq!(*RELUCTANT.taken.lock().unwrap(), b"0123456789");
+}
+
+/// A process that has been killed does not wait for a reader that never reads;
+/// one that has not been, does.
+#[test]
+fn only_a_killed_process_leaves_its_output_behind() {
+    let fd = Some(fs_fdobj::NewFd::new(None).into_owned());
+    let stdio = Stdio { stdin: None, stdout: fd, stderr: None };
+    // Work that is not done: it is kept here instead.
+    let mut kept = None;
+    let mut keep = |work| {
+        kept = Some(work);
+        Ok(())
+    };
+    let (out, _) = pipes::outputs(&stdio, &mut keep).unwrap();
+    let began = std::time::Instant::now();
+    out.unwrap().1.wait(|| true);
+    assert!(began.elapsed() < std::time::Duration::from_secs(10));
+    drop(kept);
+
+    let (out, _) = pipes::outputs(&stdio, |work| {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(work);
+        });
+        Ok(())
+    })
+    .unwrap();
+    let began = std::time::Instant::now();
+    out.unwrap().1.wait(|| false);
+    assert!(began.elapsed() >= std::time::Duration::from_millis(300));
 }

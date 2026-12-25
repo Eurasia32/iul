@@ -27,6 +27,9 @@ bindpath = { path = "../../fs/bindpath" }
 kernel-posixtimers = { path = "../../kernel/posixtimers" }
 kernel-exitcalls = { path = "../../kernel/exitcalls" }
 kernel-taskcalls = { path = "../../kernel/taskcalls" }
+# What an exec does past its point of no return.
+kernel-fdcalls = { path = "../../kernel/fdcalls" }
+kernel-futexcalls = { path = "../../kernel/futexcalls" }
 kernel-fsinfo = { path = "../../kernel/fsinfo" }
 fdtable = { path = "../../fs/fdtable" }
 kernel-procattr = { path = "../../kernel/procattr" }

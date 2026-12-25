@@ -148,6 +148,35 @@ pub fn native_offload_lookup(guest_path: &std::ffi::CStr) -> Option<&'static std
 // What an offloaded execve does to the task
 // ---------------------------------------------------------------------------
 
+/// The `execve` has succeeded: end what this process was, as one that is
+/// emulated does. `Err` is the status of a process that was killed first, or
+/// whose other thread's `execve` is the one that succeeds.
+///
+/// Until 2026-12-26 the program ran beside the threads of the one it replaced,
+/// and with a thread in its place the process went on when it had ended: the
+/// parent waited for ever. A descriptor table shared with another process was
+/// the one the close-on-exec pass closed in.
+fn begin_new_exec(guest_file: &[u8]) -> Result<(), c_int> {
+    let old_tid = exitcalls::de_thread()?;
+    // No table for it: what an emulated exec does past the point of no return.
+    fdcalls::unshare_files().map_err(|_| ffi::SIGSEGV_ as c_int)?;
+    // The robust list, the PI futexes and the `set_tid_address` word, while the
+    // address space they are in is still this one. As if another process shared
+    // it, which nothing here has to know: with none, nobody sees the word.
+    futexcalls::futex_exec_release(old_tid, true);
+    apply_exec_semantics(guest_file);
+    Ok(())
+}
+
+/// The status of this process, if it has been killed.
+///
+/// Whoever kills it looks for what it runs with `pids_lock` held. So asked once
+/// that is published, either they find it or this finds them.
+fn killed() -> Option<c_int> {
+    let _pids = kernel_pids::PidsGuard::take();
+    taskview::current_must_leave().map(|status| status as c_int)
+}
+
 /// The parts of `execve` that still apply when the program runs natively.
 ///
 /// The thread name was `strncpy(current->comm, base, sizeof(current->comm))` —
@@ -270,44 +299,34 @@ fn exec_handler(
         Ok(both) => both,
         Err(e) => return e,
     };
-    let (out_wr, out_thread) = out.unzip();
-    let (err_wr, err_thread) = err.unzip();
+    let (out_wr, out_ended) = out.unzip();
+    let (err_wr, err_ended) = err.unzip();
 
-    apply_exec_semantics(guest_file);
-
-    // Publish which offload this task is running, so a signal can find the
-    // abort callback while the handler is in flight, and only then. The
-    // entry is leaked by the registry, which outlives every task.
-    let offload = taskview::enter_native_offload(entry);
-    // Whoever kills this process looks for that entry with the same lock held.
-    // So either the handler is asked to stop, or it had been killed already and
-    // the handler is not started.
-    let killed = {
-        let _pids = kernel_pids::PidsGuard::take();
-        taskview::current_must_leave()
-    };
-    let status = match killed {
-        Some(status) => status as c_int,
-        None => {
-            let ret = handler(
-                argv.len() as c_int,
-                ptrs.as_mut_ptr(),
-                handler_stdin,
-                out_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
-                err_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
-            );
-            printk(&format!("native_offload: [builtin] {name} exited with code {ret}"));
-            // The part of it `exit` keeps.
-            (ret & 0xff) << 8
+    let status = begin_new_exec(guest_file).map_or_else(|status| status, |()| {
+        // Publish which offload this task is running, so a signal can find the
+        // abort callback while the handler is in flight, and only then. The
+        // entry is leaked by the registry, which outlives every task.
+        let _offload = taskview::enter_native_offload(entry);
+        if let Some(status) = killed() {
+            return status;
         }
-    };
-    drop(offload);
+        let ret = handler(
+            argv.len() as c_int,
+            ptrs.as_mut_ptr(),
+            handler_stdin,
+            out_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
+            err_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
+        );
+        printk(&format!("native_offload: [builtin] {name} exited with code {ret}"));
+        // The part of it `exit` keeps.
+        (ret & 0xff) << 8
+    });
     drop(cwd);
 
     // The write ends, so the forwarding threads see EOF.
     drop((out_wr, err_wr));
-    for t in [out_thread, err_thread].into_iter().flatten() {
-        let _ = t.join();
+    for ended in [out_ended, err_ended].into_iter().flatten() {
+        ended.wait(|| taskview::current_must_leave().is_some());
     }
     drop(stdio);
 

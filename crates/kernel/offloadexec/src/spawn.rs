@@ -70,8 +70,8 @@ pub(super) fn exec_posix_spawn(
         Err(e) => return e,
     };
     drop(stdio);
-    let (out_wr, out_thread) = out.unzip();
-    let (err_wr, err_thread) = err.unzip();
+    let (out_wr, out_ended) = out.unzip();
+    let (err_wr, err_ended) = err.unzip();
     command.stdout(out_wr.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
     command.stderr(err_wr.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
 
@@ -101,10 +101,33 @@ pub(super) fn exec_posix_spawn(
         taskview::current_pid()
     ));
 
-    // One store, where it was a pid and then a flag in a deliberate order
-    // that plain writes did not deliver. See `task::native_pid`.
-    taskview::set_current_native_proxy_pid(Some(native_pid));
-    apply_exec_semantics(guest_file);
+    // The program is running, so what this process was ends now, and not before:
+    // a program that could not be started leaves it as it is.
+    let killed = match begin_new_exec(guest_file) {
+        Err(status) => Some(status),
+        Ok(()) => {
+            // One store, where it was a pid and then a flag in a deliberate order
+            // that plain writes did not deliver. See `task::native_pid`.
+            taskview::set_current_native_proxy_pid(Some(native_pid));
+            killed()
+        }
+    };
+    if killed.is_some() {
+        let _ = child.kill();
+    }
+
+    // Until it has ended and is still there: its number is given to another
+    // process once it has been waited for, and a signal sent to this task would
+    // go to that one. Senders hold the lock.
+    let pid = rustix::process::Pid::from_child(&child);
+    let _ = rustix::io::retry_on_intr(|| {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT)
+    });
+    {
+        let _pids = kernel_pids::PidsGuard::take();
+        taskview::set_current_native_proxy_pid(None);
+    }
 
     // `wait` retries `EINTR` itself; a failure is the 1 a lost child always
     // answered here.
@@ -116,8 +139,8 @@ pub(super) fn exec_posix_spawn(
         }
     };
 
-    for t in [out_thread, err_thread].into_iter().flatten() {
-        let _ = t.join();
+    for ended in [out_ended, err_ended].into_iter().flatten() {
+        ended.wait(|| libc::WIFSIGNALED(status) || taskview::current_must_leave().is_some());
     }
 
     let exit_code = if libc::WIFEXITED(status) {
@@ -141,6 +164,5 @@ pub(super) fn exec_posix_spawn(
     };
 
     register_new_files(argv);
-    taskview::set_current_native_proxy_pid(None);
-    exit_with(exit_code)
+    exit_with(killed.unwrap_or(exit_code))
 }
