@@ -718,7 +718,7 @@ mod tests {
     /// A quantum on an address space whose generation is `changes`, with nothing
     /// mapped in it and no gadget to run.
     fn with_run(changes: u64, f: impl FnOnce(&Run<'_>, &ffi::mmu)) {
-        let mut mmu = ffi::mmu { changes: AtomicU64::new(changes), ..Default::default() };
+        let mut mmu = ffi::mmu { changes: AtomicU64::new(changes), space: emu_tlb::next_generation(), ..Default::default() };
         let jit = Asbestos::create(&raw mut mmu);
         mmu.asbestos = jit;
         let tlb = emu_tlb::tlb_new();
