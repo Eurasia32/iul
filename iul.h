@@ -316,7 +316,13 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
 ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize);
 
 /* Put `count` descriptors into `table` starting at `first`, displacing what was
- * there. This is how a session's stdio is attached to a pty. */
+ * there. This is how a session's stdio is attached to a pty.
+ *
+ * On success the reference `source` carries is the table's, and each entry of
+ * `displaced` is NULL or a descriptor to `fd_close`. On an error nothing has
+ * changed: `source` is still the caller's to close, and `displaced` is not
+ * written. An error closed `source` as well until 2026-12-26, so that a caller
+ * who did too, as both known ones do, freed it twice. */
 int fdtable_replace_range(struct fdtable *table, void *source, int first,
         size_t count, int cloexec, size_t limit, void **displaced);
 
