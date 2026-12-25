@@ -12,6 +12,8 @@ use crate::tree::{PT_BITS, index};
 // Reservations
 // ---------------------------------------------------------------------------
 
+/// No TLB has a translation of a page that is only reserved, so none of this moves the
+/// change generation.
 impl SpaceMut<'_> {
     /// An address range promised but not yet backed -- V8's heap cage,
     /// reserved `PROT_NONE` and committed a chunk at a time.
@@ -24,7 +26,6 @@ impl SpaceMut<'_> {
             pages,
             flags: flags | ffi::P_ANONYMOUS,
         });
-        self.changed();
         Ok(())
     }
 
@@ -69,7 +70,6 @@ impl SpaceMut<'_> {
         {
             self.reservations.push(tail);
         }
-        self.changed();
     }
 
     /// Somewhere to put `size` pages, or `BAD_PAGE`.

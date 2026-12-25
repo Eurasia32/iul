@@ -124,6 +124,7 @@ impl SpaceMut<'_> {
         }
         self.remove_reservations(start, pages);
 
+        let mut any = false;
         let mut page = start;
         while page < start + pages {
             let Some(pt) = self.space().pt(page) else {
@@ -131,6 +132,7 @@ impl SpaceMut<'_> {
                 continue;
             };
             let flags = pt.flags();
+            any = true;
             self.invalidate(page);
             // Per page, for an anonymous mapping. That is what makes a partial
             // unmap right: the mapping's reference count does not reach zero, but
@@ -146,7 +148,10 @@ impl SpaceMut<'_> {
             drop(tree::entry_del(self.root, page));
             self.space().next_page(&mut page);
         }
-        self.changed();
+        // An `mmap` unmaps where it is going to map, and there is mostly nothing.
+        if any {
+            self.changed();
+        }
     }
 
     /// Map anonymous memory over a range.
