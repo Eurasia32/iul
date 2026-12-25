@@ -1140,6 +1140,7 @@ run "a stop and a continue reach a waiting parent" "$IUL" -r "$ROOTFS" /tmp/wait
 run "clone3's extensible argument struct" "$IUL" -r "$ROOTFS" /tmp/clone3_abi
 run "pidfds: PIDFD_THREAD, PIDFD_NONBLOCK, pidfd_getfd, PIDFD_GET_INFO" "$IUL" -r "$ROOTFS" /tmp/pidfd_semantics
 run "kcmp, sched_setattr, unshare, seccomp and the LSM list" "$IUL" -r "$ROOTFS" /tmp/procsec_semantics
+run "what SECCOMP_FILTER_FLAG_TSYNC gives the other threads" "$IUL" -r "$ROOTFS" /tmp/seccomp_tsync
 run "a multithreaded process exits promptly" "$IUL" -r "$ROOTFS" /tmp/exit_latency
 run "mprotect over a mixed range" "$IUL" -r "$ROOTFS" /tmp/mprotect_runs
 run "mseal, guard pages, fork dispositions and process_madvise" "$IUL" -r "$ROOTFS" /tmp/mm_seal_guard
