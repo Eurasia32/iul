@@ -161,7 +161,10 @@ pub fn itimer_set_for_rs(
         // The leader, not the caller: see [`Alarm`].
         let target = leader_ref()?;
         let made = util_timer::timer_new(
-            libc::CLOCK_REALTIME as c_int,
+            // Linux's `real_timer`: an interval is not a time of day, and on
+            // the wall clock `alarm(5)` was late by however far that was set
+            // back meanwhile.
+            libc::CLOCK_MONOTONIC as c_int,
             std::sync::Arc::new(Alarm { target }),
         );
         let id = timer.install(made);
