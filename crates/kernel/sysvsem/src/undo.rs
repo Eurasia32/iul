@@ -134,6 +134,9 @@ pub fn undo_list_id(t: &task) -> usize {
 /// and if nobody else holds it the adjustments are applied: Linux's
 /// `exit_sem`.
 ///
+/// While `t` is still in the namespace the list is of, since that is where it
+/// is looked for: after, there is nothing to find and the semaphores stay held.
+///
 /// Not only on `t`'s own thread: a thread the group exit gave up on is taken
 /// off its list by the thread that did.
 pub fn leave_undo_list(t: &task) {
