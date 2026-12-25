@@ -73,6 +73,9 @@ fn a_mount_point_stays_and_so_does_what_it_shows() {
     let mut wrong = Vec::new();
     let mut check = |what: &str, got: c_int, want: c_int| {
         if got != want {
+            // Said at once as well: what a wrong answer has done to the tree
+            // may end the test before its last line.
+            eprintln!("{what}: {got}, wanted {want}");
             wrong.push(format!("{what}: {got}, wanted {want}"));
         }
     };
