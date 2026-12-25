@@ -60,8 +60,8 @@ pub unsafe fn compile(ip: u64, tlb: *mut ffi::tlb) -> Option<*mut ffi::fiber_blo
         }
         // No block may span two pages: the invalidation index records one page
         // per block. Stopping with an instruction's worth of slack left is what
-        // guarantees it.
-        if b.ip() - ip >= ffi::PAGE_SIZE as u64 - 15 {
+        // guarantees it. Nor may its code be longer than its header can say.
+        if b.ip() - ip >= ffi::PAGE_SIZE as u64 - 15 || b.code().len() > ffi::fiber_block::MAX_CODE - 256 {
             b.decoder().exit();
             break;
         }

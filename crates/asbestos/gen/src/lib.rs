@@ -436,7 +436,7 @@ impl Gen<'_> {
     /// pointer; one out is a jump into the middle of an operand.
     pub fn jump_slot(&mut self, target: u64) {
         let at = self.len();
-        self.emit(target | 1 << 63);
+        self.emit(target | ffi::fiber_block::UNCHAINED);
         let slots = &mut self.m().jump_ip;
         let free = slots.iter_mut().find(|s| **s == 0).expect("a block has two exits at most");
         *free = at;

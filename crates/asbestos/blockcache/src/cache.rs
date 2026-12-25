@@ -294,7 +294,7 @@ impl Cache {
     /// The pages a block touches: one, or two when it spans a boundary.
     fn pages(&self, b: Held) -> (u64, Option<u64>) {
         let header = self.header(b);
-        let (a, e) = (page_of(header.addr), page_of(header.end_addr));
+        let (a, e) = (page_of(header.addr), page_of(header.end_addr()));
         (a, (a != e).then_some(e))
     }
 
@@ -359,7 +359,7 @@ impl Cache {
     /// holds `asbestos->lock`.
     pub unsafe fn insert(&mut self, block: *mut Block) -> Held {
         let block = Held(NonNull::new(block).expect("a compiled block is not null"));
-        self.mem_used += self.header(block).used;
+        self.mem_used += self.header(block).used();
         let new = Node { block: Some(block), next: NONE, preds: NONE, pages: [UNLINKED; 2], exits: [UNCHAINED; 2] };
         let node = if self.free == NONE {
             self.nodes.push(new);
@@ -389,7 +389,7 @@ impl Cache {
     /// Take a block out of both indexes, without freeing it.
     fn unindex(&mut self, block: Held) {
         let node = self.node_of(block) as usize;
-        self.mem_used = self.mem_used.saturating_sub(self.header(block).used);
+        self.mem_used = self.mem_used.saturating_sub(self.header(block).used());
         self.unlink_addr(node);
         let (first, second) = self.buckets(block);
         self.unlink_page(first, node, 0);
@@ -500,8 +500,10 @@ impl Cache {
                 return;
             }
             for i in 0..2 {
-                let slot = (*from).jump_ip[i];
-                if slot.is_null() || *slot & chain::FAKE_IP_PC_MASK != (*to).addr {
+                let Some((slot, _)) = Block::exit(from, i) else {
+                    continue;
+                };
+                if *slot & chain::FAKE_IP_PC_MASK != (*to).addr {
                     continue;
                 }
                 *slot = (*to).code.as_ptr() as usize as u64;
@@ -536,9 +538,11 @@ impl Cache {
     /// Give one chained exit back the address the compiler wrote.
     fn unchain(&mut self, node: usize, exit: usize) {
         let block = self.block(node).as_ptr();
-        // SAFETY: `Held`'s invariant; the slot points into the block's own code,
-        // as the compiler made it, and an exit that is chained has one.
-        unsafe { *(*block).jump_ip[exit] = (*block).old_jump_ip[exit] };
+        // SAFETY: `Held`'s invariant; the slot is in the block's own code.
+        unsafe {
+            let (slot, unchained) = Block::exit(block, exit).expect("an exit that is chained is one");
+            *slot = unchained;
+        }
         self.unlink_pred(node, exit);
     }
 
@@ -580,8 +584,7 @@ mod table_tests {
     use super::*;
 
     fn block(addr: u64, end_addr: u64) -> *mut Block {
-        let header = Block { addr, end_addr, ..Default::default() };
-        Block::alloc(header, &[0; 8]).expect("allocation").as_ptr()
+        Block::alloc(Block::new(addr, end_addr), &[0; 8]).expect("allocation").as_ptr()
     }
 
     /// Instructions are four bytes apart, so a table as long as a run of code
@@ -656,18 +659,16 @@ mod table_tests {
     /// middle, and then all of them at once.
     #[test]
     fn a_block_knows_everything_that_jumps_into_it() {
-        const FAKE: u64 = 1 << 63;
+        const FAKE: u64 = Block::UNCHAINED;
         let mut c = Cache::new();
         let to = unsafe { c.insert(block(0x9000, 0x9003)) };
         let from: Vec<Held> = (0..8u64)
             .map(|i| {
-                let b = block(0x1000 + i * 0x1000, 0x1003 + i * 0x1000);
-                // SAFETY: a block nothing else has, with a word of code.
+                let mut header = Block::new(0x1000 + i * 0x1000, 0x1003 + i * 0x1000);
+                header.set_exit((i % 2) as usize, 1, 0x9000);
+                let b = Block::alloc(header, &[0, FAKE | 0x9000]).expect("allocation").as_ptr();
+                // SAFETY: a block nothing else has.
                 unsafe {
-                    let slot = (&raw mut (*b).code).cast::<u64>();
-                    *slot = FAKE | 0x9000;
-                    (*b).jump_ip[(i % 2) as usize] = slot;
-                    (*b).old_jump_ip[(i % 2) as usize] = FAKE | 0x9000;
                     let b = c.insert(b);
                     c.try_chain(b.as_ptr(), to.as_ptr());
                     b
@@ -675,7 +676,7 @@ mod table_tests {
             })
             .collect();
         // SAFETY: live blocks of this cache.
-        let word = |b: Held| unsafe { *(&raw const (*b.as_ptr()).code).cast::<u64>() };
+        let word = |b: Held| unsafe { *Block::code(b.as_ptr()).add(1) };
         assert_eq!(c.chained_into(to), 8);
         for (gone, left) in [(0, 7), (7, 6), (3, 5)] {
             c.disconnect(from[gone]);
