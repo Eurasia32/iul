@@ -24,9 +24,12 @@ pub struct mmu {
     /// quantum at the next block. One shared, almost-never-written word against
     /// a lock release and re-acquire on every quantum.
     pub writers_waiting: *const std::sync::atomic::AtomicI32,
+    /// Which address space this is: a number no other has had or will have, where the
+    /// address of this is the next one's after it is freed. Never 0.
+    pub space: u64,
 }
 const _: () = {
-    assert!(std::mem::size_of::<mmu>() == 24, "Size of mmu");
+    assert!(std::mem::size_of::<mmu>() == 32, "Size of mmu");
     assert!(std::mem::align_of::<mmu>() == 8, "Alignment of mmu");
     assert!(
         std::mem::offset_of!(mmu, asbestos) == 0,
@@ -109,9 +112,12 @@ pub struct tlb {
     /// and `tlb_refresh` each `libc::free`d by hand. `None` is the all-zero
     /// bit pattern, which is what `tlb_new`'s zeroed allocation relies on.
     pub frame: Option<Box<fiber_frame>>,
+    /// The address space ([`mmu::space`]) that [`tlb::block_cache`] and the frame's
+    /// return cache are of, and 0 for a table that has had none.
+    pub space: u64,
 }
 const _: () = {
-    assert!(std::mem::size_of::<tlb>() == 294960, "Size of tlb");
+    assert!(std::mem::size_of::<tlb>() == 294968, "Size of tlb");
     assert!(std::mem::align_of::<tlb>() == 8, "Alignment of tlb");
     assert!(
         std::mem::offset_of!(tlb, mmu) == 0,
