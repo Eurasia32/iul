@@ -819,6 +819,10 @@ run "proc status" "$IUL" -r "$ROOTFS" /bin/sh -c 'mkdir -p /mnt; exec /tmp/proc_
 run "proc status signal masks" "$IUL" -r "$ROOTFS" /tmp/proc_sigmask
 run "what a reader of /proc takes for granted" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /tmp/pviews; /tmp/proc_views /tmp/pviews'
+# A memfd, and a file unlinked on a mount that keeps its own: a host file that
+# has lost its name cannot be opened a second time on this host.
+run "a descriptor's link in /proc leads to its file" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'mkdir -p /mnt/reopen && mount -t tmpfs none /mnt/reopen && /tmp/fd_reopen /mnt/reopen'
 # On fakefs, because the set-user-ID program has to belong to somebody else.
 run "a descriptor on a process's memory, across its exec" "$IUL" -f "$FAKEFS" /tmp/proc_mem_exec
 run "rt_sigprocmask and rt_sigaction at the syscall boundary" "$IUL" -r "$ROOTFS" /tmp/signal_abi

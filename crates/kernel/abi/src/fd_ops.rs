@@ -476,6 +476,14 @@ pub trait FdOps: AsAny + Send + Sync + 'static {
         Err(ENXIO)
     }
 
+    /// Whether [`FdOps::reopen`] gives another description of a file that has
+    /// lost its name -- unlinked, or never in a directory -- with a position of
+    /// its own and at the start. `/proc/<pid>/fd/<n>` then leads to the file;
+    /// without it to whatever has the name now.
+    fn reopens_nameless(&self) -> bool {
+        false
+    }
+
     /// The lines this driver adds to `/proc/<pid>/fdinfo/<n>` after the four
     /// every descriptor has (`pos`, `flags`, `mnt_id`, `ino`): Linux's
     /// `f_op->show_fdinfo`, each line ending in `\n`, in its layout -- an

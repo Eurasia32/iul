@@ -38,6 +38,7 @@
 
 use std::ffi::{c_int, c_uint};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use guest_errno::Errno;
 use strace::strace;
@@ -76,7 +77,30 @@ pub mod seal {
     pub const ALL: u32 = SEAL | SHRINK | GROW | WRITE | FUTURE_WRITE | EXEC;
 }
 
-/// What a memfd keeps per open file description.
+/// One description of a memfd: the file, which others may be of too, and the
+/// turn its position is moved in.
+///
+/// The position is the description's own (`fd.offset`) and not the host's. A
+/// memfd opened again through `/proc/<pid>/fd/<n>` has its own on Linux, and
+/// here a host descriptor that can only be duplicated, which shares one.
+struct Open {
+    file: Arc<Memfd>,
+    turn: Mutex<()>,
+}
+
+impl Open {
+    fn of(file: Arc<Memfd>) -> Open {
+        Open { file, turn: Mutex::new(()) }
+    }
+
+    /// Held from reading the position to having moved it: Linux's
+    /// `f_pos_lock`. Innermost, but for the host's own calls.
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// What a memfd is, however many descriptions it has.
 struct Memfd {
     /// What `/proc/<pid>/fd` and `/proc/<pid>/maps` show, less the
     /// ` (deleted)` every one of these carries: `/memfd:<name>` for a
@@ -123,8 +147,9 @@ static MOUNT: std::sync::LazyLock<fs_mounttable::DetachedMount> =
 /// `TMPFS_MAGIC`: a memfd is a tmpfs file on Linux, and `fstatfs` says so.
 const TMPFS_MAGIC: i32 = 0x0102_1994;
 
-/// A memfd's driver: a host file, so most of it is realfs's, with the four
-/// operations that have to know about the sealing and the accounting.
+/// A memfd's driver: a host file, so most of it is realfs's, with the
+/// operations that have to know about the sealing, the accounting and the
+/// position.
 ///
 /// Delegating by *name* rather than by copying a function pointer out of
 /// realfs's table, which is what it did while that was one: a call to
@@ -139,22 +164,28 @@ impl ffi::FdOps for MemfdOps {
         ffi::Caps::FILE
     }
     fn read(&self, fd: &ffi::fd, buf: &mut [u8]) -> isize {
-        realfs::REALFS_FDOPS.read(fd, buf)
+        callbacks::memfd_read(fd, buf)
     }
     fn write(&self, fd: &ffi::fd, buf: &[u8]) -> isize {
         callbacks::memfd_write(fd, buf)
     }
     fn pread(&self, fd: &ffi::fd, buf: &mut [u8], off: i64) -> isize {
-        realfs::REALFS_FDOPS.pread(fd, buf, off)
+        callbacks::memfd_pread(fd, buf, off)
     }
     fn pwrite(&self, fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
         callbacks::memfd_pwrite(fd, buf, off)
     }
     fn lseek(&self, fd: &ffi::fd, off: i64, whence: c_int) -> i64 {
-        realfs::REALFS_FDOPS.lseek(fd, off, whence)
+        callbacks::memfd_lseek(fd, off, whence)
     }
     fn position(&self, fd: &ffi::fd) -> i64 {
-        realfs::REALFS_FDOPS.position(fd)
+        fd.offset()
+    }
+    fn reopen(&self, fd: &ffi::fd, flags: c_int) -> Result<ffi::FdOwned, c_int> {
+        callbacks::memfd_reopen(fd, flags)
+    }
+    fn reopens_nameless(&self) -> bool {
+        true
     }
     unsafe fn mmap(&self, fd: &ffi::fd,
         mem: *mut ffi::mem,
@@ -178,7 +209,7 @@ impl ffi::FdOps for MemfdOps {
         realfs::REALFS_FDOPS.ioctl_size(cmd)
     }
     fn ioctl(&self, fd: &ffi::fd, cmd: c_int, arg: ffi::IoctlArg<'_>) -> c_int {
-        realfs::REALFS_FDOPS.ioctl(fd, cmd, arg)
+        callbacks::memfd_ioctl(fd, cmd, arg)
     }
     fn fsync(&self, fd: &ffi::fd) -> c_int {
         realfs::REALFS_FDOPS.fsync(fd)
@@ -186,9 +217,9 @@ impl ffi::FdOps for MemfdOps {
     fn close(&self, fd: &mut ffi::fd) -> c_int {
         callbacks::memfd_close(fd)
     }
-    fn setflags(&self, fd: &ffi::fd, flags: u32) -> c_int {
-        realfs::REALFS_FDOPS.setflags(fd, flags)
-    }
+    // `setflags` stays the default, which accepts them: they are the
+    // description's, and the host's belong to every description at once.
+    // `memfd_write` is what reads `O_APPEND`.
 }
 
 /// A memfd's filesystem: three operations over a host file, and the magic that
@@ -222,7 +253,7 @@ impl ffi::FsOps for MemfdFs {
 /// Borrowed from `fd`, where it claimed `'static`; and the downcast is the
 /// type check, where it was a test of `fd.ops` followed by a cast.
 fn state(fd: &ffi::fd) -> Option<&Memfd> {
-    fd.fs_data::<Memfd>()
+    fd.fs_data::<Open>().map(|open| &*open.file)
 }
 
 /// The host file's size, for the seals that compare against it.
@@ -312,7 +343,7 @@ fn make(
         // `O_LARGEFILE` too, which `memfd_create` opens with and `F_GETFL`
         // reports; it answered `O_RDWR` alone (`fdinfo_probe`).
         fd.set_flags(ffi::O_RDWR_ | ffi::O_LARGEFILE_);
-        fd.set_fs_data(state);
+        fd.set_fs_data(Open::of(Arc::new(state)));
         // The inode is where a file's locks live: without one `flock` and
         // `F_SETLK` on a memfd answered `EBADF`, which Linux grants
         // (`fdinfo_probe`).

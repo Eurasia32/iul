@@ -494,20 +494,37 @@ pub unsafe extern "C" fn generic_open(
 /// pipe, which is `/dev/stdin` -- opens that file again, as Linux's
 /// `proc_fd_link` does: a new description, with the access this call asks
 /// for. A pipe can be; a socket or an anonymous inode is ENXIO, the driver's
-/// default. Checked against the file's own mode, as any open is.
+/// default. So can a file that has lost its name, where the driver keeps it in
+/// a way that gives it a second position (`FdOps::reopens_nameless`). Checked
+/// against the file's own mode, as any open is.
 fn reopen(file: &ffi::fd, flags: c_int) -> Result<fs_fdobj::Owned, Errno> {
     if flags & ffi::O_DIRECTORY_ as c_int != 0 {
         return Err(Errno::ENOTDIR);
     }
     let st = fs_fdobj::fd_fstat(file).map_err(Errno::from_negative_or_eio)?;
+    let truncating = flags & ffi::O_TRUNC_ as c_int != 0;
     let accmode = match flags as u32 & ffi::O_ACCMODE_ {
         a if a == ffi::O_WRONLY_ => 2,
         a if a == ffi::O_RDWR_ => 6,
         _ => 4,
     };
+    // Emptying it is writing to it, whatever it is then opened for.
+    let accmode = if truncating { accmode | 2 } else { accmode };
     fs_perm::access_check(&st, accmode).map_err(Errno::from_negative_or_eio)?;
     let ops = file.ops.ok_or(Errno::ENXIO)?;
     let new = ops.reopen(file, flags).map_err(Errno::from_negative_or_eio)?;
     new.set_flags(fs_fdobj::status::at_open(flags as u32));
+    // A file and not a pipe: `O_TRUNC` says nothing about one of those.
+    if truncating && is(st.mode, S_IFREG) {
+        let fs = new.mount().and_then(|m| m.fs).ok_or(Errno::EPERM)?;
+        let err = match super::killpriv::remove_privs(&new) {
+            0 => fs.fsetattr(&new, ffi::Attr::Size(0)),
+            e => e,
+        };
+        if err < 0 {
+            return Err(Errno::from_negative_or_eio(err));
+        }
+        fd_touched(&new, inotify::IN_MODIFY);
+    }
     Ok(new)
 }

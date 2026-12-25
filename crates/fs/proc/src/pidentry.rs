@@ -261,10 +261,14 @@ fn lock_lines(locks: &[fs_fdobj::HeldLock], st: &ffi::statbuf, out: &mut String)
     }
 }
 
-/// The descriptor itself, when its link is not a path -- `pipe:[123]`,
-/// `socket:[45]`, `anon_inode:[eventfd]` -- so that opening or stat-ing the
-/// link reaches it, as Linux's `proc_fd_link` does. A descriptor with a path
-/// is followed by that path instead.
+/// The descriptor itself, when its link is not a name for it -- `pipe:[123]`,
+/// `socket:[45]`, `anon_inode:[eventfd]`, `/memfd:x (deleted)`, the path of a
+/// file that has been unlinked -- so that opening or stat-ing the link reaches
+/// it, as Linux's `proc_fd_link` does. A descriptor whose path does lead to its
+/// file is followed by that path instead, which is how each filesystem opens.
+///
+/// Only a file its driver can open again: the host's cannot be, once it is
+/// unlinked, and is still looked for by the name it had.
 fn fd_magic(entry: &mut ffi::proc_entry) -> Result<Option<fs_fdobj::Owned>, c_int> {
     let Some(fd) = take_files(entry).and_then(|files| files.lookup_retain(entry.fd)) else {
         return Ok(None);
@@ -275,8 +279,27 @@ fn fd_magic(entry: &mut ffi::proc_entry) -> Result<Option<fs_fdobj::Owned>, c_in
     if fd.unnamed.is_some() {
         return Ok(Some(fd));
     }
-    let mut buf = vec![0u8; ffi::MAX_PATH as usize];
-    Ok((fs_generic::generic_getpath(&fd, &mut buf) >= 0 && buf[0] != b'/').then_some(fd))
+    let mut buf = vec![0u8; ffi::MAX_PATH as usize + 1];
+    if fs_generic::generic_getpath(&fd, &mut buf) < 0 {
+        return Ok(None);
+    }
+    let itself = buf[0] != b'/' || (fd.ops.is_some_and(|ops| ops.reopens_nameless()) && !leads_to(&fd));
+    Ok(itself.then_some(fd))
+}
+
+/// Whether the name a descriptor's link has, for this reader, is a name of the
+/// file it is open on.
+fn leads_to(fd: &fs_fdobj::Owned) -> bool {
+    let mut buf = vec![0u8; ffi::MAX_PATH as usize + 1];
+    if path_of(Some(fd.clone()), &mut buf) < 0 {
+        return false;
+    }
+    let Ok(path) = std::ffi::CStr::from_bytes_until_nul(&buf) else {
+        return false;
+    };
+    let mut there = ffi::statbuf::default();
+    fs_generic::generic_statat(ffi::At::Pwd, path, &mut there, false) == 0
+        && fs_fdobj::fd_fstat(fd).is_ok_and(|own| (own.dev, own.inode) == (there.dev, there.inode))
 }
 
 fn exe_readlink(entry: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {

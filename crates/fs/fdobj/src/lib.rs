@@ -292,6 +292,32 @@ impl NewFd {
     }
 }
 
+/// Another description of the file `fd` is open on, for a driver's
+/// `FdOps::reopen`: the same driver, mount, inode and type. What the driver
+/// keeps per description is its own to add, and the flags are the caller's.
+///
+/// `ETXTBSY` for a program that is running, as any open of one for writing.
+pub fn another_of(fd: &ffi::fd, flags: c_int) -> Result<NewFd, c_int> {
+    let mut new = NewFd::new(fd.ops);
+    if let Some(mount) = fd.mount() {
+        // SAFETY: `fd` holds a reference to its mount for as long as it is
+        // open, and it is open for the length of this borrow.
+        new.set_mount(unsafe { fs_mounttable::MountRef::retain(std::ptr::from_ref(mount).cast_mut()) });
+    }
+    new.type_ = fd.type_;
+    new.stat = fd.stat;
+    new.inode = fd.inode.clone();
+    let writing = flags as u32 & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0;
+    if writing && u32::from(fd.type_) & 0o170000 == 0o100000 {
+        let err = new.inode().map_or(0, fs_inode::inode_get_write_access);
+        if err < 0 {
+            return Err(err);
+        }
+        new.holds_write_access = true;
+    }
+    Ok(new)
+}
+
 /// A description a filesystem's `open` built, which is unpublished by
 /// construction: `FsOps::open` answers a `Box`.
 ///
