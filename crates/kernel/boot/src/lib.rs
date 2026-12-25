@@ -308,6 +308,17 @@ pub extern "C" fn become_new_init_child() -> c_int {
     0
 }
 
+/// Give the calling thread's process, and every one it forks from now on, the
+/// number that an embedder's path hooks and change events carry: `iul.h`.
+///
+/// There was no way to until 2026-12-26, so it was 0 for all of them, and a hook
+/// that answered by it had one answer. Without a process there is nothing to
+/// give it to.
+#[unsafe(no_mangle)]
+pub extern "C" fn iul_set_fs_context(context: u64) {
+    taskview::with_current_group(|g| g.fs_context.store(context, std::sync::atomic::Ordering::Relaxed));
+}
+
 use fs_fdobj::FDTABLE_OPS;
 
 #[path = "session.rs"]

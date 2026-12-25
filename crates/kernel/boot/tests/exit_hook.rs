@@ -66,6 +66,10 @@ fn a_session() -> c_int {
     let (ready, pid) = channel();
     on_a_thread(move || {
         assert_eq!(kernel_boot::become_new_init_child(), 0);
+        // What the embedder's path hooks are told of this session, and no other.
+        assert_eq!(taskview::current_fs_context(), 0);
+        kernel_boot::iul_set_fs_context(7);
+        assert_eq!(taskview::current_fs_context(), 7);
         ready.send(taskview::current_pid()).unwrap();
         while taskview::current_must_leave().is_none() {
             std::thread::sleep(Duration::from_millis(1));

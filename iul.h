@@ -244,7 +244,7 @@ struct fakefs_change_event {
      * counter on Apple Silicon -- in a field named `_ns`, so an embedder
      * computing an age from it was 41.67x low. */
     int64_t timestamp_ns;
-    uint64_t fs_context;
+    uint64_t fs_context; /* see iul_set_fs_context */
 };
 void fakefs_record_change(const char *linux_path, int op);
 
@@ -267,11 +267,12 @@ uint64_t fakefs_change_dropped_count(void);
  * bind-mount table for every path operation: open, stat, readdir, unlink,
  * rename, rmdir and the rest.
  *
- * `fs_context` is the calling thread group's opaque value, so the host can
- * route the same guest path to different host directories per context; this
- * engine assigns it no meaning. `guest_path` has a leading slash and is already
- * normalised. Write up to `out_size - 1` bytes and a NUL into `out_host_path`
- * and return true to override, or return false to fall through.
+ * `fs_context` is the calling thread group's opaque value, which
+ * `iul_set_fs_context` gives it, so the host can route the same guest path to
+ * different host directories per context; this engine assigns it no meaning.
+ * `guest_path` has a leading slash and is already normalised. Write up to
+ * `out_size - 1` bytes and a NUL into `out_host_path` and return true to
+ * override, or return false to fall through.
  *
  * **Reentrant and non-blocking**: it is called on the hot filesystem path. */
 typedef bool (*fakefs_path_translate_hook_t)(const char *guest_path, uint64_t fs_context,
@@ -337,6 +338,11 @@ int become_first_process(void);
  * `task_start`. `_ESRCH` once init has ended, or before there is one; it aborted
  * the application until 2026-12-25. */
 int become_new_init_child(void);
+/* The `fs_context` that path hooks and change events carry for the process of
+ * the calling thread and for what it forks from now on: call it between
+ * `become_new_init_child` and `task_start`. 0 without it, and for every process
+ * until 2026-12-26, when there was no call to change it. */
+void iul_set_fs_context(uint64_t context);
 /* Open `file` on the calling task's descriptors 0, 1 and 2. */
 int create_stdio(const char *file, int major, int minor);
 
