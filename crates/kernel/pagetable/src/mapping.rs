@@ -204,7 +204,7 @@ impl SpaceMut<'_> {
 ///
 /// The host page can be larger than the guest's — 16 KB on Apple silicon
 /// against the guest's 4 KB — so the start rounds down and the end rounds up.
-fn protect_host_run(start: usize, len: usize, prot: c_int) -> c_int {
+pub(crate) fn protect_host_run(start: usize, len: usize, prot: c_int) -> c_int {
     // This crate's own static, read through its own accessor. It was
     // `ffi::real_page_size` -- a bindgen-generated `extern` declaration of a
     // symbol defined forty lines away in src/memlock.rs, which is an `unsafe`
@@ -310,6 +310,13 @@ impl SpaceMut<'_> {
                 // PROT_EXEC, and may lack PROT_WRITE, so applying it to a page that
                 // already had write could take it away.
                 //
+                // Any access at all on a page that had none is an increase, and
+                // execute alone is one: the host page behind a PROT_NONE page is
+                // PROT_NONE, and the interpreter and every system call *read* an
+                // executable page. Asking about read and write only left it so
+                // until 2026-12-25, and a `write(2)` from such a page was a
+                // SIGSEGV in the emulator.
+                //
                 // A copy-on-write page is never written where it is: a store
                 // breaks the copy first. Asking the host for write there is
                 // refused outright for a private file page, which is a shared
@@ -327,7 +334,9 @@ impl SpaceMut<'_> {
                 // store to a neighbour killed the emulator with SIGSEGV.
                 let data = entry.data();
                 let in_shared_host_page = data.is_some_and(|d| d.in_shared_host_page());
-                let err = if (flags & !old) & (ffi::P_READ | ffi::P_WRITE) != 0 && !in_shared_host_page {
+                let opened = (flags & !old) & (ffi::P_READ | ffi::P_WRITE) != 0
+                    || (old & ffi::P_RWX == 0 && flags & ffi::P_RWX != 0);
+                let err = if opened && !in_shared_host_page {
                     let host = entry.host().unwrap();
                     let file_writable = data
                         .and_then(|d| d.fd())

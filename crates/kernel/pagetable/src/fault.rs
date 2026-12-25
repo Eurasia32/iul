@@ -299,6 +299,29 @@ unsafe fn past_eof_or_zapped(mut held: ReadHeld, mem: *mut ffi::mem, addr: u64, 
     unsafe { mem_ptr(mem, addr, kind) }
 }
 
+/// Whether a debugger's write to a `PROT_NONE` page has somewhere to go.
+///
+/// The host page behind one may be `PROT_NONE` as well -- `map_nothing` makes
+/// it so, and an `mprotect` that opens the page later is what raises it -- so
+/// it is raised here, and the guest's own protection is left alone. The pages
+/// beside it in the same host page are the same mapping's, and their flags are
+/// what the guest is held to.
+///
+/// Out of line and cold: one `PTRACE_POKEDATA` at a time.
+#[cold]
+#[inline(never)]
+fn forced_write_can_land(entry: &PtEntry) -> bool {
+    if entry.flags() & ffi::P_ANONYMOUS == 0 || entry.data().is_none_or(|d| d.in_shared_host_page()) {
+        // A file's page is read-only to the host and is copied first; a slot
+        // is always writable.
+        return true;
+    }
+    let Some(host) = entry.host() else {
+        return false;
+    };
+    crate::mapping::protect_host_run(host as usize, PAGE_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE) == 0
+}
+
 /// The host address a guest access should use, resolving the fault if there is
 /// one. Null if the guest may not have it.
 ///
@@ -352,7 +375,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         //
         // A ptrace write is exempt: a debugger may write a page the process
         // itself cannot, which is what the branch below exists for.
-        if !ptrace && flags & ffi::P_NOACCESS != 0 {
+        if flags & ffi::P_NOACCESS != 0 && (!ptrace || !forced_write_can_land(entry)) {
             return std::ptr::null_mut();
         }
         // A guard page (`MADV_GUARD_INSTALL`) refuses every access, a
@@ -382,7 +405,11 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // happens for a page that is P_COW, which is what Linux's
         // `access_remote_vm` does for a private mapping: the tracee gets its
         // own page, at the protection it had.
-        if !ptrace && flags & ffi::P_WRITE == 0 {
+        //
+        // Not of a shared mapping, which has no copy to give the tracee:
+        // Linux's `check_vma_flags` answers `EFAULT` for `FOLL_FORCE` there,
+        // and the host mapping behind a read-only one is read-only too.
+        if flags & ffi::P_WRITE == 0 && (!ptrace || flags & ffi::P_SHARED != 0) {
             return std::ptr::null_mut();
         }
 

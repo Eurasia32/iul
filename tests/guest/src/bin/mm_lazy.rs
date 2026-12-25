@@ -12,8 +12,9 @@
 //! - `mprotect` applies to pages nothing has touched;
 //! - `MAP_SHARED` is shared across `fork`.
 //!
-//! And one that is about the page behind the guest's: a `PROT_NONE` page made
-//! execute-only is a page a system call may be handed.
+//! And two that are about the page behind the guest's: a `PROT_NONE` page made
+//! execute-only is a page a system call may be handed, and a store to the vDSO
+//! is this process's own.
 //!
 //! Every answer is Linux's and the program passes on a real kernel.
 
@@ -176,12 +177,45 @@ fn execute_only(h: &mut Harness) {
     unmap(at, PAGE);
 }
 
+/// The vDSO's mapping, whose last byte is padding. The whole of it: Linux will
+/// not split a special mapping, so an `mprotect` of part of it is `EINVAL`.
+fn vdso_range() -> (usize, usize) {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let line = maps.lines().find(|l| l.ends_with("[vdso]")).expect("a [vdso] line in /proc/self/maps");
+    let (lo, hi) = line.split_whitespace().next().unwrap().split_once('-').unwrap();
+    (usize::from_str_radix(lo, 16).unwrap(), usize::from_str_radix(hi, 16).unwrap())
+}
+
+/// Every process maps one image. `mprotect(PROT_WRITE)` of it is allowed (a
+/// kernel that seals its system mappings answers `EPERM`), and then a store
+/// is a private copy: a program started afterwards has the image as it was.
+fn vdso(h: &mut Harness) {
+    h.group("a-store-to-the-vdso");
+    let (start, end) = vdso_range();
+    let tail = end - 1;
+    let was = load(tail);
+    if protect(start, end - start, RW) != 0 {
+        check!(h, sys::errno() == libc::EPERM, "mprotect(RW) of the vdso: {}", sys::errno());
+        return;
+    }
+    store(tail, !was);
+    check!(h, load(tail) == !was, "the store is seen here: {:#x}", load(tail));
+    let out = std::process::Command::new("/proc/self/exe").arg("vdso-tail").output();
+    let theirs = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    check!(h, theirs.as_ref().is_ok_and(|t| *t == was.to_string()), "and not by a new program: {theirs:?}, {was}");
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("vdso-tail") {
+        println!("{}", load(vdso_range().1 - 1));
+        return;
+    }
     let mut h = Harness::new();
     replaces(&mut h);
     placement(&mut h);
     protection(&mut h);
     sharing(&mut h);
     execute_only(&mut h);
+    vdso(&mut h);
     std::process::exit(h.finish());
 }

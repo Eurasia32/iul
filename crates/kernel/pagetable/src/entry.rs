@@ -183,10 +183,10 @@ impl Data {
         })
     }
 
-    /// In a slot of a host page that other mappings share, whose host
-    /// protection must not change.
+    /// In a host page that holds other things too, whose host protection must
+    /// not change: a slot, or the vDSO, which is in this binary's own image.
     pub(crate) fn in_shared_host_page(&self) -> bool {
-        self.chunk.is_some()
+        self.chunk.is_some() || self.host == crate::vdso_data()
     }
 
     pub fn host(&self) -> *mut c_void {

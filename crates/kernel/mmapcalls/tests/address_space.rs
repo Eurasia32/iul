@@ -167,6 +167,26 @@ fn the_host_page_follows_a_prot_none_page_made_executable() {
     unsafe { libc::close(ends[1]) };
 }
 
+/// `PTRACE_POKEDATA` writes what the process itself may not (`FOLL_FORCE`),
+/// and a page the guest cannot reach is one the host may not have opened
+/// either. A shared mapping has no private copy to write, and is refused.
+#[test]
+fn a_debuggers_write_lands_or_is_refused() {
+    use pagetable::memlock::ReadGuard;
+    fresh();
+    let poke = |at: u64, v: u8| usercopy::usermem::write_held_ptrace(&mut ReadGuard::current().unwrap(), at, &[v]) == 0;
+    let at = map(0, 2 * PAGE, NONE, PRIVATE);
+    assert!(poke(at, 7), "a PROT_NONE page nothing has opened");
+    assert_eq!(load(at), None, "which stays closed to the process");
+    sys_mprotect(at, PAGE, READ as i32).unwrap();
+    assert_eq!(load(at), Some(7));
+
+    let shared = map(0, PAGE, READ, SHARED);
+    assert!(!poke(shared, 7), "a shared mapping that is not writable");
+    let shared = map(0, PAGE, NONE, SHARED);
+    assert!(!poke(shared, 7), "nor one that is PROT_NONE");
+}
+
 #[test]
 fn dontneed_discards_whatever_the_protection() {
     fresh();
