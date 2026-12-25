@@ -167,9 +167,10 @@ fn t_poll_other_interest(h: &mut Harness) {
     sleeps(h, "poll(POLLOUT) on a full socket with unread input", || poll(sv[0], libc::POLLOUT, WAIT_MS).0);
     sleeps(h, "poll(0) with unread input", || poll(sv[0], 0, WAIT_MS).0);
     sleeps(h, "poll(POLLPRI) with unread input", || poll(sv[0], libc::POLLPRI, WAIT_MS).0);
+    sleeps(h, "poll(POLLRDHUP) with unread input", || poll(sv[0], libc::POLLRDHUP, WAIT_MS).0);
     sleeps(h, "select(exceptfds) with unread input", || select_except(sv[0], WAIT_MS));
 
-    for (name, events) in [("POLLOUT", libc::POLLOUT), ("0", 0)] {
+    for (name, events) in [("POLLOUT", libc::POLLOUT), ("0", 0), ("POLLRDHUP", libc::POLLRDHUP)] {
         let sv = unix_pair();
         fill(sv[0]);
         sys::write(sv[1], b"x");
@@ -185,6 +186,33 @@ fn t_poll_other_interest(h: &mut Harness) {
         check!(h, t.elapsed() < Duration::from_millis(2500), "poll({name}): and soon: {:?}", t.elapsed());
         closer.join().ok();
         sys::close(sv[0]);
+    }
+
+    // The end of the input is what POLLRDHUP is for, with input before it or
+    // without, and it is not the end of the connection.
+    for (kind, sv) in [("unix", unix_pair()), ("TCP", tcp_pair())] {
+        for unread in [false, true] {
+            if unread {
+                sys::write(sv[1], b"x");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let what = format!("poll(POLLRDHUP) on a {kind} socket, unread input {unread}");
+            sleeps(h, &what, || poll(sv[0], libc::POLLRDHUP, WAIT_MS / 2).0);
+        }
+        let mut byte = [0u8];
+        sys::read(sv[0], &mut byte);
+        let peer = sv[1];
+        let shutter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            unsafe { libc::shutdown(peer, libc::SHUT_WR) }
+        });
+        let t = Instant::now();
+        let (n, revents) = poll(sv[0], libc::POLLRDHUP, 5000);
+        check!(h, n == 1 && revents == libc::POLLRDHUP, "{kind}: a half-close ends the wait: {n} revents {revents:#x}");
+        check!(h, t.elapsed() < Duration::from_millis(900), "{kind}: when it happens: {:?}", t.elapsed());
+        shutter.join().ok();
+        sys::close(sv[0]);
+        sys::close(sv[1]);
     }
     sys::close(sv[0]);
     sys::close(sv[1]);
