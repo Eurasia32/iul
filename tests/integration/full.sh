@@ -6,8 +6,8 @@
 #                                  [-s cc,node,go,rust,postgres,git,sqlite,redis,nginx,ssh]
 #
 # Everything here needs the network, which is why it is not the pull-request
-# gate — see tests/integration/smoke.sh. Run it by hand or from the nightly
-# workflow, and read a failure as "this suite has an opinion", not "the branch
+# gate — see tests/integration/smoke.sh. Run it by hand,
+# and read a failure as "this suite has an opinion", not "the branch
 # is broken", until the log says which.
 #
 # ## What is under test
@@ -111,7 +111,7 @@
 # Packages installed by a run stay in the tree, so running this twice locally
 # does not test installation the second time — the compile and the run still
 # are. CI gets a fresh runner, which is where installation is really under
-# test. To reset by hand: rm -rf build/integration/<name> (chmod -R u+w first;
+# test. To reset by hand: rm -rf build/integration.noindex/<name> (chmod -R u+w first;
 # a rootfs ships 555 directories).
 
 set -uo pipefail

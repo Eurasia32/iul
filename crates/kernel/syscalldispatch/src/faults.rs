@@ -18,7 +18,7 @@
 //!
 //! Three recoveries were written for node and all three are behind a switch
 //! now, so the default path is: fix up the fault address for an
-//! instruction-fetch fault, refuse to spin, and deliver the signal.
+//! instruction-fetch fault, and deliver a signal the guest cannot decline.
 //!
 //! - [`recover_read`] answers a *read* of an unmapped page by zeroing the
 //!   load's destination and stepping over it. `IUL_READ_FAULT_RECOVERY`.
@@ -262,33 +262,6 @@ pub unsafe fn handle_int_gpf() {
         }
     }
 
-    // Repeating the same fault at the same pc with the same direction is not
-    // progress. Every legitimate recovery moves the address.
-    let seen = STUCK.with(|s| {
-        s.borrow_mut().saw(Fault {
-            pid: taskview::current_pid(),
-            pc,
-            addr,
-            write,
-        })
-    });
-    if seen > stuck_limit(pc) {
-        if env.exec_trace {
-            let regs = unsafe { (*cpu).regs };
-            eprintln!(
-                "FORCE_EXIT_STUCK_PC: pid={} exits 139 after {seen} GPFs at pc={pc:#x} fault={addr:#x}",
-                taskview::current_pid()
-            );
-            eprintln!(
-                "  x30={:#x} sp={:#x} x29={:#x}",
-                regs[30],
-                unsafe { (*cpu).sp },
-                regs[29]
-            );
-        }
-        unsafe { exitcalls::do_exit_group(ffi::SIGSEGV_ as c_int) };
-    }
-
     // Can the access be satisfied as things stand? `mem_ptr` grows a stack and
     // breaks a copy-on-write, so a NULL here means it truly cannot.
     let (resolved, page_exists) = {
@@ -305,20 +278,20 @@ pub unsafe fn handle_int_gpf() {
         (p, exists)
     };
 
-    if !resolved && !page_exists && demand_map(pc, addr, write) {
-        return;
-    }
-    if !resolved
-        && !write
-        && !page_exists
-        && env.read_fault_recovery
-        // SAFETY: this thread's own registers -- one field, borrowed while the
-        // JIT is not running.
-        && let Some(next) = recover_read(pc, unsafe { &mut (*cpu).regs })
-    {
-        // SAFETY: as above.
-        unsafe { (*cpu).pc = next };
-        return;
+    if !resolved && !page_exists && may_recover(Fault { pid: taskview::current_pid(), pc, addr, write }) {
+        if demand_map(pc, addr, write) {
+            return;
+        }
+        if !write
+            && env.read_fault_recovery
+            // SAFETY: this thread's own registers -- one field, borrowed while
+            // the JIT is not running.
+            && let Some(next) = recover_read(pc, unsafe { &mut (*cpu).regs })
+        {
+            // SAFETY: as above.
+            unsafe { (*cpu).pc = next };
+            return;
+        }
     }
 
     if env.gpf_bt {
@@ -366,7 +339,15 @@ pub unsafe fn handle_int_gpf() {
     } else {
         ffi::SIGSEGV_ as c_int
     };
-    signaldeliver::deliver_signal(signaldeliver::Target::Me, sig, info);
+    signaldeliver::force_deliver_signal(sig, info);
+}
+
+/// Whether a recovery may be tried for `f`: one of the switches is on, and this
+/// same fault has not just been recovered [`stuck_limit`] times in a row, which
+/// is a recovery that is not one. The signal is what is left then.
+fn may_recover(f: Fault) -> bool {
+    let env = util_iulenv::env();
+    (env.read_fault_recovery || env.v8_fault_recovery) && STUCK.with(|s| s.borrow_mut().saw(f)) <= stuck_limit(f.pc)
 }
 
 /// `SIGBUS`, and the `si_code`s that say why: the address was not aligned, or
