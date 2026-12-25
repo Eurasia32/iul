@@ -336,8 +336,8 @@ impl<'a> Run<'a> {
         unsafe { &(*self.frame).cpu }
     }
 
-    /// Run `block` until it leaves, with the crash handler told this thread is
-    /// in the JIT and where the block started.
+    /// Run `block` until it leaves, with the crash handler told what a gadget on
+    /// this thread has in its registers.
     ///
     /// # Safety
     /// `block` is a block of this address space, as `block_for` answers one.
@@ -346,12 +346,13 @@ impl<'a> Run<'a> {
         let jit = unsafe { self.jit.as_ref() };
         if let Some(jit) = jit {
             jit.saved_pc.store(self.pc(), Ordering::Relaxed);
-            jit.in_jit.store(1, Ordering::Relaxed);
+            jit.tlb.store(self.tlb as usize + std::mem::offset_of!(Tlb, entries), Ordering::Relaxed);
+            jit.cpu.store(self.frame as usize, Ordering::Relaxed);
         }
         // SAFETY: the caller's contract and `new`'s.
         let interrupt = unsafe { fiber_enter(block, self.frame, self.tlb) };
         if let Some(jit) = jit {
-            jit.in_jit.store(0, Ordering::Relaxed);
+            jit.cpu.store(0, Ordering::Relaxed);
         }
         interrupt
     }
