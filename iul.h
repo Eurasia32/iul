@@ -117,7 +117,8 @@ struct poll_watchers;
 
 #define RLIMIT_NOFILE_ 7
 typedef uint64_t rlim_t_;
-/* The calling task's soft limit. `RLIM_INFINITY` is `~0`. */
+/* The calling task's soft limit. `RLIM_INFINITY` is `~0`. On a thread with no
+ * task, or for a number that is no resource, this aborts the application. */
 rlim_t_ rlimit(int resource);
 
 /* The directory a relative path resolves against, when it is the caller's. */
@@ -173,6 +174,10 @@ struct tty_driver_ops {
     void (*cleanup)(struct tty *tty);
 };
 
+/* Of all this the engine reads `ops`, and of that `write`: the rest is here so
+ * that what was written against it still compiles, and none of it is called.
+ * There is one `write` for every terminal: a later `pty_open_fake` with another
+ * driver changes it for those that are open. */
 struct tty_driver {
     const struct tty_driver_ops *ops;
     int major;
@@ -236,9 +241,13 @@ int fakefs_bind_unmount(const char *linux_path);
 void fakefs_set_rootfs_data_path(const char *abs_host_path);
 
 /* The change-event ring an app consumes to know a guest wrote something. */
+#define FAKEFS_CHANGE_OP_WRITE 0
+#define FAKEFS_CHANGE_OP_UNLINK 1
+#define FAKEFS_CHANGE_OP_RENAME 2
+#define FAKEFS_CHANGE_OP_TRUNCATE 3
 struct fakefs_change_event {
     char linux_path[1024];
-    int op;
+    int op; /* FAKEFS_CHANGE_OP_* */
     /* Monotonic nanoseconds, from the clock that does not run while the device
      * is asleep. This held `mach_absolute_time()` -- raw ticks of a 24 MHz
      * counter on Apple Silicon -- in a field named `_ns`, so an embedder
@@ -329,10 +338,30 @@ int fdtable_replace_range(struct fdtable *table, void *source, int first,
 
 /* ---- processes ---------------------------------------------------------- */
 
-/* The first guest process. `umask(0)` is applied to the *host* process here,
- * because the engine applies the guest's umask itself and the host's must not
- * also participate; files the host application creates after this are
- * unmasked. Nothing else in the engine changes process-wide state. */
+/* The first guest process. The engine runs in the application's own process, and
+ * this changes it for good:
+ *
+ * - `umask(0)`, because the engine applies the guest's umask itself and the
+ *   host's must not also participate. Files the application creates after this
+ *   are unmasked.
+ * - SIGPIPE is ignored, and SIGUSR1 has a handler that does nothing: the engine
+ *   sends it to its threads to end a call they wait in. An application that
+ *   takes SIGUSR1 back must leave SA_RESTART off.
+ * - The soft limit on open files is raised to 8448, or as near as the host lets
+ *   it.
+ * - Descriptor 666 is the log's; see "logging".
+ *
+ * And the working directory is another while a native handler runs, and for a
+ * moment when a guest binds a unix socket or makes a FIFO. This said that the
+ * umask was all until 2026-12-26.
+ *
+ * **It installs no handler for SIGSEGV or SIGBUS.** A guest's bad access needs
+ * none: the engine finds it in its own page tables. But a page can go from under
+ * an access that has passed them -- another guest thread unmaps it, or a file
+ * that is mapped shared is made shorter, which anything on the host can do too --
+ * and then the host's signal ends the application. The `iul` command has a
+ * handler that makes such a fault the guest's (crates/tools/iul/src/crash.rs). It
+ * is not in this library, since these signals are usually a crash reporter's. */
 int become_first_process(void);
 /* A child of init, for a session of its own, and `current` on this thread until
  * `task_start`. `_ESRCH` once init has ended, or before there is one; it aborted
@@ -481,8 +510,8 @@ typedef bool (*native_abort_func)(int sig);
 typedef int (*native_handler_func)(int argc, char **argv,
         int stdin_fd, int stdout_fd, int stderr_fd);
 
-/* Register an in-process handler for a guest binary name. Answers 0, or -1 if
- * the registry is full. */
+/* Register an in-process handler for a guest binary name. Answers 0; there is
+ * no limit, and nothing takes one back. */
 int native_offload_add_handler(const char *guest_name, native_handler_func handler);
 /* A host binary through posix_spawn (macOS only). `spec` is "name" or
  * "name=/host/path". Answers 0 on success. */
@@ -574,7 +603,9 @@ int native_offload_add_prebuilt(const char *binary, const char *symbol,
  * signal an event, do not take a lock the handler holds. Nor call anything in
  * this header from it: the signalling thread holds the engine's process lock.
  * Before it existed, `kill` on a wedged handler queued a signal nobody would ever
- * read. */
+ * read.
+ *
+ * Answers 0, or -1 for a name with no handler registered. */
 int native_offload_set_abort_handler(const char *guest_name, native_abort_func abort_fn);
 
 /* ---- /proc/iul ---------------------------------------------------------- */
