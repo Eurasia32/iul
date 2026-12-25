@@ -324,6 +324,12 @@ run() {
     # could reach. A run that stopped at `########## setpgid rules ##########`
     # with nothing after it is what showed this.
     if with_deadline "$@"; then rc=0; else rc=$?; fi
+    # A test that finished answers 0 or 1 and has printed why. Anything else is
+    # one that did not get there, and may have printed nothing: its status is
+    # all there is to go on, 128 and the signal for one that was killed.
+    if [ $rc -gt 1 ]; then
+        printf '  ended with status %s\n' "$rc" >> "$HOST_SCRATCH/run"
+    fi
     out=$(cat "$HOST_SCRATCH/run")
     printf '%s\n' "$out"
     if [ $rc -ne 0 ]; then
