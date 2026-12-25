@@ -134,9 +134,11 @@ where
 
         // The tail page is only knowable now, and marking it is not enough on
         // its own: if this call is what turned the mark on, the tail was read
-        // unprotected and has to be read again with both pages covered.
+        // unprotected and has to be read again with both pages covered. Within the
+        // bound, which this was not under until 2026-12-26: a tail page that is
+        // stored to during every compile is newly marked by every one.
         let end = block.end_page();
-        if end != page && pages.mark(end) > 0 {
+        if end != page && pages.mark(end) > 0 && attempt < MAX_ATTEMPTS {
             free(block);
             continue;
         }
@@ -151,7 +153,13 @@ where
         }
         if attempt >= MAX_ATTEMPTS {
             counters.giveups.fetch_add(1, Relaxed);
-            return Some(block); // pathological churn; accept, as before W^X
+            // Pathological churn; accept, as before W^X. But a page with a block is a
+            // marked one, or the next store to it would not look for the block.
+            pages.mark(page);
+            if end != page {
+                pages.mark(end);
+            }
+            return Some(block);
         }
         counters.retries.fetch_add(1, Relaxed);
         free(block);
@@ -450,5 +458,21 @@ mod tests {
         assert_eq!(calls.get(), MAX_ATTEMPTS as i32 + 1);
         assert_eq!(c.giveups(), 1);
         assert_eq!(freed.get(), MAX_ATTEMPTS as i32, "the accepted one is kept");
+    }
+
+    /// The block that is accepted in the end is still thrown away by the next store:
+    /// the page is marked, although the last store took the mark away.
+    #[test]
+    fn a_page_that_is_given_up_on_is_marked() {
+        let c = Counted::new();
+        let pages = Fake::default();
+        let compile = || {
+            pages.store(7);
+            pages.store(8);
+            Some(Blk(8))
+        };
+        assert!(compile_protected(&pages, 7, &c.as_ref(), compile, |_| {}).is_some());
+        assert_eq!(c.giveups(), 1);
+        assert!(pages.intact(7) && pages.intact(8));
     }
 }
