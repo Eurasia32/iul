@@ -120,7 +120,11 @@ pub fn sys_connect(sock_fd: c_int, addr: u64, len: c_uint) -> Result<(), Errno> 
     // A connect that completed outright leaves nothing to collect.
     sock.state().connect_in_progress.store(false, Ordering::Relaxed);
 
-    if sock.is_unix() {
+    // A stream's two ends find each other by what the connecting one sends and
+    // `accept` takes out again. A datagram socket is never accepted, and what it
+    // sends is a datagram: the server's first was `iulPeer*` and a number, which
+    // is what `syslog(3)` put in the log of every program that called it.
+    if sock.is_unix() && matches!(sock.ty(), guest::SOCK_STREAM | guest::SOCK_SEQPACKET) {
         // The credentials are refreshed here: a process that connects after
         // changing its ids is what the peer is told about.
         let cred = caller_cred();
