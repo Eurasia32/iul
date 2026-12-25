@@ -604,18 +604,23 @@ fn end_the_guest() {
 /// something a guest can read.
 pub fn sys_exit(status: u32) -> u32 {
     strace!("exit({status})");
-    // Shifted into the wait(2) word's high byte: what a parent reads back is
-    // `status << 8`, and the low byte is how the process died.
     // SAFETY: on a guest thread, from the syscall table; this thread does not
     // run again.
-    unsafe { do_exit((status as c_int) << 8) }
+    unsafe { do_exit(wait_word(status)) }
 }
 
 /// As [`sys_exit`].
 pub fn sys_exit_group(status: u32) -> u32 {
     strace!("exit_group({status})");
     // SAFETY: as `sys_exit`.
-    unsafe { do_exit_group((status as c_int) << 8) }
+    unsafe { do_exit_group(wait_word(status)) }
+}
+
+/// What `wait` says of a process that exited with `status`: its low byte, in the
+/// word's second. The first is how a process died, and there is nothing above
+/// the two; until 2026-12-26 the rest of `status` was there.
+fn wait_word(status: u32) -> c_int {
+    ((status & 0xff) << 8) as c_int
 }
 
 #[cfg(test)]
@@ -627,20 +632,18 @@ mod tests {
         // wait(2) packs the status into bits 8..15 and how the process died
         // into 0..7. Forgetting the shift makes `exit(1)` look like death by
         // signal 1.
-        let word = |status: u32| (status as c_int) << 8;
-        assert_eq!(word(0), 0);
-        assert_eq!(word(1), 0x100);
-        assert_eq!(word(31), 0x1f00);
-        assert_eq!(word(255), 0xff00);
+        assert_eq!(wait_word(0), 0);
+        assert_eq!(wait_word(1), 0x100);
+        assert_eq!(wait_word(31), 0x1f00);
+        assert_eq!(wait_word(255), 0xff00);
     }
 
     #[test]
     fn a_status_above_a_byte_keeps_only_what_wait_can_report() {
-        // Linux truncates: exit(256) is reported as 0. The shift is where that
-        // happens here, and a caller reading `word >> 8 & 0xff` sees it.
-        let word = |status: u32| (status as c_int) << 8;
-        assert_eq!((word(256) >> 8) & 0xff, 0);
-        assert_eq!((word(257) >> 8) & 0xff, 1);
+        // Linux truncates: exit(256) is reported as 0, in the whole word.
+        assert_eq!(wait_word(256), 0);
+        assert_eq!(wait_word(257), 0x100);
+        assert_eq!(wait_word(u32::MAX), 0xff00);
     }
 
     #[test]
