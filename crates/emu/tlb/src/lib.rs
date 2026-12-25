@@ -270,7 +270,20 @@ pub fn tlb_live_count() -> usize {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// A TLB for one guest thread, in a mapping of its own.
+/// Tables that threads which have ended left, for the next ones.
+///
+/// Making one costs a mapping and a fault for every page of it that is touched, and
+/// a guest that starts a thread a millisecond paid for that a millisecond: a
+/// quarter of a thread's whole life, measured with `threading.Thread`. Two are kept,
+/// which is enough for one thread after another and no more memory than two threads.
+static SPARE: std::sync::Mutex<[Option<Spare>; 2]> = std::sync::Mutex::new([None, None]);
+
+struct Spare(std::ptr::NonNull<ffi::tlb>);
+// SAFETY: a table nothing points at, on its way from one thread to another.
+unsafe impl Send for Spare {}
+
+/// A TLB for one guest thread: one that a thread left, or a new one, in a mapping of
+/// its own.
 ///
 /// **A mapping and not an allocation**, because it is 288 KB of which a thread
 /// touches a part: a page of it that is never touched is no memory. `calloc`
@@ -279,10 +292,16 @@ pub fn tlb_live_count() -> usize {
 ///
 /// **All-zero is a usable table of nothing**: an entry says guest page 0 is cached
 /// at host address 0, and at generation 0, which no address space is ever at
-/// ([`next_generation`]). What a new TLB lacks is an address space.
+/// ([`next_generation`]). What a table lacks here is an address space.
 /// [`tlb_refresh`] sets it, and every caller runs that before the first guest
 /// access: `task_run_current`'s loop does it at the top of every iteration.
 pub fn tlb_new() -> *mut ffi::tlb {
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    let spare = SPARE.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find_map(Option::take);
+    spare.map_or_else(map_table, |s| s.0.as_ptr())
+}
+
+fn map_table() -> *mut ffi::tlb {
     // SAFETY: a new mapping, wherever the host likes.
     let p = unsafe {
         libc::mmap(
@@ -298,22 +317,52 @@ pub fn tlb_new() -> *mut ffi::tlb {
         // As `Box` would have: there is no guest thread without one.
         std::alloc::handle_alloc_error(std::alloc::Layout::new::<ffi::tlb>());
     }
-    LIVE.fetch_add(1, Ordering::Relaxed);
     // All-zero is a valid `tlb`: every field is a pointer, an integer, an array
     // of those, or the frame's `Option<Box>`, whose `None` is zero.
     p.cast()
 }
 
+/// Give a table back, to be kept or unmapped.
+///
 /// # Safety
 /// `tlb` came from [`tlb_new`] and nothing holds it any more.
 pub unsafe fn tlb_free(tlb: *mut ffi::tlb) {
+    LIVE.fetch_sub(1, Ordering::Relaxed);
+    // SAFETY: the caller's contract.
+    unsafe { forget_the_space(&mut *tlb) };
+    let left = std::ptr::NonNull::new(tlb).map(Spare);
+    if let Some(place) = SPARE.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find(|s| s.is_none()) {
+        *place = left;
+        return;
+    }
+    // SAFETY: the caller's contract.
+    unsafe { unmap_table(tlb) };
+}
+
+/// # Safety
+/// `tlb` came from [`map_table`] and nothing holds it any more.
+unsafe fn unmap_table(tlb: *mut ffi::tlb) {
     // SAFETY: the caller's contract. Dropped in place first, for the frame it
     // owns and for whatever field grows a destructor next.
     unsafe {
         std::ptr::drop_in_place(tlb);
         libc::munmap(tlb.cast(), size_of::<ffi::tlb>());
     }
-    LIVE.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Take out of a table what would be wrong in another address space, or in this one
+/// once it is freed: the blocks, which are pointers with nothing to say whose. The
+/// translations say, by their generation, so they stay -- and are good again if the
+/// next thread is in the same address space.
+fn forget_the_space(tlb: &mut ffi::tlb) {
+    tlb.mmu = std::ptr::null_mut();
+    tlb.mem_changes = 0;
+    tlb.block_cache.fill(std::ptr::null_mut());
+    tlb.block_cache_gen = 0;
+    if let Some(frame) = &mut tlb.frame {
+        frame.last_code = std::ptr::null_mut();
+        frame.ret_cache.fill(0);
+    }
 }
 
 /// Translate `addr` and cache the result. Null if the guest may not have it,
@@ -482,14 +531,55 @@ mod tests {
     /// memory a thread that touches little keeps.
     #[test]
     fn a_new_table_is_empty_as_it_is() {
-        with_tlb(|tlb, handle| {
+        with_tlb(|_, handle| {
             for page in [0, 0x1000, 0x7f_f000] {
                 assert_eq!(handle.cached(page, false), None);
                 assert_eq!(handle.cached(page, true), None);
             }
-            // SAFETY: `with_tlb`'s.
-            assert!(unsafe { (*tlb).entries.iter() }.all(|e| (e.page, e.page_if_writable, e.gen_) == (0, 0, 0)));
         });
+        let tlb = map_table();
+        // SAFETY: just mapped, and nothing else has it.
+        unsafe {
+            assert!((*tlb).entries.iter().all(|e| (e.page, e.page_if_writable, e.gen_) == (0, 0, 0)));
+            unmap_table(tlb);
+        }
+    }
+
+    /// The next thread's table is the last one's: its translations are still refused
+    /// or still right, and it knows no block of an address space that may be gone.
+    #[test]
+    fn a_table_that_is_left_behind_knows_no_blocks() {
+        let mut mmu = ffi::mmu { changes: next_generation().into(), ..Default::default() };
+        let tlb = map_table();
+        // SAFETY: just mapped, and nothing else has it.
+        unsafe {
+            tlb_refresh(tlb, &raw mut mmu);
+            fill(tlb, 0x4000);
+            let block: *mut ffi::fiber_block = std::ptr::dangling_mut();
+            (*tlb).block_cache[7] = block;
+            (*tlb).block_cache_gen = 3;
+            let mut frame = ffi::fiber_frame::new_boxed();
+            frame.ret_cache[9] = 1;
+            frame.last_code = std::ptr::dangling_mut();
+            (*tlb).frame = Some(frame);
+
+            forget_the_space(&mut *tlb);
+            assert!((*tlb).mmu.is_null());
+            assert!((*tlb).block_cache.iter().all(|b| b.is_null()));
+            assert_eq!((*tlb).block_cache_gen, 0);
+            let frame = (*tlb).frame.as_ref().expect("the frame is kept, it is 33 KB of zeroes to make");
+            assert!(frame.last_code.is_null() && frame.ret_cache.iter().all(|&r| r == 0));
+
+            // In the same address space the translation is as good as it was, and in
+            // another it is not.
+            tlb_refresh(tlb, &raw mut mmu);
+            assert_eq!(access::Tlb::new(tlb).cached(0x4000, true), Some(0x4000 as *mut u8));
+            forget_the_space(&mut *tlb);
+            let mut other = ffi::mmu { changes: next_generation().into(), ..Default::default() };
+            tlb_refresh(tlb, &raw mut other);
+            assert_eq!(access::Tlb::new(tlb).cached(0x4000, false), None);
+            unmap_table(tlb);
+        }
     }
 
     /// An `execve` leaves the entries of the address space before it.
