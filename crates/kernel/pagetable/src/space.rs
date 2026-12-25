@@ -294,8 +294,19 @@ impl<'a> SpaceMut<'a> {
         emu_tlb::space_changed(self.changes);
     }
 
-    /// Any compiled blocks for `page` are about to be wrong.
-    pub(crate) fn invalidate(&self, page: u64) {
+    /// Any compiled blocks for `page` are about to be wrong. `flags` are its entry's,
+    /// and say whether there can be any: a block is compiled from pages that
+    /// [`crate::mmu_mark_code_page`] has marked, and nothing takes the mark away but
+    /// what throws the blocks away first.
+    ///
+    /// The block cache was asked for every page until 2026-12-26. It has a list for
+    /// each of 1024 numbers a page can have, and a program with as many pages of code
+    /// has something on all of them: 40% of what `node` took to start was walking them
+    /// for the pages of its heap.
+    pub(crate) fn invalidate(&self, page: u64, flags: u32) {
+        if flags & ffi::P_CODE == 0 {
+            return;
+        }
         if let Some(asbestos) = self.asbestos {
             asbestos.invalidate_page(page);
         }
