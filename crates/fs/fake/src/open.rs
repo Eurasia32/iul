@@ -69,12 +69,14 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
         // A bind-mounted path is opened by its host path directly rather than
         // by walking the graft symlink, which the iOS sandbox may refuse.
         Some((host, _)) => {
-            let host_fd = rustix::fs::open(
-                host.as_slice(),
-                rustix::fs::OFlags::from_bits_retain(host_open_flags(flags) as _),
-                rustix::fs::Mode::from_raw_mode(0o666),
-            )
-            .map_err(|e| Errno::from_negative_or_eio(crate::rx_err(e)))?;
+            let host_fd = realfs::retrying(|| {
+                rustix::fs::open(
+                    host.as_slice(),
+                    rustix::fs::OFlags::from_bits_retain(host_open_flags(flags) as _),
+                    rustix::fs::Mode::from_raw_mode(0o666),
+                )
+            })
+            .map_err(Errno::from_negative_or_eio)?;
             // This bypasses realfs_open, so the change event it would have
             // recorded has to be recorded here -- without it the bind-mount
             // fast path was the one way to open a file whose later writes

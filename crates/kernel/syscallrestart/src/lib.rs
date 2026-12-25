@@ -147,6 +147,9 @@ pub fn classify(num: u64, args: &[u64; 6]) -> Restart {
         // nothing -- a partial transfer returns the count, not `EINTR`.
         NR_READ | NR_WRITE | NR_READV | NR_WRITEV | NR_PREAD | NR_PWRITE | NR_PREADV
         | NR_PWRITEV | NR_PREADV2 | NR_PWRITEV2 => Restart::IfHandlerAsks,
+        // A FIFO waiting for its other end. Nothing has been made by then: a
+        // name that was not there is a regular file and does not wait.
+        NR_OPENAT | NR_OPENAT2 => Restart::IfHandlerAsks,
         // Same argument, for the calls that move bytes between two descriptors.
         NR_SENDFILE64 | NR_SPLICE | NR_TEE | NR_COPY_FILE_RANGE => Restart::IfHandlerAsks,
         // Blocking waits with no deadline of their own.
@@ -516,6 +519,14 @@ mod tests {
         r.set_block(block);
         r.entered(0x1004, nr::NR_GETPID, &[0; 6]);
         assert!(r.take_block().is_none(), "any other syscall drops it");
+    }
+
+    /// `fifo_open` answers `ERESTARTSYS`.
+    #[test]
+    fn an_open_that_waits_for_the_other_end_goes_on() {
+        for n in [nr::NR_OPENAT, nr::NR_OPENAT2] {
+            assert_eq!(classify(n, &[0; 6]), Restart::IfHandlerAsks);
+        }
     }
 
     /// `^Z` and `fg` do not end a wait for a message, and a handler does.
