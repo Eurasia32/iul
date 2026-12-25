@@ -175,6 +175,12 @@ pub struct Pipe {
 }
 
 impl Pipe {
+    /// Tell the pollers of one side. **Never with `inner` held**: an epoll set
+    /// asks the pipe whether it is ready while holding its own lock, so
+    /// notifying one under the pipe's lock is the two locks in both orders.
+    /// A writer and an `epoll_wait` stopped each other for good within a
+    /// thousand writes. It is `Watchers::notify`'s rule, and every caller here
+    /// broke it until 2026-12-25.
     fn notify(&self, which: &RwLock<Vec<Arc<Watchers>>>, events: u32) {
         for w in which.read().unwrap_or_else(PoisonError::into_inner).iter() {
             w.notify(events);

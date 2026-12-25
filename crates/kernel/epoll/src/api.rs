@@ -340,6 +340,13 @@ pub fn epoll_take_ready<M: Members>(
             Ok(transitions) => transitions,
             Err(error) => return error,
         };
+        // The members asked, kept until the lock is dropped -- which is what
+        // declaring this before the guard does, on every way out. A member
+        // closed by another thread while it is being asked has its last
+        // reference *here*, and giving that up finalizes it: its driver's
+        // close runs, and it tells every set watching it to `detach` it, which
+        // takes this same lock.
+        let mut asked: Vec<Arc<M::Member>> = Vec::new();
         let mut core = lock_core(epoll);
         for (description, events) in transitions.iter() {
             core.notify(description, events);
@@ -348,7 +355,12 @@ pub fn epoll_take_ready<M: Members>(
         // A member that cannot be upgraded is closing: not ready, and its
         // `detach` is about to remove it.
         let events = match core.take_ready(max_events, |member| {
-            upgrade::<M>(member).map_or(0, |fd| M::poll(&fd) as u32)
+            let Some(fd) = upgrade::<M>(member) else {
+                return 0;
+            };
+            let ready = M::poll(&fd) as u32;
+            asked.push(fd);
+            ready
         }) {
             Ok(events) => events,
             Err(error) => return error_code(error),
@@ -358,6 +370,7 @@ pub fn epoll_take_ready<M: Members>(
                 continue;
             };
             let host_fd = M::host_fd(&fd);
+            asked.push(fd);
             if host_fd >= 0 {
                 let interest = core
                     .host_interest(delivery.description)

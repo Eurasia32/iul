@@ -211,6 +211,58 @@ fn a_full_pipe_is_not_writable() {
     assert_eq!(w.poll(), POLL_ERR);
 }
 
+/// A poller that does what an epoll set does on being told: takes the pipe's
+/// lock to ask whether it is ready.
+struct Asks {
+    pipe: Arc<Pipe>,
+    told: std::sync::atomic::AtomicU32,
+    refused: std::sync::atomic::AtomicU32,
+}
+
+impl pollset::Watcher for Asks {
+    fn notify(&self, _key: u64, events: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.told.fetch_or(events, Relaxed);
+        self.refused.fetch_add(u32::from(self.pipe.inner.try_lock().is_none()), Relaxed);
+    }
+    fn detach(&self, _key: u64) {}
+}
+
+#[test]
+fn pollers_are_told_with_the_pipe_unlocked() {
+    // Every notification was made holding the lock, so a writer and an
+    // epoll_wait each held what the other was waiting for.
+    use std::sync::atomic::Ordering::Relaxed;
+    let (r, w) = pair();
+    let asks = Arc::new(Asks { pipe: r.pipe.clone(), told: 0.into(), refused: 0.into() });
+    let watcher: Arc<dyn pollset::Watcher> = asks.clone();
+    let list = Arc::new(Watchers::default());
+    {
+        let mut listed = list.watchers_locked();
+        assert!(listed.reserve(&watcher));
+        listed.commit(&watcher, 0);
+    }
+    r.watch(&list);
+    w.watch(&list);
+    let step = |what: &str, want: i32| {
+        assert_eq!(asks.told.swap(0, Relaxed), want as u32, "{what} tells the pollers");
+        assert_eq!(asks.refused.swap(0, Relaxed), 0, "{what} does so with the lock dropped");
+    };
+    write(&w, DEFAULT_CAPACITY);
+    step("a write", POLL_READ);
+    read(&r, 10);
+    step("a read", POLL_WRITE);
+    w.set_capacity(1 << 20, false);
+    step("growing", POLL_WRITE);
+    let r2 = r.clone();
+    drop(r);
+    step("a reader leaving another", 0);
+    drop(r2);
+    step("the last reader leaving", POLL_WRITE | POLL_ERR);
+    drop(w);
+    step("the last writer leaving", POLL_READ | POLL_HUP);
+}
+
 #[test]
 fn a_broken_write_end_with_room_is_writable_and_in_error() {
     // The one the first version got wrong, and the reason the two

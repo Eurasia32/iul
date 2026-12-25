@@ -98,6 +98,62 @@ mod reverse_edge {
         epoll_state_new().expect("an epoll state")
     }
 
+    /// A member that finalizes the way a description does: its last reference
+    /// tells the sets watching it that it has gone.
+    struct Closing {
+        list: Arc<Watchers>,
+        /// Another thread's reference, given up while the set is asking.
+        elsewhere: std::sync::Mutex<Option<Arc<Closing>>>,
+    }
+
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            poll_watchers_closed(&self.list);
+        }
+    }
+
+    impl Members for Closing {
+        type Member = Closing;
+
+        fn poll(member: &Closing) -> c_int {
+            member.elsewhere.lock().unwrap().take();
+            READ as c_int
+        }
+        fn host_fd(_: &Closing) -> c_int {
+            -1
+        }
+        fn is_socket(_: &Closing) -> bool {
+            false
+        }
+    }
+
+    /// The wait held the last reference to a member closed under it, and gave
+    /// it up holding the lock that finalizing the member takes: `epoll_wait`
+    /// stopped for ever, with every later `epoll_ctl` on the set behind it.
+    #[test]
+    fn a_member_closed_while_it_is_being_asked_is_finalized_after() {
+        let epoll = new_epoll();
+        let member = Arc::new(Closing { list: poll_watchers_new(), elsewhere: Default::default() });
+        // Registered while `elsewhere` is empty, so that adding it, which asks
+        // as well, does not already take it.
+        epoll_add::<Closing>(&epoll, None, &Arc::downgrade(&member), &member.list, 3, READ | ONESHOT, 7);
+        *member.elsewhere.lock().unwrap() = Some(Arc::clone(&member));
+        let gone = Arc::downgrade(&member);
+        drop(member);
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let waiter = Arc::clone(&epoll);
+        std::thread::spawn(move || {
+            let mut out = [Event { events: 0, _pad: 0, data: 0 }; 4];
+            let n = epoll_take_ready::<Closing>(&waiter, &mut out, std::time::Duration::ZERO);
+            done.send(n).ok();
+        });
+        let n = finished.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(n, Ok(1), "the wait returns, with the event it had read");
+        assert!(gone.upgrade().is_none(), "and the member is finalized");
+        assert_eq!(registrations(&epoll), 0, "which removed its registration");
+    }
+
     #[test]
     fn adding_a_member_records_the_set_in_its_reverse_edge() {
         let list = poll_watchers_new();

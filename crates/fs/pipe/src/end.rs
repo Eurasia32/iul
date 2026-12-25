@@ -54,8 +54,10 @@ impl End {
 
         // Room appeared, so a blocked writer can go and a poller on the write
         // end can be told. Both, not either: the waiter is on this object's
-        // condition and the poller is on the other description's list.
+        // condition and the poller is on the other description's list -- and
+        // the poller only once the lock is dropped; see [`Pipe::notify`].
         g.owner().notify(WRITABLE);
+        drop(g);
         self.pipe
             .notify(&self.pipe.write_watchers, POLL_WRITE as u32);
         give as isize
@@ -123,6 +125,7 @@ impl End {
         g.push(&buf[..put], packet);
 
         g.owner().notify(READABLE);
+        drop(g);
         self.pipe.notify(&self.pipe.read_watchers, POLL_READ as u32);
         put as isize
     }
@@ -222,6 +225,9 @@ impl End {
         g.capacity = size;
         if grew {
             g.owner().notify(WRITABLE);
+        }
+        drop(g);
+        if grew {
             self.pipe
                 .notify(&self.pipe.write_watchers, POLL_WRITE as u32);
         }
@@ -357,26 +363,35 @@ impl End {
         [(self.reading, &self.pipe.read_watchers), (self.writing, &self.pipe.write_watchers)]
     }
 
-    /// This description has gone.
+    /// This description has gone. The last one on its side is news for the
+    /// other: readers waiting for data get end-of-file instead, writers
+    /// `EPIPE`, and pollers of either hear about the hangup.
     pub(super) fn close(&self) {
-        let mut g = self.pipe.inner.lock();
-        if self.writing {
-            g.writers = g.writers.saturating_sub(1);
-            if g.writers == 0 {
-                // Readers waiting for data will get end-of-file instead, and
-                // pollers need to hear about the hangup.
+        let (mut no_writers, mut no_readers) = (false, false);
+        {
+            let mut g = self.pipe.inner.lock();
+            if self.writing {
+                g.writers = g.writers.saturating_sub(1);
+                no_writers = g.writers == 0;
+            }
+            if self.reading {
+                g.readers = g.readers.saturating_sub(1);
+                no_readers = g.readers == 0;
+            }
+            if no_writers {
                 g.owner().notify(READABLE);
-                self.pipe
-                    .notify(&self.pipe.read_watchers, (POLL_READ | POLL_HUP) as u32);
+            }
+            if no_readers {
+                g.owner().notify(WRITABLE);
             }
         }
-        if self.reading {
-            g.readers = g.readers.saturating_sub(1);
-            if g.readers == 0 {
-                g.owner().notify(WRITABLE);
-                self.pipe
-                    .notify(&self.pipe.write_watchers, (POLL_WRITE | POLL_ERR) as u32);
-            }
+        if no_writers {
+            self.pipe
+                .notify(&self.pipe.read_watchers, (POLL_READ | POLL_HUP) as u32);
+        }
+        if no_readers {
+            self.pipe
+                .notify(&self.pipe.write_watchers, (POLL_WRITE | POLL_ERR) as u32);
         }
     }
 }
