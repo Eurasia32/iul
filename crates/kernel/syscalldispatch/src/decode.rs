@@ -112,7 +112,14 @@ pub struct Fault {
     pub write: bool,
 }
 
-/// How many identical faults are allowed before the process is killed.
+/// How many times in a row one identical fault may be *recovered* before the
+/// recovery is taken to be getting nowhere and the guest is told instead.
+///
+/// It bounds this emulator's own recoveries and nothing else. Until 2026-12-25
+/// it counted every fault and ended the process with 139 at the 257th, so a
+/// guest whose handler recovers each time was killed for it: a Go server that
+/// `recover()`s the same nil dereference per request, a JVM's implicit null
+/// check. Linux does not count (`fault_repeat`).
 ///
 /// Lower below `0x1000`, which is null-dereference territory: no recovery ever
 /// loops there, so a fault that repeats is stuck by definition.
@@ -120,7 +127,8 @@ pub(crate) fn stuck_limit(pc: u64) -> u32 {
     if pc < 0x1000 { 16 } else { 256 }
 }
 
-/// The per-thread count of consecutive identical faults.
+/// The per-thread count of consecutive identical faults a recovery was tried
+/// for.
 #[derive(Default)]
 pub(crate) struct Stuck {
     at: Option<Fault>,
@@ -132,7 +140,7 @@ impl Stuck {
     /// a row, counting this one.
     pub(crate) fn saw(&mut self, f: Fault) -> u32 {
         if self.at == Some(f) {
-            self.count += 1;
+            self.count = self.count.saturating_add(1);
         } else {
             self.at = Some(f);
             self.count = 1;

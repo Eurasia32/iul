@@ -19,12 +19,13 @@ use taskview::ffi;
 
 use libc::c_int;
 
-pub use walk::{MAX_PATH, access};
+pub use walk::{MAX_PATH, ParentWrite, access, check_parent_writable};
 
-/// What `rmdir`'s last component is, before normalisation flattens it.
+/// What a path's last component is, before normalisation flattens it: Linux's
+/// `LAST_NORM`, `LAST_DOT`, `LAST_DOTDOT` and `LAST_ROOT`.
 ///
-/// Linux's `do_rmdir` looks at the parsed last component and refuses three of
-/// them outright:
+/// The calls that make, remove or rename a name refuse the last three, each
+/// with its own errno -- `do_rmdir`, for one:
 ///
 /// ```c
 /// switch (last_type) {
@@ -34,33 +35,26 @@ pub use walk::{MAX_PATH, access};
 /// }
 /// ```
 ///
-/// The check has to happen **before** the path is normalised, because that is
-/// exactly what makes it invisible: `dir/.` normalises to `dir`, and this
-/// kernel then removed `dir`. Measured — `rmdir("dir/.")` is `EINVAL` on a real
-/// arm64 kernel and removed the directory here.
-///
-/// 0 fine, -22 EINVAL (`.`), -39 ENOTEMPTY (`..`), -16 EBUSY (`/`).
-pub fn rmdir_last_component(path: &str) -> i32 {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return -16; // the root, however many slashes it was written with
-    }
-    match trimmed.rsplit('/').next() {
-        Some(".") => -22,
-        Some("..") => -39,
-        _ => 0,
-    }
+/// It is asked of the path as **written**, because normalising is exactly what
+/// makes it invisible: `dir/.` normalises to `dir`, and this kernel then
+/// removed `dir`, and renamed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Last {
+    Name,
+    Dot,
+    DotDot,
+    /// The root, however many slashes it was written with.
+    Root,
 }
 
-/// [`rmdir_last_component`] for the bytes a guest wrote.
-///
-/// It was `path_rmdir_last_component(*const c_char)` until 2026-09-29, an
-/// `unsafe fn` for the `CStr::from_ptr` its caller could do itself.
-pub fn rmdir_last_component_bytes(path: &[u8]) -> i32 {
-    match std::str::from_utf8(path) {
-        Ok(s) => rmdir_last_component(s),
-        // Not UTF-8, so it cannot be `.` or `..` either.
-        Err(_) => 0,
+/// The [`Last`] of a path as the guest wrote it. A trailing slash is not a
+/// component.
+pub fn last_component(path: &[u8]) -> Last {
+    match path.split(|&b| b == b'/').rfind(|c| !c.is_empty()) {
+        None => Last::Root,
+        Some(b".") => Last::Dot,
+        Some(b"..") => Last::DotDot,
+        Some(_) => Last::Name,
     }
 }
 
@@ -97,7 +91,13 @@ pub fn normalize_scoped(
     flags: c_int,
     scope: Scope,
 ) -> Result<Resolved, c_int> {
-    let follow = flags & ffi::N_SYMLINK_FOLLOW as c_int != 0;
+    let last = if flags & ffi::N_NAME as c_int != 0 {
+        walk::AtLast::Name
+    } else if flags & ffi::N_SYMLINK_FOLLOW as c_int != 0 {
+        walk::AtLast::Follow
+    } else {
+        walk::AtLast::Keep
+    };
     // Three flags rather than one, because the *existence* answer comes before
     // the permission one and that ordering is observable -- see ParentWrite.
     let parent_dir_write = if flags & ffi::N_PARENT_DIR_WRITE_CREATE as c_int != 0 {
@@ -109,7 +109,7 @@ pub fn normalize_scoped(
     } else {
         walk::ParentWrite::No
     };
-    let resolved = walk::resolve(at, root, input, follow, parent_dir_write, scope)?;
+    let resolved = walk::resolve(at, root, input, last, parent_dir_write, scope)?;
     // The walk keeps its own result inside MAX_PATH; the check is here because
     // a caller copies it into a buffer of that size.
     if resolved.path.len() >= MAX_PATH {
@@ -119,41 +119,31 @@ pub fn normalize_scoped(
 }
 
 #[cfg(test)]
-mod rmdir_tests {
+mod last_tests {
     use super::*;
 
-    // ------------------------------------------------- rmdir's last component
-
     #[test]
-    fn rmdir_refuses_dot_and_dotdot() {
-        // Measured: EINVAL and ENOTEMPTY on a real arm64 kernel. `dir/.`
-        // normalises to `dir`, so without this check the directory was removed.
-        assert_eq!(rmdir_last_component("dir/."), -22);
-        assert_eq!(rmdir_last_component("."), -22);
-        assert_eq!(rmdir_last_component("/a/b/."), -22);
-        assert_eq!(rmdir_last_component("dir/.."), -39);
-        assert_eq!(rmdir_last_component(".."), -39);
+    fn dot_and_dotdot_are_not_names() {
+        for p in [&b"dir/."[..], b".", b"/a/b/.", b"dir/./"] {
+            assert_eq!(last_component(p), Last::Dot, "{:?}", String::from_utf8_lossy(p));
+        }
+        for p in [&b"dir/.."[..], b"..", b"../"] {
+            assert_eq!(last_component(p), Last::DotDot, "{:?}", String::from_utf8_lossy(p));
+        }
     }
 
     #[test]
-    fn rmdir_refuses_the_root() {
-        assert_eq!(rmdir_last_component("/"), -16);
-        assert_eq!(rmdir_last_component("//"), -16);
-        assert_eq!(rmdir_last_component(""), -16);
+    fn slashes_alone_are_the_root() {
+        assert_eq!(last_component(b"/"), Last::Root);
+        assert_eq!(last_component(b"//"), Last::Root);
     }
 
     #[test]
-    fn an_ordinary_name_is_fine() {
-        assert_eq!(rmdir_last_component("dir"), 0);
-        assert_eq!(rmdir_last_component("/a/b/dir"), 0);
-        assert_eq!(
-            rmdir_last_component("dir/"),
-            0,
-            "a trailing slash is not a component"
-        );
-        // Names that merely begin with a dot are names.
-        assert_eq!(rmdir_last_component(".hidden"), 0);
-        assert_eq!(rmdir_last_component("..."), 0);
-        assert_eq!(rmdir_last_component("a/..b"), 0);
+    fn anything_else_is_a_name() {
+        // A trailing slash is not a component; a name that merely begins with
+        // a dot is a name; and a name is bytes.
+        for p in [&b"dir"[..], b"/a/b/dir", b"dir/", b".hidden", b"...", b"a/..b", b"\xff/\xfe"] {
+            assert_eq!(last_component(p), Last::Name, "{:?}", String::from_utf8_lossy(p));
+        }
     }
 }

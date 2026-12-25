@@ -189,6 +189,29 @@ impl QueueGuard<'_> {
         self.guard.table_mut()
     }
 
+    /// Force-queue a synchronous fault signal while this lock is already held:
+    /// if `sig` is blocked or ignored, restore `SIG_DFL` and unblock it before
+    /// queueing, returning `(arrival, is_default_handler)`.
+    pub fn force_arrive(
+        &mut self,
+        sig: c_int,
+        info: kernel_sigqueue::SigInfo,
+        blockable: bool,
+    ) -> (kernel_sigqueue::Arrival, bool) {
+        let mask = kernel_sigqueue::mask_of(sig);
+        let blocked = (self.queue().blocked() & mask) != 0;
+        let ignored = self.table().action(sig) == kernel_sigdisp::Action::Ignore;
+        if blocked || ignored {
+            self.table_mut().set(sig, Disposition::default());
+            let q = self.queue_mut();
+            let cur = q.blocked();
+            q.set_blocked(cur & !mask);
+        }
+        let unhandled = self.table().handler(sig) == kernel_sigdisp::SIG_DFL;
+        let arrival = self.queue_mut().arrive(sig, info, blockable);
+        (arrival, unhandled)
+    }
+
     /// [`SigHandGuard::wait`]. No reference from this guard can be alive
     /// across it.
     pub fn wait(&mut self, timeout: Option<core::time::Duration>) -> Woke {

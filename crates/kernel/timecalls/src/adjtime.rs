@@ -152,18 +152,27 @@ impl State {
     };
 
     /// The host's, converted: nanosecond fields to microseconds when the host
-    /// keeps nanoseconds, and `TIME_ERROR` whenever the host says it is not
+    /// keeps nanoseconds, and `TIME_ERROR` whenever the clock is not
     /// synchronised, which is Linux's rule for the return value.
+    ///
+    /// Both errors stop at `NTP_PHASE_LIMIT`, and a maximum error that reaches
+    /// past it means unsynchronised: `second_overflow` grows the one Linux
+    /// keeps and does exactly that. Darwin lets its own go on growing, so a Mac
+    /// that had not heard from a time server for a while told a guest more than
+    /// Linux can say (`clock2_probe`, on a CI runner).
     fn from_host(ret: i32, t: &libc::timex) -> State {
         let nano = t.status & STA_NANO != 0;
         let usec = |v: libc::c_long| if nano { v / 1000 } else { v };
-        let status = t.status & !STA_NANO;
+        let mut status = t.status & !STA_NANO;
+        if t.maxerror > NTP_PHASE_LIMIT {
+            status |= STA_UNSYNC;
+        }
         State {
             state: if status & STA_UNSYNC != 0 { TIME_ERROR } else { i64::from(ret) },
             offset: usec(t.offset),
             freq: t.freq,
-            maxerror: t.maxerror,
-            esterror: t.esterror,
+            maxerror: t.maxerror.clamp(0, NTP_PHASE_LIMIT),
+            esterror: t.esterror.clamp(0, NTP_PHASE_LIMIT),
             status,
             constant: t.constant,
             ppsfreq: t.ppsfreq,
@@ -264,6 +273,23 @@ mod tests {
         for modes in [0x0001, 0x0002, 0x0004, 0x0010, 0x0080, 0x0100, 0x1000, 0x2000, 0x4000, 1 << 30] {
             assert_eq!(read_only(modes), Err(Errno::EPERM), "modes {modes:#x}");
         }
+    }
+
+    /// A host whose error has grown past what Linux keeps reads as a clock
+    /// nothing has synchronised, whatever its status word says.
+    #[test]
+    fn a_host_error_past_the_limit_is_the_limit_and_unsynchronised() {
+        // SAFETY: integers; all zero is a valid `timex`.
+        let mut t: libc::timex = unsafe { std::mem::zeroed() };
+        t.maxerror = NTP_PHASE_LIMIT;
+        t.esterror = 500;
+        let s = State::from_host(0, &t);
+        assert_eq!((s.maxerror, s.esterror, s.status & STA_UNSYNC, s.state), (NTP_PHASE_LIMIT, 500, 0, 0));
+        t.maxerror = NTP_PHASE_LIMIT + 1;
+        t.esterror = 40 * NTP_PHASE_LIMIT;
+        let s = State::from_host(0, &t);
+        assert_eq!((s.maxerror, s.esterror), (NTP_PHASE_LIMIT, NTP_PHASE_LIMIT));
+        assert_eq!((s.status & STA_UNSYNC, s.state), (STA_UNSYNC, TIME_ERROR));
     }
 
     /// Every field lands at its offset, and the padding and `modes` are left

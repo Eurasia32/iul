@@ -222,7 +222,8 @@ unsafe fn seccomp_permits(
             b[24..28].copy_from_slice(&data.nr.to_le_bytes());
             b[28..32].copy_from_slice(&AUDIT_ARCH_AARCH64.to_le_bytes());
             let info = kernel_sigqueue::SigInfo::from_le_bytes(&b);
-            signaldeliver::deliver_signal(signaldeliver::Target::Me, SIGSYS, info);
+            // Linux's `force_sig_seccomp`: declined, it ends the process.
+            signaldeliver::force_deliver_signal(SIGSYS, info);
             false
         }
         // The last thread takes the process with it, with the status a
@@ -351,12 +352,15 @@ pub(super) fn after_syscall(num: u32) {
     }
     taskview::with_current_task(|t| t.syscall.leave());
 
-    // When the group last made real progress, for the futex-stall diagnostic.
+    // When the group last made real progress, for `IUL_IDLE_EXIT`'s valve in
+    // `crates/fs/poll`, which is off by default and the only reader. Written
+    // only when it is on: it is a clock read and a store to a word every
+    // thread of the group shares, on every syscall.
     //
     // Only for a **non-blocking** syscall. A blocking one that returns and
     // retries is not forward progress, and refreshing the timestamp for one
     // hides exactly the hang this is meant to find.
-    if !BLOCKING.contains(&num) {
+    if util_iulenv::env().idle_exit_secs > 0 && !BLOCKING.contains(&u64::from(num)) {
         let ns = util_timeabi::monotonic_ns();
         taskview::with_current_group(|g| g.last_progress_ns.store(ns, Ordering::Relaxed));
     }

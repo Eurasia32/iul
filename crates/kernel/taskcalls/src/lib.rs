@@ -388,22 +388,31 @@ pub fn take_current_mm() -> Option<std::sync::Arc<ffi::mm>> {
     .expect("an address space is taken from a task")
 }
 
-/// Wake whatever condition this task is parked on, if any.
+/// Wake whatever condition this task is parked on, or is about to park on, for
+/// a signal the caller has already recorded.
 ///
-/// The field's lock is held across the notify: `crates/util/waitfor`
-/// publishes the condition before it parks and clears it after it wakes, so
-/// while the lock is held a published condition is one the parked thread is
-/// still inside.
+/// The field's lock is held across each attempt, which is what keeps the
+/// condition live, and dropped between them: the thread needs it to take the
+/// record back. See [`waitfor::Parked::try_wake`] for why an attempt can come
+/// too early and why the next one does not have to wait long. With no record
+/// there is nothing to do -- the thread publishes one before it asks whether a
+/// signal is pending, so it has yet to ask and will find this one.
+///
+/// Called without sighand's lock, which that question takes.
 pub fn task_wake_waiting(task: &ffi::task) {
-    let parked = locks::locked!(&task.waiting_cond);
-    if let Some(cond) = *parked {
-        // SAFETY: live until its thread clears the field, which needs the
-        // lock `parked` holds.
-        waitfor::notify_all(unsafe { cond.as_ref() });
+    loop {
+        match &*locks::locked!(&task.waiting_cond) {
+            None => return,
+            // SAFETY: published, and its thread needs the lock held here to
+            // take it back.
+            Some(parked) if unsafe { parked.try_wake() } => return,
+            Some(_) => {}
+        }
+        std::thread::yield_now();
     }
 }
 
-/// Record that the calling thread has parked on `cond`, or (null) that it has
+/// Record what the calling thread is parked on, or (`None`) that it has
 /// woken — the other side of [`task_wake_waiting`], and the hook
 /// `crates/util/waitfor` calls at each end of a park.
 ///
@@ -416,17 +425,15 @@ pub fn task_wake_waiting(task: &ffi::task) {
 /// A host thread with no task records nothing, which is what the null check is.
 ///
 /// `None` is "no longer parked", which the hook used to spell as a null
-/// pointer. The field holds a `NonNull`, because it is published by the
-/// parking thread and read by another one, and a `&` cannot be carried across
-/// that.
+/// pointer.
 ///
 /// A park is also what `/proc` reports as asleep (`S`), so it sets `blocking`
 /// as the host sleeps (`nanosleep`, `poll`) do. Clearing it on wake inside a
 /// caller that set it too is right: the thread is running again.
-fn set_parked(cond: Option<&ffi::cond_t>) {
+fn set_parked(parked: Option<waitfor::Parked>) {
     taskview::with_current_task(|t| {
-        *locks::locked!(&t.waiting_cond) = cond.map(std::ptr::NonNull::from);
-        t.blocking.store(cond.is_some(), std::sync::atomic::Ordering::Relaxed);
+        t.blocking.store(parked.is_some(), std::sync::atomic::Ordering::Relaxed);
+        *locks::locked!(&t.waiting_cond) = parked;
     });
 }
 

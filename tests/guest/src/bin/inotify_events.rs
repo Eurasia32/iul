@@ -24,6 +24,8 @@ const IN_MOVED_FROM: u32 = 0x0000_0040;
 const IN_MOVED_TO: u32 = 0x0000_0080;
 const IN_CREATE: u32 = 0x0000_0100;
 const IN_DELETE: u32 = 0x0000_0200;
+const IN_DELETE_SELF: u32 = 0x0000_0400;
+const IN_MOVE_SELF: u32 = 0x0000_0800;
 const IN_ALL_EVENTS: u32 = 0x0000_0fff;
 const IN_IGNORED: u32 = 0x0000_8000;
 const IN_ISDIR: u32 = 0x4000_0000;
@@ -375,6 +377,162 @@ fn t_oneshot(h: &mut Harness, dir: &str) {
     sys::close(fd);
 }
 
+/// Everything a directory watcher acts on. Not the four about opening, reading
+/// and closing, which would bury the ones each case is about.
+const CHANGES: u32 =
+    IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
+
+/// Every watch that hears about one change, and in what order: the watched
+/// thing (`"."` is the directory), the mask, and the name.
+///
+/// The sequences are Linux 7.4's, measured by running this program there. A
+/// watch on a file hears that it was removed or moved, and the directory
+/// above it hears the name go: until 2026-12-25 it was the directory that was
+/// told `IN_DELETE_SELF`, with the file's name, and the file's own watch was
+/// told nothing.
+fn t_who_hears_what(h: &mut Harness, dir: &str) {
+    h.group("who-hears-what");
+    let top = format!("{dir}/seq");
+    let p = |name: &str| match name {
+        "." => top.clone(),
+        _ => format!("{top}/{name}"),
+    };
+    type Heard = (&'static str, u32, &'static str);
+    let mut case = |what: &str, watch: &[&'static str], act: &dyn Fn(), want: &[Heard]| {
+        // A fresh tree: two files of five bytes, a second name for one of
+        // them, and a directory with a file in it.
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(p("d")).unwrap();
+        for f in ["f", "g", "l1", "d/x"] {
+            std::fs::write(p(f), b"hello").unwrap();
+        }
+        std::fs::hard_link(p("l1"), p("l2")).unwrap();
+        let fd = init();
+        let wds: Vec<(i32, &'static str)> = watch.iter().map(|w| (add(fd, &p(w), CHANGES), *w)).collect();
+        act();
+        let named = |wd: i32| wds.iter().find(|w| w.0 == wd).map_or("?", |w| w.1);
+        let got: Vec<(&str, u32, String)> =
+            drain(fd).into_iter().map(|e| (named(e.wd), e.mask, e.name)).collect();
+        sys::close(fd);
+        let same = got.len() == want.len()
+            && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && g.1 == w.1 && g.2 == w.2);
+        let show = |e: &[(&str, u32, String)]| {
+            e.iter().map(|(w, m, n)| format!("{w}:{m:#x}:{n}")).collect::<Vec<_>>().join(" ")
+        };
+        let want: Vec<(&str, u32, String)> = want.iter().map(|w| (w.0, w.1, w.2.to_string())).collect();
+        check!(h, same, "{what}: heard [{}], wanted [{}]", show(&got), show(&want));
+    };
+    let c = |name: &str| guest_tests::cpath(&p(name));
+    let with_fd = |name: &str, flags: i32, f: &dyn Fn(i32)| {
+        let fd = sys::open(&p(name), flags, 0);
+        f(fd);
+        sys::close(fd);
+    };
+    const DIR: u32 = IN_ISDIR;
+
+    case("unlink(f)", &[".", "f"], &|| { sys::unlink(&p("f")); },
+         &[("f", IN_ATTRIB, ""), ("f", IN_DELETE_SELF, ""), ("f", IN_IGNORED, ""), (".", IN_DELETE, "f")]);
+    case("unlink of one name of two", &[".", "l1"], &|| { sys::unlink(&p("l1")); },
+         &[("l1", IN_ATTRIB, ""), (".", IN_DELETE, "l1")]);
+    case("rmdir(d)", &[".", "d"], &|| { sys::unlink(&p("d/x")); sys::rmdir(&p("d")); },
+         &[("d", IN_DELETE, "x"), ("d", IN_DELETE_SELF, ""), ("d", IN_IGNORED, ""), (".", IN_DELETE | DIR, "d")]);
+    case("rename(f, h)", &[".", "f"], &|| { sys::rename(&p("f"), &p("h")); },
+         &[(".", IN_MOVED_FROM, "f"), (".", IN_MOVED_TO, "h"), ("f", IN_MOVE_SELF, "")]);
+    case("rename(f, g), which was there", &[".", "f", "g"], &|| { sys::rename(&p("f"), &p("g")); },
+         &[(".", IN_MOVED_FROM, "f"), (".", IN_MOVED_TO, "g"), ("g", IN_ATTRIB, ""), ("f", IN_MOVE_SELF, ""),
+           ("g", IN_DELETE_SELF, ""), ("g", IN_IGNORED, "")]);
+    case("rename(d, e), a directory", &[".", "d", "d/x"], &|| { sys::rename(&p("d"), &p("e")); },
+         &[(".", IN_MOVED_FROM | DIR, "d"), (".", IN_MOVED_TO | DIR, "e"), ("d", IN_MOVE_SELF, "")]);
+    // A watch is on the thing and not on its name: it goes where that goes.
+    case("a write after the directory above moved", &["d", "d/x"], &|| {
+        sys::rename(&p("d"), &p("e"));
+        sys::truncate(&p("e/x"), 1);
+    }, &[("d", IN_MOVE_SELF, ""), ("d", IN_MODIFY, "x"), ("d/x", IN_MODIFY, "")]);
+    case("a new file where a moved one was", &["f"], &|| {
+        sys::rename(&p("f"), &p("h"));
+        sys::rename(&p("g"), &p("f"));
+        sys::truncate(&p("f"), 1);
+        sys::truncate(&p("h"), 1);
+    }, &[("f", IN_MOVE_SELF, ""), ("f", IN_MODIFY, "")]);
+    case("rename(f, f)", &[".", "f"], &|| { sys::rename(&p("f"), &p("f")); }, &[]);
+    case("rename between two names of one file", &[".", "l1"], &|| { sys::rename(&p("l1"), &p("l2")); }, &[]);
+    case("RENAME_EXCHANGE of a directory and a file", &[".", "d", "f"], &|| unsafe {
+        libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c("d").as_ptr(), libc::AT_FDCWD, c("f").as_ptr(), 2);
+    }, &[(".", IN_MOVED_FROM | DIR, "d"), (".", IN_MOVED_TO | DIR, "f"), ("d", IN_MOVE_SELF, ""),
+         (".", IN_MOVED_FROM, "f"), (".", IN_MOVED_TO, "d"), ("f", IN_MOVE_SELF, "")]);
+
+    case("link(f, k)", &[".", "f"], &|| { sys::link(&p("f"), &p("k")); },
+         &[("f", IN_ATTRIB, ""), (".", IN_CREATE, "k")]);
+    case("mkfifo", &["."], &|| { unsafe { libc::mkfifo(c("p").as_ptr(), 0o644) }; }, &[(".", IN_CREATE, "p")]);
+    case("symlink", &["."], &|| { sys::symlink("x", &p("s")); }, &[(".", IN_CREATE, "s")]);
+
+    let attrib: &[Heard] = &[(".", IN_ATTRIB, "f"), ("f", IN_ATTRIB, "")];
+    case("chmod", &[".", "f"], &|| { sys::chmod(&p("f"), 0o600); }, attrib);
+    case("chmod of a directory", &[".", "d"], &|| { sys::chmod(&p("d"), 0o700); },
+         &[(".", IN_ATTRIB | DIR, "d"), ("d", IN_ATTRIB | DIR, "")]);
+    case("utimensat", &[".", "f"], &|| { unsafe { libc::utimensat(libc::AT_FDCWD, c("f").as_ptr(), std::ptr::null(), 0) }; }, attrib);
+    case("setxattr", &[".", "f"], &|| {
+        unsafe { libc::setxattr(c("f").as_ptr(), c"user.a".as_ptr(), c"1".as_ptr().cast(), 1, 0) };
+    }, attrib);
+    case("fchmod of a descriptor open to read", &[".", "f"], &|| with_fd("f", libc::O_RDONLY, &|fd| {
+        unsafe { libc::fchmod(fd, 0o600) };
+    }), attrib);
+    case("futimens", &[".", "f"], &|| with_fd("f", libc::O_RDONLY, &|fd| {
+        unsafe { libc::futimens(fd, std::ptr::null()) };
+    }), attrib);
+    case("fsetxattr", &[".", "f"], &|| with_fd("f", libc::O_RDONLY, &|fd| {
+        unsafe { libc::fsetxattr(fd, c"user.a".as_ptr(), c"1".as_ptr().cast(), 1, 0) };
+    }), attrib);
+
+    let modify: &[Heard] = &[(".", IN_MODIFY, "f"), ("f", IN_MODIFY, "")];
+    case("truncate", &[".", "f"], &|| { sys::truncate(&p("f"), 0); }, modify);
+    case("truncate to the size it has", &[".", "f"], &|| { sys::truncate(&p("f"), 5); }, modify);
+    case("ftruncate", &[".", "f"], &|| with_fd("f", libc::O_RDWR, &|fd| { sys::ftruncate(fd, 0); }), modify);
+    case("open(O_TRUNC)", &[".", "f"], &|| with_fd("f", libc::O_WRONLY | libc::O_TRUNC, &|_| ()), modify);
+    case("pwrite", &[".", "f"], &|| with_fd("f", libc::O_RDWR, &|fd| {
+        unsafe { libc::pwrite(fd, c"z".as_ptr().cast(), 1, 0) };
+    }), modify);
+    case("a write of nothing", &[".", "f"], &|| with_fd("f", libc::O_RDWR, &|fd| { sys::write(fd, b""); }), &[]);
+    case("copy_file_range", &[".", "f"], &|| with_fd("f", libc::O_RDWR, &|out| with_fd("g", libc::O_RDONLY, &|src| unsafe {
+        libc::syscall(libc::SYS_copy_file_range, src, 0usize, out, 0usize, 5usize, 0u32);
+    })), modify);
+    case("sendfile", &[".", "f"], &|| with_fd("f", libc::O_RDWR, &|out| with_fd("g", libc::O_RDONLY, &|src| unsafe {
+        libc::sendfile(out, src, std::ptr::null_mut(), 5);
+    })), modify);
+
+    // A watch that did not ask to hear of the removal still ends with the file.
+    let other = std::cell::RefCell::new(Vec::new());
+    case("a file two instances watch", &["f"], &|| {
+        let fd = init();
+        add(fd, &p("f"), IN_MODIFY);
+        sys::unlink(&p("f"));
+        *other.borrow_mut() = drain(fd);
+        sys::close(fd);
+    }, &[("f", IN_ATTRIB, ""), ("f", IN_DELETE_SELF, ""), ("f", IN_IGNORED, "")]);
+    let other = other.into_inner();
+    check!(h, other.len() == 1 && other[0].mask == IN_IGNORED, "the one that asked for writes only: {other:?}");
+    let _ = std::fs::remove_dir_all(&top);
+
+    // The root directory is a directory. Its watch was kept under one spelling
+    // of the path and asked for under another.
+    let fd = init();
+    let wd = add(fd, "/", IN_CREATE | IN_DELETE);
+    sys::mkdir("/inoev_in_root", 0o755);
+    sys::rmdir("/inoev_in_root");
+    let got: Vec<_> = drain(fd).into_iter().filter(|e| e.name == "inoev_in_root").map(|e| (e.wd, e.mask)).collect();
+    check!(h, got == [(wd, IN_CREATE | IN_ISDIR), (wd, IN_DELETE | IN_ISDIR)], "in the root directory: {got:x?}");
+    sys::close(fd);
+
+    // Two names of one file are one thing to watch.
+    let (a, b) = (format!("{dir}/one"), format!("{dir}/two"));
+    let _ = std::fs::write(&a, b"x");
+    let _ = std::fs::remove_file(&b);
+    let _ = std::fs::hard_link(&a, &b);
+    let fd = init();
+    check!(h, add(fd, &a, IN_MODIFY) == add(fd, &b, IN_MODIFY), "a second name gets the same watch");
+    sys::close(fd);
+}
+
 fn t_poll(h: &mut Harness, dir: &str) {
     h.group("poll");
     let watched = format!("{dir}/polled");
@@ -415,6 +573,7 @@ fn main() {
     t_watch_management(&mut h, &dir);
     t_errors(&mut h, &dir);
     t_oneshot(&mut h, &dir);
+    t_who_hears_what(&mut h, &dir);
     t_poll(&mut h, &dir);
     std::process::exit(h.finish());
 }

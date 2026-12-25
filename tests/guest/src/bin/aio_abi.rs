@@ -417,8 +417,10 @@ fn signal_cases(h: &mut Harness) {
     SIGNALS.store(0, Ordering::SeqCst);
     alarm_ms(30);
     let t = Instant::now();
-    let r = pg(&[0, 120_000_000], usig.as_ptr() as i64, &mut ev);
-    check!(h, r == 0 && t.elapsed() >= Duration::from_millis(120), "the temporary mask holds SIGALRM off: {r}");
+    // Long after the alarm: macOS may run a 30 ms timer 85 ms late for a
+    // process at a background QoS, which a CI runner's are.
+    let r = pg(&[0, 400_000_000], usig.as_ptr() as i64, &mut ev);
+    check!(h, r == 0 && t.elapsed() >= Duration::from_millis(400), "the temporary mask holds SIGALRM off: {r}");
     check!(h, SIGNALS.load(Ordering::SeqCst) == 1, "and it is delivered once the mask is restored");
     let bad = [&raw mut mask as i64, 4];
     check!(h, pg(&[0, 0], bad.as_ptr() as i64, &mut ev) == EINVAL, "sigsetsize 4 is EINVAL");
