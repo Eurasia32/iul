@@ -423,8 +423,8 @@ Darwin)
     #
     # The helper is compiled here rather than borrowed from the host, and the
     # reason is specific: every binary in /bin and /usr/bin on Apple Silicon is
-    # arm64e, and an arm64e process cannot load a plain arm64 dylib -- dyld
-    # refuses with "incompatible architecture" and kills it. Homebrew binaries
+    # arm64e, and an arm64e process cannot load a plain arm64 dylib, so the
+    # engine starts one without it (offloadexec's slices.rs). Homebrew binaries
     # are arm64 and would work, and are not something a CI runner has.
     helper="$SCRATCH_HOST/catfile"
     if cc -O0 -o "$helper" -x c - <<'EOF' 2>/dev/null
