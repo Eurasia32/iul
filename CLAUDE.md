@@ -28,8 +28,10 @@ from the stream and owns the only segfault exit (`fault_code_pc`, the real fault
 before taking it off the hot path. What is left may then move into `global_asm!`/`naked_asm!`, so
 offsets come from `offset_of!` as `const` operands instead of `cpu-offsets.h`. The helper is
 `slow_call` (`emu_abi::SlowFn`, `Gen::slow_call`); atomics, LDXP/STXP/CASP, LD2-4/ST2-4,
-IC IVAU, the crypto/TBL group and the vector immediate shifts run through it (2026-10-17).
-STXR stays in assembly: through `slow_call` it cost 6.5% on `atomic_bench`.
+IC IVAU and the crypto/TBL group run through it (2026-10-17). STXR stays in assembly: through
+`slow_call` it cost 6.5% on `atomic_bench`. The vector immediate shifts came back on 2026-12-25:
+through `slow_call` `USHR .4S` took 10.0 ns against 1.7 for a gadget around the host's `USHL`,
+and ChaCha20's double round 3.8 times as long (`gadget_bench`, M1, nine interleaved rounds).
 
 **Deliverable.** `.github/workflows/static-libs.yml` builds `libiul.a` for `iphoneos` and
 `iphonesimulator` when a `vX.Y.Z` tag is pushed and publishes them, with `iul.h`, as that
