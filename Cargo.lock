@@ -1070,6 +1070,7 @@ dependencies = [
  "util-hostsig",
  "util-iulenv",
  "util-locks",
+ "util-mempressure",
 ]
 
 [[package]]
@@ -2792,6 +2793,10 @@ dependencies = [
  "libc",
  "util-fifo",
 ]
+
+[[package]]
+name = "util-mempressure"
+version = "0.1.2"
 
 [[package]]
 name = "util-plain"

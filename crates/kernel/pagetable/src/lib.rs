@@ -58,7 +58,7 @@ use taskview::ffi;
 pub mod anonbudget;
 mod copies;
 mod eof;
-pub use eof::file_shrunk;
+pub use eof::{file_shrunk, give_back};
 pub mod fault;
 
 mod entry;

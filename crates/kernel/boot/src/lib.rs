@@ -199,6 +199,10 @@ pub fn install_run_hooks() {
     // untestable: a run with no self-modifying code reports zero whether the
     // install happened or not, so deleting it would be silent.
     asbestos_diag::set_wx_clears_counter(&pagetable::fault::ST_WX_CLEARS);
+    // What the host is given back when it is short: `crates/util/mempressure`.
+    util_mempressure::on_shortage(|| {
+        pagetable::give_back();
+    });
     // And a sixth: the calling thread's guest pid, which `crates/util/locks`
     // puts in every `lock_t` under `-DLOCK_DEBUG=1` and two `asbestos` crates
     // put in a trace line. All three are below `kernel` and the answer is a

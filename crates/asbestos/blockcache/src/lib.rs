@@ -266,6 +266,25 @@ impl Asbestos {
         }
     }
 
+    /// Free every block, if no thread is inside one, and answer how many bytes that was: for
+    /// a host that is short of memory. The next branch finds nothing and compiles what it
+    /// needs.
+    ///
+    /// The write side of `jetsam_lock`, as in [`Asbestos::collect_jetsam`], and for its
+    /// reason. A thread that comes in after this empties its own caches first, for the
+    /// generation has moved. A page stays marked for a block it had, which costs the next
+    /// store to it one look.
+    pub fn give_back(&self) -> usize {
+        let Some(_quiet) = locks::write_tryguard!(&self.jetsam_lock) else {
+            return 0;
+        };
+        let mut cache = self.cache();
+        self.invalidate_gen.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the write side of `jetsam_lock` is held, so no thread is inside a block,
+        // and each looks at the generation before it uses a pointer it kept.
+        unsafe { cache.give_back() }
+    }
+
     /// Free the blocks waiting to be freed, if this thread is the one that
     /// gets to.
     ///
@@ -415,6 +434,44 @@ mod tests {
         assert!(!asb.page_has_blocks(1), "and the block went");
         assert_eq!(asb.invalidate_gen.load(Ordering::Relaxed), 1);
         asb.collect_jetsam();
+        unsafe { Asbestos::free(a) };
+    }
+
+    /// Everything goes, retired blocks and the room for them as well, and what is compiled
+    /// next is found. Unless a thread is inside a block, or may be.
+    #[test]
+    fn a_host_that_is_short_gets_every_block_that_nobody_runs() {
+        let a = Asbestos::create(std::ptr::null_mut());
+        // SAFETY: just made, freed below.
+        let asb = unsafe { Asbestos::of(a) }.unwrap();
+        let fill = || {
+            let mut cache = asb.cache();
+            for at in 0..3000 {
+                // SAFETY: a block nothing else has.
+                unsafe { cache.insert(block(0x1000 + at * 16, 0x1003 + at * 16)) };
+            }
+        };
+        fill();
+        asb.invalidate_page(1);
+        locks::wrlock::read_lock(&asb.jetsam_lock);
+        assert_eq!(asb.give_back(), 0, "a thread is in the JIT");
+        assert!(!asb.cache().lookup(0x2000).is_null());
+        // SAFETY: taken above.
+        unsafe { locks::wrlock::read_unlock(&asb.jetsam_lock) };
+
+        let generation = asb.invalidate_gen.load(Ordering::Relaxed);
+        let blocks = asb.cache().size().0;
+        assert!(asb.give_back() >= blocks * (size_of::<Block>() + 8 * 8 + 48));
+        assert_ne!(asb.invalidate_gen.load(Ordering::Relaxed), generation, "every thread drops what it kept");
+        assert_eq!(asb.cache().size(), (0, 0));
+        assert!(!asb.cache().has_jetsam() && asb.cache().lookup(0x2000).is_null());
+        assert!((0..1024).all(|page| !asb.page_has_blocks(page)));
+
+        fill();
+        assert!(!asb.cache().lookup(0x2000).is_null() && asb.page_has_blocks(2));
+        asb.invalidate_page(2);
+        assert!(asb.cache().lookup(0x2000).is_null());
+        // SAFETY: nothing runs.
         unsafe { Asbestos::free(a) };
     }
 

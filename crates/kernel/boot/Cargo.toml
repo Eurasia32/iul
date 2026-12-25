@@ -13,6 +13,7 @@ crate-type = ["rlib"]
 util-locks = { path = "../../util/locks" }
 util-errno = { path = "../../util/errno" }
 util-hostsig = { path = "../../util/hostsig" }
+util-mempressure = { path = "../../util/mempressure" }
 # `realfs_fdops`, which this used to reach through a bindgen-generated
 # `extern "C" { static realfs_fdops }` -- a dependency edge cargo could not
 # see. realfs does not depend on this crate, so the edge is a plain one.

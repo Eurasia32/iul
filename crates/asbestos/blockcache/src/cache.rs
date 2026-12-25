@@ -436,6 +436,22 @@ impl Cache {
         }
     }
 
+    /// Free every block, retired or not, and begin again as small as at first. Answers how
+    /// many bytes they and what is kept of them were.
+    ///
+    /// # Safety
+    /// Nothing is executing any of them, or has a pointer to one that it does not check
+    /// against the generation first.
+    pub(super) unsafe fn give_back(&mut self) -> usize {
+        let blocks = self.count * size_of::<Block>() + self.mem_used * size_of::<u64>();
+        let kept = self.nodes.capacity() * size_of::<Node>() + self.by_addr.len() * size_of::<u32>();
+        let mut fresh = Cache::new();
+        fresh.occupied = self.occupancy();
+        // The drop frees them, and says that no page has any.
+        drop(std::mem::replace(self, fresh));
+        blocks + kept
+    }
+
     /// Patch `from`'s exit to jump straight into `to`, for each of the two
     /// slots that still holds `to`'s *address*.
     ///
