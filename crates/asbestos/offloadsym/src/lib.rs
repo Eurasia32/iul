@@ -16,9 +16,13 @@
 //! faults answers false rather than trapping.
 //!
 //! A registration names a binary basename and a symbol. `addr_hint` is a fixed
-//! guest entry address for the no-ASLR case; zero means "resolve by name
-//! later", which the loader does through `native_offload_bind_symbol` when a
-//! matching binary maps a matching symbol. Binding is idempotent.
+//! guest entry address for the no-ASLR case; zero means "not known yet", and
+//! matches nothing until `native_offload_bind_symbol` gives it one. **That is the
+//! embedder's to call**: nothing here reads a symbol table. Binding is
+//! idempotent.
+//!
+//! An address is matched whatever process is running, which is right for code
+//! that is at one address in every program that has it, and wrong for the rest.
 //!
 //! The dispatch hook is called from the dispatch loop with the current guest
 //! pc and answers whether a handler fired — cheap on the common miss, which is
@@ -88,10 +92,9 @@ pub type Handler = unsafe extern "C" fn(*mut ffi::nsym_ctx, *mut c_void) -> c_in
 /// symbol's address depends on where its binary maps, so a registration made
 /// before the load is bound afterwards by [`native_offload_bind_symbol`].
 struct Target {
-    /// `""` for none. `&'static` because the C contract says the strings
-    /// outlive the process; read once, at registration, where that contract
-    /// is the caller's -- it was a `usize` re-read through `CStr::from_ptr` in
-    /// an `unsafe` block at every comparison and report until 2026-10-01.
+    /// `""` for none. A copy made at registration and never freed, as the
+    /// entry is not. It was the caller's own string until 2026-12-25, on a
+    /// condition `iul.h` did not state.
     binary: &'static str,
     symbol: &'static str,
     handler: Handler,
@@ -218,12 +221,10 @@ unsafe fn chunked(
 
 /// Register `(binary, symbol) -> handler`. The id, or -1 if the table is full.
 ///
-/// The strings are **not copied**: they belong to the caller and must outlive
-/// the process, which is what the header says and what an embedder registering
-/// literals does.
+/// The strings are copied.
 ///
 /// # Safety
-/// `binary` and `symbol` are NUL-terminated and static.
+/// `binary` and `symbol` are each null or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_add_symbol(
     binary: *const c_char,
@@ -231,7 +232,7 @@ pub unsafe extern "C" fn native_offload_add_symbol(
     handler: Option<Handler>,
     user: *mut c_void,
 ) -> c_int {
-    // SAFETY: the caller's contract -- NUL-terminated and static.
+    // SAFETY: the caller's contract.
     add(unsafe { name(binary) }, unsafe { name(symbol) }, 0, handler, user)
 }
 
@@ -253,8 +254,8 @@ pub unsafe extern "C" fn native_offload_add_symbol_hinted(
 }
 
 fn add(
-    binary: &'static str,
-    symbol: &'static str,
+    binary: &str,
+    symbol: &str,
     addr: u64,
     handler: Option<Handler>,
     user: *mut c_void,
@@ -262,9 +263,10 @@ fn add(
     let Some(handler) = handler else {
         return -1;
     };
+    let keep = |s: &str| &*Box::leak(Box::<str>::from(s));
     let target = Target {
-        binary,
-        symbol,
+        binary: keep(binary),
+        symbol: keep(symbol),
         handler,
         user: user as usize,
         addr: AtomicU64::new(addr),
@@ -273,37 +275,41 @@ fn add(
     TABLE.push(target).map_or(-1, |id| id as c_int)
 }
 
-/// Bind every unbound registration of `symbol` to the address the loader found
-/// it at. Idempotent: an entry that already has an address is left alone.
+/// Bind every unbound registration of `symbol` to `addr`, and answer how many
+/// there were. Idempotent: an entry that already has an address is left alone,
+/// and is not counted.
 ///
 /// A null `binary` matches any, which is how a caller that knows only the
 /// symbol name binds it.
 ///
+/// It answered nothing until 2026-12-25, where `iul.h` declares an `int`, so an
+/// embedder that looked read whatever was in the register.
+///
 /// # Safety
-/// `symbol` is NUL-terminated.
+/// `binary` is null or NUL-terminated, and `symbol` is NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_bind_symbol(
     binary: *const c_char,
     symbol: *const c_char,
     addr: u64,
-) {
-    let want = unsafe { name(symbol) };
-    let want_binary = unsafe { name(binary) };
-    for t in TABLE.iter() {
-        if t.addr.load(Ordering::Relaxed) != 0 {
-            continue;
-        }
-        if !want_binary.is_empty()
-            && !t.binary.is_empty()
-            && t.binary != want_binary
-        {
-            continue;
-        }
-        if t.symbol != want {
-            continue;
-        }
-        t.addr.store(addr, Ordering::Release);
+) -> c_int {
+    // 0 is a registration with no address yet.
+    if addr == 0 {
+        return 0;
     }
+    // SAFETY: the caller's contract.
+    let (want_binary, want) = unsafe { (name(binary), name(symbol)) };
+    let either = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
+    let mut bound = 0;
+    for t in TABLE.iter() {
+        if t.symbol == want
+            && either(t.binary, want_binary)
+            && t.addr.compare_exchange(0, addr, Ordering::Release, Ordering::Relaxed).is_ok()
+        {
+            bound += 1;
+        }
+    }
+    bound
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +347,11 @@ pub unsafe fn native_offload_sym_dispatch(
     cpu: *mut ffi::cpu_state,
     tlb: *mut ffi::tlb,
 ) -> bool {
+    // What a registration waiting for its address has for one. A guest that
+    // calls a null pointer is to fault, and ran the first such handler instead.
+    if pc == 0 {
+        return false;
+    }
     for t in TABLE.iter() {
         if t.addr.load(Ordering::Acquire) != pc {
             continue;
@@ -382,13 +393,55 @@ pub unsafe fn native_offload_sym_dispatch(
 mod tests {
     use super::*;
 
+    unsafe extern "C" fn answers_42(ctx: *mut ffi::nsym_ctx, _: *mut c_void) -> c_int {
+        // SAFETY: the dispatch's context.
+        unsafe { nsym_set_ret(ctx, 42) };
+        result::HANDLED
+    }
+
+    /// `x0` and the pc after the dispatch, if a handler ran at `pc`.
+    fn dispatch(pc: u64) -> Option<(u64, u64)> {
+        let mut cpu = ffi::cpu_state { pc, ..Default::default() };
+        cpu.regs[30] = 0x9000;
+        // SAFETY: a register file of this test's, and a handler that asks the
+        // TLB for nothing.
+        let ran = unsafe { native_offload_sym_dispatch(pc, &raw mut cpu, std::ptr::null_mut()) };
+        ran.then_some((cpu.regs[0], cpu.pc))
+    }
+
+    /// The whole life of a registration, in one test because the table is the
+    /// process's and only grows.
     #[test]
-    fn nothing_is_registered_by_default() {
+    fn a_registration_runs_at_its_address_once_it_has_one() {
         // The gate is "registered", with no environment variable and no build
         // flag, because there is no case where being on is worse than being
         // off: an unmatched pc runs the guest's code and so does a handler
         // that declines.
         assert!(TABLE.is_empty());
+
+        let (mut binary, mut symbol) = (*b"libc.so\0", *b"memcpy\0");
+        let ptr = |s: &[u8]| s.as_ptr().cast::<c_char>();
+        // SAFETY: NUL-terminated, here and below.
+        let id = unsafe {
+            native_offload_add_symbol(ptr(&binary), ptr(&symbol), Some(answers_42), std::ptr::null_mut())
+        };
+        assert_eq!(id, 0);
+        // The names were this caller's, and it has other uses for them.
+        binary[..7].fill(b'x');
+        symbol[..6].fill(b'x');
+
+        assert_eq!(dispatch(0), None, "a call through a null pointer is not a call of it");
+        let bind = |b: Option<&CStr>, s: &CStr, addr| unsafe {
+            native_offload_bind_symbol(b.map_or(std::ptr::null(), CStr::as_ptr), s.as_ptr(), addr)
+        };
+        assert_eq!(bind(Some(c"libm.so"), c"memcpy", 0x4000), 0, "another binary's");
+        assert_eq!(bind(None, c"memset", 0x4000), 0, "another symbol");
+        assert_eq!(dispatch(0x4000), None);
+        assert_eq!(bind(Some(c"libc.so"), c"memcpy", 0x4000), 1);
+        assert_eq!(bind(None, c"memcpy", 0x5000), 0, "it has an address");
+
+        assert_eq!(dispatch(0x4000), Some((42, 0x9000)), "and goes back to the link register");
+        assert_eq!(dispatch(0x5000), None);
     }
 
     #[test]

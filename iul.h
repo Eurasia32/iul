@@ -461,6 +461,8 @@ int native_offload_add(const char *spec);
  *         return NSYM_HANDLED;
  *     }
  *     native_offload_add_symbol("libc.so", "memcpy", my_memcpy, NULL);
+ *     // ... and once it is known where memcpy is:
+ *     native_offload_bind_symbol("libc.so", "memcpy", address);
  *
  * The context wraps the guest CPU and its TLB. Arguments follow AAPCS64 —
  * integers in x0..x7, the return value in x0 — and every memory access is a
@@ -472,16 +474,24 @@ struct nsym_ctx;
 enum nsym_result { NSYM_HANDLED = 0, NSYM_DECLINED = 1 };
 typedef enum nsym_result (*nsym_handler)(struct nsym_ctx *ctx, void *user);
 
-/* Register by name, to be bound when the loader maps a matching binary.
- * Answers an id >= 0, or -1. */
+/* Register by name, to be bound with `native_offload_bind_symbol`: until it has
+ * an address a registration matches nothing. Nothing in the engine binds one --
+ * this said that the loader did, until 2026-12-25 -- so the embedder has to know
+ * the address. Answers an id >= 0, or -1. The names are copied, here and in the
+ * three below; they were kept as given until 2026-12-25. */
 int native_offload_add_symbol(const char *binary, const char *symbol,
         nsym_handler handler, void *user);
 /* The same with the entry address already known, which it is when the guest is
- * loaded without ASLR. Prefer add_symbol followed by bind_symbol wherever
- * symbol resolution is available. */
+ * loaded without ASLR.
+ *
+ * **An address is matched in every guest process**, whatever program that
+ * process is running. Give one that holds this function wherever it holds code
+ * at all: a program with something else there runs the handler instead of it. */
 int native_offload_add_symbol_hinted(const char *binary, const char *symbol,
         addr_t guest_addr, nsym_handler handler, void *user);
-/* Bind a registration to a runtime entry address. Idempotent. */
+/* Bind the registrations of `symbol` in `binary` -- in any, for NULL -- that
+ * have no address yet, and answer how many there were. Idempotent. It answered
+ * whatever was in the register until 2026-12-25. */
 int native_offload_bind_symbol(const char *binary, const char *symbol, addr_t guest_addr);
 
 uint64_t nsym_arg(struct nsym_ctx *ctx, int n);
