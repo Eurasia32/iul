@@ -400,6 +400,12 @@ pub struct fiber_frame {
     /// vector registers are.
     pub vector_temp: [u64; 2usize],
     pub ret_cache: [std::ffi::c_long; 4096usize],
+    /// Which address space's blocks `ret_cache` points into, [`mmu::space`], and that
+    /// space's count of invalidations when they were last known to be there. Zero in a
+    /// frame that has not run. The frame's own and not the table's: a thread has a frame
+    /// for each guest function that a prebuilt one calls, and one table for all of them.
+    pub ret_cache_space: u64,
+    pub ret_cache_gen: std::ffi::c_uint,
 }
 
 impl fiber_frame {
@@ -414,7 +420,7 @@ impl fiber_frame {
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_frame>() == 33760,
+        std::mem::size_of::<fiber_frame>() == 33776,
         "Size of fiber_frame"
     );
     assert!(

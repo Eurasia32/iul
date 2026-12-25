@@ -131,21 +131,46 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Has the cache been invalidated since this thread's slots were filled?
+    /// Has the cache been invalidated since this thread's slots were filled, or this
+    /// frame's return targets?
+    ///
+    /// Asked of both. The table's stamp spoke for the frame until 2026-12-26, and a guest
+    /// function that a prebuilt one calls runs on a frame of its own: whichever of the two
+    /// ran first after an invalidation put the stamp right, and the other went on to
+    /// return into blocks that had been freed.
     #[inline]
     fn block_cache_stale(&self) -> bool {
+        let now = self.asbestos.invalidate_gen.load(Ordering::Relaxed);
         // SAFETY: `new`'s contract.
-        unsafe { (*self.tlb).block_cache_gen != self.asbestos.invalidate_gen.load(Ordering::Relaxed) }
+        unsafe { (*self.tlb).block_cache_gen != now || !self.ret_cache_is_of(now) }
     }
 
-    /// Throw away everything that describes blocks: the per-thread cache and
-    /// the frame's return targets, which hold pointers into block code.
-    fn drop_block_caches(&self) {
+    /// Whether the frame's return targets are blocks of this address space, as of its
+    /// invalidation `now`.
+    #[inline]
+    fn ret_cache_is_of(&self, now: u32) -> bool {
+        // SAFETY: `new`'s contract.
+        unsafe { (*self.frame).ret_cache_gen == now && (*self.frame).ret_cache_space == (*self.tlb).space }
+    }
+
+    /// Throw away what describes blocks that may be gone: the per-thread cache, or the
+    /// frame's return targets, which hold pointers into block code, or both.
+    fn drop_stale_blocks(&self) {
+        let now = self.asbestos.invalidate_gen.load(Ordering::Relaxed);
         // SAFETY: `new`'s contract.
         unsafe {
-            (*self.tlb).block_cache.fill(std::ptr::null_mut());
-            (*self.tlb).block_cache_gen = self.asbestos.invalidate_gen.load(Ordering::Relaxed);
-            (*self.frame).ret_cache.fill(0);
+            if (*self.tlb).block_cache_gen != now {
+                (*self.tlb).block_cache.fill(std::ptr::null_mut());
+                (*self.tlb).block_cache_gen = now;
+            }
+            if !self.ret_cache_is_of(now) {
+                // One that has not run is still the zeroes it was made of.
+                if (*self.frame).ret_cache_space != 0 {
+                    self.clear_ret_cache();
+                }
+                (*self.frame).ret_cache_space = (*self.tlb).space;
+                (*self.frame).ret_cache_gen = now;
+            }
         }
     }
 
@@ -153,8 +178,11 @@ impl<'a> Run<'a> {
     /// here pointed at memory that is not there.
     fn drop_everything(&self) {
         // SAFETY: `new`'s contract.
-        unsafe { emu_tlb::tlb_flush(self.tlb) };
-        self.drop_block_caches();
+        unsafe {
+            emu_tlb::tlb_flush(self.tlb);
+            (*self.tlb).block_cache.fill(std::ptr::null_mut());
+        }
+        self.clear_ret_cache();
         self.set_last_block(std::ptr::null_mut());
     }
 
@@ -523,9 +551,6 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
 
     // SAFETY: the caller's contract, and `frame` is this thread's.
     let run = unsafe { Run::new(cpu, tlb, asbestos, frame) };
-    if run.block_cache_stale() {
-        run.drop_block_caches();
-    }
     run.set_last_block(std::ptr::null_mut());
     // SAFETY: both this thread's, and no gadget is running.
     unsafe { ffi::copy_state(&raw mut (*frame).cpu, cpu) };
@@ -537,10 +562,10 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
     let mut quantum_start = run.cycle();
 
     while interrupt == INT_NONE {
-        // Inside the loop and not only at entry: an invalidation can land
+        // Each time round and not only at first: an invalidation can land
         // between two `fiber_enter` calls.
         if run.block_cache_stale() {
-            run.drop_block_caches();
+            run.drop_stale_blocks();
         }
 
         let ip = run.pc();
@@ -729,6 +754,8 @@ mod tests {
         unsafe {
             emu_tlb::tlb_refresh(tlb, &raw mut mmu);
             let run = Run::new(&raw mut cpu, tlb, Asbestos::of(jit).unwrap(), &raw mut *frame);
+            // As the loop does, before anything is run.
+            run.drop_stale_blocks();
             f(&run, &mmu);
             run.leave(INT_NONE);
             emu_tlb::tlb_free(tlb);
@@ -801,10 +828,51 @@ mod tests {
 
             run.asbestos.invalidate_gen.fetch_add(1, Ordering::Relaxed);
             assert!(run.block_cache_stale());
-            run.drop_block_caches();
+            run.drop_stale_blocks();
             assert!(run.cached(0x1000).is_null());
             // SAFETY: as above.
             assert_eq!(unsafe { (*frame).ret_cache[3] }, 0);
+        });
+    }
+
+    /// A thread has one table and a frame for each guest function that a prebuilt one
+    /// calls. An invalidation seen on one of them says nothing about the others.
+    #[test]
+    fn a_frame_answers_for_its_own_return_targets() {
+        with_run(emu_tlb::next_generation(), |outer, _| {
+            let (mut cpu, mut other) = (Cpu::default(), Frame::new_boxed());
+            // SAFETY: this thread's, and left before `with_run`'s are freed. The lock is
+            // taken for reading a second time, as a nested quantum takes it.
+            let nested = unsafe { Run::new(&raw mut cpu, outer.tlb, outer.asbestos, &raw mut *other) };
+            assert!(!outer.block_cache_stale());
+            nested.drop_stale_blocks();
+            for (first, second) in [(outer, &nested), (&nested, outer)] {
+                // SAFETY: the quantum's frames, with no gadget running.
+                unsafe {
+                    (*first.frame).ret_cache[3] = 1;
+                    (*second.frame).ret_cache[3] = 1;
+                }
+                outer.asbestos.invalidate_gen.fetch_add(1, Ordering::Relaxed);
+                for run in [first, second] {
+                    assert!(run.block_cache_stale());
+                    run.drop_stale_blocks();
+                    assert!(!run.block_cache_stale());
+                    // SAFETY: as above.
+                    assert_eq!(unsafe { (*run.frame).ret_cache[3] }, 0);
+                }
+            }
+
+            // Nor does the count of one address space about the blocks of another.
+            // SAFETY: as above.
+            unsafe {
+                (*nested.frame).ret_cache[3] = 1;
+                (*nested.frame).ret_cache_space += 1;
+            }
+            assert!(nested.block_cache_stale() && !outer.block_cache_stale());
+            nested.drop_stale_blocks();
+            // SAFETY: as above.
+            assert_eq!(unsafe { (*nested.frame).ret_cache[3] }, 0);
+            nested.leave(INT_NONE);
         });
     }
 
