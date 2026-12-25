@@ -3,21 +3,9 @@
 //! Each of these ends the block, because the second instruction is a branch —
 //! so a fusion is not just fewer gadgets but one fewer dispatch through the
 //! interpreter's loop, which is where the saving is.
-//!
-//! # The shape they all share
-//!
-//! A fused branch emits **four** words: the gadget, its operands, the target
-//! and the fallthrough. The last two are addresses with bit 63 set, which is
-//! how the dispatch loop tells an unchained slot from a code pointer — the
-//! block cache overwrites them with real pointers when it chains, and
-//! `Gen::set_jump_slots` records where they are so it can find them.
-//!
-//! Getting the slot indices wrong patches the wrong word, which is a jump into
-//! the middle of an operand, so they are recorded by the one helper that
-//! emitted them rather than by the caller counting.
 
-use crate::gadgets;
-use crate::{BLOCK_ENDS, Gadget, Gen, decode};
+use crate::gadgets::{self, *};
+use crate::{Gadget, Gen, decode, slot};
 
 /// The `B.cond` encoding, and the condition it carries.
 ///
@@ -28,91 +16,49 @@ pub fn bcond(insn: u32) -> Option<u32> {
         return None;
     }
     let cond = insn & 0xf;
-    // `AL` and `NV` are not worth fusing: the branch is unconditional and the
-    // tables are fourteen long, so this is also what keeps the index in range.
+    // `AL` and `NV` are not conditions, and have no gadget here.
     (cond < 14).then_some(cond)
 }
 
-/// Emit a fused conditional branch: the gadget, its operands, and the two
-/// destinations, then end the block.
+/// End the block on the `B.cond` at `at`, if there is one: `None` if that is
+/// something else, or a condition `gadgets` has nothing for, and the caller
+/// compiles the instructions one by one.
 ///
-/// `at` is where the `B.cond` was, because its offset is relative to itself
-/// and the caller has already consumed it.
-fn branch(g: &mut Gen, gadget: Gadget, operands: &[u64], at: u64, br: u32) -> i32 {
-    let target = at.wrapping_add(decode::branch_imm19(br) as u64);
-    g.gadget(gadget);
-    for &w in operands {
-        g.emit(w);
-    }
-    // Bit 63 marks an address the loop must still resolve; a chained slot
-    // holds a code pointer instead.
-    g.emit(target | (1 << 63));
-    g.emit(g.ip() | (1 << 63));
-    g.set_jump_slots();
-    BLOCK_ENDS
+/// `at` is where the branch is, and everything up to it is what `operands` say.
+fn branch(g: &mut Gen, at: u64, gadgets: impl Fn(usize) -> Option<Gadget>, operands: &[u64]) -> Option<i32> {
+    let insn = g.peek_at(at)?;
+    let cond = bcond(insn)?;
+    let taken = at.wrapping_add(decode::branch_imm19(insn) as u64);
+    let end = g.on_condition(gadgets, cond, operands, taken, at + 4)?;
+    g.consume((at + 4 - g.ip()) / 4);
+    Some(end)
 }
 
-/// `CMP`/`SUBS` with an immediate, followed by `B.cond`.
+/// `SUBS` with an immediate, or `ADDS` with a negative one, or either with no
+/// result (`CMP`, `CMN`), followed by `B.cond`.
 ///
-/// `None` if the next instruction is not a `B.cond`, in which case the caller
-/// emits the unfused form. `Some(BLOCK_ENDS)` when it fused.
-pub(crate) fn subs_imm_bcond(g: &mut Gen, sf: u32, rd: u32, rn: u32, imm12: u32) -> Option<i32> {
-    let next = g.peek()?;
-    let cond = bcond(next)? as usize;
-    let at = g.ip();
-    g.consume(1);
-
-    Some(if rd == 31 {
-        // `CMP`: flags only, so the destination is not an operand.
-        let gadget = if sf != 0 {
-            gadgets::FUSED_CMP_BCOND[cond]
-        } else {
-            gadgets::FUSED_CMP32_BCOND[cond]
-        };
-        branch(g, gadget, &[rn as u64 | ((imm12 as u64) << 8)], at, next)
-    } else {
-        let gadget = if sf != 0 {
-            gadgets::FUSED_SUBS_BCOND[cond]
-        } else {
-            gadgets::FUSED_SUBS32_BCOND[cond]
-        };
-        branch(
-            g,
-            gadget,
-            &[rd as u64 | ((rn as u64) << 8) | ((imm12 as u64) << 16)],
-            at,
-            next,
-        )
-    })
+/// The immediate is what is subtracted, and `None` if it is too large for the
+/// operand word.
+pub(crate) fn subs_imm_bcond(g: &mut Gen, sf: u32, rd: u32, rn: u32, imm: i64) -> Option<i32> {
+    let imm = i16::try_from(imm).ok()? as u16;
+    let table = match (sf != 0, rd != 31) {
+        (true, false) => &FUSED_CMP_BCOND,
+        (true, true) => &FUSED_SUBS_BCOND,
+        (false, false) => &FUSED_CMP32_BCOND,
+        (false, true) => &FUSED_SUBS32_BCOND,
+    };
+    branch(g, g.ip(), |i| Some(table[i]), &[slot::ops(slot::base(rn), 0, slot::dest(rd), imm)])
 }
 
 /// `CMP`/`SUBS` of two registers, followed by `B.cond`.
-///
-/// The register form of [`subs_imm_bcond`], and 64-bit only: the C had no
-/// 32-bit table for it, and the caller only reaches this when `sf` is set.
-pub(crate) fn subs_reg_bcond(g: &mut Gen, rd: u32, rn: u32, rm: u32) -> Option<i32> {
-    let next = g.peek()?;
-    let cond = bcond(next)? as usize;
-    let at = g.ip();
-    g.consume(1);
-
-    Some(if rd == 31 {
-        branch(
-            g,
-            gadgets::FUSED_CMP_REG_BCOND[cond],
-            &[rn as u64 | ((rm as u64) << 8)],
-            at,
-            next,
-        )
-    } else {
-        branch(
-            g,
-            gadgets::FUSED_SUBS_REG_BCOND[cond],
-            &[rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16)],
-            at,
-            next,
-        )
-    })
+pub(crate) fn subs_reg_bcond(g: &mut Gen, sf: u32, rd: u32, rn: u32, rm: u32) -> Option<i32> {
+    let table = match (sf != 0, rd != 31) {
+        (true, false) => &FUSED_CMP_REG_BCOND,
+        (true, true) => &FUSED_SUBS_REG_BCOND,
+        (false, false) => &FUSED_CMP32_REG_BCOND,
+        (false, true) => &FUSED_SUBS32_REG_BCOND,
+    };
+    branch(g, g.ip(), |i| Some(table[i]), &[slot::ops(slot::source(rn), slot::source(rm), slot::dest(rd), 0)])
 }
 
 /// `AND Wd, Wn, #mask` then `CMP Wd, #imm12` then `B.cond`, three guest
@@ -124,9 +70,7 @@ pub(crate) fn subs_reg_bcond(g: &mut Gen, rd: u32, rn: u32, rm: u32) -> Option<i
 /// Every condition of the shape has to hold or the caller falls back:
 /// 32-bit, a real destination and source, the follow-up must be `CMP Wd, #imm`
 /// with no shift comparing *that* register, and the condition must be one the
-/// table has — `mi`, `pl`, `vs` and `vc` are not, because they read N and V,
-/// which the fused gadget computes from the masked value rather than from the
-/// subtraction.
+/// table has.
 pub(crate) fn and_cmp32_bcond(g: &mut Gen, rd: u32, rn: u32, mask: u64) -> Option<i32> {
     let cmp = g.peek()?;
     // `CMP Wn, #imm12` is `SUBS WZR, Wn, #imm12`: sf=0, op=1, S=1.
@@ -143,22 +87,12 @@ pub(crate) fn and_cmp32_bcond(g: &mut Gen, rd: u32, rn: u32, mask: u64) -> Optio
         return None;
     }
 
-    let br_at = g.ip() + 4;
-    let br = g.peek_at(br_at)?;
-    let cond = bcond(br)? as usize;
-    let gadget = gadgets::FUSED_AND_CMP32_BCOND[cond]?;
-
-    g.consume(2);
-    Some(branch(
+    branch(
         g,
-        gadget,
-        &[
-            rd as u64 | ((rn as u64) << 5) | ((cmp_imm as u64) << 10),
-            mask & 0xffff_ffff,
-        ],
-        br_at,
-        br,
-    ))
+        g.ip() + 4,
+        |i| gadgets::FUSED_AND_CMP32_BCOND[i],
+        &[slot::ops(slot::source(rn), 0, slot::dest(rd), cmp_imm as u16), mask & 0xffff_ffff],
+    )
 }
 
 #[cfg(test)]
@@ -216,22 +150,47 @@ mod tests {
         assert!(!is_cmp_of(0xf100_0000 | (7 << 10) | (3 << 5) | 31, 3));
     }
 
-    /// The four conditions the three-way fusion refuses, and why. A table with
-    /// them filled in would give a different answer from the unfused path for
-    /// any masked value whose top bit is set.
+    /// What `insns` compile to: the gadget the block ends in and its operands, or
+    /// `None` if the first is a gadget of its own.
+    fn fused(insns: &[u32]) -> Option<(u64, Vec<u64>)> {
+        crate::harness::with_guest_memory(0x1000, insns, || {
+            let mut b = crate::Builder::start(0x1000);
+            // SAFETY: the harness's memory, which needs no TLB.
+            let ended = unsafe { crate::step::gen_step(&mut b, std::ptr::null_mut()) } == crate::BLOCK_ENDS;
+            ended.then(|| {
+                assert_eq!(b.ip(), 0x1000 + 4 * insns.len() as u64, "all of them, and no more");
+                (b.code()[0], b.code()[1..b.code().len() - 2].to_vec())
+            })
+        })
+    }
+
+    /// `CMN` is a comparison with the negative, and says so in the flags -- but
+    /// for zero, whose negative is itself: `CMN Xn, #0` never carries and
+    /// `CMP Xn, #0` always does.
+    #[test]
+    fn an_addition_is_fused_as_the_subtraction_of_the_negative() {
+        const B_CS: u32 = 0x5400_0042;
+        let word = |insn: u32| fused(&[insn, B_CS]).map(|(g, w)| (g, w[0] >> 48));
+        let (cmp, cmn) = (|imm: u32| 0xf100_001f | imm << 10, |imm: u32| 0xb100_001f | imm << 10);
+        let (gadget, one) = word(cmp(1)).unwrap();
+        assert_eq!(one, 1);
+        assert_eq!(word(cmn(1)), Some((gadget, 0xffff)));
+        assert_eq!(word(cmn(4095)), Some((gadget, (-4095i16) as u16 as u64)));
+        assert_eq!(word(cmp(0)), Some((gadget, 0)));
+        assert_eq!(word(cmn(0)), None, "it does not carry");
+        // `LSL #12`: what fits in the word, and what does not.
+        assert_eq!(word(cmp(7) | 1 << 22), Some((gadget, 7 << 12)));
+        assert_eq!(word(cmp(8) | 1 << 22), None);
+    }
+
+    /// The conditions the three-way fusion refuses: the masked test and the
+    /// comparison are then two gadgets.
     #[test]
     fn the_three_way_fusion_refuses_the_signed_conditions() {
-        for cond in [4usize, 5, 6, 7] {
-            assert!(
-                gadgets::FUSED_AND_CMP32_BCOND[cond].is_none(),
-                "cond {cond}"
-            );
-        }
-        for cond in [0usize, 1, 2, 3, 8, 9, 10, 11, 12, 13] {
-            assert!(
-                gadgets::FUSED_AND_CMP32_BCOND[cond].is_some(),
-                "cond {cond}"
-            );
+        // and w0, w1, #0xff; cmp w0, #3; b.<cond>
+        for cond in 0..14 {
+            let whole = fused(&[0x1200_1c20, 0x7100_0c1f, 0x5400_0040 | cond]).is_some();
+            assert_eq!(whole, !(4..8).contains(&cond), "cond {cond}");
         }
     }
 }

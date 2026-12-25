@@ -91,19 +91,12 @@ gadgets! {
     gadget_asr_imm_64,
     gadget_asrv,
     gadget_asrv_64,
-    gadget_bcond_cc,
     gadget_bcond_cs,
     gadget_bcond_eq,
     gadget_bcond_ge,
     gadget_bcond_gt,
     gadget_bcond_hi,
-    gadget_bcond_le,
-    gadget_bcond_ls,
-    gadget_bcond_lt,
     gadget_bcond_mi,
-    gadget_bcond_ne,
-    gadget_bcond_pl,
-    gadget_bcond_vc,
     gadget_bcond_vs,
     gadget_bfm,
     gadget_bic_imm_vec,
@@ -119,10 +112,6 @@ gadgets! {
     gadget_calc_addr_imm,
     gadget_calc_addr_pc_rel,
     gadget_calc_addr_reg,
-    gadget_cbnz,
-    gadget_cbnz_32,
-    gadget_cbnz_64,
-    gadget_cbz,
     gadget_cbz_32,
     gadget_cbz_64,
     gadget_ccmn_imm,
@@ -366,105 +355,79 @@ gadgets! {
     gadget_fsub_scalar,
     gadget_fused_adrp_add,
     gadget_fused_adrp_ldr64,
-    gadget_fused_and_cmp32_bcond_cc,
     gadget_fused_and_cmp32_bcond_cs,
     gadget_fused_and_cmp32_bcond_eq,
     gadget_fused_and_cmp32_bcond_ge,
     gadget_fused_and_cmp32_bcond_gt,
     gadget_fused_and_cmp32_bcond_hi,
-    gadget_fused_and_cmp32_bcond_le,
-    gadget_fused_and_cmp32_bcond_ls,
-    gadget_fused_and_cmp32_bcond_lt,
-    gadget_fused_and_cmp32_bcond_ne,
-    gadget_fused_cmp32_bcond_cc,
     gadget_fused_cmp32_bcond_cs,
     gadget_fused_cmp32_bcond_eq,
     gadget_fused_cmp32_bcond_ge,
     gadget_fused_cmp32_bcond_gt,
     gadget_fused_cmp32_bcond_hi,
-    gadget_fused_cmp32_bcond_le,
-    gadget_fused_cmp32_bcond_ls,
-    gadget_fused_cmp32_bcond_lt,
     gadget_fused_cmp32_bcond_mi,
-    gadget_fused_cmp32_bcond_ne,
-    gadget_fused_cmp32_bcond_pl,
-    gadget_fused_cmp32_bcond_vc,
     gadget_fused_cmp32_bcond_vs,
-    gadget_fused_cmp_bcond_cc,
+    gadget_fused_cmp32_reg_bcond_cs,
+    gadget_fused_cmp32_reg_bcond_eq,
+    gadget_fused_cmp32_reg_bcond_ge,
+    gadget_fused_cmp32_reg_bcond_gt,
+    gadget_fused_cmp32_reg_bcond_hi,
+    gadget_fused_cmp32_reg_bcond_mi,
+    gadget_fused_cmp32_reg_bcond_vs,
     gadget_fused_cmp_bcond_cs,
     gadget_fused_cmp_bcond_eq,
     gadget_fused_cmp_bcond_ge,
     gadget_fused_cmp_bcond_gt,
     gadget_fused_cmp_bcond_hi,
-    gadget_fused_cmp_bcond_le,
-    gadget_fused_cmp_bcond_ls,
-    gadget_fused_cmp_bcond_lt,
     gadget_fused_cmp_bcond_mi,
-    gadget_fused_cmp_bcond_ne,
-    gadget_fused_cmp_bcond_pl,
-    gadget_fused_cmp_bcond_vc,
     gadget_fused_cmp_bcond_vs,
-    gadget_fused_cmp_reg_bcond_cc,
     gadget_fused_cmp_reg_bcond_cs,
     gadget_fused_cmp_reg_bcond_eq,
     gadget_fused_cmp_reg_bcond_ge,
     gadget_fused_cmp_reg_bcond_gt,
     gadget_fused_cmp_reg_bcond_hi,
-    gadget_fused_cmp_reg_bcond_le,
-    gadget_fused_cmp_reg_bcond_ls,
-    gadget_fused_cmp_reg_bcond_lt,
     gadget_fused_cmp_reg_bcond_mi,
-    gadget_fused_cmp_reg_bcond_ne,
-    gadget_fused_cmp_reg_bcond_pl,
-    gadget_fused_cmp_reg_bcond_vc,
     gadget_fused_cmp_reg_bcond_vs,
-    gadget_fused_subs32_bcond_cc,
     gadget_fused_subs32_bcond_cs,
     gadget_fused_subs32_bcond_eq,
     gadget_fused_subs32_bcond_ge,
     gadget_fused_subs32_bcond_gt,
     gadget_fused_subs32_bcond_hi,
-    gadget_fused_subs32_bcond_le,
-    gadget_fused_subs32_bcond_ls,
-    gadget_fused_subs32_bcond_lt,
     gadget_fused_subs32_bcond_mi,
-    gadget_fused_subs32_bcond_ne,
-    gadget_fused_subs32_bcond_pl,
-    gadget_fused_subs32_bcond_vc,
     gadget_fused_subs32_bcond_vs,
-    gadget_fused_subs_bcond_cc,
+    gadget_fused_subs32_reg_bcond_cs,
+    gadget_fused_subs32_reg_bcond_eq,
+    gadget_fused_subs32_reg_bcond_ge,
+    gadget_fused_subs32_reg_bcond_gt,
+    gadget_fused_subs32_reg_bcond_hi,
+    gadget_fused_subs32_reg_bcond_mi,
+    gadget_fused_subs32_reg_bcond_vs,
     gadget_fused_subs_bcond_cs,
     gadget_fused_subs_bcond_eq,
     gadget_fused_subs_bcond_ge,
     gadget_fused_subs_bcond_gt,
     gadget_fused_subs_bcond_hi,
-    gadget_fused_subs_bcond_le,
-    gadget_fused_subs_bcond_ls,
-    gadget_fused_subs_bcond_lt,
     gadget_fused_subs_bcond_mi,
-    gadget_fused_subs_bcond_ne,
-    gadget_fused_subs_bcond_pl,
-    gadget_fused_subs_bcond_vc,
     gadget_fused_subs_bcond_vs,
-    gadget_fused_subs_reg_bcond_cc,
     gadget_fused_subs_reg_bcond_cs,
     gadget_fused_subs_reg_bcond_eq,
     gadget_fused_subs_reg_bcond_ge,
     gadget_fused_subs_reg_bcond_gt,
     gadget_fused_subs_reg_bcond_hi,
-    gadget_fused_subs_reg_bcond_le,
-    gadget_fused_subs_reg_bcond_ls,
-    gadget_fused_subs_reg_bcond_lt,
     gadget_fused_subs_reg_bcond_mi,
-    gadget_fused_subs_reg_bcond_ne,
-    gadget_fused_subs_reg_bcond_pl,
-    gadget_fused_subs_reg_bcond_vc,
     gadget_fused_subs_reg_bcond_vs,
     gadget_ins_elem_vec,
     gadget_ins_gpr_to_vec_b,
     gadget_ins_gpr_to_vec_d,
     gadget_ins_gpr_to_vec_h,
     gadget_ins_gpr_to_vec_s,
+    gadget_ins_shl_imm_16b,
+    gadget_ins_shl_imm_2d,
+    gadget_ins_shl_imm_2s,
+    gadget_ins_shl_imm_4h,
+    gadget_ins_shl_imm_4s,
+    gadget_ins_shl_imm_8b,
+    gadget_ins_shl_imm_8h,
     gadget_interrupt,
     gadget_ld1_single_b,
     gadget_ld1_single_d,
@@ -702,6 +665,13 @@ gadgets! {
     gadget_srshr_imm_vec,
     gadget_srsra_imm_scalar,
     gadget_srsra_imm_vec,
+    gadget_sshl_imm_16b,
+    gadget_sshl_imm_2d,
+    gadget_sshl_imm_2s,
+    gadget_sshl_imm_4h,
+    gadget_sshl_imm_4s,
+    gadget_sshl_imm_8b,
+    gadget_sshl_imm_8h,
     gadget_sshl_scalar_i64,
     gadget_sshl_vec,
     gadget_sshll2_vec_b_to_h,
@@ -711,6 +681,13 @@ gadgets! {
     gadget_sshll_vec_h_to_s,
     gadget_sshll_vec_s_to_d,
     gadget_sshr_imm_scalar,
+    gadget_ssra_imm_16b,
+    gadget_ssra_imm_2d,
+    gadget_ssra_imm_2s,
+    gadget_ssra_imm_4h,
+    gadget_ssra_imm_4s,
+    gadget_ssra_imm_8b,
+    gadget_ssra_imm_8h,
     gadget_ssra_imm_scalar,
     gadget_ssubl_vec,
     gadget_ssubw_vec,
@@ -789,7 +766,6 @@ gadgets! {
     gadget_sxtb,
     gadget_sxth,
     gadget_sxtw,
-    gadget_tbnz,
     gadget_tbz,
     gadget_trn1_vec,
     gadget_trn2_vec,
@@ -856,6 +832,13 @@ gadgets! {
     gadget_ursqrte_vec,
     gadget_ursra_imm_scalar,
     gadget_ursra_imm_vec,
+    gadget_ushl_imm_16b,
+    gadget_ushl_imm_2d,
+    gadget_ushl_imm_2s,
+    gadget_ushl_imm_4h,
+    gadget_ushl_imm_4s,
+    gadget_ushl_imm_8b,
+    gadget_ushl_imm_8h,
     gadget_ushl_scalar_i64,
     gadget_ushl_vec,
     gadget_ushll2_vec_b_to_h,
@@ -867,6 +850,13 @@ gadgets! {
     gadget_ushr_imm_scalar,
     gadget_usqadd_scalar1,
     gadget_usqadd_vec,
+    gadget_usra_imm_16b,
+    gadget_usra_imm_2d,
+    gadget_usra_imm_2s,
+    gadget_usra_imm_4h,
+    gadget_usra_imm_4s,
+    gadget_usra_imm_8b,
+    gadget_usra_imm_8h,
     gadget_usra_imm_scalar,
     gadget_usubl_vec,
     gadget_usubw_vec,
@@ -875,191 +865,132 @@ gadgets! {
     gadget_uxtw,
     gadget_uzp1_vec,
     gadget_uzp2_vec,
-    gadget_ins_shl_imm_16b,
-    gadget_ins_shl_imm_2d,
-    gadget_ins_shl_imm_2s,
-    gadget_ins_shl_imm_4h,
-    gadget_ins_shl_imm_4s,
-    gadget_ins_shl_imm_8b,
-    gadget_ins_shl_imm_8h,
-    gadget_sshl_imm_16b,
-    gadget_sshl_imm_2d,
-    gadget_sshl_imm_2s,
-    gadget_sshl_imm_4h,
-    gadget_sshl_imm_4s,
-    gadget_sshl_imm_8b,
-    gadget_sshl_imm_8h,
-    gadget_ssra_imm_16b,
-    gadget_ssra_imm_2d,
-    gadget_ssra_imm_2s,
-    gadget_ssra_imm_4h,
-    gadget_ssra_imm_4s,
-    gadget_ssra_imm_8b,
-    gadget_ssra_imm_8h,
-    gadget_ushl_imm_16b,
-    gadget_ushl_imm_2d,
-    gadget_ushl_imm_2s,
-    gadget_ushl_imm_4h,
-    gadget_ushl_imm_4s,
-    gadget_ushl_imm_8b,
-    gadget_ushl_imm_8h,
-    gadget_usra_imm_16b,
-    gadget_usra_imm_2d,
-    gadget_usra_imm_2s,
-    gadget_usra_imm_4h,
-    gadget_usra_imm_4s,
-    gadget_usra_imm_8b,
-    gadget_usra_imm_8h,
     gadget_writeback_addr,
     gadget_xtn_vec,
     gadget_zip1_vec,
     gadget_zip2_vec,
 }
 
-/// The fused compare-and-branch tables, indexed by condition code.
-///
-/// A `CMP`/`SUBS` immediately followed by a `B.cond` is one gadget instead of
-/// three, and it is the commonest pair there is — the C measured the 32-bit
-/// `AND`+`CMP`+`B.cond` triple at about 4.5% of all dispatches under CPython.
-///
-/// `AL` and `NV` (14 and 15) are not fused: an unconditional branch after a
-/// compare has nothing to gain, and the tables are fourteen long so that a
-/// condition of 14 or 15 cannot index one at all.
-///
-/// Built as a `static` rather than filled in lazily. The C had a
-/// `fused_bcond_tables_init` guarded by a plain `bool`, which two threads
-/// compiling at once both pass -- benign there because they write the same
-/// values, and simply unnecessary here.
-///
-/// `CMP Xn, #imm` then `B.cond`: flags only, 64-bit.
-pub static FUSED_CMP_BCOND: [Gadget; 14] = [
+/* The branches on a condition.
+ *
+ * A gadget for each condition rather than one and a jump table, because the
+ * condition is known when the block is compiled -- and for the even one of each
+ * pair only, because the odd one is the same question with the two destinations
+ * swapped (`Gen::on_condition`). `AL` and `NV` are not here: a branch that is
+ * always taken is a `B`. */
+
+/// `B.cond`
+pub static BCOND: [Gadget; 7] = [
+    gadget_bcond_eq,
+    gadget_bcond_cs,
+    gadget_bcond_mi,
+    gadget_bcond_vs,
+    gadget_bcond_hi,
+    gadget_bcond_ge,
+    gadget_bcond_gt,
+];
+
+/// `CMP Xn, #imm`, or `CMN`, then `B.cond`.
+pub static FUSED_CMP_BCOND: [Gadget; 7] = [
     gadget_fused_cmp_bcond_eq,
-    gadget_fused_cmp_bcond_ne,
     gadget_fused_cmp_bcond_cs,
-    gadget_fused_cmp_bcond_cc,
     gadget_fused_cmp_bcond_mi,
-    gadget_fused_cmp_bcond_pl,
     gadget_fused_cmp_bcond_vs,
-    gadget_fused_cmp_bcond_vc,
     gadget_fused_cmp_bcond_hi,
-    gadget_fused_cmp_bcond_ls,
     gadget_fused_cmp_bcond_ge,
-    gadget_fused_cmp_bcond_lt,
     gadget_fused_cmp_bcond_gt,
-    gadget_fused_cmp_bcond_le,
 ];
 
-/// `SUBS Xd, Xn, #imm` then `B.cond`: a result as well, 64-bit.
-pub static FUSED_SUBS_BCOND: [Gadget; 14] = [
+/// And with the result kept.
+pub static FUSED_SUBS_BCOND: [Gadget; 7] = [
     gadget_fused_subs_bcond_eq,
-    gadget_fused_subs_bcond_ne,
     gadget_fused_subs_bcond_cs,
-    gadget_fused_subs_bcond_cc,
     gadget_fused_subs_bcond_mi,
-    gadget_fused_subs_bcond_pl,
     gadget_fused_subs_bcond_vs,
-    gadget_fused_subs_bcond_vc,
     gadget_fused_subs_bcond_hi,
-    gadget_fused_subs_bcond_ls,
     gadget_fused_subs_bcond_ge,
-    gadget_fused_subs_bcond_lt,
     gadget_fused_subs_bcond_gt,
-    gadget_fused_subs_bcond_le,
 ];
 
-/// The 32-bit `CMP` form.
-pub static FUSED_CMP32_BCOND: [Gadget; 14] = [
+/// The 32-bit `CMP`.
+pub static FUSED_CMP32_BCOND: [Gadget; 7] = [
     gadget_fused_cmp32_bcond_eq,
-    gadget_fused_cmp32_bcond_ne,
     gadget_fused_cmp32_bcond_cs,
-    gadget_fused_cmp32_bcond_cc,
     gadget_fused_cmp32_bcond_mi,
-    gadget_fused_cmp32_bcond_pl,
     gadget_fused_cmp32_bcond_vs,
-    gadget_fused_cmp32_bcond_vc,
     gadget_fused_cmp32_bcond_hi,
-    gadget_fused_cmp32_bcond_ls,
     gadget_fused_cmp32_bcond_ge,
-    gadget_fused_cmp32_bcond_lt,
     gadget_fused_cmp32_bcond_gt,
-    gadget_fused_cmp32_bcond_le,
 ];
 
-/// The 32-bit `SUBS` form.
-pub static FUSED_SUBS32_BCOND: [Gadget; 14] = [
+/// The 32-bit `SUBS`.
+pub static FUSED_SUBS32_BCOND: [Gadget; 7] = [
     gadget_fused_subs32_bcond_eq,
-    gadget_fused_subs32_bcond_ne,
     gadget_fused_subs32_bcond_cs,
-    gadget_fused_subs32_bcond_cc,
     gadget_fused_subs32_bcond_mi,
-    gadget_fused_subs32_bcond_pl,
     gadget_fused_subs32_bcond_vs,
-    gadget_fused_subs32_bcond_vc,
     gadget_fused_subs32_bcond_hi,
-    gadget_fused_subs32_bcond_ls,
     gadget_fused_subs32_bcond_ge,
-    gadget_fused_subs32_bcond_lt,
     gadget_fused_subs32_bcond_gt,
-    gadget_fused_subs32_bcond_le,
+];
+
+/// `CMP Xn, Xm` then `B.cond`.
+pub static FUSED_CMP_REG_BCOND: [Gadget; 7] = [
+    gadget_fused_cmp_reg_bcond_eq,
+    gadget_fused_cmp_reg_bcond_cs,
+    gadget_fused_cmp_reg_bcond_mi,
+    gadget_fused_cmp_reg_bcond_vs,
+    gadget_fused_cmp_reg_bcond_hi,
+    gadget_fused_cmp_reg_bcond_ge,
+    gadget_fused_cmp_reg_bcond_gt,
+];
+
+/// And with the result kept.
+pub static FUSED_SUBS_REG_BCOND: [Gadget; 7] = [
+    gadget_fused_subs_reg_bcond_eq,
+    gadget_fused_subs_reg_bcond_cs,
+    gadget_fused_subs_reg_bcond_mi,
+    gadget_fused_subs_reg_bcond_vs,
+    gadget_fused_subs_reg_bcond_hi,
+    gadget_fused_subs_reg_bcond_ge,
+    gadget_fused_subs_reg_bcond_gt,
+];
+
+/// `CMP Wn, Wm` then `B.cond`.
+pub static FUSED_CMP32_REG_BCOND: [Gadget; 7] = [
+    gadget_fused_cmp32_reg_bcond_eq,
+    gadget_fused_cmp32_reg_bcond_cs,
+    gadget_fused_cmp32_reg_bcond_mi,
+    gadget_fused_cmp32_reg_bcond_vs,
+    gadget_fused_cmp32_reg_bcond_hi,
+    gadget_fused_cmp32_reg_bcond_ge,
+    gadget_fused_cmp32_reg_bcond_gt,
+];
+
+/// And with the result kept.
+pub static FUSED_SUBS32_REG_BCOND: [Gadget; 7] = [
+    gadget_fused_subs32_reg_bcond_eq,
+    gadget_fused_subs32_reg_bcond_cs,
+    gadget_fused_subs32_reg_bcond_mi,
+    gadget_fused_subs32_reg_bcond_vs,
+    gadget_fused_subs32_reg_bcond_hi,
+    gadget_fused_subs32_reg_bcond_ge,
+    gadget_fused_subs32_reg_bcond_gt,
 ];
 
 /// `AND Wd, Wn, #mask` then `CMP Wd, #imm` then `B.cond`, three instructions in
 /// one gadget.
-///
-/// `mi`, `pl`, `vs` and `vc` are **absent on purpose**: those read N and V,
-/// which a fused gadget computes from the masked value rather than from the
-/// subtraction, and the two differ. Those four take the unfused path.
-pub static FUSED_AND_CMP32_BCOND: [Option<Gadget>; 14] = [
+/// 
+/// `mi` and `vs` are **absent on purpose**: those read N and V, which nobody asks
+/// after a mask. They take the unfused path.
+pub static FUSED_AND_CMP32_BCOND: [Option<Gadget>; 7] = [
     Some(gadget_fused_and_cmp32_bcond_eq),
-    Some(gadget_fused_and_cmp32_bcond_ne),
     Some(gadget_fused_and_cmp32_bcond_cs),
-    Some(gadget_fused_and_cmp32_bcond_cc),
-    None,
-    None,
     None,
     None,
     Some(gadget_fused_and_cmp32_bcond_hi),
-    Some(gadget_fused_and_cmp32_bcond_ls),
     Some(gadget_fused_and_cmp32_bcond_ge),
-    Some(gadget_fused_and_cmp32_bcond_lt),
     Some(gadget_fused_and_cmp32_bcond_gt),
-    Some(gadget_fused_and_cmp32_bcond_le),
-];
-
-/// The register form: `CMP Xn, Xm` then `B.cond`.
-pub static FUSED_CMP_REG_BCOND: [Gadget; 14] = [
-    gadget_fused_cmp_reg_bcond_eq,
-    gadget_fused_cmp_reg_bcond_ne,
-    gadget_fused_cmp_reg_bcond_cs,
-    gadget_fused_cmp_reg_bcond_cc,
-    gadget_fused_cmp_reg_bcond_mi,
-    gadget_fused_cmp_reg_bcond_pl,
-    gadget_fused_cmp_reg_bcond_vs,
-    gadget_fused_cmp_reg_bcond_vc,
-    gadget_fused_cmp_reg_bcond_hi,
-    gadget_fused_cmp_reg_bcond_ls,
-    gadget_fused_cmp_reg_bcond_ge,
-    gadget_fused_cmp_reg_bcond_lt,
-    gadget_fused_cmp_reg_bcond_gt,
-    gadget_fused_cmp_reg_bcond_le,
-];
-
-/// The register form with a result: `SUBS Xd, Xn, Xm` then `B.cond`.
-pub static FUSED_SUBS_REG_BCOND: [Gadget; 14] = [
-    gadget_fused_subs_reg_bcond_eq,
-    gadget_fused_subs_reg_bcond_ne,
-    gadget_fused_subs_reg_bcond_cs,
-    gadget_fused_subs_reg_bcond_cc,
-    gadget_fused_subs_reg_bcond_mi,
-    gadget_fused_subs_reg_bcond_pl,
-    gadget_fused_subs_reg_bcond_vs,
-    gadget_fused_subs_reg_bcond_vc,
-    gadget_fused_subs_reg_bcond_hi,
-    gadget_fused_subs_reg_bcond_ls,
-    gadget_fused_subs_reg_bcond_ge,
-    gadget_fused_subs_reg_bcond_lt,
-    gadget_fused_subs_reg_bcond_gt,
-    gadget_fused_subs_reg_bcond_le,
 ];
 
 /// The conditional selects, by operation and then by condition: `CSEL`, `CSINC`,

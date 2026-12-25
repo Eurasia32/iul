@@ -84,11 +84,10 @@ pub unsafe fn compile_raw(ip: u64, tlb: *mut ffi::tlb) -> *mut ffi::fiber_block 
 ///
 /// # Why this exists
 ///
-/// The JIT reports a fault with `cpu->pc` at the **start of the block**:
-/// `inline_chain` stores `block->addr` there on entry and nothing writes it
-/// again until the block ends. So a `SIGSEGV` delivered to the guest named the
-/// wrong instruction, and `rt_sigreturn` resumed at the block's start — every
-/// store in it before the fault ran a second time.
+/// Nothing keeps `cpu->pc` up inside a block, so a fault could name only the
+/// block's start. A `SIGSEGV` delivered to the guest then named the wrong
+/// instruction, and `rt_sigreturn` resumed at the block's start — every store in
+/// it before the fault ran a second time.
 ///
 /// What the gadget knows is the threaded-code cursor, `cpu->fault_code_pc`.
 /// Turning that into a guest pc needs a map from code offset to instruction,

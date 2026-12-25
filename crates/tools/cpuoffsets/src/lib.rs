@@ -110,7 +110,7 @@ pub fn text() -> String {
             ("indexed_addr", offset_of!(ffi::fiber_frame, indexed_addr)),
             ("value", offset_of!(ffi::fiber_frame, value)),
             ("value_addr", offset_of!(ffi::fiber_frame, value_addr)),
-            ("last_block", offset_of!(ffi::fiber_frame, last_block)),
+            ("last_code", offset_of!(ffi::fiber_frame, last_code)),
             ("jit_exit_sp", offset_of!(ffi::fiber_frame, jit_exit_sp)),
             ("invalidate_gen", offset_of!(ffi::fiber_frame, invalidate_gen)),
             ("ret_cache", offset_of!(ffi::fiber_frame, ret_cache)),

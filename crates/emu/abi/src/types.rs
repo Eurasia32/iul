@@ -322,6 +322,14 @@ impl fiber_block {
         b.wrapping_byte_add(std::mem::offset_of!(Self, code)).cast()
     }
 
+    /// The block whose first code word `code` is, and null for null.
+    pub fn of_code(code: *mut std::ffi::c_ulong) -> *mut Self {
+        if code.is_null() {
+            return std::ptr::null_mut();
+        }
+        code.wrapping_byte_sub(std::mem::offset_of!(Self, code)).cast()
+    }
+
     /// # Safety
     /// `b` came from [`fiber_block::alloc`], and nothing executes or refers to
     /// it any more.
@@ -342,7 +350,10 @@ pub struct fiber_frame {
     pub indexed_addr: addr_t,
     pub value_addr: addr_t,
     pub value: [u64; 4usize],
-    pub last_block: *mut fiber_block,
+    /// The code of the block that is running, or ran last: every way into a block
+    /// stores it. The only record of which one it is -- `cpu.pc` is not kept up
+    /// between blocks -- so a fault finds its block here. [`fiber_block::of_code`].
+    pub last_code: *mut std::ffi::c_ulong,
     pub jit_exit_sp: u64,
     /// Zero, always: what a gadget that takes its operands as offsets reads for
     /// `XZR`. Nothing writes it.
@@ -393,8 +404,8 @@ const _: () = {
         "Offset of field: fiber_frame::value"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, last_block) == 944,
-        "Offset of field: fiber_frame::last_block"
+        std::mem::offset_of!(fiber_frame, last_code) == 944,
+        "Offset of field: fiber_frame::last_code"
     );
     assert!(
         std::mem::offset_of!(fiber_frame, jit_exit_sp) == 952,

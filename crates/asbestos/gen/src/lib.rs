@@ -105,6 +105,15 @@ pub(crate) mod slot {
     pub fn dest(r: u32) -> u64 {
         if r == 31 { offset_of!(fiber_frame, sink) as u64 } else { base(r) }
     }
+
+    /// The word a gadget with up to three places and an immediate takes; the
+    /// layout is at the top of `control.S`. The first source is a whole offset,
+    /// so that the load of it is also what takes it out of the word.
+    pub fn ops(first: u64, second: u64, dest: u64, imm: u16) -> u64 {
+        // The last of the places, in eights, is what has to fit in eight bits.
+        const { assert!(offset_of!(fiber_frame, sink) / 8 < 1 << 8) };
+        first | second / 8 << 32 | dest / 8 << 40 | (imm as u64) << 48
+    }
 }
 pub const BLOCK_ENDS: c_int = 0;
 
@@ -345,20 +354,48 @@ impl Gen<'_> {
         unsafe { fetch(self.s().tlb, addr) }
     }
 
-    /// Record that the *last* word emitted is the block's one destination.
-    pub fn set_single_jump_slot(&mut self) {
-        let n = self.len();
-        self.m().jump_ip[0] = n - 1;
+    /// A place the block can go on to: `target`, marked as a guest address by
+    /// bit 63, until the block cache puts the code of the block there in it. A
+    /// guest address has forty-eight bits, so the mark is not one of them.
+    ///
+    /// The block keeps the *index* of the word, which `gen_end` turns into a
+    /// pointer; one out is a jump into the middle of an operand.
+    pub fn jump_slot(&mut self, target: u64) {
+        let at = self.len();
+        self.emit(target | 1 << 63);
+        let slots = &mut self.m().jump_ip;
+        let free = slots.iter_mut().find(|s| **s == 0).expect("a block has two exits at most");
+        *free = at;
     }
 
-    /// Record where the block's own address goes, `back` words from the end.
-    ///
-    /// `gadget_branch_link` needs a pointer to the block it is in, and the
-    /// block does not exist as an object until `gen_end` — so a slot is
-    /// emitted empty and filled in there.
-    pub fn set_block_patch_slot(&mut self, back: u32) {
-        let n = self.len();
-        self.m().block_patch_ip = n - back;
+    /// End the block on a condition: `gadget`, its operands, and where it goes
+    /// if the condition holds and if not.
+    pub fn conditional(&mut self, gadget: Gadget, operands: &[u64], holds: u64, not: u64) -> c_int {
+        self.gadget(gadget);
+        for &w in operands {
+            self.emit(w);
+        }
+        self.jump_slot(holds);
+        self.jump_slot(not);
+        BLOCK_ENDS
+    }
+
+    /// The same for a condition code. `gadgets` has the even one of each pair of
+    /// opposites, and the odd one is it with the ways swapped. `None` if that one
+    /// has no gadget; `AL` and `NV` are not conditions.
+    pub fn on_condition(&mut self, gadgets: impl Fn(usize) -> Option<Gadget>, cond: u32, operands: &[u64], taken: u64, not: u64) -> Option<c_int> {
+        debug_assert!(cond < 14);
+        let gadget = gadgets(cond as usize / 2)?;
+        let (holds, not) = if cond & 1 == 0 { (taken, not) } else { (not, taken) };
+        Some(self.conditional(gadget, operands, holds, not))
+    }
+
+    /// A word for the address of the block's own code, which a call gadget needs
+    /// and which there is none of until `gen_end`, which fills it in.
+    pub fn own_code(&mut self) {
+        let at = self.len();
+        self.emit(0);
+        self.m().block_patch_ip = at;
     }
 
     /// Follow an unconditional branch inline instead of ending the block, if
@@ -381,19 +418,6 @@ impl Gen<'_> {
         st.ip = target;
         st.b_follow_depth += 1;
         true
-    }
-
-    /// Record that the last two words emitted are a branch's target and its
-    /// fallthrough, so the block cache can patch them into a direct jump.
-    ///
-    /// The indices are into the code array and are what `gen_end` turns into
-    /// pointers; getting them one out patches the wrong word, which is a jump
-    /// into the middle of an operand.
-    pub fn set_jump_slots(&mut self) {
-        let n = self.len();
-        let st = self.m();
-        st.jump_ip[0] = n - 2;
-        st.jump_ip[1] = n - 1;
     }
 }
 

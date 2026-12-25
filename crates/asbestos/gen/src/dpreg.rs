@@ -203,10 +203,10 @@ fn add_sub_shifted(g: &mut Gen, insn: u32) -> c_int {
 
     // `SUBS`/`CMP` of two registers followed by `B.cond`, which is the
     // register form of the commonest pair there is.
-    if spec
+    if imm6 == 0
         && s != 0
         && op == 1
-        && let Some(r) = fuse::subs_reg_bcond(g, rd, rn, rm)
+        && let Some(r) = fuse::subs_reg_bcond(g, sf, rd, rn, rm)
     {
         return r;
     }

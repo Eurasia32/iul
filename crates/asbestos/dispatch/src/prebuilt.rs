@@ -5,14 +5,13 @@ use super::*;
 ///
 /// # What this is for
 ///
-/// `inline_chain` stores `block->addr` into `cpu->pc` when it enters a block and
-/// nothing writes it again until the block ends, so a fault raised halfway
-/// through reports the block's first instruction. Everything downstream reads
-/// that pc: the `SIGSEGV` handed to the guest carries it in `uc_mcontext.pc`,
-/// and `rt_sigreturn` resumes there — so a handler that repairs the page and
-/// returns re-runs every instruction in the block before the fault. A store to
-/// a counter, a flag or a queue index is silently doubled, and a `sub sp, sp, #N`
-/// compounds.
+/// Nothing writes `cpu->pc` from one block to the next, so after a fault it names
+/// some earlier block altogether. Everything downstream reads that pc: the
+/// `SIGSEGV` handed to the guest carries it in `uc_mcontext.pc`, and
+/// `rt_sigreturn` resumes there. Were it the start of the block that faulted, a
+/// handler that repairs the page and returns would still run every instruction
+/// before the fault again: a store to a counter, a flag or a queue index is
+/// silently doubled, and a `sub sp, sp, #N` compounds.
 ///
 /// The gadget's segfault path records the threaded-code cursor in
 /// `cpu->fault_code_pc`, which is the one thing only it knows: the fault is not
@@ -20,24 +19,17 @@ use super::*;
 /// register. `asbestos_gen::guest_pc_at_offset` turns the offset back into a
 /// guest address by compiling the block a second time.
 ///
-/// # The block comes from `last_block`, not from `pc`
+/// # The block comes from `last_code`
 ///
-/// `cpu->pc` is not even reliably the *current block's* address. `inline_chain`
-/// writes it, and the other two ways into a block — `fiber_ret_chain` and the
-/// return cache's hit path — do not: both set `last_block` and keep running. So
-/// after a chained transition the pc names some earlier block entirely, which
-/// makes the defect wider than "the start of the block it is in".
-///
-/// `last_block` is maintained on every path, and the cursor check ties the two
-/// together: a cursor written by the faulting gadget that lands inside
-/// `last_block`'s code is proof that block was the one running.
+/// Every way into a block stores it, and the cursor check ties the two together: a
+/// cursor written by the faulting gadget that lands inside that code is proof the
+/// block was the one running.
 ///
 /// # Everything is checked rather than assumed
 ///
-/// Three things have to hold, and each is a reason to leave the pc alone rather
-/// than to trust it: there has to be a block, the cursor has to lie inside its
-/// code, and the re-decode has to reach an instruction at or after the block's
-/// start. A fault that did not come from a memory gadget — a `block_for`
+/// There has to be a block. The cursor has to lie inside its code, and the
+/// re-decode has to reach an instruction at or after the block's start, or the
+/// answer is the block's start. A fault that did not come from a memory gadget — a `block_for`
 /// failure, a tagged pc, a null pc — never reaches here, and `fault_code_pc` is
 /// cleared on every visit so a stale one cannot be believed.
 ///
@@ -54,24 +46,19 @@ pub(super) unsafe fn name_the_faulting_instruction(frame: *mut Frame, tlb: *mut 
     if cursor == 0 {
         return;
     }
-    let block = unsafe { (*frame).last_block };
+    let block = Block::of_code(unsafe { (*frame).last_code });
     if block.is_null() {
         return;
     }
-    let pc = unsafe { (*block).addr };
-    let code = unsafe { (&raw mut (*block).code).cast::<u64>() } as u64;
-    if cursor <= code {
-        return;
-    }
-    let offset = ((cursor - code) / size_of::<u64>() as u64) as usize;
-    if offset >= unsafe { (*block).used } {
-        return;
-    }
-    if let Some(at) = unsafe { asbestos_gen::compile::guest_pc_at_offset(pc, tlb, offset) }
-        && at >= pc
-    {
-        unsafe { (*frame).cpu.pc = at };
-    }
+    let (pc, used) = unsafe { ((*block).addr, (*block).used) };
+    let offset = cursor.wrapping_sub(Block::code(block) as u64) as usize / size_of::<u64>();
+    let at = if (1..used).contains(&offset) {
+        unsafe { asbestos_gen::compile::guest_pc_at_offset(pc, tlb, offset) }
+    } else {
+        None
+    };
+    // The block's start is the next best answer.
+    unsafe { (*frame).cpu.pc = at.filter(|&at| at >= pc).unwrap_or(pc) };
 }
 
 // A frame per nesting depth, kept for the life of the thread.

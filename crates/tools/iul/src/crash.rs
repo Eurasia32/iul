@@ -235,9 +235,8 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
             at(offset_of!(ffi::cpu_state, segfault_was_write))
                 .cast::<i32>()
                 .write(was_write);
-            // `pc` is left alone: it is the start of the block that faulted, which
-            // is where to go on from. The gadgets store it on every way into a
-            // block. This wrote back the pc `fiber_enter` was given until
+            // `pc` is left alone: the dispatch loop goes on from the start of the
+            // block that faulted, which the gadgets keep track of. This wrote back the pc `fiber_enter` was given until
             // 2026-12-25, which is an earlier block's if any branch had been
             // taken without going through the dispatch loop -- so the guest ran
             // again, with the registers it had by then, from up to a thousand

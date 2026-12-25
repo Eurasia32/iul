@@ -9,30 +9,14 @@
 //!
 //! A block records up to two destinations, `jump_ip[0]` and `jump_ip[1]`, as
 //! *indices into its own code array*. What is stored there is an address with
-//! **bit 63 set**, which is how the dispatch loop tells "not chained yet" from
-//! a code pointer the cache has patched in. Every emission below that ends in
-//! a branch writes the destinations last and then records where they are, in
-//! that order, because the indices are computed from the length.
-//!
-//! Which slot means what is not uniform, and it is worth reading before
-//! changing anything:
-//!
-//! - a conditional branch is `[0] = taken`, `[1] = fallthrough`;
-//! - an unconditional one uses `[0]` alone;
-//! - `BL` is `[0] = where the call returns to`, `[1] = the callee`, because
-//!   the return site is the one the *return cache* wants to find.
+//! **bit 63 set**, which is how the gadgets tell "not chained yet" from a code
+//! pointer the cache has patched in ([`Gen::jump_slot`]). Which of the two is
+//! which is nobody's business but the gadget's: the cache chains a slot by the
+//! address in it.
 
 use crate::gadgets::*;
-use crate::{BLOCK_ENDS, DECODED, Gadget, Gen, decode};
+use crate::{BLOCK_ENDS, DECODED, Gen, decode, slot};
 use std::ffi::c_int;
-
-/// A branch's destination, as the code stream holds it before chaining.
-///
-/// Bit 63 marks it: a chained slot holds a real code pointer, and the guest's
-/// address space is 48 bits, so the top bit is free to mean "still an address".
-fn unresolved(addr: u64) -> u64 {
-    addr | (1 << 63)
-}
 
 /// How far an unconditional `B` may be followed inline before the block just
 /// ends instead.
@@ -93,18 +77,9 @@ fn branch_imm(g: &mut Gen, insn: u32) -> c_int {
     let target = g.orig_ip().wrapping_add(offset as u64);
 
     if is_bl {
-        // The call's code stream is five words, and the order is a contract
-        // with `gadget_branch_link`: the block's own address (patched by
-        // `gen_end`, which is why a slot is emitted empty), the return address
-        // as a plain number for `x30`, and then the two destinations.
-        let ret = g.ip();
         g.gadget(gadget_branch_link);
-        g.emit(0);
-        g.emit(ret);
-        g.emit(unresolved(ret));
-        g.emit(unresolved(target));
-        g.set_block_patch_slot(4);
-        g.set_jump_slots();
+        call(g);
+        g.jump_slot(target);
         return BLOCK_ENDS;
     }
 
@@ -115,82 +90,46 @@ fn branch_imm(g: &mut Gen, insn: u32) -> c_int {
         return DECODED;
     }
 
+    branch(g, target)
+}
+
+/// End the block by going on at `target`.
+fn branch(g: &mut Gen, target: u64) -> c_int {
     g.gadget(gadget_branch);
-    g.emit(unresolved(target));
-    g.set_single_jump_slot();
+    g.jump_slot(target);
     BLOCK_ENDS
 }
 
-/// One gadget per condition, rather than one gadget and a jump table: the
-/// condition is known when the block is compiled, so the indirect branch a
-/// shared gadget would need is pure cost at run time.
-static BCOND: [Gadget; 14] = [
-    gadget_bcond_eq,
-    gadget_bcond_ne,
-    gadget_bcond_cs,
-    gadget_bcond_cc,
-    gadget_bcond_mi,
-    gadget_bcond_pl,
-    gadget_bcond_vs,
-    gadget_bcond_vc,
-    gadget_bcond_hi,
-    gadget_bcond_ls,
-    gadget_bcond_ge,
-    gadget_bcond_lt,
-    gadget_bcond_gt,
-    gadget_bcond_le,
-];
+/// The words every call begins with, which `gadget_ret` finds again through the
+/// return cache: the block's own code, the return address, and the slot of the
+/// block there.
+fn call(g: &mut Gen) {
+    let ret = g.ip();
+    g.own_code();
+    g.emit(ret);
+    g.jump_slot(ret);
+}
 
 fn bcond(g: &mut Gen, insn: u32) -> c_int {
-    let cond = (insn & 0xf) as usize;
+    let cond = insn & 0xf;
     let target = g.orig_ip().wrapping_add(decode::branch_imm19(insn) as u64);
-
-    // `AL` and `NV` are always taken, so they are an unconditional branch —
-    // and the table has fourteen entries, which is what keeps the index in
-    // range without a separate check.
+    // `AL` and `NV` are always taken.
     if cond >= 14 {
-        g.gadget(gadget_branch);
-        g.emit(unresolved(target));
-        g.set_single_jump_slot();
-        return BLOCK_ENDS;
+        return branch(g, target);
     }
-
     let fallthrough = g.ip();
-    g.gadget(BCOND[cond]);
-    g.emit(unresolved(target));
-    g.emit(unresolved(fallthrough));
-    g.set_jump_slots();
-    BLOCK_ENDS
+    g.on_condition(|i| Some(BCOND[i]), cond, &[], target, fallthrough).expect("every condition has one")
 }
 
-/// `CBZ` and `CBNZ`: branch on a whole register being zero.
+/// `CBZ` and `CBNZ`: branch on a whole register being zero, which `XZR` is.
 fn compare_and_branch(g: &mut Gen, insn: u32) -> c_int {
     let is_cbnz = (insn >> 24) & 1 != 0;
     let sf = (insn >> 31) & 1 != 0;
     let rt = insn & 0x1f;
     let target = g.orig_ip().wrapping_add(decode::branch_imm19(insn) as u64);
     let fallthrough = g.ip();
-
-    if rt != 31 {
-        // The specialised gadgets know their width and know the register is
-        // real, so they skip both checks. `XZR` is always zero, which is a
-        // constant branch and rare enough not to be worth four more gadgets.
-        let gadget = match (is_cbnz, sf) {
-            (true, true) => gadget_cbnz_64,
-            (true, false) => gadget_cbnz_32,
-            (false, true) => gadget_cbz_64,
-            (false, false) => gadget_cbz_32,
-        };
-        g.gadget(gadget);
-        g.emit(rt as u64);
-    } else {
-        g.gadget(if is_cbnz { gadget_cbnz } else { gadget_cbz });
-        g.emit(rt as u64 | ((sf as u64) << 8));
-    }
-    g.emit(unresolved(target));
-    g.emit(unresolved(fallthrough));
-    g.set_jump_slots();
-    BLOCK_ENDS
+    let (zero, not) = if is_cbnz { (fallthrough, target) } else { (target, fallthrough) };
+    g.conditional(if sf { gadget_cbz_64 } else { gadget_cbz_32 }, &[slot::source(rt)], zero, not)
 }
 
 /// `TBZ` and `TBNZ`: branch on one bit, whose number is split across the
@@ -198,42 +137,37 @@ fn compare_and_branch(g: &mut Gen, insn: u32) -> c_int {
 /// own field.
 fn test_and_branch(g: &mut Gen, insn: u32) -> c_int {
     let is_tbnz = (insn >> 24) & 1 != 0;
-    let b5 = (insn >> 31) & 1;
-    let b40 = (insn >> 19) & 0x1f;
-    let bit = (b5 << 5) | b40;
+    let bit = test_bit(insn);
     let rt = insn & 0x1f;
     // A 14-bit offset, which is the shortest branch range there is: ±32 KB.
     let offset = decode::sign_extend(((insn as u64 >> 5) & 0x3fff) << 2, 16);
     let target = g.orig_ip().wrapping_add(offset as u64);
     let fallthrough = g.ip();
+    let (clear, set) = if is_tbnz { (fallthrough, target) } else { (target, fallthrough) };
+    g.conditional(gadget_tbz, &[slot::ops(slot::source(rt), 0, 0, bit)], clear, set)
+}
 
-    g.gadget(if is_tbnz { gadget_tbnz } else { gadget_tbz });
-    g.emit(rt as u64 | ((bit as u64) << 8));
-    g.emit(unresolved(target));
-    g.emit(unresolved(fallthrough));
-    g.set_jump_slots();
-    BLOCK_ENDS
+/// Which bit a `TBZ` or `TBNZ` is about.
+fn test_bit(insn: u32) -> u16 {
+    ((insn >> 31 & 1) << 5 | insn >> 19 & 0x1f) as u16
 }
 
 /// `BR`, `BLR` and `RET`, whose destination is in a register and so cannot be
-/// chained at all — there are no jump slots here.
+/// chained at all. What a call returns to can.
 fn branch_reg(g: &mut Gen, insn: u32) -> c_int {
     let opc = (insn >> 21) & 0xf;
     let rn = (insn >> 5) & 0x1f;
     match opc {
-        0 => {
-            g.gadget(gadget_branch_reg);
-            g.emit(rn as u64);
-        }
         1 => {
-            let ret = g.ip();
             g.gadget(gadget_branch_link_reg);
-            g.emit(rn as u64);
-            g.emit(ret);
+            call(g);
+            g.emit(slot::source(rn));
         }
-        2 => {
-            g.gadget(gadget_ret);
-            g.emit(rn as u64);
+        // Only a return through the link register is likely to be to a call.
+        2 if rn == 30 => g.gadget(gadget_ret),
+        0 | 2 => {
+            g.gadget(gadget_branch_reg);
+            g.emit(slot::source(rn));
         }
         // 4 and 5 are `ERET` and `DRPS`, which are EL1 and above.
         _ => return g.undefined(),
@@ -245,17 +179,64 @@ fn branch_reg(g: &mut Gen, insn: u32) -> c_int {
 mod tests {
     use super::*;
 
-    /// Bit 63 is what says a slot has not been chained. The guest's address
-    /// space is 48 bits, so it cannot collide with a real address — which is
-    /// the assumption the whole convention rests on.
+    use crate::harness::with_guest_memory;
+
+    const AT: u64 = 0x7fff_1234_5000;
+
+    /// The words `insn` compiles to at [`AT`], and the slots of the block.
+    fn compiled(insn: u32) -> (Vec<u64>, [u32; 2]) {
+        with_guest_memory(AT, &[insn], || {
+            let mut b = crate::Builder::start(AT);
+            // SAFETY: the harness's memory, which needs no TLB.
+            assert_eq!(unsafe { crate::step::gen_step(&mut b, std::ptr::null_mut()) }, BLOCK_ENDS);
+            (b.code().to_vec(), b.0.jump_ip)
+        })
+    }
+
+    /// The two slots of a conditional branch: where it goes when the gadget's own
+    /// condition holds, and when it does not.
+    fn ways(insn: u32) -> (u64, u64, u64) {
+        let (code, slots) = compiled(insn);
+        let n = code.len();
+        assert_eq!(slots, [n as u32 - 2, n as u32 - 1], "{insn:#x}");
+        let slot = |w: u64| {
+            assert_eq!(w >> 63, 1, "not marked as an address");
+            w & !(1 << 63)
+        };
+        (code[0], slot(code[n - 2]), slot(code[n - 1]))
+    }
+
+    /// `B.NE` is `B.EQ` with its two ways swapped, and so on for every pair; and
+    /// `CBNZ` and `TBNZ` are the same of `CBZ` and `TBZ`. The branch is eight
+    /// instructions forward.
     #[test]
-    fn an_unresolved_destination_is_marked_above_the_address_space() {
-        let a = 0x0000_7fff_1234_5678u64;
-        assert_eq!(unresolved(a) & !(1 << 63), a, "the address survives");
-        assert_ne!(unresolved(a), a);
-        assert_eq!(unresolved(0) >> 63, 1);
-        // The top of what a guest can address is still below the marker.
-        assert_eq!(unresolved(0xffff_ffff_ffff) >> 63, 1);
+    fn an_opposite_condition_is_the_same_gadget_with_the_ways_swapped() {
+        let (there, next) = (AT + 32, AT + 4);
+        let pairs = (0..14).step_by(2).map(|c| (0x5400_0100 | c, 0x5400_0101 | c));
+        let others = [(0xb400_0103, 0xb500_0103), (0x3400_0103, 0x3500_0103), (0x3628_0103, 0x3728_0103)];
+        let mut gadgets = std::collections::BTreeSet::new();
+        for (one, other) in pairs.chain(others) {
+            let (g, holds, not) = ways(one);
+            assert_eq!((holds, not), (there, next), "{one:#x}");
+            assert_eq!(ways(other), (g, next, there), "{other:#x}");
+            assert!(gadgets.insert(g), "{one:#x} shares its gadget with another");
+        }
+        let (code, slots) = compiled(0x5400_010e);
+        assert_eq!((code.len(), slots), (2, [1, 0]), "B.AL is a B");
+    }
+
+    /// What `gadget_ret` finds through the return cache is laid out the same by
+    /// both calls, and only the return site is a slot of `BLR`'s.
+    #[test]
+    fn both_calls_say_where_they_return_to_in_the_same_words() {
+        for (insn, slots) in [(0x9400_0040, [3, 4]), (0xd63f_0100, [3, 0])] {
+            let (code, at) = compiled(insn);
+            assert_eq!(code.len(), 5, "{insn:#x}");
+            assert_eq!(code[1], 0, "the block's own code, not known yet");
+            assert_eq!(code[2], AT + 4);
+            assert_eq!(code[3], AT + 4 | 1 << 63);
+            assert_eq!(at, slots);
+        }
     }
 
     /// `TBZ`'s bit number is two fields: the low five bits are their own, and
@@ -265,7 +246,7 @@ mod tests {
     #[test]
     fn the_test_and_branch_bit_number_is_split() {
         let mk = |b5: u32, b40: u32| (b5 << 31) | 0x3600_0000 | (b40 << 19);
-        let bit = |insn: u32| (((insn >> 31) & 1) << 5) | ((insn >> 19) & 0x1f);
+        let bit = test_bit;
         assert_eq!(bit(mk(0, 0)), 0);
         assert_eq!(bit(mk(0, 31)), 31);
         assert_eq!(

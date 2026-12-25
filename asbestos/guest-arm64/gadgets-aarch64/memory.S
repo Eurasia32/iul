@@ -964,7 +964,7 @@ make_ldp32 ldpsw, ldrsw, x      // sign-extends
     add _pc, _pc, #8
     and x23, x22, #0x1f         // rt (vector reg index)
     ubfx x25, x22, #8, #8       // size (0=B, 1=H, 2=S, 3=D)
-    ubfx x26, x22, #16, #8      // Q
+    ubfx x6, x22, #16, #8      // Q
 
     mov x24, _addr              // Save guest address
 
@@ -1015,7 +1015,7 @@ ld1r_store:
     lsl x10, x23, #4            // each V reg is 16 bytes
     add x9, x9, x10
 
-    cbz x26, ld1r_store_64
+    cbz x6, ld1r_store_64
     // Q=1: store full 128-bit vector
     str q0, [x9]
     mov _addr, x24
@@ -1039,7 +1039,7 @@ ld1r_store_64:
     add _pc, _pc, #8
     and x23, x22, #0x1f         // rt
     ubfx x25, x22, #8, #8       // size
-    ubfx x26, x22, #16, #8      // Q
+    ubfx x6, x22, #16, #8      // Q
 
     mov x24, _addr
 
@@ -1097,7 +1097,7 @@ ld2r_store:
     lsl x14, x14, #4
     add x15, x15, x14
 
-    cbz x26, ld2r_store_64
+    cbz x6, ld2r_store_64
     str q0, [x9]
     str q1, [x15]
     mov _addr, x24
@@ -1119,7 +1119,7 @@ ld2r_store_64:
     add _pc, _pc, #8
     and x23, x22, #0x1f         // rt
     ubfx x25, x22, #8, #8       // size
-    ubfx x26, x22, #16, #8      // Q
+    ubfx x6, x22, #16, #8      // Q
 
     mov x24, _addr
 
@@ -1192,7 +1192,7 @@ ld3r_store:
     add x16, x16, x14
     add x17, x17, x15
 
-    cbz x26, ld3r_store_64
+    cbz x6, ld3r_store_64
     str q0, [x9]
     str q1, [x16]
     str q2, [x17]
@@ -1217,7 +1217,7 @@ ld3r_store_64:
     add _pc, _pc, #8
     and x23, x22, #0x1f         // rt
     ubfx x25, x22, #8, #8       // size
-    ubfx x26, x22, #16, #8      // Q
+    ubfx x6, x22, #16, #8      // Q
 
     mov x24, _addr
 
@@ -1303,7 +1303,7 @@ ld4r_store:
     add x11, x11, #CPU_fp
     add x12, x12, #CPU_fp
 
-    cbz x26, ld4r_store_64
+    cbz x6, ld4r_store_64
     str q0, [x9]
     str q1, [x10]
     str q2, [x11]
@@ -1489,7 +1489,7 @@ ldxr_misaligned:
 
     and x23, x22, #0x1f         // rt (new value register)
     ubfx x25, x22, #8, #5       // rs (status result register)
-    ubfx x26, x22, #16, #2      // size
+    ubfx x6, x22, #16, #2      // size
 
     mov x24, _addr               // save guest address
 
@@ -1515,7 +1515,7 @@ ldxr_misaligned:
     mov x1, x24                  // guest address
     mov x2, x14                  // expected value (from LDXR)
     mov x3, x13                  // new value (from Rt)
-    mov w4, w26                  // size
+    mov w4, w6                  // size
     bl NAME(c_stxr_cas)
     mov w19, w0                  // save result (0=success, 1=fail, -1=segfault)
     restore_c
@@ -1562,7 +1562,7 @@ stxr_fail:
     sub x0, _tlb, #TLB_entries
     mov x1, x24
     mov w8, #1
-    lsl w2, w8, w26              // bytes = 1 << size
+    lsl w2, w8, w6              // bytes = 1 << size
     bl NAME(c_exclusive_probe)
     mov w19, w0
     restore_c

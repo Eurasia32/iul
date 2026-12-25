@@ -154,12 +154,11 @@ pub struct cpu_state {
     /// Where in the block's gadget array the fault happened — the threaded-code
     /// cursor, `_pc`, as the segfault path in `gadgets.h` leaves it.
     ///
-    /// The JIT reports `pc` as the **start of the block**, because that is what
-    /// `inline_chain` stores on entry and nothing writes it again until the
-    /// block ends. So a `SIGSEGV` delivered to the guest named the wrong
-    /// instruction, `rt_sigreturn` resumed there, and everything in the block
-    /// before the fault ran a second time — a store to a counter, a flag or a
-    /// queue index silently doubled.
+    /// `pc` is not kept up inside a block, nor from one to the next, and the start
+    /// of the block is not good enough: a `SIGSEGV` delivered to the guest named
+    /// the wrong instruction, `rt_sigreturn` resumed there, and everything in the
+    /// block before the fault ran a second time — a store to a counter, a flag or
+    /// a queue index silently doubled.
     ///
     /// This is the one thing the gadget knows and the handler cannot work out:
     /// the fault is not a host `SIGSEGV`, so nothing has been unwound and the

@@ -159,11 +159,12 @@ fn add_sub_imm(g: &mut Gen, insn: u32) -> c_int {
 
     // `SUBS`/`CMP` followed by `B.cond` is the commonest pair in any program,
     // and fusing it removes a whole trip through the dispatch loop.
-    if sh == 0
-        && rn != 31
-        && s != 0
-        && op == 1
-        && let Some(r) = fuse::subs_imm_bcond(g, sf, rd, rn, imm12)
+    //
+    // `ADDS` is the `SUBS` of the negative, flags and all, but for a zero.
+    let imm = (imm12 as i64) << (12 * sh);
+    if s != 0
+        && (op == 1 || imm != 0)
+        && let Some(r) = fuse::subs_imm_bcond(g, sf, rd, rn, if op == 1 { imm } else { -imm })
     {
         return r;
     }

@@ -3,8 +3,6 @@
 
 // === DEBUG ISOLATION SWITCHES ===
 // Uncomment to disable specific JIT optimizations for debugging:
-// #define DISABLE_RET_CACHE       1    // RET always returns to main loop
-// #define DISABLE_BLOCK_CHAINING  1    // All branches return to main loop
 // #define ENABLE_WRITE_WATCHPOINT  1    // Check every store against watched pages (arm via IUL_WATCH_PAGE/IUL_WATCH_PAGE2; ~4 insns per store when compiled in)
 // =================================
 
@@ -53,6 +51,12 @@ _pc     .req x28
 // lookup compares. fiber_enter sets it, and no gadget may use it: callee-saved,
 // so the C functions gadgets call leave it alone.
 _changes .req x27
+
+// How many more blocks may run one into the next before the dispatch loop looks
+// for a poke and at the clock. Counts down in `chain` (control.S) from what
+// fiber_enter sets, and no gadget may use it: callee-saved, as _changes is.
+_left   .req x26
+#define BLOCKS_PER_ENTRY 1024
 
 // Temporary registers for gadget use
 _tmp    .req x0

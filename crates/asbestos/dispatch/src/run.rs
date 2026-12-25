@@ -74,7 +74,7 @@ unsafe fn compile_protected(
 ///
 /// With somebody waiting, the **short** bound runs and the writer is in within
 /// about a thousand blocks. It used to be neither: the check was
-/// `(++cpu.cycle & 0x3ff) == 0`, and the gadget's chained fast path returns
+/// `(++cpu.cycle & 0x3ff) == 0`, and the gadget's chained fast path returned
 /// here with the counter already at a multiple of 1024, so the `++` moved it
 /// off and the test never fired. A guest thread that stayed in the JIT
 /// therefore never let go at all, and one compute-bound thread starved every
@@ -262,16 +262,30 @@ impl<'a> Run<'a> {
         unsafe { (*self.frame).cpu.pc }
     }
 
+    /// The block that ran last, which the gadgets keep up with; null before one.
     #[inline]
     fn last_block(&self) -> *mut Block {
         // SAFETY: `new`'s contract.
-        unsafe { (*self.frame).last_block }
+        Block::of_code(unsafe { (*self.frame).last_code })
     }
 
     #[inline]
     fn set_last_block(&self, block: *mut Block) {
+        let code = if block.is_null() { std::ptr::null_mut() } else { Block::code(block) };
         // SAFETY: `new`'s contract.
-        unsafe { (*self.frame).last_block = block };
+        unsafe { (*self.frame).last_code = code };
+    }
+
+    /// Put the guest's pc on the block that ran last, which between two blocks it
+    /// is not.
+    fn resume_at_last_block(&self) {
+        // SAFETY: `new`'s contract; the block is one this quantum ran, and nothing
+        // frees it before the quantum is over.
+        unsafe {
+            if let Some(block) = self.last_block().as_ref() {
+                (*self.frame).cpu.pc = block.addr;
+            }
+        }
     }
 
     /// Advance the block counter, answering the new count.
@@ -291,8 +305,8 @@ impl<'a> Run<'a> {
     }
 
     /// Take the poke flag if it is set: another thread sets it to make this
-    /// one leave the JIT at the next block boundary rather than at the next
-    /// quantum.
+    /// one leave the JIT rather than run out its quantum. The gadgets come here to
+    /// have it looked at every `BLOCKS_PER_ENTRY` blocks.
     #[inline]
     fn take_poke(&self) -> bool {
         // SAFETY: `new`'s contract; `poked_ptr` is null or a live flag.
@@ -631,9 +645,11 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
         interrupt = unsafe { run.enter(block) };
 
         // A host SIGSEGV inside gadget code: the handler redirected to a
-        // trampoline that returns this, having already set `segfault_addr` and
-        // the pc. Everything cached points at the old host pages.
+        // trampoline that returns this, having already set `segfault_addr`. Go
+        // on from the start of the block that faulted. Everything cached points
+        // at the old host pages.
         if interrupt == INT_JIT_CRASH {
+            run.resume_at_last_block();
             run.drop_everything();
             crash_retries += 1;
             if crash_retries >= 16 {
@@ -660,10 +676,8 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
             }
         }
 
-        // The gadget's chained fast path advances the cycle itself and returns
-        // here at every multiple of 1024; an unchained block never reaches that
-        // code, so it is counted here. Both have to end the quantum, which is
-        // what the delta in `quantum_over` is for.
+        // The blocks that ran one into the next count themselves, and `fiber_exit`
+        // adds them up; the one that was entered from here is counted here.
         run.tick();
         if interrupt == INT_NONE && run.quantum_over(quantum_start) {
             quantum_start = run.cycle();

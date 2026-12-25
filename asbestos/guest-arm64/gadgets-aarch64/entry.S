@@ -12,6 +12,7 @@
  *
  * Register assignments during gadget execution:
  *   _cpu (x1) = pointer to cpu_state within fiber_frame
+ *   _left (x26) = blocks until the dispatch loop looks round
  *   _tlb (x2) = pointer to tlb entries
  *   _pc (x28) = instruction pointer (gadget stream)
  *   _tmp (x0) = return value / scratch
@@ -60,75 +61,10 @@ NAME(fiber_enter):
     // _tlb needs to point to TLB_entries
     add _tlb, x2, #TLB_entries
 
+    mov _left, #BLOCKS_PER_ENTRY
+
     // Jump to first gadget (gret equivalent)
     gret
-
-/*
- * fiber_ret_chain - Return from a block that wants to chain to another
- *
- * _pc contains either:
- *   - A fake_ip (bit 63 set): unchained, must return to main loop for dispatch
- *   - A block->code pointer (bit 63 clear): chained, can continue in JIT
- *
- * This is the hot path for block transitions. Staying in JIT avoids the
- * expensive fiber_exit → main loop → fiber_enter round-trip.
- */
-.global fiber_ret_chain
-fiber_ret_chain:
-#ifdef DISABLE_BLOCK_CHAINING
-    // Block chaining disabled — always return to main loop
-    // Clear last_block so the C main loop doesn't patch fake_ip values
-    // (patched values are host code pointers, not guest PCs)
-    str xzr, [_cpu, #LOCAL_last_block]
-    b fiber_ret
-#else
-    // Check bit 63: if set, it's a fake_ip (unchained) → return to main loop
-    tbnz _pc, #63, fiber_ret
-    // Check if we've been poked (timer interrupt pending)
-    ldr x8, [_cpu, #CPU_poked_ptr]
-    ldrb w8, [x8]
-    cbnz w8, poke
-    // Check if page table changed (mem_changes mismatch): the main loop records
-    // the new generation. No TLB entry depends on it -- on macOS, munmap+mmap
-    // reuses host virtual addresses, so a stale one would silently read or write
-    // wrong data, and each is refused by the generation it was filled at.
-    ldr x8, [_tlb, #(-TLB_entries+TLB_mem_changes)]
-    ldr x9, [_changes]
-    cmp x8, x9
-    b.ne poke
-    // Record last_block for block chaining in main loop
-    sub x8, _pc, #FIBER_BLOCK_code
-    str x8, [_cpu, #LOCAL_last_block]
-    // Continue executing in JIT — this is the fast path
-    // Guard: check that the next gadget pointer is not null (stale/freed block)
-    ldr x8, [_pc], #8
-    cbz x8, chain_null_gadget
-    br x8
-#endif
-
-chain_null_gadget:
-    // Null gadget pointer in a chained block. A block is not freed while a
-    // thread can still be inside it -- the dispatcher frees under the jetsam
-    // lock, which a thread in the JIT holds for reading for its whole
-    // quantum -- so this is not a use-after-free path. No path that reaches
-    // it is known; it stays as a guard, because the alternative is a branch
-    // to address 0 in the host. Return to the main loop.
-    // _pc was already incremented past the null entry by the post-index load.
-    // Recompute block pointer and load guest PC from block->addr.
-    sub x8, _pc, #(FIBER_BLOCK_code + 8)  // undo post-increment to get block base
-    ldr x9, [x8, #FIBER_BLOCK_addr]
-    str x9, [_cpu, #CPU_pc]
-    str xzr, [_cpu, #LOCAL_last_block]     // clear last_block to prevent further chaining
-    mov w0, #INT_GPF
-    b fiber_exit
-
-poke:
-    // Timer interrupt pending — load guest PC from block->addr and return
-    ldr x8, [_pc, #(-FIBER_BLOCK_code + FIBER_BLOCK_addr)]
-    str x8, [_cpu, #CPU_pc]
-    sub x8, _pc, #FIBER_BLOCK_code
-    str x8, [_cpu, #LOCAL_last_block]
-    // fallthrough to fiber_ret
 
 /*
  * fiber_ret - Return from fiber with INT_NONE
@@ -150,6 +86,12 @@ fiber_ret:
  */
 .global fiber_exit
 fiber_exit:
+    // The blocks that ran one into the next, which is what ends a quantum.
+    ldr x8, [_cpu, #CPU_cycle]
+    add x8, x8, #BLOCKS_PER_ENTRY
+    sub x8, x8, _left
+    str x8, [_cpu, #CPU_cycle]
+leave:
     // Restore callee-saved registers
     ldr lr, [sp, #0x60]
     ldp x28, x29, [sp, #0x50]
@@ -407,14 +349,12 @@ segfault_write_cp:
  *
  * The crash_handler has already:
  *   1. Written segfault_addr and segfault_was_write to cpu_state via _cpu (x1)
- *   2. Left cpu->pc, which is the start of the block that faulted: every way
- *      into a block stores it
- *   3. Restored SP from frame->jit_exit_sp so fiber_exit can pop correctly
- *   4. Set x0 to a crash marker value
+ *   2. Restored SP from frame->jit_exit_sp so fiber_exit can pop correctly
  *
- * We just need to return INT_JIT_CRASH to the dispatch loop via fiber_exit.
+ * The dispatch loop takes the block that faulted from `last_code`. The blocks
+ * that ran are not counted: _left and _cpu are whatever the crash left.
  */
 .global NAME(jit_crash_trampoline)
 NAME(jit_crash_trampoline):
     mov w0, #INT_JIT_CRASH
-    b fiber_exit
+    b leave

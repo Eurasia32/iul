@@ -7524,9 +7524,9 @@ make_fp_vec_three_same fp_fabd, fabd
 .Lcmhi_8_loop:
     lsr x25, x20, x24
     and x25, x25, #0xff
-    lsr x26, x21, x24
-    and x26, x26, #0xff
-    cmp x25, x26
+    lsr x6, x21, x24
+    and x6, x6, #0xff
+    cmp x25, x6
     cset x19, hi            // set 1 if Vn > Vm (use x19 to avoid clobbering _addr/x7)
     neg x19, x19            // -1 if true, 0 if false
     and x19, x19, #0xff
@@ -7548,9 +7548,9 @@ make_fp_vec_three_same fp_fabd, fabd
 .Lcmhi_8_hi_loop:
     lsr x25, x20, x24
     and x25, x25, #0xff
-    lsr x26, x21, x24
-    and x26, x26, #0xff
-    cmp x25, x26
+    lsr x6, x21, x24
+    and x6, x6, #0xff
+    cmp x25, x6
     cset x19, hi
     neg x19, x19
     and x19, x19, #0xff
@@ -7573,9 +7573,9 @@ make_fp_vec_three_same fp_fabd, fabd
 .Lcmhi_16_loop:
     lsr x25, x20, x24
     and x25, x25, #0xffff
-    lsr x26, x21, x24
-    and x26, x26, #0xffff
-    cmp x25, x26
+    lsr x6, x21, x24
+    and x6, x6, #0xffff
+    cmp x25, x6
     cset x19, hi
     neg x19, x19
     and x19, x19, #0xffff
@@ -7597,9 +7597,9 @@ make_fp_vec_three_same fp_fabd, fabd
 .Lcmhi_16_hi_loop:
     lsr x25, x20, x24
     and x25, x25, #0xffff
-    lsr x26, x21, x24
-    and x26, x26, #0xffff
-    cmp x25, x26
+    lsr x6, x21, x24
+    and x6, x6, #0xffff
+    cmp x25, x6
     cset x19, hi
     neg x19, x19
     and x19, x19, #0xffff
@@ -7618,16 +7618,16 @@ make_fp_vec_three_same fp_fabd, fabd
 
     // First element
     and x25, x20, #0xffffffff
-    and x26, x21, #0xffffffff
-    cmp x25, x26
+    and x6, x21, #0xffffffff
+    cmp x25, x6
     cset x19, hi
     neg x19, x19
     and x22, x19, #0xffffffff
 
     // Second element
     lsr x25, x20, #32
-    lsr x26, x21, #32
-    cmp x25, x26
+    lsr x6, x21, #32
+    cmp x25, x6
     cset x19, hi
     neg x19, x19
     and x19, x19, #0xffffffff
@@ -7640,15 +7640,15 @@ make_fp_vec_three_same fp_fabd, fabd
     ldr x21, [x16, #8]
 
     and x25, x20, #0xffffffff
-    and x26, x21, #0xffffffff
-    cmp x25, x26
+    and x6, x21, #0xffffffff
+    cmp x25, x6
     cset x19, hi
     neg x19, x19
     and x22, x19, #0xffffffff
 
     lsr x25, x20, #32
-    lsr x26, x21, #32
-    cmp x25, x26
+    lsr x6, x21, #32
+    cmp x25, x6
     cset x19, hi
     neg x19, x19
     and x19, x19, #0xffffffff
@@ -7721,9 +7721,9 @@ make_fp_vec_three_same fp_fabd, fabd
 .Lcmhs_8_loop:
     lsr x25, x20, x24
     and x25, x25, #0xff
-    lsr x26, x21, x24
-    and x26, x26, #0xff
-    cmp x25, x26
+    lsr x6, x21, x24
+    and x6, x6, #0xff
+    cmp x25, x6
     cset x19, hs            // set 1 if Vn >= Vm (unsigned)
     neg x19, x19            // -1 if true, 0 if false
     and x19, x19, #0xff
@@ -7745,9 +7745,9 @@ make_fp_vec_three_same fp_fabd, fabd
 .Lcmhs_8_hi_loop:
     lsr x25, x20, x24
     and x25, x25, #0xff
-    lsr x26, x21, x24
-    and x26, x26, #0xff
-    cmp x25, x26
+    lsr x6, x21, x24
+    and x6, x6, #0xff
+    cmp x25, x6
     cset x19, hs
     neg x19, x19
     and x19, x19, #0xff
@@ -7770,9 +7770,9 @@ make_fp_vec_three_same fp_fabd, fabd
 .Lcmhs_16_loop:
     lsr x25, x20, x24
     and x25, x25, #0xffff
-    lsr x26, x21, x24
-    and x26, x26, #0xffff
-    cmp x25, x26
+    lsr x6, x21, x24
+    and x6, x6, #0xffff
+    cmp x25, x6
     cset x19, hs
     neg x19, x19
     and x19, x19, #0xffff
@@ -7794,9 +7794,9 @@ make_fp_vec_three_same fp_fabd, fabd
 .Lcmhs_16_hi_loop:
     lsr x25, x20, x24
     and x25, x25, #0xffff
-    lsr x26, x21, x24
-    and x26, x26, #0xffff
-    cmp x25, x26
+    lsr x6, x21, x24
+    and x6, x6, #0xffff
+    cmp x25, x6
     cset x19, hs
     neg x19, x19
     and x19, x19, #0xffff
@@ -7815,16 +7815,16 @@ make_fp_vec_three_same fp_fabd, fabd
 
     // First element
     and x25, x20, #0xffffffff
-    and x26, x21, #0xffffffff
-    cmp x25, x26
+    and x6, x21, #0xffffffff
+    cmp x25, x6
     cset x19, hs
     neg x19, x19
     and x22, x19, #0xffffffff
 
     // Second element
     lsr x25, x20, #32
-    lsr x26, x21, #32
-    cmp x25, x26
+    lsr x6, x21, #32
+    cmp x25, x6
     cset x19, hs
     neg x19, x19
     and x19, x19, #0xffffffff
@@ -7837,15 +7837,15 @@ make_fp_vec_three_same fp_fabd, fabd
     ldr x21, [x16, #8]
 
     and x25, x20, #0xffffffff
-    and x26, x21, #0xffffffff
-    cmp x25, x26
+    and x6, x21, #0xffffffff
+    cmp x25, x6
     cset x19, hs
     neg x19, x19
     and x22, x19, #0xffffffff
 
     lsr x25, x20, #32
-    lsr x26, x21, #32
-    cmp x25, x26
+    lsr x6, x21, #32
+    cmp x25, x6
     cset x19, hs
     neg x19, x19
     and x19, x19, #0xffffffff
@@ -7917,9 +7917,9 @@ make_fp_vec_three_same fp_fabd, fabd
     mov x25, #0
 
 .Lcmeq_8_loop:
-    lsr x26, x22, x25
-    and x26, x26, #0xff
-    cmp x26, #0
+    lsr x6, x22, x25
+    and x6, x6, #0xff
+    cmp x6, #0
     cset x19, eq
     neg x19, x19
     and x19, x19, #0xff
@@ -7940,9 +7940,9 @@ make_fp_vec_three_same fp_fabd, fabd
     mov x25, #0
 
 .Lcmeq_8_hi_loop:
-    lsr x26, x22, x25
-    and x26, x26, #0xff
-    cmp x26, #0
+    lsr x6, x22, x25
+    and x6, x6, #0xff
+    cmp x6, #0
     cset x19, eq
     neg x19, x19
     and x19, x19, #0xff
@@ -7964,9 +7964,9 @@ make_fp_vec_three_same fp_fabd, fabd
     mov x25, #0
 
 .Lcmeq_16_loop:
-    lsr x26, x22, x25
-    and x26, x26, #0xffff
-    cmp x26, #0
+    lsr x6, x22, x25
+    and x6, x6, #0xffff
+    cmp x6, #0
     cset x19, eq
     neg x19, x19
     and x19, x19, #0xffff
@@ -7987,9 +7987,9 @@ make_fp_vec_three_same fp_fabd, fabd
     mov x25, #0
 
 .Lcmeq_16_hi_loop:
-    lsr x26, x22, x25
-    and x26, x26, #0xffff
-    cmp x26, #0
+    lsr x6, x22, x25
+    and x6, x6, #0xffff
+    cmp x6, #0
     cset x19, eq
     neg x19, x19
     and x19, x19, #0xffff
@@ -8007,15 +8007,15 @@ make_fp_vec_three_same fp_fabd, fabd
     ldr x21, [x16]
 
     and x25, x20, #0xffffffff
-    and x26, x21, #0xffffffff
-    cmp x25, x26
+    and x6, x21, #0xffffffff
+    cmp x25, x6
     cset x19, eq
     neg x19, x19
     and x22, x19, #0xffffffff
 
     lsr x25, x20, #32
-    lsr x26, x21, #32
-    cmp x25, x26
+    lsr x6, x21, #32
+    cmp x25, x6
     cset x19, eq
     neg x19, x19
     and x19, x19, #0xffffffff
@@ -8028,15 +8028,15 @@ make_fp_vec_three_same fp_fabd, fabd
     ldr x21, [x16, #8]
 
     and x25, x20, #0xffffffff
-    and x26, x21, #0xffffffff
-    cmp x25, x26
+    and x6, x21, #0xffffffff
+    cmp x25, x6
     cset x19, eq
     neg x19, x19
     and x22, x19, #0xffffffff
 
     lsr x25, x20, #32
-    lsr x26, x21, #32
-    cmp x25, x26
+    lsr x6, x21, #32
+    cmp x25, x6
     cset x19, eq
     neg x19, x19
     and x19, x19, #0xffffffff
