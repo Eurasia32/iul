@@ -15,9 +15,13 @@ use std::io::Read;
 use std::path::Path;
 
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
-const CPU_SUBTYPE_ARM64E: u32 = 2;
-/// The top byte of a subtype is flags -- `arm64e`'s ABI version among them.
-const CPU_SUBTYPE_MASK: u32 = 0x00ff_ffff;
+const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
+const CPU_SUBTYPE_ARM64_V8: u32 = 1;
+/// Low 24 bits hold the subtype value (complement of Darwin's `CPU_SUBTYPE_MASK`).
+const CPU_SUBTYPE_VALUE_MASK: u32 = 0x00ff_ffff;
+/// High bit flags pointer-authentication ABI (`CPU_SUBTYPE_PTRAUTH_ABI`), set
+/// on `arm64e` (subtype 2), `arm64e.x1` (subtype 12), and any future PAC ABI.
+const CPU_SUBTYPE_PTRAUTH_ABI: u32 = 0x8000_0000;
 
 /// Whether `program` runs as a process that takes an `arm64` library. A script
 /// runs as its interpreter, so it is the interpreter that is asked.
@@ -33,10 +37,16 @@ pub(super) fn takes_arm64_library(program: &Path) -> bool {
 }
 
 /// The first page, which holds a `#!` line or every slice a universal binary
-/// lists.
+/// lists. Opened non-blocking and restricted to regular files so a FIFO cannot
+/// hang spawn.
 fn head_of(path: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut head = Vec::new();
-    std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut head).ok()?;
+    file.take(4096).read_to_end(&mut head).ok()?;
     Some(head)
 }
 
@@ -47,24 +57,46 @@ fn interpreter(head: &[u8]) -> Option<&Path> {
     Some(Path::new(std::ffi::OsStr::from_bytes(path)))
 }
 
-/// Whether a Mach-O file has a slice that is `arm64` and not `arm64e`: the one
-/// slice of a thin file, or any a universal one lists. `true` for a file that
-/// is not Mach-O.
+/// Whether XNU will launch this Mach-O file as a plain `arm64` process that
+/// can load an `arm64` dylib. `true` for a file that is not Mach-O.
+///
+/// Plain `arm64` is whitelisted (`ARM64_ALL` / `ARM64_V8` without
+/// `CPU_SUBTYPE_PTRAUTH_ABI`), so newer PAC subtypes such as `arm64e.x1`
+/// (subtype 12 on macOS 27) are not misclassified as plain `arm64`. For a
+/// universal binary, XNU prefers an `arm64e*` slice over `arm64` unless spawn
+/// sets a binpref, so any PAC arm64 slice disqualifies injection.
 fn any_arm64_slice(head: &[u8]) -> bool {
     let be = |at: usize| Some(u32::from_be_bytes(head.get(at..at + 4)?.try_into().ok()?));
     let le = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
-    let plain = |cpu: Option<u32>, sub: Option<u32>| {
-        cpu == Some(CPU_TYPE_ARM64) && sub.is_some_and(|s| s & CPU_SUBTYPE_MASK != CPU_SUBTYPE_ARM64E)
+    let is_plain_arm64 = |cpu: Option<u32>, sub: Option<u32>| {
+        cpu == Some(CPU_TYPE_ARM64)
+            && sub.is_some_and(|s| {
+                s & CPU_SUBTYPE_PTRAUTH_ABI == 0
+                    && matches!(s & CPU_SUBTYPE_VALUE_MASK, CPU_SUBTYPE_ARM64_ALL | CPU_SUBTYPE_ARM64_V8)
+            })
+    };
+    let is_pac_arm64 = |cpu: Option<u32>, sub: Option<u32>| {
+        cpu == Some(CPU_TYPE_ARM64) && !is_plain_arm64(cpu, sub)
     };
     // `mach-o/fat.h`, big-endian, and `mach-o/loader.h`'s 64-bit header.
     let entry = match (be(0), le(0)) {
         (Some(0xcafe_babe), _) => 20,
         (Some(0xcafe_babf), _) => 32,
-        (_, Some(0xfeed_facf)) => return plain(le(4), le(8)),
+        (_, Some(0xfeed_facf)) => return is_plain_arm64(le(4), le(8)),
         _ => return true,
     };
     let count = be(4).unwrap_or(0) as usize;
-    (0..count).map(|i| 8 + i * entry).take_while(|at| at + entry <= head.len()).any(|at| plain(be(at), be(at + 4)))
+    let mut has_plain = false;
+    let mut has_pac = false;
+    for at in (0..count).map(|i| 8 + i * entry).take_while(|at| at + entry <= head.len()) {
+        let (cpu, sub) = (be(at), be(at + 4));
+        if is_plain_arm64(cpu, sub) {
+            has_plain = true;
+        } else if is_pac_arm64(cpu, sub) {
+            has_pac = true;
+        }
+    }
+    has_plain && !has_pac
 }
 
 #[cfg(test)]
@@ -72,9 +104,12 @@ mod tests {
     use super::*;
 
     const X86_64: (u32, u32) = (0x0100_0007, 3);
-    const ARM64: (u32, u32) = (CPU_TYPE_ARM64, 0);
-    /// As `/bin/sh` has it: versioned ABI, version 0.
+    const ARM64: (u32, u32) = (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL);
+    const ARM64_V8: (u32, u32) = (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_V8);
+    /// As `/bin/sh` has it: versioned ABI, version 0 (`CPU_SUBTYPE_ARM64E`).
     const ARM64E: (u32, u32) = (CPU_TYPE_ARM64, 0x8000_0002);
+    /// Newer PAC slice (`CPU_SUBTYPE_ARM64E_X1 = 12`, shipped in macOS 27 `/bin/sh`).
+    const ARM64E_X1: (u32, u32) = (CPU_TYPE_ARM64, 0x8000_000c);
 
     fn thin((cpu, sub): (u32, u32)) -> Vec<u8> {
         [0xfeed_facfu32, cpu, sub, 2].iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -91,10 +126,15 @@ mod tests {
     #[test]
     fn only_a_plain_arm64_slice_takes_the_library() {
         assert!(any_arm64_slice(&thin(ARM64)));
+        assert!(any_arm64_slice(&thin(ARM64_V8)));
         assert!(!any_arm64_slice(&thin(ARM64E)));
+        assert!(!any_arm64_slice(&thin(ARM64E_X1)));
         assert!(!any_arm64_slice(&thin(X86_64)), "under Rosetta");
         assert!(any_arm64_slice(&fat(&[X86_64, ARM64])));
         assert!(!any_arm64_slice(&fat(&[X86_64, ARM64E])), "what is in /usr/bin");
+        assert!(!any_arm64_slice(&fat(&[X86_64, ARM64E, ARM64E_X1])), "macOS 27 /bin/sh layout");
+        assert!(!any_arm64_slice(&fat(&[ARM64, ARM64E])), "XNU prefers arm64e over arm64");
+        assert!(!any_arm64_slice(&fat(&[ARM64, ARM64E_X1])), "XNU prefers arm64e.x1 over arm64");
     }
 
     #[test]

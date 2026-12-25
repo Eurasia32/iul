@@ -35,6 +35,7 @@ fn main() {
     let mut h = Harness::new();
 
     h.group("uptime");
+    let before = std::time::Instant::now();
     let uptime = read("/proc/uptime");
     let parts: Vec<f64> = uptime.split_whitespace().filter_map(|f| f.parse().ok()).collect();
     check!(h, parts.len() == 2, "two fields: {uptime:?}");
@@ -48,11 +49,19 @@ fn main() {
         // This asked for more idle time than uptime until 2026-12-25, which a
         // machine that has been busy since it started does not have.
         let stat = read("/proc/stat");
+        let elapsed = before.elapsed().as_secs_f64();
+        let ncpu = stat.lines()
+            .filter(|l| l.starts_with("cpu") && !l.starts_with("cpu "))
+            .count()
+            .max(1) as f64;
         let idle = stat.lines().find(|l| l.starts_with("cpu "))
             .and_then(|l| fields(l).get(3).copied()).unwrap_or(0) as f64 / 100.0;
-        check!(h, (parts[1] - idle).abs() <= 1.0,
-            "the second is /proc/stat's idle time over all processors: {} vs {idle}", parts[1]);
-        check!(h, (parts[1] - parts[0]).abs() > 0.01, "and not the uptime again: {uptime:?}");
+        let max_drift = ncpu * elapsed.max(0.05) + 1.0;
+        check!(h, idle + 0.05 >= parts[1] && idle - parts[1] <= max_drift,
+            "the second is /proc/stat's idle time over all processors: {} vs {idle} (ncpu={ncpu}, drift<={max_drift:.2})",
+            parts[1]);
+        let distinct = (idle - parts[0]).abs() <= max_drift || (parts[1] - parts[0]).abs() > 0.01;
+        check!(h, distinct, "and not the uptime again: {uptime:?} (stat idle={idle})");
     } else {
         for _ in 0..3 {
             check!(h, false, "two fields");
