@@ -98,6 +98,11 @@ fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
     let Some(fs) = fd.fs() else {
         return Err(Errno::EPERM);
     };
+    // Not a size: that takes a descriptor open for writing, which a read-only
+    // mount has none of.
+    if !matches!(a, ffi::Attr::Size(_)) && fd.mount().is_some_and(ffi::mount::read_only) {
+        return Err(Errno::EROFS);
+    }
     let stat = fd.stat();
     let a = match stat {
         Some(st) => fs_perm::setattr_check(&st, a).map_err(Errno::from_negative_or_eio)?,

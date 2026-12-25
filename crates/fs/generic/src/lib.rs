@@ -53,8 +53,8 @@ pub use taskview::ffi;
 
 mod errno {
     pub use guest_errno::c_int_::{
-        EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, ENXIO,
-        EPERM, ETXTBSY, EXDEV,
+        EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, ENXIO,
+        EPERM, EROFS, ETXTBSY, EXDEV,
     };
 }
 
@@ -180,6 +180,20 @@ impl Mount {
     /// Hands the reference on — to a descriptor, which releases it on close.
     fn into_ref(self) -> fs_mounttable::MountRef {
         self.0
+    }
+
+    /// May what `path` names be changed -- its mode, owner, times, attributes
+    /// or bytes? `EROFS` on a read-only mount, whoever asks, and the mount's
+    /// own errno for a name that is not there, which Linux finds out first.
+    ///
+    /// Making, removing and renaming a name is about the directory, and
+    /// `path::check_parent_writable` asks.
+    fn writable(&self, path: &PathBuf) -> Result<(), c_int> {
+        if !self.0.read_only() {
+            return Ok(());
+        }
+        self.stat(path)?;
+        Err(errno::EROFS)
     }
 
     /// The mount's filesystem.

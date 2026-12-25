@@ -34,7 +34,7 @@ use crate::ffi;
 pub const MAX_PATH: usize = ffi::MAX_PATH as usize;
 pub const MAX_NAME: usize = ffi::MAX_NAME as usize;
 
-pub use guest_errno::c_int_::{EAGAIN, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EXDEV};
+pub use guest_errno::c_int_::{EAGAIN, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, EXDEV};
 use guest_errno::c_int_::EINVAL;
 
 /// What a caller asked the walk to refuse: `openat2`'s `RESOLVE_*` flags.
@@ -686,16 +686,6 @@ pub fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bo
     if when == ParentWrite::No {
         return Ok(None);
     }
-    // The existence question comes first, because Linux answers it first and
-    // the ordering is observable -- see [`ParentWrite`].
-    let mut existed = None;
-    if when != ParentWrite::Always {
-        let exists = stat_of(path).is_some();
-        existed = Some(exists);
-        if exists != (when == ParentWrite::IfPresent) {
-            return Ok(existed);
-        }
-    }
     // The root is the **empty** path here -- the walk builds its result by
     // pushing "/component", so a path that resolves to "/" has nothing in it.
     // Slicing `..1` out of that aborted the emulator, because a panic in an
@@ -706,6 +696,28 @@ pub fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bo
         Some(0) | None => b"",
         Some(i) => &path[..i],
     };
+    // A read-only mount refuses whoever asks. A removal and a rename are told
+    // before the name is looked for; a create is told that the name is taken
+    // first, if it is. Linux's `mnt_want_write`, measured by `mount_rules`.
+    let writable = || {
+        with_mount(parent, |mount, _| if mount.read_only() { Err(EROFS) } else { Ok(()) })
+    };
+    if when != ParentWrite::IfMissing {
+        writable()?;
+    }
+    // The existence question comes before the permission one, because Linux
+    // answers it first and the ordering is observable -- see [`ParentWrite`].
+    let mut existed = None;
+    if when != ParentWrite::Always {
+        let exists = stat_of(path).is_some();
+        existed = Some(exists);
+        if exists != (when == ParentWrite::IfPresent) {
+            return Ok(existed);
+        }
+    }
+    if when == ParentWrite::IfMissing {
+        writable()?;
+    }
     let Some(stat) = stat_of(parent) else {
         // A parent that is not there is not an error here, for the same reason
         // a missing component is not in `check_traversable`: the operation

@@ -80,6 +80,10 @@ fn may_rename(
     if fs_mounttable::contains_mount_point(src_full.as_cstr()) {
         return Err(errno::EBUSY);
     }
+    // Before either name is looked for.
+    if mount.get().read_only() {
+        return Err(errno::EROFS);
+    }
     let src_stat = mount.stat(&src.path)?;
     let dst_stat = mount.stat(&dst.path);
     if noreplace && dst_stat.is_ok() {
@@ -251,6 +255,10 @@ pub fn generic_setattrat(
         Ok(st) => st,
         Err(e) => return e,
     };
+    // `truncate` says what a directory is before it asks about the mount.
+    if mount.get().read_only() && !(matches!(attr, ffi::Attr::Size(_)) && is(stat.mode, S_IFDIR)) {
+        return errno::EROFS;
+    }
     // A symlink's mode is not changed, by anyone: Linux's `notify_change`
     // answers EOPNOTSUPP before it asks who the caller is, since 6.6. Only a
     // walk that did not follow reaches one -- `fchmodat2(AT_SYMLINK_NOFOLLOW)`
@@ -344,6 +352,9 @@ pub fn generic_utime(
         Err(e) => return e,
     };
     let mount = Mount::of(&mut path);
+    if let Err(e) = mount.writable(&path) {
+        return e;
+    }
     mount
             .fs()
             .utime(

@@ -264,6 +264,15 @@ fn open_inner(
     fd.set_flags(fs_fdobj::status::at_open(flags as u32) | (flags as u32 & ffi::O_NOCTTY_));
     fd.created = creating;
 
+    // A file on a read-only mount is not opened to be written, or emptied:
+    // before who is asking, as Linux's `sb_permission` is. A directory goes on
+    // to be EISDIR; a device or a FIFO is written to without writing to the
+    // mount.
+    let wants_write = flags & (ffi::O_WRONLY_ | ffi::O_RDWR_ | ffi::O_TRUNC_) as c_int != 0;
+    if wants_write && !path_only && is(ty, S_IFREG) && fd.mount().is_some_and(ffi::mount::read_only) {
+        return Err(Errno::EROFS);
+    }
+
     // Not for a file this call created. Linux does not permission-check one it
     // has just made -- you named the mode, you get the descriptor -- and
     // checking it means `open(path, O_CREAT|O_WRONLY, 0400)` fails after the
@@ -337,6 +346,9 @@ fn open_inner(
     }
 
     if (is(ty, S_IFBLK) || is(ty, S_IFCHR)) && !path_only {
+        if fd.mount().is_some_and(ffi::mount::nodev) {
+            return Err(Errno::EACCES);
+        }
         const DEV_BLOCK: c_int = 0;
         const DEV_CHAR: c_int = 1;
         let kind = if is(ty, S_IFBLK) { DEV_BLOCK } else { DEV_CHAR };
@@ -392,6 +404,9 @@ fn tmpfile(dir: PathBuf, flags: c_int, mode: c_int) -> Result<fs_fdobj::Owned, E
     let dir_stat = mount.stat(&path).map_err(Errno::from_negative_or_eio)?;
     if !is(dir_stat.mode & S_IFMT, S_IFDIR) {
         return Err(Errno::ENOTDIR);
+    }
+    if mount.get().read_only() {
+        return Err(Errno::EROFS);
     }
     const AC_W: c_int = 2;
     const AC_X: c_int = 1;

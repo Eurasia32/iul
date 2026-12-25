@@ -16,13 +16,26 @@ pub fn generic_accessat(at: ffi::At<'_>, name: &CStr, mode: c_int, follow: bool)
     };
     let full = path.clone_buf();
     let mount = Mount::of(&mut path);
-    match mount.stat(&path) {
-        Err(e) => e,
-        Ok(st) => match path::access(full.as_cstr().to_bytes(), &st, mode) {
-            Ok(()) => 0,
-            Err(e) => e,
-        },
+    const X_OK: c_int = 1;
+    const W_OK: c_int = 2;
+    let st = match mount.stat(&path) {
+        Ok(st) => st,
+        Err(e) => return e,
+    };
+    // What the mount says of every file on it: Linux asks about `noexec` before
+    // the mode and about `ro` after it. A device or a FIFO is written to
+    // without writing to the mount.
+    if mode & X_OK != 0 && is(st.mode, S_IFREG) && mount.get().noexec() {
+        return errno::EACCES;
     }
+    if let Err(e) = path::access(full.as_cstr().to_bytes(), &st, mode) {
+        return e;
+    }
+    let on_the_mount = matches!(st.mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK);
+    if mode & W_OK != 0 && on_the_mount && mount.get().read_only() {
+        return errno::EROFS;
+    }
+    0
 }
 
 pub fn generic_linkat(

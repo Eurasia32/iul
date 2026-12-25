@@ -47,6 +47,9 @@ pub fn generic_xattr(
     // A set or a removal may add or take away a `security.capability`, which
     // [`super::killpriv`]'s mark has to hear about.
     let changes = call.changes();
+    if changes && let Err(e) = mount.writable(&path) {
+        return e as isize;
+    }
     let r = mount.fs().xattr(mount.get(), path.as_cstr(), call, follow_links);
     if changes
         && r >= 0
@@ -68,6 +71,9 @@ pub fn generic_fxattr(fd: &ffi::fd, call: ffi::XattrCall) -> isize {
         return EOPNOTSUPP as isize;
     };
     let changes = call.changes();
+    if changes && fd.mount().is_some_and(ffi::mount::read_only) {
+        return errno::EROFS as isize;
+    }
     let r = fs.fxattr(fd, call);
     if changes && r >= 0 {
         super::killpriv::privs_changed(fd);
