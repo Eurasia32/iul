@@ -101,9 +101,20 @@ fn proc_open(_mount: &ffi::mount,
     _mode: c_int,
 ) -> Result<Box<ffi::fd>, Errno> {
     let path = path.to_bytes();
-    let (entry, resolved) = lookup(path).map_err(Errno::from_negative_or_eio)?;
+    let (mut entry, resolved) = lookup(path).map_err(Errno::from_negative_or_eio)?;
+    // Before the guard, so that what is asked, what is opened and what is read
+    // later are one task.
+    if entry.pid != 0 {
+        entry.task = Some(kernel_pids::PidsGuard::take().refer(entry.pid).ok_or(Errno::ENOENT)?);
+    }
     // Opening a guarded directory is listing it.
     descriptor::guarded(&entry).map_err(Errno::from_negative_or_eio)?;
+    if let Some(open) = entry.meta.and_then(|m| m.open) {
+        match open(&mut entry) {
+            0 => {}
+            e => return Err(Errno::from_negative_or_eio(e)),
+        }
+    }
 
     let fd = Box::new(ffi::fd::with_ops(Some(&PROCFS_FDOPS)));
     fd.set_fs_data(ProcFd {

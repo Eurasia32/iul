@@ -152,8 +152,9 @@ fn fdinfo_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ff
 /// debugger could read -- the address space (`maps`, `smaps`,
 /// `smaps_rollup`, `mem`, `auxv`, `environ`), where the process runs from
 /// (`exe`, `cwd`, `root`, `map_files`), its descriptors (`fdinfo`) and its
-/// namespaces (`ns/*`). Asked where Linux asks it: at `open` for a file, at
-/// `readlink` and when a link is followed, and on every lookup in a
+/// namespaces (`ns/*`). The memory files ask it through
+/// [`crate::pidmem::open_space`], which goes on to hold what was granted. Asked
+/// where Linux asks it: at `open` for a file, at `readlink` and when a link is followed, and on every lookup in a
 /// directory. `stat` blanks its own fields with [`may_read`] instead, and
 /// the entries that ask when they are read (`io`, `syscall`, `personality`)
 /// ask `kernel_pids::Task::may_ptrace` themselves. `mem` is
@@ -162,7 +163,7 @@ fn fdinfo_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ff
 /// Until 2026-11-12 only `fdinfo` asked, so any user could read another's
 /// memory map and follow its `cwd` (`procaccess_probe`).
 pub(crate) fn ptrace_guard(entry: &ffi::proc_entry) -> c_int {
-    match Found::for_pid(entry.pid) {
+    match Found::get(entry) {
         None => ESRCH,
         Some(found) if may_read(&found) => 0,
         Some(_) => EACCES,
@@ -185,7 +186,7 @@ pub(crate) fn is_callers_group(found: &Found) -> bool {
 /// [`ffi::proc_dir_entry::own_group_passes`]: the entry lets its own thread
 /// group in, and the caller is in it.
 pub(crate) fn own_group_passes(entry: &ffi::proc_entry) -> bool {
-    entry.meta.is_some_and(|m| m.own_group_passes) && Found::for_pid(entry.pid).is_some_and(|f| is_callers_group(&f))
+    entry.meta.is_some_and(|m| m.own_group_passes) && Found::get(entry).is_some_and(|f| is_callers_group(&f))
 }
 
 /// `/proc/<pid>/fdinfo/<n>`: `seq_show` in Linux's `fs/proc/fd.c`.
@@ -429,7 +430,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"auxv"),
         mode: libc::S_IFREG | 0o400,
         show: Some(crate::pidmem::proc_pid_auxv_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     ffi::proc_dir_entry {
@@ -459,7 +460,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"environ"),
         mode: libc::S_IFREG | 0o400,
         show: Some(crate::pidmem::proc_pid_environ_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     ffi::proc_dir_entry {
@@ -514,7 +515,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
     ffi::proc_dir_entry {
         name: Some(c"maps"),
         show: Some(crate::maps::proc_pid_maps_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     // 0600, not the 0444 a regular file defaults to. World-readable, this
@@ -524,7 +525,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
     ffi::proc_dir_entry {
         name: Some(c"mem"),
         mode: libc::S_IFREG | 0o600,
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         show: Some(crate::pidmem::proc_pid_mem_show),
         pread: Some(crate::pidmem::proc_pid_mem_pread),
         pwrite: Some(crate::pidmem::proc_pid_mem_pwrite),
@@ -587,13 +588,13 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
     ffi::proc_dir_entry {
         name: Some(c"smaps"),
         show: Some(crate::smaps::proc_pid_smaps_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     ffi::proc_dir_entry {
         name: Some(c"smaps_rollup"),
         show: Some(crate::smaps::proc_pid_smaps_rollup_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     ffi::proc_dir_entry {

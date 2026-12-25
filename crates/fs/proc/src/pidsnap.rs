@@ -97,15 +97,23 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    /// The task `/proc/<pid>` is about, or `None`.
-    pub(crate) fn get(entry: &mut ffi::proc_entry) -> Option<Found> {
-        Found::for_pid(entry.pid)
+    /// The task `/proc/<pid>` is about, or `None` -- also when the task the
+    /// entry was opened on has gone and another has its number.
+    pub(crate) fn get(entry: &ffi::proc_entry) -> Option<Found> {
+        let pids = PidsGuard::take();
+        if entry.task.is_some_and(|task| pids.find_by_ref(task).is_none()) {
+            return None;
+        }
+        Found::under(pids, entry.pid)
     }
 
     /// The same, for a caller that has a pid rather than an entry —
     /// `crates/fs/proc`'s `net` module walks the pid space and has no entry.
     pub(crate) fn for_pid(pid: ffi::pid_t_) -> Option<Found> {
-        let pids = PidsGuard::take();
+        Found::under(PidsGuard::take(), pid)
+    }
+
+    fn under(pids: PidsGuard, pid: ffi::pid_t_) -> Option<Found> {
         let task = pids.find(pid)?;
         if (task.is_exiting() && !task.is_zombie()) || task.group().is_none() {
             return None;

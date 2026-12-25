@@ -808,6 +808,8 @@ run "descriptor limit" sh -c \
 # consistent and wrong does not pass.
 run "proc status" "$IUL" -r "$ROOTFS" /bin/sh -c 'mkdir -p /mnt; exec /tmp/proc_status'
 run "proc status signal masks" "$IUL" -r "$ROOTFS" /tmp/proc_sigmask
+# On fakefs, because the set-user-ID program has to belong to somebody else.
+run "a descriptor on a process's memory, across its exec" "$IUL" -f "$FAKEFS" /tmp/proc_mem_exec
 run "rt_sigprocmask and rt_sigaction at the syscall boundary" "$IUL" -r "$ROOTFS" /tmp/signal_abi
 run "nanosleep and clock_nanosleep at the syscall boundary" "$IUL" -r "$ROOTFS" /tmp/sleep_abi
 run "the auxiliary vector and the block it sits in" "$IUL" -r "$ROOTFS" /tmp/auxv_abi

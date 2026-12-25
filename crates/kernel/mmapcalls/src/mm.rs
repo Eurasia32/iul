@@ -278,6 +278,31 @@ impl<'a> GeneralGuard<'a> {
     }
 }
 
+/// An address space named without being kept: what a descriptor open on
+/// `/proc/<pid>/mem` holds for as long as it is open.
+///
+/// Weak, as Linux's is (`mem_open` keeps `mm_count` and gives `mm_users`
+/// back): a process that has exited, or run another program, gives its memory
+/// back whoever still has such a descriptor.
+#[derive(Clone, Debug)]
+pub struct MmWeak(std::sync::Weak<ffi::mm>);
+
+impl MmWeak {
+    /// The space, unless its last user has let it go.
+    pub fn get(&self) -> Option<MmRef> {
+        self.0.upgrade().map(MmRef)
+    }
+}
+
+impl GeneralGuard<'_> {
+    /// [`GeneralGuard::mm`], without keeping it. The reference taken on the
+    /// way is not the last: the task's slot holds one for as long as this lock
+    /// is held, so nothing is torn down here.
+    pub fn mm_weak(&self) -> Option<MmWeak> {
+        self.mm().map(|mm| MmWeak(Arc::downgrade(&mm.0)))
+    }
+}
+
 /// Where a new image's stack put its strings and auxiliary vector, as
 /// [`record_stack_ranges`] stores them.
 #[derive(Clone, Copy, Debug)]

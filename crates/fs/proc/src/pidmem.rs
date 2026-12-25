@@ -46,7 +46,7 @@ use crate::ffi;
 use crate::pidsnap::{Found, general_of};
 use pagetable::memlock::Held;
 
-use guest_errno::c_int_::{EINVAL, EIO, ENOMEM, ESRCH};
+use guest_errno::c_int_::{EACCES, EINVAL, EIO, ENOMEM, ESRCH};
 
 /// The most `auxv`, `cmdline` or `environ` will report.
 ///
@@ -70,6 +70,35 @@ const RANGE_MAX: usize = 1024 * 1024;
 pub enum Missing {
     Task,
     Memory,
+    /// The space this was opened on has been let go: its process has exited,
+    /// or runs another program now. Every reader answers end of file, as
+    /// Linux's do when `mmget_not_zero` fails.
+    Gone,
+}
+
+/// What an open of a memory file was granted: the address space the task had
+/// then, or that it had none, being a zombie. It never becomes another one.
+#[derive(Clone, Debug)]
+pub struct Pinned(Option<mmapcalls::mm::MmWeak>);
+
+/// The open of `mem`, `maps`, `smaps`, `smaps_rollup`, `environ` and `auxv`:
+/// Linux's `proc_mem_open`. `EACCES` without ptrace access to the task.
+///
+/// **The question and the space are one hold of the locks**, and the
+/// descriptor is about that space from here on. Until 2026-12-25 the access was
+/// asked here and the space looked up by pid at every read and write, so a
+/// descriptor opened on a process of one's own went on working once that
+/// process had run a set-user-ID program -- and a write through it is let past
+/// the page protections (`proc_mem_exec`).
+pub(crate) fn open_space(entry: &mut ffi::proc_entry) -> c_int {
+    let Some(found) = Found::get(entry) else {
+        return ESRCH;
+    };
+    if !crate::pidentry::may_read(&found) {
+        return EACCES;
+    }
+    entry.space = Some(Pinned(general_of(&found).mm_weak()));
+    0
 }
 
 /// A retained address space.
@@ -82,7 +111,13 @@ impl Space {
     /// reached zero and `mm_release` be inside `mem_destroy`. Reproduced as
     /// `mm_release -> mem_destroy -> wrlock_destroy` on a probe reading
     /// `/proc/<pid>/statm` while other threads fork and exec.
-    fn take(entry: &mut ffi::proc_entry) -> Result<Space, Missing> {
+    ///
+    /// A descriptor's own, when it was opened on one: see [`open_space`].
+    fn take(entry: &ffi::proc_entry) -> Result<Space, Missing> {
+        if let Some(Pinned(space)) = &entry.space {
+            let space = space.as_ref().ok_or(Missing::Memory)?;
+            return space.get().map(Space).ok_or(Missing::Gone);
+        }
         let found = Found::get(entry).ok_or(Missing::Task)?;
         let mm = general_of(&found).mm();
         // The pid table is given back here, before any walk: see `collect`.
@@ -178,7 +213,7 @@ pub(crate) fn proc_pid_statm_counts(entry: &mut ffi::proc_entry) -> Option<VmCou
         Ok(c) => Some(c),
         // A task with no address space reports zeroes; a task that is gone
         // reports nothing, which is `ESRCH` at the caller.
-        Err(Missing::Memory) => Some(VmCounts::default()),
+        Err(Missing::Memory | Missing::Gone) => Some(VmCounts::default()),
         Err(Missing::Task) => None,
     }
 }
@@ -204,6 +239,7 @@ fn range_show(entry: &mut ffi::proc_entry, buf: &mut ffi::proc_data, which: Rang
     let space = match Space::take(entry) {
         Ok(space) => space,
         Err(Missing::Memory) if matches!(which, Range::Cmdline) => return 0,
+        Err(Missing::Gone) => return 0,
         Err(_) => return ESRCH,
     };
     // `space` holds a reference to the address space, so it cannot be freed
@@ -340,8 +376,10 @@ pub(crate) fn proc_pid_mem_pread(
     // 2026-10-17, which is the resurrection `Space::take` describes. A zombie
     // has no address space, and Linux's `mm_access` answers ESRCH for it
     // rather than a short read.
-    let Ok(space) = Space::take(entry) else {
-        return ESRCH as isize;
+    let space = match Space::take(entry) {
+        Ok(space) => space,
+        Err(Missing::Gone) => return 0,
+        Err(_) => return ESRCH as isize,
     };
     let mut held = space.read();
     by_page(offset as u64, len, |at, range| {
@@ -376,8 +414,10 @@ pub(crate) fn proc_pid_mem_pwrite(
 ) -> isize {
     let len = buf.len();
     // As the read.
-    let Ok(space) = Space::take(entry) else {
-        return ESRCH as isize;
+    let space = match Space::take(entry) {
+        Ok(space) => space,
+        Err(Missing::Gone) => return 0,
+        Err(_) => return ESRCH as isize,
     };
     let mut held = space.read();
     by_page(offset as u64, len, |at, range| {

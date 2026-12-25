@@ -134,6 +134,7 @@ pub(crate) const fn blank() -> ffi::proc_dir_entry {
         readdir: None,
         inode: 0,
         guard: None,
+        open: None,
         own_group_passes: false,
         links: ffi::Links::Subdirs,
         process_only: false,
