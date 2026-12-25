@@ -362,6 +362,7 @@ run "fault pc" "$IUL" -r "$ROOTFS" /tmp/fault_pc
 run "repeated and declined faults" "$IUL" -r "$ROOTFS" /tmp/fault_repeat
 run "a signal against a thread about to block" "$IUL" -r "$ROOTFS" /tmp/signal_wake_race
 run "instruction semantics" "$IUL" -r "$ROOTFS" /tmp/insn_semantics
+run "a load-exclusive touches its own bytes only" "$IUL" -r "$ROOTFS" /tmp/exclusive_bounds
 run "TIOCSPGRP argument rules" "$IUL" -r "$ROOTFS" /tmp/tty_pgrp
 run "terminal hangup" "$IUL" -r "$ROOTFS" /tmp/tty_hangup
 run "vhangup, and what a hangup reaches" "$IUL" -r "$ROOTFS" /tmp/tty_vhangup

@@ -92,7 +92,8 @@ pub struct tlb {
     pub entries: [tlb_entry; 8192usize],
     /// A block cache that survives a syscall, so the dispatch loop does not
     /// look a block up again after every interrupt. Its size must match
-    /// `FIBER_CACHE_SIZE`.
+    /// `FIBER_CACHE_SIZE`. The indirect branches in `control.S` read it too, by
+    /// the same slot; `crates/asbestos/dispatch`'s `cache_slot` is the formula.
     pub block_cache: [*mut fiber_block; 4096usize],
     /// Tracks `asbestos.invalidate_gen`, which is how [`tlb::block_cache`] is
     /// invalidated.
@@ -339,11 +340,23 @@ impl fiber_block {
 #[repr(align(16))]
 pub struct fiber_frame {
     pub cpu: cpu_state,
-    pub bp: *mut std::ffi::c_void,
+    /// What a pre-indexed access writes back to its base register: the address
+    /// the gadgets computed, before the top byte is dropped for the access.
+    /// `value_addr` cannot be it, because an access that crosses a page keeps
+    /// the address it translates there.
+    pub indexed_addr: addr_t,
     pub value_addr: addr_t,
     pub value: [u64; 4usize],
     pub last_block: *mut fiber_block,
     pub jit_exit_sp: u64,
+    /// Zero, always: what a gadget that takes its operands as offsets reads for
+    /// `XZR`. Nothing writes it.
+    pub zero: u64,
+    /// The address space's count of invalidations, which the indirect branches
+    /// compare with [`tlb::block_cache_gen`] before they take a block out of
+    /// [`tlb::block_cache`]. Or a count that never matches, which sends every one
+    /// of them through the dispatch loop. Set for each quantum, never null in one.
+    pub invalidate_gen: *const std::sync::atomic::AtomicU32,
     pub ret_cache: [std::ffi::c_long; 4096usize],
 }
 
@@ -359,7 +372,7 @@ impl fiber_frame {
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_frame>() == 33728,
+        std::mem::size_of::<fiber_frame>() == 33744,
         "Size of fiber_frame"
     );
     assert!(
@@ -371,8 +384,8 @@ const _: () = {
         "Offset of field: fiber_frame::cpu"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, bp) == 896,
-        "Offset of field: fiber_frame::bp"
+        std::mem::offset_of!(fiber_frame, indexed_addr) == 896,
+        "Offset of field: fiber_frame::indexed_addr"
     );
     assert!(
         std::mem::offset_of!(fiber_frame, value_addr) == 904,
@@ -391,7 +404,15 @@ const _: () = {
         "Offset of field: fiber_frame::jit_exit_sp"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, ret_cache) == 960,
+        std::mem::offset_of!(fiber_frame, zero) == 960,
+        "Offset of field: fiber_frame::zero"
+    );
+    assert!(
+        std::mem::offset_of!(fiber_frame, invalidate_gen) == 968,
+        "Offset of field: fiber_frame::invalidate_gen"
+    );
+    assert!(
+        std::mem::offset_of!(fiber_frame, ret_cache) == 976,
         "Offset of field: fiber_frame::ret_cache"
     );
 };

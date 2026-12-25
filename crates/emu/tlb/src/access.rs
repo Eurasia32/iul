@@ -19,10 +19,9 @@
 //! # What the gadgets call, and what they do not
 //!
 //! The gadgets have inline fast paths for plain loads and stores. What reaches
-//! here is what they will not do inline: the atomics, the exclusive pair, the
-//! interleaved SIMD, `ic ivau`, and `ldp`/`stp`. Thirteen `c_load`/`c_store`
-//! functions sat beside these until 2026-09-02 and **nothing called any of
-//! them**.
+//! here is what they will not do inline: the atomics, the exclusive pair and the
+//! interleaved SIMD. Thirteen `c_load`/`c_store` functions sat beside these
+//! until 2026-09-02 and **nothing called any of them**.
 //!
 //! # A returned `-1` is a fault, and the caller raises it
 //!
@@ -340,6 +339,7 @@ impl Tlb<'_> {
     /// and is exactly that.
     fn atomic_cas128(self, addr: u64, exp: [u64; 2], des: [u64; 2]) -> Option<([u64; 2], bool)> {
         if !pair16_ok(addr) {
+            self.note_alignment_fault(addr);
             return None;
         }
         let ptr = self.write_ptr(addr)?;
@@ -651,19 +651,6 @@ slow! {
         SLOW_OK
     }
 
-    /// `ic ivau`: the guest asking for an instruction-cache line to be
-    /// invalidated, which is how it says it has written code. Operand: `Xt`.
-    fn slow_ic_ivau(cpu, tlb, _addr, arg) {
-        // The page's compiled blocks are invalidated by the *store* that wrote
-        // the code, through `mem_ptr`'s W^X path. What this has to do is make
-        // sure the store is visible, which reading the page through the TLB
-        // does -- and answer a fault by doing nothing, because `ic ivau` on an
-        // unmapped address is the guest's problem and not a fault this can
-        // report.
-        let _ = tlb.read_ptr(cpu.reg(arg));
-        SLOW_OK
-    }
-
     /// `LD2`/`LD3`/`LD4`: read interleaved elements and deal them out into
     /// consecutive vector registers. Operand: [`simd_operand`].
     fn slow_simd_load_interleaved(cpu, tlb, addr, arg) {
@@ -713,9 +700,10 @@ slow! {
 /// A sixteen-byte access must be aligned and must not straddle a page.
 ///
 /// Both are refusals rather than fallbacks. Real hardware raises an alignment
-/// fault for an unaligned `CASP` or `STXP`, and answering -1 is how the caller
-/// raises the same thing — while doing it anyway would be worse than slow: an
-/// unaligned 128-bit compare-exchange is **not lock-free**, it takes
+/// fault for an unaligned `CASP` or `STXP`, and so does the caller, which
+/// records one -- until 2026-12-25 it did not, and the guest had a `SIGSEGV` at
+/// whatever address the last miss left. Doing it anyway would be worse than
+/// slow: an unaligned 128-bit compare-exchange is **not lock-free**, it takes
 /// libatomic's global lock, so it would silently lose atomicity against a
 /// correctly aligned one from another thread.
 fn pair16_ok(addr: u64) -> bool {

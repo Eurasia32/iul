@@ -153,11 +153,11 @@ impl Held {
 /// something an invalidation was about to walk.
 pub struct Cache {
     /// Which block a dispatch runs for an address: a direct-mapped table of
-    /// chain heads, `addr % by_addr.len()`, threaded through each block's
+    /// chain heads, indexed by [`Cache::slot`], threaded through each block's
     /// `hash_next`. A subset of `by_page`.
     ///
     /// **Not a `HashMap`**, and the reason is measured: hashbrown's insert and
-    /// lookup against `addr % size` and four pointer stores cost 4% on a
+    /// lookup against an index and four pointer stores cost 4% on a
     /// workload that is nothing but `execve`, and closing that was the last
     /// thing between this crate and parity with the C. Two things it needs from
     /// a hash table it does not have — an owned key and safety — it does not
@@ -311,7 +311,7 @@ impl Cache {
 
     /// The block compiled for `addr`, or null.
     pub fn lookup(&self, addr: u64) -> *mut Block {
-        let mut p = self.by_addr[(addr as usize) % self.by_addr.len()];
+        let mut p = self.by_addr[self.slot(addr)];
         while let Some(b) = p {
             if self.header(b).addr == addr {
                 return b.as_ptr();
@@ -344,9 +344,17 @@ impl Cache {
         }
     }
 
+    /// Which chain holds the block for `addr`: the *instruction* number, because
+    /// the low two bits of an address are the same for every block. By the address
+    /// itself, three slots in four were never used and a chain was four times as
+    /// long as the load factor `grow_if_full` keeps.
+    fn slot(&self, addr: u64) -> usize {
+        (addr >> 2) as usize % self.by_addr.len()
+    }
+
     /// Where `b`'s address chain starts.
     fn slot_of(&self, b: Held) -> usize {
-        (self.header(b).addr as usize) % self.by_addr.len()
+        self.slot(self.header(b).addr)
     }
 
     /// Take `block` out of its address chain, if it is the one there.
@@ -543,9 +551,15 @@ impl Cache {
         }
     }
 
-    /// Undo the chaining for one block: everything that jumped straight into
-    /// it gets the original address back, and it is taken out of the lists of
-    /// whatever it was jumping into. Called **before** it leaves the indexes.
+    /// Undo the chaining for one block, in both directions: everything that
+    /// jumped straight into it gets the original address back, and so does every
+    /// exit of its own. Called **before** it leaves the indexes.
+    ///
+    /// Its own exits matter although nothing will look it up again: a thread may
+    /// be inside it, and the block it was chained to may be retired next, by the
+    /// same store. They were left patched until 2026-12-25, so of two blocks on
+    /// one page the first retired still jumped into the second -- the old code,
+    /// after an `ISB` -- and a block chained to itself never let go at all.
     pub(crate) fn disconnect(&mut self, block: Held) {
         let block = block.as_ptr();
         // SAFETY: `Held`'s invariant for `block`; every slot points into its
@@ -560,6 +574,7 @@ impl Cache {
                     continue;
                 }
                 let target = chain::block_of_code(*slot);
+                *slot = (*block).old_jump_ip[i];
                 if let Some(list) = self.preds.get_mut(&target) {
                     list.remove((block as usize, i));
                     if list.len() == 0 {
@@ -625,5 +640,29 @@ mod preds_tests {
             p.remove(e);
         }
         assert_eq!(p.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    /// Instructions are four bytes apart, so a table as long as a run of code
+    /// has a slot for each of them. Indexed by the whole address it used one
+    /// slot in four, and a chain was four times as long as its load factor said.
+    #[test]
+    fn every_slot_of_the_address_table_is_used() {
+        let mut c = Cache::new();
+        let slots = c.by_addr.len();
+        for i in 0..slots as u64 {
+            let addr = 0x5555_0000_0000 + 4 * i;
+            let header = Block { addr, end_addr: addr + 3, ..Default::default() };
+            let b = Block::alloc(header, &[0; 8]).expect("allocation").as_ptr();
+            // SAFETY: a block nothing else has.
+            unsafe { c.insert(b) };
+        }
+        assert_eq!(c.by_addr.len(), slots, "a load of one does not grow it");
+        assert_eq!(c.by_addr.iter().flatten().count(), slots);
+        assert!(!c.lookup(0x5555_0000_0000 + 4 * 17).is_null());
     }
 }

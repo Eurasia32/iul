@@ -60,6 +60,50 @@
 .endm
 
 /*
+ * Macro: indirect_branch miss
+ * Runs the block for the guest pc in x10, which is already in CPU_pc, or goes
+ * to \miss, which returns to the dispatch loop.
+ *
+ * BR, BLR and a RET whose call was not a BL used to go back to the loop always,
+ * and what the loop does for them, nearly every time, is find the block in the
+ * per-thread cache. This is that lookup and the two questions the loop asks
+ * before trusting it, in the same terms:
+ *
+ *   - the block in the slot is the one for this pc (`cache_slot`, `block_for`);
+ *   - nothing has been invalidated since the cache was filled
+ *     (`block_cache_stale`). So a block the loop would not run is not run here,
+ *     and a guest that rewrote its code sees the new code at the next branch.
+ *
+ * Why the pointer may be followed at all, retired or not: it was put in the
+ * cache by this thread, and a block is freed only by whoever holds the write
+ * side of `jetsam_lock`, which this thread holds for reading for its whole
+ * quantum. What was retired and freed between two quanta moved
+ * `invalidate_gen` first, and the loop empties the cache on that before the
+ * first gadget of the next. See `Run::new`.
+ *
+ * The poke, the 1024-block exit and `last_block` are inline_chain's, as for a
+ * chained branch: a thread that only ever branches indirectly still leaves.
+ */
+.macro indirect_branch miss
+    eor x11, x10, x10, lsr #12
+    and x11, x11, #(FIBER_CACHE_SIZE - 1)
+    add x12, _tlb, #(TLB_block_cache - TLB_entries)
+    ldr x9, [x12, x11, lsl #3]
+    cbz x9, \miss
+    ldr x11, [x9, #FIBER_BLOCK_addr]
+    cmp x11, x10
+    b.ne \miss
+    add x12, x12, #(TLB_block_cache_gen - TLB_block_cache)
+    ldr w11, [x12]
+    ldr x12, [_cpu, #LOCAL_invalidate_gen]
+    ldr w12, [x12]
+    cmp w11, w12
+    b.ne \miss
+    add x9, x9, #FIBER_BLOCK_code
+    inline_chain x9, \miss
+.endm
+
+/*
  * Unconditional branch (B)
  * Code stream: [gadget addr][fake_target (64-bit)]
  *
@@ -112,7 +156,8 @@
  * Branch to register (BR)
  * Code stream: [gadget addr][rn (64-bit)]
  *
- * Indirect branch - always returns to main loop since we don't know the target.
+ * The target is not known until it runs, so there is no slot to chain: the
+ * block comes from the per-thread cache. See indirect_branch.
  */
 .gadget branch_reg
     ldr x8, [_pc]           // rn
@@ -129,7 +174,8 @@
     // (tests/guest bad_pc_addr).
     and x10, x10, #0x00ffffffffffffff
     str x10, [_cpu, #CPU_pc]
-    // Indirect branch: always return to main loop
+    indirect_branch branch_reg_miss
+branch_reg_miss:
     b fiber_ret
 
 /*
@@ -151,7 +197,8 @@
     // The top byte only; see branch_reg.
     and x10, x10, #0x00ffffffffffffff
     str x10, [_cpu, #CPU_pc]
-    // Indirect branch: always return to main loop
+    indirect_branch branch_link_reg_miss
+branch_link_reg_miss:
     b fiber_ret
 
 /*
@@ -200,6 +247,10 @@ ret_unchained:
     b fiber_ret
 ret_no_cache:
 #endif
+    // Not a call this thread made with a BL it remembers: a BLR's, or a return
+    // address the slot has been reused over. x10 is still the target.
+    indirect_branch ret_miss
+ret_miss:
     b fiber_ret
 
 /*
@@ -539,125 +590,41 @@ bcond_not_taken_unchained:
     b fiber_exit
 
 /*
- * Conditional select (CSEL)
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | cond<<24 | sf<<28]
+ * CSEL, CSINC, CSINV and CSNEG: one gadget per operation and condition, as the
+ * branches have below and for the same reason -- the decoder knows the
+ * condition, so a jump table on it is an indirect branch for nothing.
+ * Code stream: [gadget addr][rd | rn<<16 | rm<<32][width]
  *
- * CSEL Xd, Xn, Xm, cond
- * If condition is true: Xd = Xn
- * If condition is false: Xd = Xm
+ * The three operands are offsets from _cpu rather than register numbers, so
+ * XZR needs no test: a source of 31 names `fiber_frame.zero`, which is what half
+ * the uses of this family are (CSET is CSINC Xd, XZR, XZR). A destination of 31,
+ * and AL and NV, are the decoder's. `width` is the mask of the result, all ones
+ * or the low half; the operation is done at 64 bits either way, since none of the
+ * four carries downwards.
+ *
+ * These were four gadgets of thirty instructions each until 2026-12-25.
  */
-.gadget csel
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x11, x8, #16, #5   // rm
-    ubfx x12, x8, #24, #4   // cond
-    ubfx x13, x8, #28, #1   // sf
-
-    add x14, _cpu, #CPU_x0
-
-    // Load rn value
-    cmp x10, #31
-    b.eq 1f
-    ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
-    // Load rm value
-    cmp x11, #31
-    b.eq 3f
-    ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
-    // Build jump table address for condition
-    // Use x3 (was x18) for jump address since load_flags uses x17
-    adr x3, csel_table
-    add x3, x3, x12, lsl #2
-
-    // Load NZCV flags - MUST be last thing before conditional
+.macro make_select op
+.irp cond, eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le
+.gadget \op\()_\cond
+    ldp x8, x9, [_pc], #16
+    and x10, x8, #0xffff
+    ubfx x11, x8, #16, #16
+    ubfx x12, x8, #32, #16
+    ldr x14, [_cpu, x11]
+    ldr x15, [_cpu, x12]
     load_flags
+    \op x14, x14, x15, \cond
+    and x14, x14, x9
+    str x14, [_cpu, x10]
+    gret
+.endr
+.endm
 
-    br x3
-
-    .align 2
-csel_table:
-    b csel_eq       // 0: EQ
-    b csel_ne       // 1: NE
-    b csel_cs       // 2: CS/HS
-    b csel_cc       // 3: CC/LO
-    b csel_mi       // 4: MI
-    b csel_pl       // 5: PL
-    b csel_vs       // 6: VS
-    b csel_vc       // 7: VC
-    b csel_hi       // 8: HI
-    b csel_ls       // 9: LS
-    b csel_ge       // 10: GE
-    b csel_lt       // 11: LT
-    b csel_gt       // 12: GT
-    b csel_le       // 13: LE
-    b csel_al       // 14: AL
-    b csel_al       // 15: NV
-
-csel_eq:
-    csel x17, x15, x16, eq
-    b csel_store
-csel_ne:
-    csel x17, x15, x16, ne
-    b csel_store
-csel_cs:
-    csel x17, x15, x16, cs
-    b csel_store
-csel_cc:
-    csel x17, x15, x16, cc
-    b csel_store
-csel_mi:
-    csel x17, x15, x16, mi
-    b csel_store
-csel_pl:
-    csel x17, x15, x16, pl
-    b csel_store
-csel_vs:
-    csel x17, x15, x16, vs
-    b csel_store
-csel_vc:
-    csel x17, x15, x16, vc
-    b csel_store
-csel_hi:
-    csel x17, x15, x16, hi
-    b csel_store
-csel_ls:
-    csel x17, x15, x16, ls
-    b csel_store
-csel_ge:
-    csel x17, x15, x16, ge
-    b csel_store
-csel_lt:
-    csel x17, x15, x16, lt
-    b csel_store
-csel_gt:
-    csel x17, x15, x16, gt
-    b csel_store
-csel_le:
-    csel x17, x15, x16, le
-    b csel_store
-csel_al:
-    mov x17, x15
-    b csel_store
-
-csel_store:
-    // For 32-bit, truncate result
-    cbz x13, 5f
-    b 6f
-5:  and x17, x17, #0xffffffff
-6:
-    // Store result
-    cmp x9, #31
-    b.eq 7f
-    str x17, [x14, x9, lsl #3]
-7:  gret
+make_select csel
+make_select csinc
+make_select csinv
+make_select csneg
 
 /*
  * Test bit and branch if zero (TBZ)
@@ -755,358 +722,6 @@ tbnz_nt_unchained:
     str x11, [_cpu, #CPU_pc]
     mov _pc, x10
     b fiber_ret_chain
-
-/*
- * CSINC - Conditional Select Increment
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | cond<<24 | sf<<28]
- *
- * CSINC Xd, Xn, Xm, cond
- * If condition is true: Xd = Xn
- * If condition is false: Xd = Xm + 1
- *
- * Common aliases:
- *   CINC Xd, Xn, cond  -> CSINC Xd, Xn, Xn, invert(cond)
- *   CSET Xd, cond      -> CSINC Xd, XZR, XZR, invert(cond)
- */
-.gadget csinc
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x11, x8, #16, #5   // rm
-    ubfx x12, x8, #24, #4   // cond
-    ubfx x13, x8, #28, #1   // sf
-
-    add x14, _cpu, #CPU_x0
-
-    // Load rn value
-    cmp x10, #31
-    b.eq 1f
-    ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
-    // Load rm value
-    cmp x11, #31
-    b.eq 3f
-    ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
-    // rm + 1 for false case
-    add x16, x16, #1
-
-    adr x3, csinc_table
-    add x3, x3, x12, lsl #2
-
-    load_flags
-    br x3
-
-    .align 2
-csinc_table:
-    b csinc_eq
-    b csinc_ne
-    b csinc_cs
-    b csinc_cc
-    b csinc_mi
-    b csinc_pl
-    b csinc_vs
-    b csinc_vc
-    b csinc_hi
-    b csinc_ls
-    b csinc_ge
-    b csinc_lt
-    b csinc_gt
-    b csinc_le
-    b csinc_al
-    b csinc_al
-
-csinc_eq:
-    csel x17, x15, x16, eq
-    b csinc_store
-csinc_ne:
-    csel x17, x15, x16, ne
-    b csinc_store
-csinc_cs:
-    csel x17, x15, x16, cs
-    b csinc_store
-csinc_cc:
-    csel x17, x15, x16, cc
-    b csinc_store
-csinc_mi:
-    csel x17, x15, x16, mi
-    b csinc_store
-csinc_pl:
-    csel x17, x15, x16, pl
-    b csinc_store
-csinc_vs:
-    csel x17, x15, x16, vs
-    b csinc_store
-csinc_vc:
-    csel x17, x15, x16, vc
-    b csinc_store
-csinc_hi:
-    csel x17, x15, x16, hi
-    b csinc_store
-csinc_ls:
-    csel x17, x15, x16, ls
-    b csinc_store
-csinc_ge:
-    csel x17, x15, x16, ge
-    b csinc_store
-csinc_lt:
-    csel x17, x15, x16, lt
-    b csinc_store
-csinc_gt:
-    csel x17, x15, x16, gt
-    b csinc_store
-csinc_le:
-    csel x17, x15, x16, le
-    b csinc_store
-csinc_al:
-    mov x17, x15
-    b csinc_store
-
-csinc_store:
-    cbz x13, 5f
-    b 6f
-5:  and x17, x17, #0xffffffff
-6:
-    cmp x9, #31
-    b.eq 7f
-    str x17, [x14, x9, lsl #3]
-7:  gret
-
-/*
- * CSINV - Conditional Select Invert
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | cond<<24 | sf<<28]
- *
- * If condition is true: Xd = Xn
- * If condition is false: Xd = NOT(Xm)
- */
-.gadget csinv
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    ubfx x12, x8, #24, #4
-    ubfx x13, x8, #28, #1
-
-    add x14, _cpu, #CPU_x0
-
-    cmp x10, #31
-    b.eq 1f
-    ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
-    cmp x11, #31
-    b.eq 3f
-    ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
-    // NOT(rm) for false case
-    mvn x16, x16
-
-    adr x3, csinv_table
-    add x3, x3, x12, lsl #2
-
-    load_flags
-    br x3
-
-    .align 2
-csinv_table:
-    b csinv_eq
-    b csinv_ne
-    b csinv_cs
-    b csinv_cc
-    b csinv_mi
-    b csinv_pl
-    b csinv_vs
-    b csinv_vc
-    b csinv_hi
-    b csinv_ls
-    b csinv_ge
-    b csinv_lt
-    b csinv_gt
-    b csinv_le
-    b csinv_al
-    b csinv_al
-
-csinv_eq:
-    csel x17, x15, x16, eq
-    b csinv_store
-csinv_ne:
-    csel x17, x15, x16, ne
-    b csinv_store
-csinv_cs:
-    csel x17, x15, x16, cs
-    b csinv_store
-csinv_cc:
-    csel x17, x15, x16, cc
-    b csinv_store
-csinv_mi:
-    csel x17, x15, x16, mi
-    b csinv_store
-csinv_pl:
-    csel x17, x15, x16, pl
-    b csinv_store
-csinv_vs:
-    csel x17, x15, x16, vs
-    b csinv_store
-csinv_vc:
-    csel x17, x15, x16, vc
-    b csinv_store
-csinv_hi:
-    csel x17, x15, x16, hi
-    b csinv_store
-csinv_ls:
-    csel x17, x15, x16, ls
-    b csinv_store
-csinv_ge:
-    csel x17, x15, x16, ge
-    b csinv_store
-csinv_lt:
-    csel x17, x15, x16, lt
-    b csinv_store
-csinv_gt:
-    csel x17, x15, x16, gt
-    b csinv_store
-csinv_le:
-    csel x17, x15, x16, le
-    b csinv_store
-csinv_al:
-    mov x17, x15
-    b csinv_store
-
-csinv_store:
-    cbz x13, 5f
-    b 6f
-5:  and x17, x17, #0xffffffff
-6:
-    cmp x9, #31
-    b.eq 7f
-    str x17, [x14, x9, lsl #3]
-7:  gret
-
-/*
- * CSNEG - Conditional Select Negate
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | cond<<24 | sf<<28]
- *
- * If condition is true: Xd = Xn
- * If condition is false: Xd = -Xm
- */
-.gadget csneg
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    ubfx x12, x8, #24, #4
-    ubfx x13, x8, #28, #1
-
-    add x14, _cpu, #CPU_x0
-
-    cmp x10, #31
-    b.eq 1f
-    ldr x15, [x14, x10, lsl #3]
-    b 2f
-1:  mov x15, #0
-2:
-    cmp x11, #31
-    b.eq 3f
-    ldr x16, [x14, x11, lsl #3]
-    b 4f
-3:  mov x16, #0
-4:
-    // NEG(rm) for false case
-    neg x16, x16
-
-    adr x3, csneg_table
-    add x3, x3, x12, lsl #2
-
-    load_flags
-    br x3
-
-    .align 2
-csneg_table:
-    b csneg_eq
-    b csneg_ne
-    b csneg_cs
-    b csneg_cc
-    b csneg_mi
-    b csneg_pl
-    b csneg_vs
-    b csneg_vc
-    b csneg_hi
-    b csneg_ls
-    b csneg_ge
-    b csneg_lt
-    b csneg_gt
-    b csneg_le
-    b csneg_al
-    b csneg_al
-
-csneg_eq:
-    csel x17, x15, x16, eq
-    b csneg_store
-csneg_ne:
-    csel x17, x15, x16, ne
-    b csneg_store
-csneg_cs:
-    csel x17, x15, x16, cs
-    b csneg_store
-csneg_cc:
-    csel x17, x15, x16, cc
-    b csneg_store
-csneg_mi:
-    csel x17, x15, x16, mi
-    b csneg_store
-csneg_pl:
-    csel x17, x15, x16, pl
-    b csneg_store
-csneg_vs:
-    csel x17, x15, x16, vs
-    b csneg_store
-csneg_vc:
-    csel x17, x15, x16, vc
-    b csneg_store
-csneg_hi:
-    csel x17, x15, x16, hi
-    b csneg_store
-csneg_ls:
-    csel x17, x15, x16, ls
-    b csneg_store
-csneg_ge:
-    csel x17, x15, x16, ge
-    b csneg_store
-csneg_lt:
-    csel x17, x15, x16, lt
-    b csneg_store
-csneg_gt:
-    csel x17, x15, x16, gt
-    b csneg_store
-csneg_le:
-    csel x17, x15, x16, le
-    b csneg_store
-csneg_al:
-    mov x17, x15
-    b csneg_store
-
-csneg_store:
-    cbz x13, 5f
-    b 6f
-5:  and x17, x17, #0xffffffff
-6:
-    cmp x9, #31
-    b.eq 7f
-    str x17, [x14, x9, lsl #3]
-7:  gret
 
 /*
  * ============================================================

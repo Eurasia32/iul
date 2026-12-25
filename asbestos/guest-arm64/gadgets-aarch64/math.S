@@ -60,120 +60,37 @@
     gret
 
 /*
- * Move wide immediate (MOVZ, MOVK, MOVN)
- * Code stream: [gadget addr][rd | hw<<8 | imm16<<16 | sf<<32]
+ * A constant into a register: MOVZ, MOVN, ADR, ADRP, EOR of a register with
+ * itself, and MRS of a register whose value is fixed. The decoder has worked the
+ * value out, at the width of the instruction, and leaves out one that goes to
+ * XZR.
+ * Code stream: [gadget addr][rd][value]
+ *
+ * MOVZ and MOVN shifted and masked their immediate here on every execution
+ * until 2026-12-25.
  */
-
-// MOVZ - Move wide with zeros
-.gadget movz
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #2    // hw
-    ubfx x11, x8, #16, #16  // imm16
-    ubfx x12, x8, #32, #1   // sf
-
-    // Shift imm16 by hw*16
-    lsl x10, x10, #4        // hw * 16
-    lsl x11, x11, x10       // imm16 << (hw*16)
-
-    // For 32-bit, zero-extend
-    cbz x12, 1f
-    b 2f
-1:  and x11, x11, #0xffffffff
-2:
-    // Store to register
-    add x13, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 3f
-    str x11, [x13, x9, lsl #3]
-3:  gret
-
-// MOVK - Move wide with keep
-.gadget movk
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #2    // hw
-    ubfx x11, x8, #16, #16  // imm16
-    ubfx x12, x8, #32, #1   // sf
-
-    // Load current value
-    add x13, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 3f
-    ldr x14, [x13, x9, lsl #3]
-
-    // For 32-bit operations, only keep lower 32 bits of current value
-    cbz x12, 1f
-    b 2f
-1:  and x14, x14, #0xffffffff
-2:
-
-    // Create mask for the 16-bit field
-    lsl x10, x10, #4        // hw * 16
-    mov x15, #0xffff
-    lsl x15, x15, x10       // mask at position
-    lsl x11, x11, x10       // value at position
-
-    // Clear and insert
-    bic x14, x14, x15
-    orr x14, x14, x11
-
-    // For 32-bit, zero-extend result (clear upper 32 bits)
-    cbz x12, 4f
-    b 5f
-4:  and x14, x14, #0xffffffff
-5:
-
-    // Store back
-    str x14, [x13, x9, lsl #3]
-3:  gret
-
-// MOVN - Move wide with NOT
-.gadget movn
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #2    // hw
-    ubfx x11, x8, #16, #16  // imm16
-    ubfx x12, x8, #32, #1   // sf
-
-    lsl x10, x10, #4
-    lsl x11, x11, x10
-    mvn x11, x11            // NOT
-
-    cbz x12, 1f
-    b 2f
-1:  and x11, x11, #0xffffffff
-2:
-    add x13, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 3f
-    str x11, [x13, x9, lsl #3]
-3:  gret
+.gadget mov_const
+    ldp x8, x10, [_pc], #16
+    add x9, _cpu, #CPU_x0
+    str x10, [x9, x8, lsl #3]
+    gret
 
 /*
- * ADR/ADRP - PC-relative address
- * Code stream: [gadget addr][rd][target]
- * The target is a full 64-bit word: the result is an ordinary register value
- * and wraps below zero for a negative offset, so it cannot be squeezed into
- * the 48 bits of a guest address next to the register number.
+ * MOVK: sixteen bits into a register, the rest kept.
+ * Code stream: [gadget addr][rd][bits kept][bits set]
+ *
+ * The bits kept are what the halfword's position and the instruction's width
+ * leave: a 32-bit one clears the top half. rd is not XZR.
  */
-.gadget adr
-    ldr x8, [_pc]
-    ldr x10, [_pc, #8]         // target
-    add _pc, _pc, #16
-    and x9, x8, #0x1f          // rd
-    add x11, _cpu, #CPU_x0
-    cmp x9, #31
-    b.eq 1f
-    str x10, [x11, x9, lsl #3]
+.gadget movk
+    ldp x8, x10, [_pc], #16
+    ldr x11, [_pc], #8
+    add x9, _cpu, #CPU_x0
+    ldr x12, [x9, x8, lsl #3]
+    and x12, x12, x10
+    orr x12, x12, x11
+    str x12, [x9, x8, lsl #3]
     gret
-1:  gret
 
 /*
  * ADD/SUB immediate
@@ -3393,6 +3310,9 @@ msub_store:
     b 2f
 1:  mov x10, #0
 2:
+    // The four flags and nothing else: bits 27:0 are RES0, and what is stored
+    // here is what `mrs` and a signal frame's pstate read back.
+    and w10, w10, #0xf0000000
     str w10, [_cpu, #CPU_nzcv]
     gret
 
@@ -3410,19 +3330,28 @@ msub_store:
     b 2f
 1:  mov x10, #0
 2:
-    // The host's first, which is what the FP gadgets below actually round by.
+    // The fields of the CPU the guest is told about, and no others: the host may
+    // have more, and a bit that is RES0 to the guest would switch one on. See
+    // `emu_abi::FPCR_GUEST_BITS`. There was no constant here until 2026-12-25, on
+    // the argument that the host drops what it does not have, which is about
+    // the host's features and not the guest's.
+    mov w11, #(FPCR_GUEST_BITS & 0xffff)
+    movk w11, #(FPCR_GUEST_BITS >> 16), lsl #16
+    and w10, w10, w11
+    // The host's register, which is what the FP gadgets below actually round by.
     // Storing the value and stopping meant a guest's fesetround was recorded,
     // read back correctly by fegetround, and ignored by every arithmetic
     // instruction after it.
     msr fpcr, x10
-    // Then read it **back** and keep that. FPCR has undefined bits, and a CPU
-    // drops them: writing all ones and reading it gives 0x07ffbf07 on this
-    // host. Keeping the raw value instead told a guest that a field it had
-    // just set was in effect -- exception trapping, for one, which this
-    // emulator does not do -- when the arithmetic is done by the host FPU that
-    // dropped it. Reading the host's back is right on whatever host it is, and
-    // is the reason there is no constant here.
-    mrs x10, fpcr
+    // Then read it **back** and keep that: of what the guest may set, the host
+    // drops what it does not have, and the arithmetic is the host's. Keeping
+    // the value written told a guest that a field was in effect when it was not.
+    mrs x11, fpcr
+    // Except FZ16. Half-precision arithmetic is done in software
+    // (`asbestos_features::fp16`), so that bit is the guest's whether or not the
+    // host has it: an A9 reads it back clear.
+    and w10, w10, #0x80000
+    orr w10, w10, w11
     str w10, [_cpu, #CPU_fpcr]
     gret
 
@@ -3456,7 +3385,7 @@ msub_store:
     gret
 
 // MRS Xt, <sysreg> - the system registers whose value is read when the
-// instruction runs. Every register whose value is fixed is `mrs_const`, with
+// instruction runs. Every register whose value is fixed is `mov_const`, with
 // the value computed by the decoder (crates/asbestos/gen/src/system.rs).
 // Code stream: [gadget addr][rt][sysreg_id]
 // sysreg_id values, a contract with `system.rs`'s `id`:
@@ -8898,106 +8827,76 @@ make_vec_aba uaba, uaba
     gret
 
 /*
- * SHL (vector, immediate) - shift left immediate
- * Code stream: [gadget addr][rd | rn<<8 | shift<<16 | esize<<24 | Q<<28]
+ * SHL, USHR, SSHR, USRA, SSRA, SLI and SRI (vector, immediate).
  *
- * Each element is shifted left by the immediate value.
+ * No instruction shifts by an immediate that is not in it, but USHL and SSHL
+ * shift each lane by the signed byte at the bottom of another register's lane:
+ * left by a positive amount, right by a negative one, and by the whole width of
+ * the lane or more to nothing (or to the sign). So the decoder hands over the
+ * amount as the register holds it, one signed byte to a lane, and a gadget is one
+ * host shift. SLI and SRI also take a mask of the bits the shift defines, and the
+ * destination keeps the rest.
+ *
+ * One gadget per arrangement, which the decoder knows too. The 64-bit ones clear
+ * the top half of the destination, as the instructions do.
+ *
+ * Code stream: [gadget addr][rd | rn<<16, as offsets from _cpu][amounts][mask]
+ * with the mask for SLI and SRI only.
+ *
+ * SHL of bytes and halfwords was a jump table over the amount here, and the rest
+ * a loop over the lanes behind `slow_call`, until 2026-12-25.
  */
-.gadget shl_imm_vec
-    ldr x8, [_pc]
-    add _pc, _pc, #8
+.macro shift_imm_operands
+    ldr x8, [_pc], #8
+    ld1r {v1.2d}, [_pc], #8
+    and x10, x8, #0xffff
+    lsr x11, x8, #16
+    ldr q0, [_cpu, x11]
+.endm
 
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x11, x8, #16, #8   // shift amount
-    ubfx x12, x8, #24, #4   // esize (0=8, 1=16, 2=32, 3=64)
-    ubfx x17, x8, #28, #1   // Q
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14       // &Vd
-    lsl x15, x10, #4
-    add x15, x13, x15       // &Vn
-
-    // Load source
-    ldr q0, [x15]
-
-    // 8- and 16-bit elements only: the wider ones are `slow_shl`, in Rust.
-    cbnz x12, .Lshl_imm_16
-
-.Lshl_imm_8:
-    // Use a jump table for 8-bit SHL (0-7 shift values)
-    adr x3, .Lshl8_table
-    and x19, x11, #7        // shift & 7
-    add x3, x3, x19, lsl #3
-    br x3
-    .align 3
-.Lshl8_table:
-    shl v0.16b, v0.16b, #0
-    b .Lshl_store
-    shl v0.16b, v0.16b, #1
-    b .Lshl_store
-    shl v0.16b, v0.16b, #2
-    b .Lshl_store
-    shl v0.16b, v0.16b, #3
-    b .Lshl_store
-    shl v0.16b, v0.16b, #4
-    b .Lshl_store
-    shl v0.16b, v0.16b, #5
-    b .Lshl_store
-    shl v0.16b, v0.16b, #6
-    b .Lshl_store
-    shl v0.16b, v0.16b, #7
-    b .Lshl_store
-
-.Lshl_imm_16:
-    adr x3, .Lshl16_table
-    and x19, x11, #15
-    add x3, x3, x19, lsl #3
-    br x3
-    .align 3
-.Lshl16_table:
-    shl v0.8h, v0.8h, #0
-    b .Lshl_store
-    shl v0.8h, v0.8h, #1
-    b .Lshl_store
-    shl v0.8h, v0.8h, #2
-    b .Lshl_store
-    shl v0.8h, v0.8h, #3
-    b .Lshl_store
-    shl v0.8h, v0.8h, #4
-    b .Lshl_store
-    shl v0.8h, v0.8h, #5
-    b .Lshl_store
-    shl v0.8h, v0.8h, #6
-    b .Lshl_store
-    shl v0.8h, v0.8h, #7
-    b .Lshl_store
-    shl v0.8h, v0.8h, #8
-    b .Lshl_store
-    shl v0.8h, v0.8h, #9
-    b .Lshl_store
-    shl v0.8h, v0.8h, #10
-    b .Lshl_store
-    shl v0.8h, v0.8h, #11
-    b .Lshl_store
-    shl v0.8h, v0.8h, #12
-    b .Lshl_store
-    shl v0.8h, v0.8h, #13
-    b .Lshl_store
-    shl v0.8h, v0.8h, #14
-    b .Lshl_store
-    shl v0.8h, v0.8h, #15
-    b .Lshl_store
-
-.Lshl_store:
-    cbnz x17, .Lshl_store_16b
-    str d0, [x14]
-    str xzr, [x14, #8]
+// t: the arrangement; bytes: the same register width in bytes, for BSL.
+.macro make_shift_imm t, bytes
+.gadget ushl_imm_\t                // SHL, USHR
+    shift_imm_operands
+    ushl v0.\t, v0.\t, v1.\t
+    str q0, [_cpu, x10]
     gret
-.Lshl_store_16b:
-    str q0, [x14]
+.gadget sshl_imm_\t                // SSHR
+    shift_imm_operands
+    sshl v0.\t, v0.\t, v1.\t
+    str q0, [_cpu, x10]
     gret
+.gadget usra_imm_\t
+    shift_imm_operands
+    ldr q2, [_cpu, x10]
+    ushl v0.\t, v0.\t, v1.\t
+    add v0.\t, v0.\t, v2.\t
+    str q0, [_cpu, x10]
+    gret
+.gadget ssra_imm_\t
+    shift_imm_operands
+    ldr q2, [_cpu, x10]
+    sshl v0.\t, v0.\t, v1.\t
+    add v0.\t, v0.\t, v2.\t
+    str q0, [_cpu, x10]
+    gret
+.gadget ins_shl_imm_\t             // SLI, SRI
+    shift_imm_operands
+    ld1r {v3.2d}, [_pc], #8
+    ldr q2, [_cpu, x10]
+    ushl v0.\t, v0.\t, v1.\t
+    bsl v3.\bytes, v0.\bytes, v2.\bytes
+    str q3, [_cpu, x10]
+    gret
+.endm
+
+make_shift_imm 8b, 8b
+make_shift_imm 16b, 16b
+make_shift_imm 4h, 8b
+make_shift_imm 8h, 16b
+make_shift_imm 2s, 8b
+make_shift_imm 4s, 16b
+make_shift_imm 2d, 16b
 
 /*
  * SRSHR/URSHR/SRSRA/URSRA (vector, immediate) - Rounding shift right (and accumulate)

@@ -71,6 +71,7 @@ dependencies = [
 name = "asbestos-gen"
 version = "0.1.0"
 dependencies = [
+ "asbestos-blockcache",
  "asbestos-crypto",
  "asbestos-diag",
  "asbestos-features",

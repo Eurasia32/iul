@@ -92,6 +92,10 @@ pub fn text() -> String {
                 "segfault_was_write",
                 offset_of!(cpu_state, segfault_was_write),
             ),
+            (
+                "segfault_was_align",
+                offset_of!(cpu_state, segfault_was_align),
+            ),
             ("fault_code_pc", offset_of!(cpu_state, fault_code_pc)),
             ("poked_ptr", offset_of!(cpu_state, poked_ptr)),
             ("dit", offset_of!(cpu_state, dit)),
@@ -103,11 +107,12 @@ pub fn text() -> String {
         "LOCAL",
         "fiber_frame",
         &[
-            ("bp", offset_of!(ffi::fiber_frame, bp)),
+            ("indexed_addr", offset_of!(ffi::fiber_frame, indexed_addr)),
             ("value", offset_of!(ffi::fiber_frame, value)),
             ("value_addr", offset_of!(ffi::fiber_frame, value_addr)),
             ("last_block", offset_of!(ffi::fiber_frame, last_block)),
             ("jit_exit_sp", offset_of!(ffi::fiber_frame, jit_exit_sp)),
+            ("invalidate_gen", offset_of!(ffi::fiber_frame, invalidate_gen)),
             ("ret_cache", offset_of!(ffi::fiber_frame, ret_cache)),
         ],
     );
@@ -162,9 +167,11 @@ pub fn text() -> String {
         &[("changes", offset_of!(ffi::mmu, changes))],
     );
 
-    // Two plain constants the gadgets compare against, not offsets.
+    // Plain constants the gadgets use, not offsets.
     let _ = writeln!(out, "#define MEM_READ {}", taskview::ffi::MEM_READ);
     let _ = writeln!(out, "#define MEM_WRITE {}", taskview::ffi::MEM_WRITE);
+    let _ = writeln!(out, "#define FPCR_GUEST_BITS {}", ffi::FPCR_GUEST_BITS);
+    let _ = writeln!(out, "#define FIBER_CACHE_SIZE {}", ffi::FIBER_CACHE_SIZE);
 
     out
 }
