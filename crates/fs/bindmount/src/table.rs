@@ -9,13 +9,38 @@ use guest_errno::c_int_::ENOMEM;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mount {
-    /// The guest prefix, normalised.
+    /// Owning fakefs superblock identity (`0` = unspecified/wildcard in tests).
+    pub owner: usize,
+    /// The prefix relative to the owning fakefs mount, normalised.
     pub path: String,
+    /// The full guest path (equal to `path` for the root fakefs).
+    pub guest_path: String,
     /// The host directory it stands for, without a trailing slash.
     pub host_path: String,
     /// Writes under it are refused with `EROFS`. The guest's root bypasses the
     /// ordinary permission check, so the mode bits in `meta.db` are not enough.
     pub read_only: bool,
+    /// Match guest prefixes case-insensitively when the owning fakefs `data/`
+    /// volume is case-insensitive (e.g. default macOS/iOS APFS).
+    pub guest_case_insensitive: bool,
+    /// Match host prefixes case-insensitively in reverse resolution when the
+    /// bind target volume is case-insensitive.
+    pub host_case_insensitive: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PathInfo {
+    /// Whether a bind mount is registered at this exact path.
+    pub is_point: bool,
+    /// Whether a bind mount is at this path or anywhere below it.
+    pub holds_point: bool,
+    /// Whether a strictly enclosing ancestor bind mount is read-only.
+    /// Always `false` for the root `"/"` (which has no parent).
+    pub parent_read_only: bool,
+    /// Whether the longest bind mount containing this path is read-only.
+    pub read_only: bool,
+    /// Translated host path bytes when this path is at or under a bind mount.
+    pub host_path: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -29,17 +54,9 @@ pub struct Table {
 ///
 /// The boundary rule is `bindpath::is_under`'s, including its answer for the
 /// root: `/` contains everything, and the remainder is then the whole path.
-fn suffix_under<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
-    if !bindpath::is_under(prefix, path) {
-        return None;
-    }
-    Some(if prefix == "/" {
-        // The root's own remainder is empty; anything under it keeps its
-        // leading slash, so joining reconstitutes the path either way.
-        if path == "/" { "" } else { path }
-    } else {
-        &path[prefix.len()..]
-    })
+fn suffix_under<'a>(prefix: &str, path: &'a str, case_insensitive: bool) -> Option<&'a str> {
+    let rest = bindpath::suffix_under_bytes(prefix.as_bytes(), path.as_bytes(), case_insensitive)?;
+    std::str::from_utf8(rest).ok()
 }
 
 /// A prefix and a remainder, without the `//` that concatenating a root prefix
@@ -54,30 +71,161 @@ fn join(prefix: &str, rest: &str) -> String {
     format!("{prefix}{rest}")
 }
 
+fn join_bytes(prefix: &[u8], rest: &[u8]) -> Vec<u8> {
+    if rest.is_empty() {
+        return prefix.to_vec();
+    }
+    let mut out = Vec::with_capacity(prefix.len() + rest.len());
+    out.extend_from_slice(prefix);
+    if prefix.ends_with(b"/") {
+        let trimmed = rest.iter().position(|&b| b != b'/').map_or(&[][..], |i| &rest[i..]);
+        out.extend_from_slice(trimmed);
+    } else {
+        out.extend_from_slice(rest);
+    }
+    out
+}
+
 impl Table {
-    /// The mount a guest path belongs to: the longest prefix that contains it.
-    pub fn find(&self, path: &str) -> Option<&Mount> {
+    fn owner_matches(mount_owner: usize, query_owner: usize) -> bool {
+        query_owner == 0 || mount_owner == 0 || mount_owner == query_owner
+    }
+
+    /// The mount a fakefs-relative byte path belongs to under `owner`: the
+    /// longest prefix that contains it.
+    pub fn find_for(&self, owner: usize, path: &[u8]) -> Option<&Mount> {
         self.mounts
             .iter()
-            .filter(|mount| bindpath::is_under(&mount.path, path))
+            .filter(|mount| {
+                Self::owner_matches(mount.owner, owner)
+                    && bindpath::is_under_bytes(mount.path.as_bytes(), path, mount.guest_case_insensitive)
+            })
             .max_by_key(|mount| mount.path.len())
+    }
+
+    /// The mount a full guest byte path belongs to (for embedder-facing APIs
+    /// that have no `&ffi::mount`).
+    pub fn find_guest(&self, path: &[u8]) -> Option<&Mount> {
+        self.mounts
+            .iter()
+            .filter(|mount| bindpath::is_under_bytes(mount.guest_path.as_bytes(), path, mount.guest_case_insensitive))
+            .max_by_key(|mount| mount.guest_path.len())
+    }
+
+    /// The mount a guest path belongs to: the longest prefix that contains it.
+    pub fn find(&self, path: &str) -> Option<&Mount> {
+        self.find_for(0, path.as_bytes())
+    }
+
+    /// Where a fakefs-relative byte path goes on the host, or `None` if it is
+    /// not under a mount of `owner`. `path` must already be normalised.
+    pub fn translate_for(&self, owner: usize, path: &[u8]) -> Option<Vec<u8>> {
+        let mount = self.find_for(owner, path)?;
+        let rest = bindpath::suffix_under_bytes(mount.path.as_bytes(), path, mount.guest_case_insensitive)
+            .expect("find_for matched");
+        Some(join_bytes(mount.host_path.as_bytes(), rest))
+    }
+
+    /// Where a full guest byte path goes on the host.
+    pub fn translate_guest(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let mount = self.find_guest(path)?;
+        let rest = bindpath::suffix_under_bytes(mount.guest_path.as_bytes(), path, mount.guest_case_insensitive)
+            .expect("find_guest matched");
+        Some(join_bytes(mount.host_path.as_bytes(), rest))
     }
 
     /// Where a guest path goes on the host, or `None` if it is not under a
     /// mount. `path` must already be normalised.
     pub fn translate(&self, path: &str) -> Option<String> {
-        let mount = self.find(path)?;
-        let rest = suffix_under(&mount.path, path).expect("find matched");
-        Some(join(&mount.host_path, rest))
+        let bytes = self.translate_for(0, path.as_bytes())?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// Whether writing to this byte path on `owner` must be refused.
+    pub fn is_read_only_for(&self, owner: usize, path: &[u8]) -> bool {
+        self.find_for(owner, path).is_some_and(|mount| mount.read_only)
     }
 
     /// Whether writing to this path must be refused. One lookup, then the flag.
     pub fn is_read_only(&self, path: &str) -> bool {
-        self.find(path).is_some_and(|mount| mount.read_only)
+        self.is_read_only_for(0, path.as_bytes())
+    }
+
+    /// Whether two byte paths on `owner` belong to one mount, or neither to any.
+    pub fn is_one_mount_for(&self, owner: usize, a: &[u8], b: &[u8]) -> bool {
+        self.find_for(owner, a).map(|m| (m.owner, m.path.as_str()))
+            == self.find_for(owner, b).map(|m| (m.owner, m.path.as_str()))
+    }
+
+    /// Whether two paths belong to one mount, or neither to any.
+    pub fn is_one_mount(&self, a: &str, b: &str) -> bool {
+        self.is_one_mount_for(0, a.as_bytes(), b.as_bytes())
+    }
+
+    pub fn is_under_any_for(&self, owner: usize, path: &[u8]) -> bool {
+        self.find_for(owner, path).is_some()
     }
 
     pub fn is_under_any(&self, path: &str) -> bool {
-        self.find(path).is_some()
+        self.is_under_any_for(0, path.as_bytes())
+    }
+
+    /// Whether a mount on `owner` is at `path` itself.
+    pub fn is_point_for(&self, owner: usize, path: &[u8]) -> bool {
+        self.mounts.iter().any(|mount| {
+            Self::owner_matches(mount.owner, owner)
+                && bindpath::suffix_under_bytes(mount.path.as_bytes(), path, mount.guest_case_insensitive)
+                    .is_some_and(|rest| rest.is_empty())
+        })
+    }
+
+    /// Whether a mount is at `path` itself.
+    pub fn is_point(&self, path: &str) -> bool {
+        self.is_point_for(0, path.as_bytes())
+    }
+
+    /// Whether a mount on `owner` is at `path` or anywhere below it.
+    pub fn holds_point_for(&self, owner: usize, path: &[u8]) -> bool {
+        self.mounts.iter().any(|mount| {
+            Self::owner_matches(mount.owner, owner)
+                && bindpath::is_under_bytes(path, mount.path.as_bytes(), mount.guest_case_insensitive)
+        })
+    }
+
+    /// Whether a mount is at `path` or anywhere below it.
+    pub fn holds_point(&self, path: &str) -> bool {
+        self.holds_point_for(0, path.as_bytes())
+    }
+
+    /// Single-lock snapshot of mount-point status, read-only status, and host
+    /// translation for a normalised byte path on `owner`.
+    pub fn inspect_for(&self, owner: usize, path: &[u8]) -> PathInfo {
+        let is_point = self.is_point_for(owner, path);
+        let holds_point = is_point || self.holds_point_for(owner, path);
+        let parent_read_only = if path == b"/" {
+            false
+        } else {
+            let parent = match path.iter().rposition(|&b| b == b'/') {
+                Some(0) | None => &b"/"[..],
+                Some(at) => &path[..at],
+            };
+            self.is_read_only_for(owner, parent)
+        };
+        let (read_only, host_path) = match self.find_for(owner, path) {
+            Some(mount) => {
+                let rest = bindpath::suffix_under_bytes(mount.path.as_bytes(), path, mount.guest_case_insensitive)
+                    .expect("find_for matched");
+                (mount.read_only, Some(join_bytes(mount.host_path.as_bytes(), rest)))
+            }
+            None => (false, None),
+        };
+        PathInfo {
+            is_point,
+            holds_point,
+            parent_read_only,
+            read_only,
+            host_path,
+        }
     }
 
     /// A host path back to the guest path it is reachable at.
@@ -90,10 +238,10 @@ impl Table {
             // A mount whose host path *contains* the fakefs data directory
             // would reverse-map every rootfs-internal descriptor to a guest
             // path under itself, which corrupts execve and metadata lookups.
-            if self.contains_rootfs(&mount.host_path) {
+            if self.contains_rootfs(&mount.host_path, mount.host_case_insensitive) {
                 continue;
             }
-            let Some(rest) = host_suffix(&mount.host_path, host) else {
+            let Some(rest) = host_suffix(&mount.host_path, host, mount.host_case_insensitive) else {
                 continue;
             };
             if best.is_none_or(|(current, _)| mount.host_path.len() > current.host_path.len()) {
@@ -101,16 +249,44 @@ impl Table {
             }
         }
         let (mount, rest) = best?;
-        Some(join(&mount.path, rest))
+        Some(join(&mount.guest_path, rest))
     }
 
     /// Is `host_path` the registered fakefs data directory, or an ancestor of
     /// it? False until the embedder registers one, so the suppression is a
     /// no-op for anything that does not opt in.
-    fn contains_rootfs(&self, host_path: &str) -> bool {
+    fn contains_rootfs(&self, host_path: &str, case_insensitive: bool) -> bool {
         self.rootfs_data
             .as_deref()
-            .is_some_and(|rootfs| bindpath::is_under(host_path, rootfs))
+            .is_some_and(|rootfs| bindpath::is_under_bytes(host_path.as_bytes(), rootfs.as_bytes(), case_insensitive))
+    }
+
+    /// Add a mount owned by `mount.owner`, replacing any registration at the
+    /// same `(owner, path)` (or matching case-insensitively on a
+    /// case-insensitive volume).
+    pub fn insert_for(&mut self, mount: Mount) -> Result<bool, c_int> {
+        let same = |m: &Mount| {
+            m.owner == mount.owner
+                && (m.path == mount.path
+                    || ((m.guest_case_insensitive || mount.guest_case_insensitive)
+                        && bindpath::suffix_under_bytes(m.path.as_bytes(), mount.path.as_bytes(), true)
+                            .is_some_and(|r| r.is_empty())))
+        };
+        let changed = match self.mounts.iter_mut().find(|m| same(m)) {
+            Some(existing) => {
+                let changed = existing.host_path != mount.host_path;
+                *existing = mount;
+                changed
+            }
+            None => {
+                // Rust aborts on allocation failure and the C returned ENOMEM,
+                // so the growth is asked for rather than assumed.
+                self.mounts.try_reserve(1).map_err(|_| ENOMEM)?;
+                self.mounts.push(mount);
+                true
+            }
+        };
+        Ok(changed)
     }
 
     /// Add a mount, replacing any registration at the same guest path.
@@ -124,32 +300,38 @@ impl Table {
         host_path: String,
         read_only: bool,
     ) -> Result<bool, c_int> {
-        let changed = match self.mounts.iter_mut().find(|mount| mount.path == path) {
-            Some(existing) => {
-                let changed = existing.host_path != host_path;
-                existing.host_path = host_path;
-                existing.read_only = read_only;
-                changed
-            }
-            None => {
-                // Rust aborts on allocation failure and the C returned ENOMEM,
-                // so the growth is asked for rather than assumed.
-                self.mounts.try_reserve(1).map_err(|_| ENOMEM)?;
-                self.mounts.push(Mount {
-                    path,
-                    host_path,
-                    read_only,
-                });
-                true
-            }
-        };
-        Ok(changed)
+        let guest_path = path.clone();
+        self.insert_for(Mount {
+            owner: 0,
+            path,
+            guest_path,
+            host_path,
+            read_only,
+            guest_case_insensitive: false,
+            host_case_insensitive: false,
+        })
+    }
+
+    /// Remove the mount registered on `owner` at `path`.
+    pub fn remove_for(&mut self, owner: usize, path: &str) -> Option<Mount> {
+        let index = self.mounts.iter().position(|mount| {
+            Self::owner_matches(mount.owner, owner)
+                && (mount.path == path
+                    || (mount.guest_case_insensitive
+                        && bindpath::suffix_under_bytes(mount.path.as_bytes(), path.as_bytes(), true)
+                            .is_some_and(|r| r.is_empty())))
+        })?;
+        Some(self.mounts.remove(index))
     }
 
     /// Remove the mount registered at exactly this guest path.
     pub fn remove(&mut self, path: &str) -> Option<Mount> {
-        let index = self.mounts.iter().position(|mount| mount.path == path)?;
-        Some(self.mounts.remove(index))
+        self.remove_for(0, path)
+    }
+
+    /// Remove every mount belonging to `owner`.
+    pub fn clear_owner(&mut self, owner: usize) {
+        self.mounts.retain(|mount| mount.owner != owner);
     }
 
     pub fn clear(&mut self) {
@@ -175,12 +357,12 @@ impl Table {
 /// under `/var/` is also tried against the resolved path with that prefix
 /// removed. Without it, every descriptor inside such a mount reported a host
 /// path that matched nothing and reversed to no guest path at all.
-fn host_suffix<'a>(mount: &str, host: &'a str) -> Option<&'a str> {
-    if let Some(rest) = suffix_under(mount, host) {
+fn host_suffix<'a>(mount: &str, host: &'a str, case_insensitive: bool) -> Option<&'a str> {
+    if let Some(rest) = suffix_under(mount, host, case_insensitive) {
         return Some(rest);
     }
     if mount.starts_with("/var/") && host.starts_with("/private/var/") {
-        return suffix_under(mount, &host["/private".len()..]);
+        return suffix_under(mount, &host["/private".len()..], case_insensitive);
     }
     None
 }
@@ -227,6 +409,25 @@ mod tests {
         );
         assert_eq!(table.translate("/mnt"), Some("/host/outer".into()));
         assert_eq!(table.translate("/elsewhere"), None);
+    }
+
+    /// What a hard link or a rename may cross. The mount is the one that owns
+    /// the path, so a mount inside another is not the other, whatever host
+    /// directories they stand for.
+    #[test]
+    fn two_paths_are_on_one_mount_when_the_same_one_owns_both() {
+        let table = table_of(&[("/a", "/host", false), ("/a/in", "/host/in", false), ("/b", "/host", true)]);
+        for (x, y, one) in [
+            ("/a/x", "/a/y/z", true),
+            ("/a", "/a/x", true),
+            ("/a/x", "/a/in/x", false),
+            ("/a/x", "/b/x", false),
+            ("/a/x", "/x", false),
+            ("/x", "/y", true),
+        ] {
+            assert_eq!(table.is_one_mount(x, y), one, "{x} and {y}");
+            assert_eq!(table.is_one_mount(y, x), one, "{y} and {x}");
+        }
     }
 
     /// The defect this crate was written for. `/mnt` read-only and `/mnt/rw`
@@ -399,5 +600,77 @@ mod tests {
         assert!(!table.is_read_only("/mnt/f"));
         assert_eq!(table.translate("/mnt/f"), None);
         assert_eq!(table.resolve("/host/f"), None);
+    }
+
+    /// Which names a removal and a rename may not take: the point itself, and
+    /// for a rename anything it would carry the point away with.
+    #[test]
+    fn a_point_is_known_from_its_own_path_and_from_above() {
+        let table = table_of(&[("/a/b", "/host", false), ("/a/b/c/d", "/other", true)]);
+        for (path, point, holds) in [
+            ("/a/b", true, true),
+            ("/a/b/c/d", true, true),
+            ("/a", false, true),
+            ("/", false, true),
+            ("/a/b/c", false, true),
+            ("/a/b/x", false, false),
+            ("/a/bb", false, false),
+            ("/a/b/c/d/e", false, false),
+        ] {
+            assert_eq!((table.is_point(path), table.holds_point(path)), (point, holds), "{path}");
+        }
+    }
+
+    #[test]
+    fn root_read_only_mount_has_no_read_only_parent_and_respects_owner_and_case() {
+        let mut table = Table::default();
+        table
+            .insert_for(Mount {
+                owner: 1,
+                path: "/".into(),
+                guest_path: "/".into(),
+                host_path: "/host-root".into(),
+                read_only: true,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
+            .unwrap();
+        let root_info = table.inspect_for(1, b"/");
+        assert!(root_info.is_point);
+        assert!(root_info.holds_point);
+        assert!(!root_info.parent_read_only, "root has no parent mount");
+        assert!(root_info.read_only);
+
+        let mut scoped = Table::default();
+        scoped
+            .insert_for(Mount {
+                owner: 1,
+                path: "/mnt/ro".into(),
+                guest_path: "/mnt/ro".into(),
+                host_path: "/host-ro".into(),
+                read_only: true,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
+            .unwrap();
+        scoped
+            .insert_for(Mount {
+                owner: 1,
+                path: "/mnt/ro/in".into(),
+                guest_path: "/mnt/ro/in".into(),
+                host_path: "/host-in".into(),
+                read_only: false,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
+            .unwrap();
+        // Case-insensitive match on owner 1.
+        let inner = scoped.inspect_for(1, b"/MNT/RO/IN");
+        assert!(inner.is_point);
+        assert!(inner.parent_read_only);
+        assert!(!inner.read_only);
+        // Owner 2 (e.g. /dev/shm) sees nothing.
+        let other = scoped.inspect_for(2, b"/mnt/ro");
+        assert!(!other.is_point && !other.holds_point && !other.read_only && other.host_path.is_none());
     }
 }

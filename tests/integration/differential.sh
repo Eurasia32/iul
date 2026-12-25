@@ -99,7 +99,7 @@ IUL_GIVEN=${IUL_GIVEN:-0}
 # written since 2026-09-11 -- until 2026-09-16; see the note in `smoke.sh`,
 # where the same default ran a week-old emulator all session.
 IUL="${IUL:-build-release/iul}"
-ROOTFS="${ROOTFS:-build/integration/alpine}"
+ROOTFS="${ROOTFS:-build/integration.noindex/alpine}"
 IMAGE="${IMAGE:-alpine:3.20}"
 
 # The arguments, before anything about the environment: "you asked for something
@@ -115,7 +115,7 @@ for a in "$@"; do
         -h|--help)
             echo "usage: $0 [test ...]      (no arguments: every comparable test)"
             echo "  IUL=<path>     the emulator to compare      (default build-release/iul)"
-            echo "  ROOTFS=<path>  the guest root it is given   (default build/integration/alpine)"
+            echo "  ROOTFS=<path>  the guest root it is given   (default build/integration.noindex/alpine)"
             echo "  IMAGE=<image>  the container to compare with (default alpine:3.20)"
             echo "  TIMEOUT=<s>    deadline per run             (default 60)"
             echo "  IUL_NO_BUILD=1 do not rebuild first"

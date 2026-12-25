@@ -4,10 +4,16 @@
 #
 # Usage:  tests/integration/rootfs.sh <alpine|rocky|ubuntu>
 #
-# Each tree is unpacked once into build/integration/<name>/ and reused. `build/`
+# Each tree is unpacked once into build/integration.noindex/<name>/ and reused. `build/`
 # is ignored by git, so this leaves no trace in the checkout.
 # `IUL_INTEGRATION_DIR` moves the whole cache -- tarballs and trees -- elsewhere,
 # and the reason to want that is the next section.
+#
+# The directory's name ends in `.noindex` for Spotlight, which leaves such a
+# directory alone. It reads every new file in any other, and moves the file's
+# atime by doing so: filetime_probe then said that a chmod, a rename and an open
+# that reads nothing all do. Measured on a CI runner: 25 of 25 untouched files
+# in twelve seconds, and none under a `.noindex` name.
 #
 # ## The host filesystem has to be case-sensitive
 #
@@ -67,7 +73,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
-CACHE="${IUL_INTEGRATION_DIR:-build/integration}"
+CACHE="${IUL_INTEGRATION_DIR:-build/integration.noindex}"
 
 # The path this prints is what `iul -r` is given, from whatever directory the
 # caller is in.

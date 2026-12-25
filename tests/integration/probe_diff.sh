@@ -165,7 +165,7 @@ else
         fi
     fi
 fi
-[ -n "$ROOTFS" ] || ROOTFS="build/integration/alpine"
+[ -n "$ROOTFS" ] || ROOTFS="build/integration.noindex/alpine"
 [ -d "$ROOTFS" ] || { echo "no rootfs at $ROOTFS; pass -r" >&2; exit 2; }
 
 if [ "$MODE" = docker ] && ! docker info >/dev/null 2>&1; then

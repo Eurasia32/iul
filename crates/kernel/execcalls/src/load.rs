@@ -178,6 +178,11 @@ impl File {
         if stat.mode & 0o111 == 0 {
             return Err(EACCES);
         }
+        // `path_noexec`: the mount says none of its files is a program, which
+        // goes for a descriptor of one as much as for its name.
+        if file.mount().is_some_and(ffi::mount::noexec) {
+            return Err(EACCES);
+        }
         // A file some process holds open for writing is ETXTBSY, and while
         // this descriptor lives nobody may open it for writing: Linux's
         // `exe_file_deny_write_access`. The program's descriptor is retained
@@ -485,11 +490,14 @@ fn file_caps(file: &File) -> Result<Option<kernel_creds::caps::FileCaps>, c_int>
 /// program is still there to be told (`begin_new_exec` asks first too).
 fn exec_creds(file: &File) -> Result<kernel_creds::Exec, c_int> {
     let stat = file.stat()?;
+    // `mnt_may_suid`: on a `nosuid` mount the set-id bits and the capabilities
+    // are not looked at, one that is malformed included.
+    let nosuid = file.mount().is_some_and(ffi::mount::nosuid);
     let exec = kernel_creds::ExecFile {
-        mode: stat.mode,
+        mode: if nosuid { stat.mode & !0o6000 } else { stat.mode },
         uid: stat.uid,
         gid: stat.gid,
-        caps: file_caps(file)?,
+        caps: if nosuid { None } else { file_caps(file)? },
         no_new_privs: taskview::with_current_attr(|a| a.no_new_privs()).unwrap_or(false),
     };
     taskview::with_current_creds(|c| c.exec(&exec)).expect("execve runs in a task")

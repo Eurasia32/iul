@@ -110,9 +110,9 @@ pub struct Db {
     /// **Invalidation is: any transaction ending empties it.** That is
     /// deliberately blunt. A read transaction cannot have changed anything, so
     /// clearing on one is waste — but the read paths do not open a transaction
-    /// at all ([`Db::lookup`]), so in practice the rule is "cleared on every
-    /// write", and it needs no analysis of which statement touched which row to
-    /// be right. The C's path cache was removed for being wrong in three ways,
+    /// at all ([`Db::lookup`]), opening a file that is there among them, so in
+    /// practice the rule is "cleared on every write", and it needs no analysis
+    /// of which statement touched which row to be right. The C's path cache was removed for being wrong in three ways,
     /// one of which was that nothing invalidated it; the note in
     /// `crates/fs/path`'s walk says the thing to cache is the stat behind the
     /// permission check, which is this.
@@ -121,10 +121,10 @@ pub struct Db {
     /// not exist — an `open` with `O_CREAT` asks about its own target — and a
     /// miss costs the same round trip as a hit.
     ///
-    /// **Lock order: never hold this while waiting for `inner`.** A commit
-    /// holds `inner` and then takes this, so a lookup that held this while
-    /// taking `inner` would close the cycle. [`Db::lookup_path`] releases each
-    /// before taking the next.
+    /// **Lock order: `inner`, then this**, and never this while waiting for
+    /// `inner`. A transaction empties it before it lets the connection go, and
+    /// [`Db::lookup_path`] fills it before it lets the connection go, so what
+    /// is in it was read after the last change.
     cache: PathCache,
 }
 
@@ -321,20 +321,19 @@ impl Db {
     /// [`Tx::path_stat`] without a transaction, answered from [`Db::cache`]
     /// when it can be.
     ///
-    /// The three locks are taken one at a time and never nested: the cache
-    /// read, then the connection, then the cache write. Holding the cache
-    /// while waiting for the connection would close a cycle against
-    /// [`Tx::commit`], which holds the connection and then takes the cache.
+    /// The cache is let go before the connection is waited for, and the answer
+    /// is put in it **before the connection is let go**. With a gap there, a
+    /// transaction that changed the row could empty the cache in between, and
+    /// what it had just replaced went in after it, to be answered until the
+    /// next write: a file another thread had made was not there.
     pub fn lookup_path(&self, path: &[u8]) -> Option<(IulStat, InodeT)> {
         if let Ok(cache) = self.cache.read()
             && let Some(hit) = cache.get(path)
         {
             return *hit;
         }
-        let answer = {
-            let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            read_path_stat(&conn, path)
-        };
+        let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = read_path_stat(&conn, path);
         if let Ok(mut cache) = self.cache.write() {
             if cache.len() >= CACHE_MAX {
                 cache.clear();
@@ -451,7 +450,7 @@ impl Tx<'_> {
         // statement: see Db::cache.
         //
         // Taken while `conn` is held, which is the only order this pair is
-        // ever taken in -- Db::lookup_path releases each before the next.
+        // ever taken in.
         if let Ok(mut cache) = self.cache.write() {
             cache.clear();
         }

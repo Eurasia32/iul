@@ -3,8 +3,8 @@
 use std::ffi::{CStr, c_int};
 
 use crate::{
-    EINVAL, EROFS, EXDEV, fakefs_paths_changed_pub, ffi,
-    is_under_readonly_bind_mount, mount_db, translate,
+    EBUSY, EINVAL, ENOENT, EROFS, EXDEV, fakefs_paths_changed_pub, ffi,
+    inspect_bind_pair, is_hook_root, mount_db, point_refusal, translate,
 };
 
 // ------------------------------------------------------------------ rename
@@ -37,27 +37,8 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
     {
         return EINVAL;
     }
-    // A rename moves guest paths, including those of directories somebody has
-    // open, so the cached directory paths are stale from here on. Bumped
-    // before the work rather than after: a reader that races this is entitled
-    // to either answer, but not to one from before the bump that it caches
-    // afterwards.
-    fakefs_paths_changed_pub();
 
     let (src_c, dst_c) = (src, dst);
-    if is_under_readonly_bind_mount(src_c) || is_under_readonly_bind_mount(dst_c) {
-        return EROFS;
-    }
-    let (src_t, dst_t) = (translate(src_c), translate(dst_c));
-    // Both sides must be the same kind of path. A rename between a bind mount
-    // and the fakefs proper is a move between two filesystems, and so is one
-    // between a hook-routed path and anything else.
-    if src_t.is_some() != dst_t.is_some()
-        || matches!(src_t, Some((_, true))) != matches!(dst_t, Some((_, true)))
-    {
-        return EXDEV;
-    }
-
     // RENAME_NOREPLACE goes to the host, whose own atomic create-if-absent is
     // the one that runs. The guest's flags and Darwin's use the same names for
     // different numbers, which is why the translation is realfs's and not
@@ -77,26 +58,91 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
         r.map_or_else(crate::rx_err, |()| 0)
     };
 
-    // A hook-routed path has no meta.db row to move.
-    if let (Some((a, true)), Some((b, true))) = (&src_t, &dst_t) {
-        let err = host_rename(a, b);
-        if err < 0 {
-            return err;
-        }
-        record_rename(dst_c);
-        return 0;
+    // Single-lock snapshot of both endpoints avoids TOCTOU between mount-point
+    // checks and host paths, and runs before the embedder hook so table
+    // read-only / mount-point / holds_point rules are never bypassed.
+    // Order matches Linux: mount-point refusal (EROFS if parent mount is RO,
+    // else EBUSY) before EXDEV, and EROFS on a read-only mount before EBUSY for
+    // a directory holding a nested mount.
+    let (src_info, dst_info, same_mount) = inspect_bind_pair(mount, src_c, dst_c);
+    if let Some(e) = point_refusal(&src_info).or_else(|| point_refusal(&dst_info)) {
+        return e;
     }
+    if src_info.read_only || dst_info.read_only {
+        return EROFS;
+    }
+    // Nor a directory with a mount below it. On Linux the mount goes along; the
+    // table here names its point by path, so what was read-only under the old
+    // name would not be under the new one. `EBUSY`, as `generic_renameat` says
+    // for a mount in the mount table.
+    if src_info.holds_point || (exchange && dst_info.holds_point) {
+        return EBUSY;
+    }
+
+    // Embedder hook routes have no meta.db rows; reject moves of a hook mount
+    // root itself (EBUSY) before cross-boundary EXDEV.
+    if bindmount::bindmount_has_translate_hook() {
+        let (src_h, dst_h) = (translate(mount, src_c), translate(mount, dst_c));
+        let is_h = |r: &Option<(Vec<u8>, bool)>| matches!(r, Some((_, true)));
+        if is_h(&src_h) || is_h(&dst_h) {
+            if (is_h(&src_h) && is_hook_root(mount, src_c))
+                || (is_h(&dst_h) && is_hook_root(mount, dst_c))
+            {
+                return EBUSY;
+            }
+            if is_h(&src_h) != is_h(&dst_h) {
+                return EXDEV;
+            }
+            fakefs_paths_changed_pub();
+            let (Some((a, true)), Some((b, true))) = (&src_h, &dst_h) else {
+                unreachable!();
+            };
+            let err = host_rename(a, b);
+            if err < 0 {
+                return err;
+            }
+            record_rename(dst_c);
+            return 0;
+        }
+    }
+
+    if !same_mount {
+        return EXDEV;
+    }
+
+    // A rename moves guest paths, including those of directories somebody has
+    // open, so the cached directory paths are stale from here on. Bumped
+    // before the work rather than after: a reader that races this is entitled
+    // to either answer, but not to one from before the bump that it caches
+    // afterwards.
+    fakefs_paths_changed_pub();
 
     let db = mount_db(mount);
     let mut tx = db.write();
+    let via_bind = src_info.host_path.is_some();
+    // Two names of one file: the host's rename does nothing and answers 0, and
+    // moving the row all the same left the source a host file with no row --
+    // not there to the guest, and in the way of making it again.
+    // `RENAME_NOREPLACE` still fails with `EEXIST` when `dst` exists.
+    let inode = tx.path_inode(src_c.to_bytes());
+    if !via_bind && inode == 0 {
+        tx.rollback();
+        return ENOENT;
+    }
+    if inode != 0 && inode == tx.path_inode(dst_c.to_bytes()) {
+        tx.rollback();
+        if flags & ffi::RENAME_NOREPLACE_ != 0 {
+            return guest_errno::c_int_::EEXIST;
+        }
+        return 0;
+    }
     if exchange {
         tx.exchange(src_c.to_bytes(), dst_c.to_bytes());
     } else {
         tx.rename(src_c.to_bytes(), dst_c.to_bytes());
     }
-    let via_bind = src_t.is_some();
-    let err = match (&src_t, &dst_t) {
-        (Some((a, _)), Some((b, _))) => host_rename(a, b),
+    let err = match (src_info.host_path.as_deref(), dst_info.host_path.as_deref()) {
+        (Some(a), Some(b)) => host_rename(a, b),
         _ => realfs::realfs_rename(mount, src, dst, flags),
     };
     if err < 0 {

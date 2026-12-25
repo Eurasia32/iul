@@ -158,6 +158,12 @@ impl XattrCall<'_> {
         }
     }
 
+    /// Whether it changes the file, which a read-only mount refuses and a
+    /// cached answer about the file does not survive.
+    pub fn changes(&self) -> bool {
+        matches!(self, XattrCall::Set { .. } | XattrCall::Remove { .. })
+    }
+
     /// The attribute's name. `None` for a list, which names none.
     pub fn name(&self) -> Option<&CStr> {
         match self {

@@ -20,7 +20,7 @@ ITERS="${1:-5000000}"
 # not what `guest_tests.sh` unpacks and `build-arm64-release` is not what a
 # working tree usually has. Both were hardcoded until 2026-09-08, so this script
 # could not run here at all.
-ROOTFS="${IUL_ROOTFS:-build/integration/alpine}"
+ROOTFS="${IUL_ROOTFS:-build/integration.noindex/alpine}"
 HERE="tests/offload/prebuilt"
 # A fresh directory per run, and not two fixed paths in /tmp. macOS caches a
 # Mach-O's code signature against its **inode**, so `cp` onto a path whose older

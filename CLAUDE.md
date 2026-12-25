@@ -104,13 +104,13 @@ functions newer than the floor must be looked up with `dlsym` (see realfs's `mkf
 ## Test
 
 ```bash
-tools/checks.sh                    # 28 source analyses; prints "28 checks, 28 passed, 0 failed"
+tools/checks.sh                    # 29 source analyses; prints "29 checks, 29 passed, 0 failed"
 cargo test --workspace > /tmp/ct.log 2>&1; echo "exit $?"   # the exit code, not the count
 tests/integration/smoke.sh         # embedder path + guest shell
 tests/integration/guest_tests.sh   # tests/guest programs, realfs and fakefs
 tests/integration/probe_diff.sh --recorded   # probes vs recorded Linux answers
 tests/integration/differential.sh  # guest tests vs a real arm64 kernel (docker/OrbStack)
-tests/integration/full.sh          # package managers, toolchains, PostgreSQL (nightly)
+tests/integration/full.sh          # package managers, toolchains, PostgreSQL (by hand; needs the network)
 ```
 
 - `cargo test --workspace` stops at the first failing binary; a lower pass count is the only

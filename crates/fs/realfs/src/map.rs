@@ -114,10 +114,11 @@ pub unsafe fn realfs_mmap(fd: &ffi::fd,
         return errno::EBADF;
     };
     // SAFETY: the caller's contract.
-    unsafe { map_host(host, mem, start, pages, offset, prot, flags) }
+    unsafe { map_host(fd, host, mem, start, pages, offset, prot, flags) }
 }
 
-/// Map `pages` of the host file `host` from `offset` at guest page `start`.
+/// Map `pages` of the host file `host` from `offset` at guest page `start`, for
+/// the description `fd`, whose contents it holds.
 ///
 /// **A private mapping is the host's shared one, read-only, with every page
 /// copy-on-write.** A page the guest has not written is then the file's, as
@@ -134,7 +135,8 @@ pub unsafe fn realfs_mmap(fd: &ffi::fd,
 /// # Safety
 /// `mem` is live and its lock is held for writing.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn map_host(host: BorrowedFd<'_>,
+pub unsafe fn map_host(fd: &ffi::fd,
+    host: BorrowedFd<'_>,
     mem: *mut ffi::mem,
     start: ffi::page_t,
     pages: ffi::pages_t,
@@ -142,6 +144,11 @@ pub unsafe fn map_host(host: BorrowedFd<'_>,
     prot: c_int,
     flags: c_int,
 ) -> c_int {
+    // `do_mmap`'s `path_noexec`. `mprotect` asking for it later is the page
+    // table's to refuse and is not refused yet.
+    if prot as u32 & ffi::P_EXEC != 0 && fd.mount().is_some_and(ffi::mount::noexec) {
+        return errno::EPERM;
+    }
     let w = window(offset, pages);
     // SAFETY: a fresh mapping of a host descriptor the caller holds.
     let memory = unsafe {

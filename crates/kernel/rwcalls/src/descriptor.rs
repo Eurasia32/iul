@@ -75,16 +75,15 @@ pub(crate) fn fd_write(fd: &Fd, buf: &[u8]) -> i64 {
     } else {
         return no_method(fd, true);
     };
-    // The path is already on the descriptor, put there when it was opened for
-    // writing, so this costs a `None` check when nothing is watching.
-    if res > 0
-        && let Some(path) = &fd.inotify_path
-    {
-        // The leaf, not `kernel-inotifycalls`: the event model is where the
-        // hook lives, and going through the syscall crate is what made
-        // `kernel-rwcalls` -> `kernel-inotifycalls` -> `kernel-pathcalls` ->
-        // `kernel-fdattr` -> `kernel-rwcalls` a cycle.
-        inotify::notify_path(path.to_bytes(), inotify::IN_MODIFY, 0);
+    wrote(fd, res)
+}
+
+/// What a driver's write answered, once whoever is watching the file has been
+/// told: every write goes through here, the positional ones and the copies
+/// too, which said nothing until 2026-12-25.
+pub(crate) fn wrote(fd: &ffi::fd, res: i64) -> i64 {
+    if res > 0 {
+        fs_fdobj::watch::fd_touched(fd, inotify::IN_MODIFY);
     }
     res
 }
@@ -171,7 +170,7 @@ pub(crate) fn fd_pwrite_slice(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
         return e;
     }
     if caps.write_at {
-        return ops.pwrite(fd, buf, off) as i64;
+        return wrote(fd, ops.pwrite(fd, buf, off) as i64);
     }
     if !(caps.seek && caps.write) {
         return guest_errno::i64_::ESPIPE;
@@ -187,5 +186,5 @@ pub(crate) fn fd_pwrite_slice(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
     let res = ops.write(fd, buf) as i64;
     let back = ops.lseek(fd, saved, ffi::LSEEK_SET as c_int);
     debug_assert!(back >= 0);
-    res
+    wrote(fd, res)
 }

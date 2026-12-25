@@ -7,7 +7,7 @@ use usercopy::GuestMem;
 
 use guest_errno::Errno;
 
-use crate::descriptor::remove_privs;
+use crate::descriptor::{remove_privs, wrote};
 use crate::{Fd, ffi, pread_at, pwrite_at};
 use kernel_copyloop as copyloop;
 
@@ -158,7 +158,7 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
                     if let Err(e) = remove_privs(out_fd, &buf[..n]) {
                         e
                     } else if out_fd.caps().write {
-                        ops.write(out_fd, &buf[..n]) as i64
+                        wrote(out_fd, ops.write(out_fd, &buf[..n]) as i64)
                     } else {
                         debug_assert!(out_fd.caps().write_at, "checked by copy_ends");
                         let off = out_fd.offset();
@@ -166,7 +166,7 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
                         if w > 0 {
                             out_fd.set_offset(off + w);
                         }
-                        w
+                        wrote(out_fd, w)
                     }
                 }
             };
