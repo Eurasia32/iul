@@ -282,6 +282,7 @@ fn discard(addr: u64, len: u64) {
                 let ptr = guard.resolve(p, MEM_WRITE);
                 if !ptr.is_null() {
                     unsafe { std::ptr::write_bytes(ptr, 0, PAGE_SIZE as usize) };
+                    guard.code_changed(page_of(p));
                     any = true;
                 }
             }
@@ -309,6 +310,7 @@ fn zero_shared(addr: u64, len: u64) {
         let ptr = guard.resolve(p, MEM_WRITE);
         if !ptr.is_null() {
             unsafe { std::ptr::write_bytes(ptr, 0, PAGE_SIZE as usize) };
+            guard.code_changed(page_of(p));
         }
         drop(guard);
         p += PAGE_SIZE;

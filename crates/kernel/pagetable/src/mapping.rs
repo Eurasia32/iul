@@ -306,7 +306,13 @@ impl SpaceMut<'_> {
                 page += 1;
 
                 let old = entry.flags();
-                let new = flags | (old & P_META);
+                let mut new = flags | (old & P_META);
+                // What was compiled from the page goes with the right to read it, or a
+                // branch to it runs on where Linux has a fault.
+                if new & ffi::P_NOACCESS != 0 {
+                    self.invalidate(at, old);
+                    new &= !ffi::P_CODE;
+                }
                 entry.set_flags(new);
                 // An mprotect that makes an anonymous page reachable charges for it and
                 // one that takes it away gives it back. Without this a page mapped

@@ -400,14 +400,18 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     // Before the lock, because a page that is only promised is mapped here: that
     // takes the address space's lock for writing, which waits for every other thread
     // in it, and one of those may be waiting for this one.
-    // SAFETY: what follows reads the page and maps none.
-    let Some(page) = (unsafe { run.code_page(ip) }) else {
-        return std::ptr::null_mut();
-    };
-
+    //
     // One release however many ways out: the compile failure below used to
     // write its own, four lines from the other.
-    let mut cache = run.asbestos.cache();
+    // SAFETY: the address space this thread is in; what follows reads the page and maps
+    // none.
+    let found = unsafe {
+        let changes = &(*run.asbestos.mmu).changes;
+        still_there(changes, || run.code_page(ip), || run.asbestos.cache())
+    };
+    let Some((page, mut cache)) = found else {
+        return std::ptr::null_mut();
+    };
     let mut block = if fresh { std::ptr::null_mut() } else { cache.lookup(ip) };
     if block.is_null() {
         // Until the block is in the index, or there is not going to be one.
@@ -430,6 +434,29 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
         run.set_cached(ip, block);
     }
     block
+}
+
+/// What `look` finds, once `lock` has been waited for: looked for again if the address
+/// space has changed meanwhile. `None` if there is nothing.
+///
+/// The thread's lock on the address space keeps the page mapped, and does not keep a file
+/// as long as it was. One that is cut short while this thread waits says so by the
+/// generation, and a page past its end cannot be read: the host raises `SIGBUS`, which
+/// ends the emulator outside of a gadget.
+///
+/// Not for ever: other threads that compile from pages that can be written move the
+/// generation each time.
+fn still_there<T, G>(changes: &AtomicU64, mut look: impl FnMut() -> Option<T>, mut lock: impl FnMut() -> G) -> Option<(T, G)> {
+    let mut tries = 16;
+    loop {
+        let before = changes.load(Ordering::Acquire);
+        let there = look()?;
+        let held = lock();
+        tries -= 1;
+        if tries == 0 || changes.load(Ordering::Acquire) == before {
+            return Some((there, held));
+        }
+    }
 }
 
 /// Patch the previous block's exit to jump straight into this one.
@@ -713,6 +740,40 @@ mod tests {
     /// thread has cached stays where it is: the translations are refused by their
     /// stamps, and the blocks are still the blocks. An invalidation is what
     /// empties the block caches.
+    /// What the lock was waited for is looked at again if anything has changed since, with
+    /// the lock let go: looking may map a page, which waits for threads that wait for it.
+    #[test]
+    fn a_page_is_looked_at_again_after_a_change() {
+        use std::cell::Cell;
+        struct Held<'a>(&'a Cell<bool>);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        // How often it is looked at, when the first `moves` waits see a change.
+        let looks = |moves: u32| {
+            let (changes, held, looked) = (AtomicU64::new(1), Cell::new(false), Cell::new(0));
+            let look = || {
+                assert!(!held.get(), "looked at under the lock");
+                looked.set(looked.get() + 1);
+                Some(looked.get())
+            };
+            let lock = || {
+                changes.fetch_add((looked.get() <= moves) as u64, Ordering::Relaxed);
+                held.set(true);
+                Held(&held)
+            };
+            let (found, guard) = still_there(&changes, look, lock).unwrap();
+            assert!(held.get() && found == looked.get(), "the last look is the one that counts");
+            drop(guard);
+            looked.get()
+        };
+        assert_eq!((looks(0), looks(1), looks(3)), (1, 2, 4));
+        assert_eq!(looks(u32::MAX), 16, "and not for ever");
+        assert!(still_there(&AtomicU64::new(1), || None::<()>, || unreachable!("nothing to wait for") as ()).is_none());
+    }
+
     #[test]
     fn a_remap_elsewhere_throws_no_cache_away() {
         with_run(emu_tlb::next_generation(), |run, mmu| {

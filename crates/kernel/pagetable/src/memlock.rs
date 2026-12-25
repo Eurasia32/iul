@@ -183,6 +183,16 @@ impl<'a> ReadGuard<'a> {
         // SAFETY: this guard holds the read lock and nothing borrows it.
         unsafe { crate::fault::mem_ptr(self.mem(), addr, kind) }
     }
+
+    /// The bytes of `page` have been changed, by a write that [`ReadGuard::resolve`] let
+    /// by: what has been compiled from it since goes. For a call after which the page
+    /// says something else to whoever runs it, with no `IC IVAU` of the guest's.
+    pub fn code_changed(&self, page: u64) {
+        // SAFETY: the space's own, which lives as long as it.
+        if let Some(asbestos) = unsafe { asbestos_blockcache::Asbestos::of((*self.mem()).mmu.asbestos) } {
+            asbestos.code_changed(page);
+        }
+    }
 }
 
 impl Drop for ReadGuard<'_> {
