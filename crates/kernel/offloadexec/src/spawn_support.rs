@@ -3,13 +3,12 @@
 use super::*;
 use std::ffi::{OsStr, OsString};
 
-/// The guest's environment, minus what must not cross, plus what the redirect
-/// dylib needs -- for a `program` that can load it; see `slices.rs`.
+/// The guest's environment, minus what must not cross.
 ///
 /// Every prefix but the linker's ends with `=`, which is what makes a prefix
 /// compare a **name** compare: `PATH=` must not match `PATHEXT=`.
 #[cfg(target_os = "macos")]
-pub(super) fn build_native_env(program: &Path, envp: &[Vec<u8>]) -> Vec<(OsString, OsString)> {
+pub(super) fn what_crosses(envp: &[Vec<u8>]) -> Vec<(OsString, OsString)> {
     const SKIP: &[&[u8]] = &[
         b"OPENSSL_armcap=",
         b"PYTHONMALLOC=",
@@ -26,11 +25,14 @@ pub(super) fn build_native_env(program: &Path, envp: &[Vec<u8>]) -> Vec<(OsStrin
         let eq = e.iter().position(|&b| b == b'=').filter(|&i| i > 0)?;
         Some((OsStr::from_bytes(&e[..eq]).to_owned(), OsStr::from_bytes(&e[eq + 1..]).to_owned()))
     };
-    let mut out: Vec<(OsString, OsString)> = envp
-        .iter()
-        .filter(|e| !SKIP.iter().any(|p| e.starts_with(p)))
-        .filter_map(|e| split(e))
-        .collect();
+    envp.iter().filter(|e| !SKIP.iter().any(|p| e.starts_with(p))).filter_map(|e| split(e)).collect()
+}
+
+/// [`what_crosses`], plus what the redirect dylib needs -- for a `program` that can
+/// load it; see `slices.rs`.
+#[cfg(target_os = "macos")]
+pub(super) fn build_native_env(program: &Path, envp: &[Vec<u8>]) -> Vec<(OsString, OsString)> {
+    let mut out = what_crosses(envp);
 
     // Path redirection, which fakefs and realfs both need: a guest absolute
     // path has to reach the rootfs directory on the host.

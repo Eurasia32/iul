@@ -32,10 +32,8 @@ fn the_host_linker_is_not_the_guests_to_configure() {
         "no equals sign",
     ];
     let env: Vec<Vec<u8>> = env.iter().map(|e| e.as_bytes().to_vec()).collect();
-    // No task here, so no root and nothing to add for one.
-    let got = build_native_env(Path::new("/bin/echo"), &env);
     let pair = |k: &str, v: &str| (k.into(), v.into());
-    assert_eq!(got, vec![pair("PATH", "/bin"), pair("PYTHONMALLOCSTATS", "1")]);
+    assert_eq!(crate::spawn_support::what_crosses(&env), vec![pair("PATH", "/bin"), pair("PYTHONMALLOCSTATS", "1")]);
 }
 
 /// Registering an offload binary arms signal forwarding, and nothing else
