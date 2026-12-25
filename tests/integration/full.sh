@@ -111,7 +111,7 @@
 # Packages installed by a run stay in the tree, so running this twice locally
 # does not test installation the second time — the compile and the run still
 # are. CI gets a fresh runner, which is where installation is really under
-# test. To reset by hand: rm -rf build/integration/<name> (chmod -R u+w first;
+# test. To reset by hand: rm -rf build/integration.noindex/<name> (chmod -R u+w first;
 # a rootfs ships 555 directories).
 
 set -uo pipefail

@@ -13,7 +13,7 @@
 # Usage: tools/probe-both-layouts.sh [<rootfs>] [<iul-a>] [<iul-b>]
 set -eu
 
-ROOTFS="${1:-build/integration/alpine}"
+ROOTFS="${1:-build/integration.noindex/alpine}"
 A="${2:-./build/iul}"
 B="${3:-./build-lockdebug/iul}"
 
