@@ -1,0 +1,324 @@
+//! The socket calls and sleeps a signal interrupts, and the two ways that went
+//! wrong. `signal_interrupt` asks the same of pipes.
+//!
+//! **`SA_RESTART`.** Linux restarts a `send` or a `connect` that a handler
+//! asking for it interrupted, unless `SO_SNDTIMEO` bounds the wait. Only
+//! `recv` and `accept` did here, so a program that installs its handlers with
+//! `SA_RESTART` in order never to see `EINTR` saw it.
+//!
+//! **A signal that arrives as the call begins.** The call blocks on the host,
+//! and what ends it is one signal to the host thread. Sent between the last
+//! look at what is pending and the host call, that did nothing, and a
+//! `SIGTERM` waited out the whole `sleep`. The window is a microsecond or two
+//! wide, so it is aimed at: one thread says it is about to call and calls,
+//! and the other signals it a varying moment later, a few thousand times.
+
+use guest_tests::{Harness, check, sys};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+static RAN: AtomicI32 = AtomicI32::new(0);
+extern "C" fn handler(_: i32) {
+    RAN.fetch_add(1, Ordering::SeqCst);
+}
+
+fn install(restart: bool) {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handler as *const () as usize;
+        sa.sa_flags = if restart { libc::SA_RESTART } else { 0 };
+        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+    }
+    RAN.store(0, Ordering::SeqCst);
+}
+
+fn me() -> (i32, i32) {
+    unsafe { (libc::getpid(), libc::syscall(libc::SYS_gettid) as i32) }
+}
+
+fn signal((pid, tid): (i32, i32)) {
+    unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGUSR1) };
+}
+
+/// Signal the caller after 100 ms, then run `after` 200 ms later.
+fn poke(after: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    let who = me();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        signal(who);
+        std::thread::sleep(Duration::from_millis(200));
+        after();
+    })
+}
+
+fn pair() -> (i32, i32) {
+    let mut sv = [-1; 2];
+    unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+    (sv[0], sv[1])
+}
+
+fn fill(fd: i32) {
+    let b = [0u8; 16384];
+    while unsafe { libc::send(fd, b.as_ptr().cast(), b.len(), libc::MSG_DONTWAIT) } > 0 {}
+}
+
+fn empty(fd: i32) {
+    let mut b = vec![0u8; 65536];
+    while unsafe { libc::recv(fd, b.as_mut_ptr().cast(), b.len(), libc::MSG_DONTWAIT) } > 0 {}
+}
+
+fn send_timeout(fd: i32, ms: i64) {
+    let tv = libc::timeval { tv_sec: (ms / 1000) as _, tv_usec: (ms % 1000 * 1000) as _ };
+    unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, (&raw const tv).cast(), size_of_val(&tv) as _) };
+}
+
+/// The two spellings of a one-byte send that `write` does not share a path with.
+fn senders() -> [(&'static str, fn(i32) -> isize); 3] {
+    [
+        ("send", |fd| unsafe { libc::send(fd, b"q".as_ptr().cast(), 1, 0) }),
+        ("sendmsg", |fd| unsafe {
+            let iov = libc::iovec { iov_base: b"q".as_ptr() as *mut _, iov_len: 1 };
+            let mut m: libc::msghdr = std::mem::zeroed();
+            m.msg_iov = std::ptr::from_ref(&iov).cast_mut();
+            m.msg_iovlen = 1;
+            libc::sendmsg(fd, &m, 0)
+        }),
+        ("write", |fd| sys::write(fd, b"q")),
+    ]
+}
+
+fn t_send(h: &mut Harness) {
+    h.group("send");
+    for (name, one) in senders() {
+        let (tx, rx) = pair();
+        fill(tx);
+        install(true);
+        let t = poke(move || empty(rx));
+        let n = one(tx);
+        let e = sys::errno();
+        t.join().ok();
+        check!(h, n == 1, "{name} with SA_RESTART carries on until there is room: {n} errno {e}");
+        check!(h, RAN.load(Ordering::SeqCst) == 1, "{name}: and the handler ran: {}", RAN.load(Ordering::SeqCst));
+
+        fill(tx);
+        install(false);
+        let t = poke(move || empty(rx));
+        let n = one(tx);
+        let e = sys::errno();
+        t.join().ok();
+        check!(h, n == -1 && e == libc::EINTR, "{name} without it is EINTR: {n} errno {e}");
+
+        // A bounded wait is not restarted: from the top it would never end.
+        fill(tx);
+        install(true);
+        send_timeout(tx, 5000);
+        let t = poke(move || empty(rx));
+        let n = one(tx);
+        let e = sys::errno();
+        t.join().ok();
+        check!(h, n == -1 && e == libc::EINTR, "{name} under SO_SNDTIMEO is EINTR even so: {n} errno {e}");
+
+        fill(tx);
+        send_timeout(tx, 200);
+        let t = Instant::now();
+        let n = one(tx);
+        let (e, took) = (sys::errno(), t.elapsed());
+        check!(h, n == -1 && e == libc::EAGAIN, "{name}: and running out is EAGAIN: {n} errno {e}");
+        check!(h, took > Duration::from_millis(150) && took < Duration::from_millis(900), "{name}: when it runs out: {took:?}");
+        sys::close(tx);
+        sys::close(rx);
+    }
+
+    // A send that has moved something answers how much, restart or not.
+    let (tx, rx) = pair();
+    install(true);
+    let data = vec![3u8; 4 << 20];
+    let t = poke(move || empty(rx));
+    let n = unsafe { libc::send(tx, data.as_ptr().cast(), data.len(), 0) };
+    t.join().ok();
+    check!(h, n > 0 && n < data.len() as isize, "a part-way send answers what went: {n}");
+    sys::close(tx);
+    sys::close(rx);
+
+    // And one nobody interrupts sends everything, however long that takes.
+    let (tx, rx) = pair();
+    let reader = std::thread::spawn(move || {
+        let (mut b, mut total) = (vec![0u8; 65536], 0);
+        loop {
+            let n = sys::read(rx, &mut b);
+            if n <= 0 {
+                sys::close(rx);
+                return total;
+            }
+            total += n as usize;
+        }
+    });
+    let n = unsafe { libc::send(tx, data.as_ptr().cast(), data.len(), 0) };
+    sys::close(tx);
+    check!(h, n == data.len() as isize, "a blocking send is whole: {n}");
+    check!(h, reader.join().ok() == Some(data.len()), "and all of it arrives");
+}
+
+fn t_connect(h: &mut Harness) {
+    h.group("connect");
+    // A listener whose queue is full leaves the next connect waiting.
+    let mut name: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    name.sin_family = libc::AF_INET as _;
+    name.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    let listener = unsafe {
+        let l = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        libc::bind(l, (&raw const name).cast(), len);
+        libc::listen(l, 1);
+        libc::getsockname(l, (&raw mut name).cast(), &mut len);
+        l
+    };
+    let connect = |fd: i32| unsafe { libc::connect(fd, (&raw const name).cast(), len) };
+    let socket = |flags: i32| unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | flags, 0) };
+    let mut queued = Vec::new();
+    let mut full = false;
+    for _ in 0..200 {
+        let fd = socket(libc::SOCK_NONBLOCK);
+        connect(fd);
+        queued.push(fd);
+        let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        if unsafe { libc::poll(&mut p, 1, 50) } == 0 {
+            full = true;
+            break;
+        }
+    }
+    check!(h, full, "a connect waits once the queue is full, after {}", queued.len());
+    if full {
+        let accept_all = move || {
+            unsafe { libc::fcntl(listener, libc::F_SETFL, libc::O_NONBLOCK) };
+            for _ in 0..300 {
+                let fd = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
+                if fd >= 0 {
+                    sys::close(fd);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let fd = socket(0);
+        install(false);
+        let t = poke(|| ());
+        let r = connect(fd);
+        let e = sys::errno();
+        t.join().ok();
+        check!(h, r == -1 && e == libc::EINTR, "connect without SA_RESTART is EINTR: {r} errno {e}");
+        sys::close(fd);
+
+        let fd = socket(0);
+        send_timeout(fd, 300);
+        let t = Instant::now();
+        let r = connect(fd);
+        let (e, took) = (sys::errno(), t.elapsed());
+        check!(h, r == -1 && e == libc::EINPROGRESS, "SO_SNDTIMEO bounds a connect: {r} errno {e}");
+        check!(h, took > Duration::from_millis(250) && took < Duration::from_millis(1500), "to its length: {took:?}");
+        sys::close(fd);
+
+        let fd = socket(0);
+        install(true);
+        let t = poke(accept_all);
+        let r = connect(fd);
+        let e = sys::errno();
+        check!(h, r == 0, "connect with SA_RESTART carries on until it is accepted: {r} errno {e}");
+        check!(h, RAN.load(Ordering::SeqCst) == 1, "and the handler ran: {}", RAN.load(Ordering::SeqCst));
+        let r = connect(fd);
+        check!(h, r == -1 && sys::errno() == libc::EISCONN, "it is connected: {r} errno {}", sys::errno());
+        t.join().ok();
+        sys::close(fd);
+    }
+    for fd in queued {
+        sys::close(fd);
+    }
+    // A refusal is reported by the call that waited for it, blocking or not.
+    sys::close(listener);
+    let fd = socket(0);
+    let r = connect(fd);
+    check!(h, r == -1 && sys::errno() == libc::ECONNREFUSED, "a refused connect says so: {r} errno {}", sys::errno());
+    sys::close(fd);
+}
+
+/// The caller is about to block: 0 for not yet, then a new number each time.
+static ENTERING: AtomicU32 = AtomicU32::new(0);
+
+/// Run `call`, which blocks for `limit` unless a signal ends it, `rounds`
+/// times with a signal aimed at its beginning. Answers how many ran to the
+/// limit although one had been sent.
+fn aim(rounds: u32, limit: Duration, mut call: impl FnMut()) -> u32 {
+    install(false);
+    ENTERING.store(0, Ordering::SeqCst);
+    let who = me();
+    let archer = std::thread::spawn(move || {
+        for round in 1..=rounds {
+            while ENTERING.load(Ordering::Acquire) != round {
+                std::hint::spin_loop();
+            }
+            // From at once to some tens of microseconds, a few steps at a time.
+            for _ in 0..(round % 97) * 4 {
+                std::hint::spin_loop();
+            }
+            signal(who);
+        }
+    });
+    let mut lost = 0;
+    for round in 1..=rounds {
+        let ran = RAN.load(Ordering::SeqCst);
+        ENTERING.store(round, Ordering::Release);
+        let t = Instant::now();
+        // The signal may come before the call or after it as well; the round
+        // is over when it has.
+        while RAN.load(Ordering::SeqCst) == ran {
+            call();
+        }
+        lost += u32::from(t.elapsed() >= limit);
+    }
+    archer.join().ok();
+    lost
+}
+
+fn t_a_signal_as_the_call_begins(h: &mut Harness) {
+    h.group("at-the-start");
+    const ROUNDS: u32 = 2000;
+    let limit = Duration::from_millis(250);
+
+    let lost = aim(ROUNDS, limit, || unsafe {
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 250_000_000 };
+        libc::nanosleep(&ts, std::ptr::null_mut());
+    });
+    check!(h, lost == 0, "nanosleep slept through {lost} signals of {ROUNDS}");
+
+    // `SO_RCVTIMEO` bounds an accept, so a missed signal ends too.
+    let listener = unsafe {
+        let l = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        libc::listen(l, 1);
+        let tv = libc::timeval { tv_sec: 0, tv_usec: 250_000 };
+        libc::setsockopt(l, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const tv).cast(), size_of_val(&tv) as _);
+        l
+    };
+    let lost = aim(ROUNDS, limit, || unsafe {
+        libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut());
+    });
+    check!(h, lost == 0, "accept slept through {lost} signals of {ROUNDS}");
+    sys::close(listener);
+
+    let (tx, rx) = pair();
+    fill(tx);
+    send_timeout(tx, 250);
+    let lost = aim(ROUNDS, limit, || unsafe {
+        libc::send(tx, b"q".as_ptr().cast(), 1, 0);
+    });
+    check!(h, lost == 0, "send slept through {lost} signals of {ROUNDS}");
+    sys::close(tx);
+    sys::close(rx);
+}
+
+fn main() {
+    let mut h = Harness::new();
+    unsafe { libc::alarm(100) };
+    t_send(&mut h);
+    t_connect(&mut h);
+    t_a_signal_as_the_call_begins(&mut h);
+    std::process::exit(h.finish());
+}

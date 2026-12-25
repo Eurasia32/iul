@@ -152,6 +152,126 @@ fn main() {
     check!(h, semctl(id, 0, GETVAL, 0) == 1,
         "an acquire and a release cancel rather than adding: {}", semctl(id, 0, GETVAL, 0));
 
+    // An adjustment that no longer fits is applied as far as it goes: what the
+    // process gave comes back out, and there is only so much to take. It was
+    // dropped whole, which left a dead process's units behind.
+    semctl(id, 0, SETVAL, 0);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        semop(id, &[op(0, 5, SEM_UNDO)]);
+        unsafe { libc::_exit(0) };
+    }
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, semctl(id, 0, GETVAL, 0) == 0, "an undo that fits is exact: {}", semctl(id, 0, GETVAL, 0));
+    // `gate` holds the child between its operation and its exit.
+    let gate = semget(IPC_PRIVATE, 2, 0o600 | IPC_CREAT);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        semop(id, &[op(0, 5, SEM_UNDO)]);
+        semop(gate, &[op(0, 1, 0)]);
+        semop(gate, &[op(1, -1, 0)]);
+        unsafe { libc::_exit(0) };
+    }
+    semop(gate, &[op(0, -1, 0)]);
+    semop(id, &[op(0, -3, 0)]);
+    semop(gate, &[op(1, 1, 0)]);
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, semctl(id, 0, GETVAL, 0) == 0, "taking back 5 of 2 stops at zero: {}", semctl(id, 0, GETVAL, 0));
+    // The other end: 32767 is the most a semaphore holds.
+    semctl(id, 0, SETVAL, 32767);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        semop(id, &[op(0, -5, SEM_UNDO)]);
+        semop(gate, &[op(0, 1, 0)]);
+        semop(gate, &[op(1, -1, 0)]);
+        unsafe { libc::_exit(0) };
+    }
+    semop(gate, &[op(0, -1, 0)]);
+    semop(id, &[op(0, 3, 0)]);
+    semop(gate, &[op(1, 1, 0)]);
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, semctl(id, 0, GETVAL, 0) == 32767, "and giving back past the maximum there: {}", semctl(id, 0, GETVAL, 0));
+
+    // ------------------------------------------------------ a shared list
+    h.group("CLONE_SYSVSEM");
+
+    // The adjustments belong to whoever shares the list, and are applied when
+    // the last of them goes. Every thread library asks for it; a process can.
+    for (name, flags, during, after) in [
+        ("CLONE_SYSVSEM", libc::CLONE_SYSVSEM, 0, 1),
+        ("a plain fork", 0, 1, 1),
+    ] {
+        semctl(id, 0, SETVAL, 1);
+        // Everything in a child, so that the list's last holder can exit.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let sharer = unsafe { libc::syscall(libc::SYS_clone, (flags | libc::SIGCHLD) as u64, 0, 0, 0, 0) };
+            if sharer == 0 {
+                semop(id, &[op(0, -1, SEM_UNDO)]);
+                unsafe { libc::_exit(0) };
+            }
+            unsafe { libc::waitpid(sharer as i32, &mut st, 0) };
+            let held = semctl(id, 0, GETVAL, 0);
+            unsafe { libc::_exit(held as i32) };
+        }
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+        let (seen, now) = (libc::WEXITSTATUS(st), semctl(id, 0, GETVAL, 0));
+        check!(h, seen == during, "{name}: with the child gone and its parent not, the value is {seen}, wanted {during}");
+        check!(h, now == after, "{name}: and with both gone {now}, wanted {after}");
+    }
+
+    // Two threads are one list, and a thread that takes and one that gives
+    // cancel in it.
+    semctl(id, 0, SETVAL, 1);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        std::thread::spawn(move || semop(id, &[op(0, -1, SEM_UNDO)])).join().ok();
+        let held = semctl(id, 0, GETVAL, 0);
+        std::thread::spawn(move || semop(id, &[op(0, 1, SEM_UNDO)])).join().ok();
+        unsafe { libc::_exit(held as i32) };
+    }
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, libc::WEXITSTATUS(st) == 0, "a thread's exit gives nothing back: {}", libc::WEXITSTATUS(st));
+    check!(h, semctl(id, 0, GETVAL, 0) == 1, "and the process's has nothing left to: {}", semctl(id, 0, GETVAL, 0));
+
+    // `unshare(CLONE_SYSVSEM)` leaves the list, and with nobody else in it
+    // that applies it.
+    semctl(id, 0, SETVAL, 1);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        semop(id, &[op(0, -1, SEM_UNDO)]);
+        let r = unsafe { libc::unshare(libc::CLONE_SYSVSEM) };
+        unsafe { libc::_exit(if r == 0 { semctl(id, 0, GETVAL, 0) as i32 } else { 100 }) };
+    }
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, libc::WEXITSTATUS(st) == 1, "unshare applies a list of one's own: {}", libc::WEXITSTATUS(st));
+    semctl(gate, 0, IPC_RMID, 0);
+
+    // ------------------------------------------------------------- timeout
+    h.group("semtimedop");
+
+    // The timeout is the call's. It started again whenever anything happened
+    // to any semaphore of the set, so on a busy one it never came.
+    let busy = semget(IPC_PRIVATE, 2, 0o600 | IPC_CREAT);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // Two seconds of somebody else's business, a change every 100 ms.
+        for i in 0..20 {
+            semop(busy, &[op(1, if i % 2 == 0 { 1 } else { -1 }, 0)]);
+            unsafe { libc::usleep(100_000) };
+        }
+        unsafe { libc::_exit(0) };
+    }
+    let start = std::time::Instant::now();
+    let ts = libc::timespec { tv_sec: 0, tv_nsec: 500_000_000 };
+    let ops = [op(0, -1, 0)];
+    let r = unsafe { libc::syscall(libc::SYS_semtimedop, busy as u64, ops.as_ptr() as u64, 1u64, &ts) };
+    let (e, took) = (unsafe { *libc::__errno_location() }, start.elapsed().as_millis());
+    check!(h, r == -1 && e == libc::EAGAIN, "a wait that runs out is EAGAIN: {r} errno {e}");
+    check!(h, (450..1200).contains(&took), "after the half second it was given: {took} ms");
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    semctl(busy, 0, IPC_RMID, 0);
+
     // ------------------------------------------------------------ removal
     h.group("removal wakes waiters");
 
