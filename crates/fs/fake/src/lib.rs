@@ -125,9 +125,38 @@ pub(crate) fn is_under_bind_mount(path: &CStr) -> bool {
 ///
 /// Root bypasses the `access_check` path, so the `meta.db` 0555 mode bits alone
 /// are not enough to stop a write under a read-only mount.
+///
+/// Asked by every operation that changes something, one by one: a new one has
+/// to ask. `tests/read_only_bind.rs` goes through them.
 pub(crate) fn is_under_readonly_bind_mount(path: &CStr) -> bool {
     bindmount::bindmount_is_read_only(path)
 }
+
+/// The same for a description: whether the path it was opened by is under a
+/// read-only bind mount *now*. `open` records the path for every file under a
+/// bind mount, one opened to read included, because the mode, the times and
+/// the attributes are changed through one of those too.
+pub(crate) fn opened_read_only(fd: &ffi::fd) -> bool {
+    fd.change_path.as_deref().is_some_and(is_under_readonly_bind_mount)
+}
+
+/// Whether a rename or a hard link from `a` to `b` would leave the mount it
+/// starts on, which is `EXDEV` as between any two mounts -- of one filesystem
+/// or not.
+///
+/// `a_to` and `b_to` are what [`translate`] answered for them. The embedder's
+/// hook does not say which of its routes a path took, so two hook-routed paths
+/// are one mount as far as anything here can tell, and one of each is not.
+///
+/// For a hard link this is a permission rule as well: a second name outside a
+/// read-only bind mount is a name the file can be written through.
+pub(crate) fn leaves_its_mount(a: &CStr, a_to: &Routed, b: &CStr, b_to: &Routed) -> bool {
+    let hooked = |to: &Routed| matches!(to, Some((_, true)));
+    hooked(a_to) != hooked(b_to) || (!hooked(a_to) && !bindmount::bindmount_is_one(a, b))
+}
+
+/// What [`translate`] answers.
+type Routed = Option<(Vec<u8>, bool)>;
 
 /// The `meta.db` this mount is backed by.
 ///
@@ -583,6 +612,9 @@ impl ffi::FsOps for Fakefs {
         mtime: ffi::timespec,
         follow_links: bool,
     ) -> c_int {
+        if is_under_readonly_bind_mount(path) {
+            return EROFS;
+        }
         realfs::realfs_utime(mount, path, atime, mtime, follow_links)
     }
 
@@ -598,9 +630,15 @@ impl ffi::FsOps for Fakefs {
         call: ffi::XattrCall,
         follow_links: bool,
     ) -> isize {
+        if call.changes() && is_under_readonly_bind_mount(path) {
+            return EROFS as isize;
+        }
         realfs::xattr::realfs_xattr(mount, path, call, follow_links)
     }
     fn fxattr(&self, fd: &ffi::fd, call: ffi::XattrCall) -> isize {
+        if call.changes() && opened_read_only(fd) {
+            return EROFS as isize;
+        }
         realfs::xattr::realfs_fxattr(fd, call)
     }
 

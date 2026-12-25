@@ -76,6 +76,11 @@ impl Table {
         self.find(path).is_some_and(|mount| mount.read_only)
     }
 
+    /// Whether two paths belong to one mount, or neither to any.
+    pub fn is_one_mount(&self, a: &str, b: &str) -> bool {
+        self.find(a).map(|m| &m.path) == self.find(b).map(|m| &m.path)
+    }
+
     pub fn is_under_any(&self, path: &str) -> bool {
         self.find(path).is_some()
     }
@@ -227,6 +232,25 @@ mod tests {
         );
         assert_eq!(table.translate("/mnt"), Some("/host/outer".into()));
         assert_eq!(table.translate("/elsewhere"), None);
+    }
+
+    /// What a hard link or a rename may cross. The mount is the one that owns
+    /// the path, so a mount inside another is not the other, whatever host
+    /// directories they stand for.
+    #[test]
+    fn two_paths_are_on_one_mount_when_the_same_one_owns_both() {
+        let table = table_of(&[("/a", "/host", false), ("/a/in", "/host/in", false), ("/b", "/host", true)]);
+        for (x, y, one) in [
+            ("/a/x", "/a/y/z", true),
+            ("/a", "/a/x", true),
+            ("/a/x", "/a/in/x", false),
+            ("/a/x", "/b/x", false),
+            ("/a/x", "/x", false),
+            ("/x", "/y", true),
+        ] {
+            assert_eq!(table.is_one_mount(x, y), one, "{x} and {y}");
+            assert_eq!(table.is_one_mount(y, x), one, "{y} and {x}");
+        }
     }
 
     /// The defect this crate was written for. `/mnt` read-only and `/mnt/rw`

@@ -310,8 +310,10 @@ pub struct fd {
     /// carries the field and few are directories anyone lists: inline, the
     /// stream's mutex cost each one twenty-four bytes more.
     pub dir: std::sync::OnceLock<Box<util_hostdir::HostDir>>,
-    /// The path a fakefs change event reports, for a description that may
-    /// modify its file. Written at open, before the description is published.
+    /// The guest path a change is reported by, for a description that may
+    /// modify its file; and for any file under a fakefs bind mount, whose
+    /// path says whether the mount lets it be changed. Written at open, before
+    /// the description is published.
     ///
     /// A `strdup`ed `char *` that `fd_finalize` `free`d until 2026-09-29.
     pub change_path: Option<std::ffi::CString>,

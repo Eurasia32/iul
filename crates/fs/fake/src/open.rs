@@ -88,12 +88,10 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
                 f.real_fd = Some(host_fd);
                 f
             });
-            // The same path realfs_open records, for the same reason: this
-            // descriptor carries REALFS_FDOPS, so realfs_write reports through
-            // it.
-            if flags & oflags::WRITING != 0 {
-                fd.change_path = Some(path.to_owned());
-            }
+            // The same path realfs_open records, so that realfs_write reports
+            // through it -- and recorded for a file opened to read as well,
+            // which is what `opened_read_only` asks about.
+            fd.change_path = Some(path.to_owned());
             fd
         }
         None => realfs::realfs_open_at(mount, path, flags, 0o666)?

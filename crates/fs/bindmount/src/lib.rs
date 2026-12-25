@@ -215,6 +215,22 @@ pub fn bindmount_is_read_only(path: &CStr) -> bool {
     normalized_query(path, Table::is_read_only)
 }
 
+/// Whether two guest paths are on one bind mount, or neither is on any: what
+/// decides that a rename or a hard link between them is `EXDEV`.
+pub fn bindmount_is_one(a: &CStr, b: &CStr) -> bool {
+    if table_is_empty() {
+        return true;
+    }
+    // A path that is not UTF-8 or does not fit is under no mount: every mount
+    // point is both.
+    let of = |path: &CStr| path.to_str().ok().and_then(|p| bindpath::normalize(p, MAX_PATH));
+    match (of(a), of(b)) {
+        (Some(a), Some(b)) => with_table(|table| table.is_one_mount(&a, &b)),
+        (Some(one), None) | (None, Some(one)) => with_table(|table| !table.is_under_any(&one)),
+        (None, None) => true,
+    }
+}
+
 /// A `&CStr` since 2026-09-29. It took a `*const c_char`, was a *safe* `fn`,
 /// and dereferenced it -- so the `# Safety` on the two `unsafe fn`s above it
 /// was the only thing keeping the pointer honest, and nothing stopped a third

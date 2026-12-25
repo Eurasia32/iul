@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_int};
 
 use crate::{
     EINVAL, EROFS, EXDEV, fakefs_paths_changed_pub, ffi,
-    is_under_readonly_bind_mount, mount_db, translate,
+    is_under_readonly_bind_mount, leaves_its_mount, mount_db, translate,
 };
 
 // ------------------------------------------------------------------ rename
@@ -49,12 +49,7 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
         return EROFS;
     }
     let (src_t, dst_t) = (translate(src_c), translate(dst_c));
-    // Both sides must be the same kind of path. A rename between a bind mount
-    // and the fakefs proper is a move between two filesystems, and so is one
-    // between a hook-routed path and anything else.
-    if src_t.is_some() != dst_t.is_some()
-        || matches!(src_t, Some((_, true))) != matches!(dst_t, Some((_, true)))
-    {
+    if leaves_its_mount(src_c, &src_t, dst_c, &dst_t) {
         return EXDEV;
     }
 

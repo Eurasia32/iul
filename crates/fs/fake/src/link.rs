@@ -5,7 +5,7 @@ use std::ffi::{CStr, c_int};
 use crate::{io_err, root, rx_err};
 use crate::{
     EINVAL, ENOENT, EROFS, EXDEV, ffi, fix_path,
-    is_under_readonly_bind_mount, mount_db, record_write, translate,
+    is_under_readonly_bind_mount, leaves_its_mount, mount_db, record_write, translate,
 };
 
 // --------------------------------------------------------- link and readlink
@@ -19,18 +19,13 @@ pub fn fakefs_rs_link(mount: &ffi::mount,
         return EROFS;
     }
 
-    // A hook-routed path cannot share a meta.db row -- there is none -- so a
-    // hard link between two of them is a host link and nothing else. Mixing a
-    // hook-routed side with an ordinary one is EXDEV, which is what a link
-    // across two filesystems is and which is the closest true statement: the
-    // two sides genuinely cannot share metadata.
     let (src_t, dst_t) = (translate(src_c), translate(dst_c));
-    let src_hook = matches!(src_t, Some((_, true)));
-    let dst_hook = matches!(dst_t, Some((_, true)));
-    if src_hook != dst_hook {
+    if leaves_its_mount(src_c, &src_t, dst_c, &dst_t) {
         return EXDEV;
     }
-    if src_hook {
+    // A hook-routed path cannot share a meta.db row -- there is none -- so a
+    // hard link between two of them is a host link and nothing else.
+    if matches!(src_t, Some((_, true))) {
         let (a, b) = (src_t.expect("hook").0, dst_t.expect("hook").0);
         if let Err(e) = rustix::fs::link(a.as_slice(), b.as_slice()) {
             return rx_err(e);
