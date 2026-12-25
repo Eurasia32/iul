@@ -16,6 +16,7 @@ const IPC_RMID: i32 = 0;
 const GETVAL: i32 = 12;
 const GETNCNT: i32 = 14;
 const SETVAL: i32 = 16;
+const SETALL: i32 = 17;
 const SEM_UNDO: i16 = 0x1000;
 
 #[repr(C)]
@@ -191,6 +192,21 @@ fn main() {
     semop(gate, &[op(1, 1, 0)]);
     unsafe { libc::waitpid(pid, &mut st, 0) };
     check!(h, semctl(id, 0, GETVAL, 0) == 32767, "and giving back past the maximum there: {}", semctl(id, 0, GETVAL, 0));
+
+    // `SETVAL` and `SETALL` say what the value is, whoever had taken from it:
+    // the adjustment a process made before is not applied on top.
+    for (name, set) in [("SETVAL", SETVAL), ("SETALL", SETALL)] {
+        semctl(id, 0, SETVAL, 1);
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            semop(id, &[op(0, -1, SEM_UNDO)]);
+            let values = [5u16];
+            semctl(id, 0, set, if set == SETVAL { 5 } else { values.as_ptr() as u64 });
+            unsafe { libc::_exit(0) };
+        }
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+        check!(h, semctl(id, 0, GETVAL, 0) == 5, "{name} forgets earlier adjustments: {}", semctl(id, 0, GETVAL, 0));
+    }
 
     // ------------------------------------------------------ a shared list
     h.group("CLONE_SYSVSEM");

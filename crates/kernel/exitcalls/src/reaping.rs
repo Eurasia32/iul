@@ -104,15 +104,12 @@ pub(super) fn detach_and_notify(
 
     let mut auto_reap = false;
     let last_of_group = exit_tgroup(me, deferred);
-    if last_of_group {
-        // SEM_UNDO: what this process held is given back. The whole reason the
-        // System V family is still used for locking is that a process which
-        // dies holding a semaphore does not leave it held -- and no third
-        // party can tell that case from a process that is merely slow. Here
-        // rather than per thread because the undo list is per thread group,
-        // which is what CLONE_SYSVSEM shares and every thread library sets.
-        sysvsem::group_exiting(t.tgid.load(Ordering::Relaxed));
-    }
+    // SEM_UNDO: what this process held is given back. The whole reason the
+    // System V family is still used for locking is that a process which dies
+    // holding a semaphore does not leave it held -- and no third party can
+    // tell that case from a process that is merely slow. Every thread lets go
+    // of the list, and the last to hold it applies it.
+    sysvsem::leave_undo_list(t);
     if last_of_group && !leader.is_zombie() {
         // Not already marked zombie by the do_exit_group force path.
         let mut parent = leader.parent();

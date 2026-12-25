@@ -273,8 +273,6 @@ fn copy_task_steps(
     if flags & clone::PARENT_SETTID != 0 {
         let _ = usercopy::GuestMem.write(ptid_addr, &pid.to_le_bytes());
     }
-    // TODO: CLONE_SYSVSEM is accepted and does nothing; there are no SysV
-    // semaphores here for it to share.
     Ok(())
 }
 

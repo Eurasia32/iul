@@ -198,6 +198,9 @@ fn abandon_stuck_threads(group: &ffi::tgroup) -> i32 {
             // uses.
             let _held = taskcalls::GeneralGuard::of(task);
             proctree::group_remove(g.raw(), t.raw());
+            // Not handed over: the thread may never run again, and what the
+            // process held with SEM_UNDO is waited for by other processes.
+            sysvsem::leave_undo_list(task);
             // Handed to the thread's own cleanup struct rather than flagged on
             // the task: the handler must not read the task, which task_destroy
             // can free while it runs.

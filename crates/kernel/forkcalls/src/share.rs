@@ -73,13 +73,10 @@ fn kcmp_ptr(a: usize, b: usize, ty: c_int) -> i64 {
 ///
 /// Every comparison is of the object's identity -- the address of the
 /// description, the address space, the table -- which is what Linux compares.
-/// Two of them have nothing behind them here and answer as a task that never
-/// made one does on Linux, where the pointer is still NULL:
-///
-/// - `KCMP_IO`: there is no I/O context, so every task's is the same null one
-///   (Linux allocates one on a task's first block I/O).
-/// - `KCMP_SYSVSEM`: the undo list is per thread group and exists while it
-///   holds adjustments.
+/// `KCMP_IO` has nothing behind it here and answers as a task that never made
+/// one does on Linux, where the pointer is still NULL: there is no I/O context,
+/// so every task's is the same null one (Linux allocates one on a task's first
+/// block I/O).
 ///
 /// `KCMP_EPOLL_TFD` answers `EOPNOTSUPP`, a kernel built without epoll's half
 /// of it: looking a target up by descriptor number and position inside an
@@ -132,11 +129,7 @@ pub fn sys_kcmp(pid1: c_int, pid2: c_int, ty: c_int, idx1: u64, idx2: u64) -> Re
         }
         KCMP_IO => (0, 0),
         KCMP_SYSVSEM => {
-            let undo = |t: &kernel_pids::Task<'_>| {
-                let tgid = t.tgid();
-                if sysvsem::has_undo(&t.task().nsproxy().ipc, tgid) { tgid as usize } else { 0 }
-            };
-            (undo(&t1), undo(&t2))
+            (sysvsem::undo_list_id(t1.task()), sysvsem::undo_list_id(t2.task()))
         }
         KCMP_EPOLL_TFD => return Err(Errno::EOPNOTSUPP),
         _ => return Err(Errno::EINVAL),
@@ -164,8 +157,8 @@ const NEWTIME: u64 = 0x80;
 /// `unshare(2)`.
 ///
 /// `CLONE_FILES` and `CLONE_FS` give the caller its own copy of a table it
-/// shares, as `fork` would have; `CLONE_SYSVSEM` gives back the caller's undo
-/// list. `CLONE_VM`, `CLONE_SIGHAND` and `CLONE_THREAD` cannot be undone and
+/// shares, as `fork` would have; `CLONE_SYSVSEM` lets go of the caller's undo
+/// list, which applies it if nobody else holds it. `CLONE_VM`, `CLONE_SIGHAND` and `CLONE_THREAD` cannot be undone and
 /// are accepted only where there is nothing to undo, which is Linux's rule: a
 /// single-threaded process. `CLONE_NEWUTS` gives the calling thread a copy
 /// of its UTS namespace, `CLONE_NEWIPC` an empty IPC namespace, which implies
@@ -180,11 +173,6 @@ const NEWTIME: u64 = 0x80;
 ///
 /// Every refusal is decided before anything changes, as Linux's
 /// `bad_unshare_cleanup` arranges, so a call that fails has done nothing.
-///
-/// `CLONE_SYSVSEM` in a process with more than one thread: Linux detaches
-/// only the calling thread from the shared list, and the list here is the
-/// thread group's, so there is nothing to detach it from. That case does
-/// nothing, and is the one place this differs.
 pub fn sys_unshare(flags: u64) -> Result<(), Errno> {
     strace!("unshare({flags:#x})");
     // The whole word: Linux's `ksys_unshare` takes an `unsigned long` and
@@ -257,9 +245,8 @@ pub fn sys_unshare(flags: u64) -> Result<(), Errno> {
     if flags & clone::FILES != 0 {
         fdcalls::unshare_files()?;
     }
-    if flags & clone::SYSVSEM != 0 && threads == 1 {
-        // Linux's exit_sem: the adjustments are applied, and the list goes.
-        sysvsem::group_exiting(taskview::current_tgid());
+    if flags & clone::SYSVSEM != 0 {
+        taskview::with_current_task(sysvsem::leave_undo_list);
     }
     if flags & Kind::BUILT != 0 {
         taskview::with_current_task(|t| t.set_nsproxy(t.nsproxy().unshare(flags))).ok_or(Errno::ESRCH)?;
@@ -321,16 +308,9 @@ pub fn sys_setns(fd: c_int, nstype: c_int) -> Result<(), Errno> {
         drop(fs);
     }
     // As `unshare`: the undo list's sets are the namespace being left
-    // (Linux's `commit_nsset`), and a thread group's list is shared by all of
-    // it, as in `unshare`'s `CLONE_SYSVSEM`.
+    // (Linux's `commit_nsset`).
     if join.iter().any(|ns| ns.kind() == Kind::Ipc) {
-        let threads = {
-            let pids = Pids::take();
-            pids.me().and_then(|me| me.group()).map_or(1, kernel_pids::Group::thread_count)
-        };
-        if threads == 1 {
-            sysvsem::group_exiting(taskview::current_tgid());
-        }
+        taskview::with_current_task(sysvsem::leave_undo_list);
     }
     let left = taskview::with_current_task(|t| {
         let left = t.nsproxy();

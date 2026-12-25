@@ -19,11 +19,9 @@
 //! when the process goes, which is what makes a lock built out of these
 //! survivable.
 //!
-//! The list is per **thread group**, and it is applied when the last thread of
-//! the group exits -- `crates/kernel/exitcalls` calls [`group_exiting`] from
-//! the `exit_tgroup` branch that already knows it was the last. Per group and
-//! not per thread because Linux shares the list across `CLONE_SYSVSEM` threads
-//! and every thread library sets that flag.
+//! The adjustments are in a **list** that `CLONE_SYSVSEM` shares, applied when
+//! the last task holding it goes; see the `undo` module. Every thread library
+//! sets that flag, so for an ordinary process the list is the process's.
 //!
 //! An undo that would take a value out of range is **clamped** to it
 //! ([`plan::undone`]). It was dropped until 2026-12-25, and this said Linux did
@@ -52,7 +50,7 @@ mod semop;
 mod undo;
 use abi::{SEMID_DS_LEN, semid_ds, seminfo};
 pub use semop::{sys_semop, sys_semtimedop};
-pub use undo::{group_exiting, has_undo};
+pub use undo::{leave_undo_list, share_undo_list, undo_list_id};
 
 /// The one condition: something about this set changed.
 const CHANGED: u32 = 0;
@@ -267,6 +265,7 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
             let v = plan::check_value(arg as u32 as i32 as i64)?;
             s.sems[i].value = v;
             s.sems[i].pid = taskview::current_tgid();
+            undo::forget_undos_of(id, Some(i));
             s.ctime = now();
             // A raised value may be what a parked caller was waiting for.
             set.state.notify(CHANGED);
@@ -297,6 +296,7 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
                 sem.value = v;
                 sem.pid = pid;
             }
+            undo::forget_undos_of(id, None);
             s.ctime = now();
             set.state.notify(CHANGED);
             Ok(0)
@@ -335,7 +335,7 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
                 .remove(id, key);
             // Every parked caller is woken to find `removed` and answer EIDRM.
             set.state.notify(CHANGED);
-            undo::forget_undos_for(id);
+            undo::forget_undos_of(id, None);
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
