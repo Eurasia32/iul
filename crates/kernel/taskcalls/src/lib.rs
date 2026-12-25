@@ -36,7 +36,7 @@
 
 use std::ffi::{c_char, c_int, c_uint};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use strace::strace;
 
@@ -190,20 +190,73 @@ impl Starting {
     }
 }
 
-/// Start a task on a host thread of its own. `false` when the host will not
-/// make one -- a process may have only so many, 4096 on a Mac -- with the task
-/// as it was.
+/// How many guest threads there may be at once: Linux's `kernel.threads-max`.
+///
+/// Each is a host thread, and what is above it is the host's to lose. A guest
+/// has no limit of its own to meet first -- `RLIMIT_NPROC` starts at 32768 and
+/// does not bind root -- so a runaway script went on to the host's, which is
+/// 16384 threads on some Macs. Those are not all usable: with 7000 to 9000 of
+/// them waiting in one process, a Mac's kernel panicked on a spinlock timeout in
+/// its pthread extension, twice (2026-12-25).
+pub const THREADS_MAX: usize = 4096;
+
+static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Change [`THREADS_MAX`] for this process, and answer what it was. Threads that
+/// there already are stay.
+///
+/// For a test that wants a clone refused, too. **None may get there by making
+/// threads until the host refuses**: see above for what that does.
+pub fn set_thread_limit(limit: usize) -> usize {
+    THREAD_LIMIT.swap(limit, Ordering::Relaxed)
+}
+
+/// A guest thread's place among them, which it has until its host thread ends.
+struct Place(());
+
+impl Place {
+    fn take() -> Option<Place> {
+        let before = THREADS.fetch_add(1, Ordering::Relaxed);
+        let place = Place(());
+        // Dropped if there was no room, which takes the count back.
+        (before < THREAD_LIMIT.load(Ordering::Relaxed)).then_some(place)
+    }
+
+    /// Give it to the calling thread. A thread-local, because a guest thread
+    /// leaves through `pthread_exit`, which runs those destructors and no
+    /// other.
+    fn hold(self) {
+        thread_local!(static HELD: std::cell::Cell<Option<Place>> = const { std::cell::Cell::new(None) });
+        HELD.set(Some(self));
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        THREADS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Start a task on a host thread of its own. `false` when there are
+/// [`THREADS_MAX`] or the host will not make one, with the task as it was.
 ///
 /// # Safety
 /// `task` is a fully built task that has not been started.
 pub(crate) unsafe fn start(task: *mut ffi::task) -> bool {
     use std::os::unix::thread::JoinHandleExt;
+    let Some(place) = Place::take() else {
+        return false;
+    };
     // The new thread inherits this mask and unblocks the wake signal itself
     // once its thread-locals exist. Restored here whatever happens: a caller
     // that is itself a guest thread still needs to be interruptible.
     let saved = util_hostsig::block(&[libc::SIGUSR1]);
     let starting = Starting(task);
-    let spawned = std::thread::Builder::new().spawn(move || task_thread(starting.task()));
+    let spawned = std::thread::Builder::new().spawn(move || {
+        place.hold();
+        task_thread(starting.task())
+    });
     util_hostsig::restore(&saved);
     // Detached by dropping the handle: nothing joins a guest thread. What a
     // group exit waits for is crates/kernel/hostthreads' count, notified by

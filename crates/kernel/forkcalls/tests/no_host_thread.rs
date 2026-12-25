@@ -1,20 +1,23 @@
 //! A clone the host has no thread for is `EAGAIN`, and leaves nothing behind.
 //!
-//! Every guest thread is a host thread and a process may have only so many of
-//! those: 4096 on a Mac, fewer on a phone. Nothing a guest is refused by comes
-//! first -- `RLIMIT_NPROC` starts at 32768 and does not bind root -- so a
-//! runaway script reaches the host's limit, and reaching it aborted the
-//! emulator, with every other session in it.
+//! Every guest thread is a host thread, and there are only so many of those:
+//! `taskcalls::THREADS_MAX`, or fewer if the host says so. Nothing a guest is
+//! refused by comes first, so a runaway script gets there, and getting there
+//! aborted the emulator, with every other session in it.
 //!
-//! The limit is reached here for real, with threads of the test's own. A
-//! binary of its own, because `become_first_process` is process-wide and so is
-//! running out of threads.
+//! The limit is lowered to none for this, so the test makes no thread at all.
+//! **It made them until the host refused, until 2026-12-26, and that panicked a
+//! Mac's kernel, twice.** Do not exhaust a host resource in a test; ask for the
+//! refusal.
+//!
+//! A binary of its own, because `become_first_process` is process-wide and so
+//! is the limit.
 
 use asbestos_gadgets as _;
 use iul as _;
 
 use std::ffi::CString;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Mutex;
 
 use guest_errno::Errno;
 use taskview::ffi;
@@ -67,40 +70,6 @@ fn kernel() -> Kernel {
     }
 }
 
-/// Host threads that do nothing, until the host will not make another.
-struct Crowd {
-    threads: Vec<std::thread::JoinHandle<()>>,
-    gate: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl Crowd {
-    fn fill() -> Crowd {
-        let mut crowd = Crowd { threads: Vec::new(), gate: Arc::default() };
-        loop {
-            let gate = Arc::clone(&crowd.gate);
-            let wait = move || {
-                let mut open = gate.0.lock().unwrap();
-                while !*open {
-                    open = gate.1.wait(open).unwrap();
-                }
-            };
-            match std::thread::Builder::new().stack_size(64 << 10).spawn(wait) {
-                Ok(t) => crowd.threads.push(t),
-                Err(_) => return crowd,
-            }
-            assert!(crowd.threads.len() < 100_000, "this host has no limit to reach");
-        }
-    }
-}
-
-impl Drop for Crowd {
-    fn drop(&mut self) {
-        *self.gate.0.lock().unwrap() = true;
-        self.gate.1.notify_all();
-        self.threads.drain(..).for_each(|t| t.join().unwrap());
-    }
-}
-
 #[test]
 fn a_clone_with_no_host_thread_is_eagain_and_leaves_nothing() {
     let root = std::env::temp_dir().join(format!("iul-no-host-thread-{}", std::process::id()));
@@ -113,8 +82,7 @@ fn a_clone_with_no_host_thread_is_eagain_and_leaves_nothing() {
     let page = mmapcalls::sys_mmap64(0, 4096, rw, ffi::MMAP_PRIVATE | ffi::MMAP_ANONYMOUS, -1, 0).unwrap() as u64;
 
     let before = kernel();
-    let crowd = Crowd::fill();
-    println!("{} threads of the test's own", crowd.threads.len());
+    let limit = taskcalls::set_thread_limit(0);
     let fork = |flags: u32| forkcalls::sys_clone(flags, 0, page, 0, page);
     for (name, flags) in [
         ("fork", SIGCHLD),
@@ -157,7 +125,7 @@ fn a_clone_with_no_host_thread_is_eagain_and_leaves_nothing() {
     fs_fdobj::syscall_refs_drain();
     assert_eq!(kernel(), before, "a session that never ran: what it left behind");
 
-    drop(crowd);
+    assert_eq!(limit, taskcalls::THREADS_MAX, "what it is without a test");
     let _ = std::fs::remove_dir_all(&root);
 }
 
