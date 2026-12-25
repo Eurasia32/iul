@@ -267,20 +267,12 @@ pub fn tlb_live_count() -> usize {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// A TLB for one guest thread. Null if the allocation failed.
+/// A TLB for one guest thread, in a mapping of its own.
 ///
-/// It was `libc::calloc` in `crates/kernel/taskcalls` until 2026-09-12, with
-/// the free here and the allocation two crates away. The pair is one place
-/// now, and the allocation is Rust's — so a field that acquires a destructor is
-/// run by [`tlb_free`]'s `Box` rather than silently leaked by `libc::free`.
-///
-/// **`alloc_zeroed` and not `Box::new(tlb { .. })`.** The struct is 288 KB and
-/// that expression builds it on the *caller's stack* first, where a guest
-/// thread has 512 KB. `Box::new_zeroed` is the `calloc` this replaces — Rust's
-/// system allocator calls `calloc` for an aligned request — so an allocation
-/// this size still comes back as fresh zero pages instead of 288 KB of stores.
-/// What is given up is the compiler naming a field nobody initialised, which is
-/// why the paragraph below exists.
+/// **A mapping and not an allocation**, because it is 288 KB of which a thread
+/// touches a part: a page of it that is never touched is no memory. `calloc`
+/// was thought to give that and did not -- macOS clears a block of this size by
+/// writing it -- so every guest thread kept all of it, and starting one wrote it.
 ///
 /// **All-zero is a usable table of nothing**: an entry says guest page 0 is cached
 /// at host address 0, and at generation 0, which no address space is ever at
@@ -288,23 +280,35 @@ pub fn tlb_live_count() -> usize {
 /// [`tlb_refresh`] sets it, and every caller runs that before the first guest
 /// access: `task_run_current`'s loop does it at the top of every iteration.
 pub fn tlb_new() -> *mut ffi::tlb {
-    // SAFETY: all-zero is a valid `tlb` -- every field is a pointer, an
-    // integer, an array of those, or the frame's `Option<Box>`, whose `None`
-    // is zero. `Box::new_zeroed` is the `alloc_zeroed` this spelled out by
-    // hand, with the layout and the null test `Box`'s own.
-    let tlb = unsafe { Box::<ffi::tlb>::new_zeroed().assume_init() };
+    // SAFETY: a new mapping, wherever the host likes.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size_of::<ffi::tlb>(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_ANON | libc::MAP_PRIVATE,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        // As `Box` would have: there is no guest thread without one.
+        std::alloc::handle_alloc_error(std::alloc::Layout::new::<ffi::tlb>());
+    }
     LIVE.fetch_add(1, Ordering::Relaxed);
-    Box::into_raw(tlb)
+    // All-zero is a valid `tlb`: every field is a pointer, an integer, an array
+    // of those, or the frame's `Option<Box>`, whose `None` is zero.
+    p.cast()
 }
 
 /// # Safety
-/// Nothing holds `tlb` any more.
+/// `tlb` came from [`tlb_new`] and nothing holds it any more.
 pub unsafe fn tlb_free(tlb: *mut ffi::tlb) {
+    // SAFETY: the caller's contract. Dropped in place first, for the frame it
+    // owns and for whatever field grows a destructor next.
     unsafe {
-        // The whole point of [`tlb_new`]'s `Box`: a field that grows a
-        // destructor is run here, where `libc::free` would have leaked it with
-        // nothing to say so.
-        drop(Box::from_raw(tlb));
+        std::ptr::drop_in_place(tlb);
+        libc::munmap(tlb.cast(), size_of::<ffi::tlb>());
     }
     LIVE.fetch_sub(1, Ordering::Relaxed);
 }

@@ -226,7 +226,9 @@ pub struct fiber_block {
     pub used: usize,
     pub jump_ip: [*mut std::ffi::c_ulong; 2usize],
     pub old_jump_ip: [std::ffi::c_ulong; 2usize],
-    pub hash_next: *mut fiber_block,
+    /// Which node of its cache is this block's, or `u32::MAX` for one that is in
+    /// none. The cache's alone, under its lock.
+    pub node: u32,
     /// Set under the cache lock when the block is invalidated, and read
     /// **without** it by the dispatch loop before it tries to chain -- so an
     /// atomic since 2026-10-17. It was a `bool`, and that read raced the
@@ -236,7 +238,7 @@ pub struct fiber_block {
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_block>() == 72,
+        std::mem::size_of::<fiber_block>() == 64,
         "Size of fiber_block"
     );
     assert!(
@@ -264,15 +266,15 @@ const _: () = {
         "Offset of field: fiber_block::old_jump_ip"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, hash_next) == 56,
-        "Offset of field: fiber_block::hash_next"
+        std::mem::offset_of!(fiber_block, node) == 56,
+        "Offset of field: fiber_block::node"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, is_jetsam) == 64,
+        std::mem::offset_of!(fiber_block, is_jetsam) == 60,
         "Offset of field: fiber_block::is_jetsam"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, code) == 72,
+        std::mem::offset_of!(fiber_block, code) == 64,
         "Offset of field: fiber_block::code"
     );
     // The code follows the header with no padding, which `fiber_block::layout`

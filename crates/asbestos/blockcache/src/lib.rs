@@ -456,15 +456,15 @@ mod tests {
             c.try_chain(a, b);
             assert_eq!(*slot, (*b).code.as_ptr() as u64, "patched to b's code");
             c.try_chain(a, b);
-            assert_eq!(c.preds.get(&(b as usize)).map(cache::Preds::len), Some(1), "once, however often asked");
+            assert_eq!(c.chained_into(hb), 1, "once, however often asked");
 
             c.disconnect(hb);
             assert_eq!(*slot, FAKE | 0x2000, "b going restores a's exit");
-            assert!(c.preds.is_empty());
+            assert_eq!(c.chained(), 0);
 
             c.try_chain(a, b);
             c.disconnect(ha);
-            assert!(c.preds.is_empty(), "a going leaves nothing in b's list");
+            assert_eq!(c.chained_into(hb), 0, "a going leaves nothing in b's list");
             c.retire(ha);
             c.retire(hb);
             c.free_jetsam();
@@ -501,7 +501,7 @@ mod tests {
                 }
                 assert_eq!(*slots, FAKE | 0x1020, "a retired first: {a_first}");
                 assert_eq!(*slots.add(1), FAKE | 0x1000, "the loop, a retired first: {a_first}");
-                assert!(c.preds.is_empty());
+                assert_eq!(c.chained(), 0);
                 c.free_jetsam();
             }
         }
