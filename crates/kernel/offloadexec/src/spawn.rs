@@ -55,10 +55,20 @@ pub(super) fn exec_posix_spawn(
     // with no host descriptor had a `real_fd` of **0** -- `calloc`'s -- so
     // `echo hello | cat | wc -c` with `cat` offloaded printed 0, the output
     // having gone to the emulator's own stdin.
-    let (out_rd, out_wr) = stdio.stdout.as_ref().and_then(|_| make_pipe()).unzip();
-    let (err_rd, err_wr) = stdio.stderr.as_ref().and_then(|_| make_pipe()).unzip();
-    command.stdout(out_wr.map_or_else(std::process::Stdio::inherit, std::process::Stdio::from));
-    command.stderr(err_wr.map_or_else(std::process::Stdio::inherit, std::process::Stdio::from));
+    //
+    // The threads that carry it are started first: the host may have none for
+    // them, and a program that is running by then could not be taken back. A
+    // stream the guest has closed is `/dev/null`; it was the emulator's own
+    // until 2026-12-25.
+    let (out, err) = match outputs(&stdio, host_thread) {
+        Ok(both) => both,
+        Err(e) => return e,
+    };
+    drop(stdio);
+    let (out_wr, out_thread) = out.unzip();
+    let (err_wr, err_thread) = err.unzip();
+    command.stdout(out_wr.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
+    command.stderr(err_wr.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
 
     // The child gets its own working directory and the parent's is never
     // touched, which is why the spawn path needs none of CWD_LOCK.
@@ -67,8 +77,8 @@ pub(super) fn exec_posix_spawn(
     }
 
     // The write ends belong to the child once it is spawned, and `Command`
-    // closes this side's copies when it drops; on a failed spawn the read
-    // ends go too, as they drop on the return below.
+    // closes this side's copies when it drops -- on a failed spawn too, which
+    // is what ends the two threads then.
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -78,13 +88,6 @@ pub(super) fn exec_posix_spawn(
     };
     drop(command);
     let native_pid = child.id() as libc::pid_t;
-
-    let forward = |rd: Option<OwnedFd>, fd: &Option<fs_fdobj::Owned>| {
-        rd.zip(fd.clone()).map(|(rd, fd)| start_pipe_forward(rd, Sink::Guest(fd)))
-    };
-    let out_thread = forward(out_rd, &stdio.stdout);
-    let err_thread = forward(err_rd, &stdio.stderr);
-    drop(stdio);
 
     printk(&format!(
         "native_offload: spawned host pid {native_pid} for guest pid {}",

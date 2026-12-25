@@ -72,3 +72,35 @@ fn a_packed_list_is_read_within_its_buffer() {
     assert_eq!(super::unpack(b"A=1\0B=", None), vec![b"A=1".to_vec()]);
     assert_eq!(super::unpack(b"", Some(3)), Vec::<Vec<u8>>::new());
 }
+
+/// The host has no thread for one of the two that carry a program's output. The
+/// `execve` is told, and what was made for the other goes: its thread ends, and
+/// gives back the guest's descriptor.
+#[test]
+fn a_refused_thread_is_eagain_and_leaves_nothing() {
+    let fd = || Some(fs_fdobj::NewFd::new(None).into_owned());
+    let stdio = Stdio { stdin: None, stdout: fd(), stderr: fd() };
+    let holders = |fd: &Option<fs_fdobj::Owned>| std::sync::Weak::strong_count(&fd.as_ref().unwrap().downgrade());
+
+    for refuse_at in [1, 2] {
+        let mut asked = 0;
+        let ended = pipes::outputs(&stdio, |work| {
+            asked += 1;
+            if asked == refuse_at { Err(std::io::ErrorKind::WouldBlock.into()) } else { pipes::host_thread(work) }
+        });
+        assert_eq!(ended.map(drop), Err(guest_errno::c_int_::EAGAIN));
+        assert_eq!(asked, refuse_at, "and no more are asked for");
+        for _ in 0..500 {
+            if (holders(&stdio.stdout), holders(&stdio.stderr)) == (1, 1) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!((holders(&stdio.stdout), holders(&stdio.stderr)), (1, 1));
+    }
+
+    // And a stream the guest has closed asks for none.
+    let closed = Stdio { stdin: None, stdout: None, stderr: None };
+    let both = pipes::outputs(&closed, |_| panic!("a thread for nothing")).unwrap();
+    assert!(both.0.is_none() && both.1.is_none());
+}

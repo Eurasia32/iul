@@ -36,4 +36,11 @@ rustix.workspace = true
 kernel-offloadreg = { path = "../offloadreg" }
 kernel-hostsignal = { path = "../hostsignal" }
 
+# `tests/` boots the kernel, which is above this crate and links the whole
+# engine. A dev-dependency may point back.
 [dev-dependencies]
+iul = { path = "../../iul" }
+asbestos-gadgets = { path = "../../asbestos/gadgets" }
+kernel-boot = { path = "../boot" }
+realfs = { path = "../../fs/realfs" }
+fs-generic = { path = "../../fs/generic" }

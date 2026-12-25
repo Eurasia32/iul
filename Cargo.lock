@@ -492,6 +492,7 @@ dependencies = [
  "kernel-usercopy",
  "libc",
  "proc",
+ "realfs",
  "tmpfs",
  "util-errno",
  "util-strace",
@@ -592,6 +593,8 @@ dependencies = [
  "fs-inode",
  "fs-mounttable",
  "fs-netlink",
+ "fs-poll",
+ "fs-pollset",
  "fs-sockaddr",
  "fs-sockrestart",
  "fs-unixname",
@@ -612,6 +615,7 @@ dependencies = [
  "rwabi",
  "sockabi",
  "util-errno",
+ "util-hostsig",
  "util-logchan",
  "util-strace",
  "util-timeabi",
@@ -1062,7 +1066,6 @@ dependencies = [
  "util-hostsig",
  "util-iulenv",
  "util-locks",
- "util-logline",
 ]
 
 [[package]]
@@ -1202,6 +1205,7 @@ dependencies = [
  "asbestos-dispatch",
  "fdtable",
  "fs-fdobj",
+ "fs-mount",
  "fs-mounttable",
  "fs-tty",
  "kernel-creds",
@@ -1247,7 +1251,6 @@ dependencies = [
  "fs-locks",
  "fs-perm",
  "fs-xattrabi",
- "inotify",
  "kernel-creds",
  "kernel-rwcalls",
  "kernel-taskview",
@@ -2116,6 +2119,7 @@ dependencies = [
  "kernel-usercopy",
  "util-guestlock",
  "util-strace",
+ "util-timeabi",
 ]
 
 [[package]]
@@ -2236,8 +2240,8 @@ dependencies = [
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
- "rustix",
  "util-errno",
+ "util-hostsig",
  "util-strace",
  "util-timeabi",
  "util-timer",

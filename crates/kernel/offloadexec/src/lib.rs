@@ -65,7 +65,7 @@ use registration::{contains, register_new_files};
 mod paths;
 use paths::{host_cwd, host_path_for_guest, root_source};
 mod pipes;
-use pipes::{Sink, make_pipe, start_pipe_forward};
+use pipes::{host_thread, outputs};
 mod signals;
 use signals::arm_signal_forwarding;
 #[cfg(target_os = "macos")]
@@ -281,13 +281,14 @@ impl Drop for Chdir {
 // ---------------------------------------------------------------------------
 
 /// Call a handler on this thread, with its output forwarded and its paths
-/// translated. Never returns: it ends in `do_exit`.
+/// translated. It ends in `do_exit`, and comes back only with an errno, from
+/// before anything the guest can see has happened.
 fn exec_handler(
     handler: offloadreg::HandlerFn,
     entry: &'static offloadreg::Entry,
     guest_file: &[u8],
     argv: &[Vec<u8>],
-) -> ! {
+) -> c_int {
     let root = root_source();
     // Unlike the spawn path, which redirects through DYLD interpose, an
     // in-process handler needs explicit translation: it calls the host's own
@@ -320,21 +321,17 @@ fn exec_handler(
 
     let stdio = Stdio::take();
     let handler_stdin = Stdio::real_fd(&stdio.stdin);
-    let out_pipe = stdio.stdout.as_ref().and_then(|_| make_pipe());
-    let err_pipe = stdio.stderr.as_ref().and_then(|_| make_pipe());
+    // The forwarding threads write through the guest's fd_ops, so the output
+    // reaches a tty driver rather than a host descriptor. Before the exec is
+    // one, since the host may refuse either of them.
+    let (out, err) = match outputs(&stdio, host_thread) {
+        Ok(both) => both,
+        Err(e) => return e,
+    };
+    let (out_wr, out_thread) = out.unzip();
+    let (err_wr, err_thread) = err.unzip();
 
     apply_exec_semantics(guest_file);
-
-    // The forwarding threads write through the guest's fd_ops, so the output
-    // reaches a tty driver rather than a host descriptor. Each thread holds a
-    // reference of its own.
-    let forward = |rd: Option<OwnedFd>, fd: &Option<fs_fdobj::Owned>| {
-        rd.zip(fd.clone()).map(|(rd, fd)| start_pipe_forward(rd, Sink::Guest(fd)))
-    };
-    let (out_rd, out_wr) = out_pipe.unzip();
-    let (err_rd, err_wr) = err_pipe.unzip();
-    let out_thread = forward(out_rd, &stdio.stdout);
-    let err_thread = forward(err_rd, &stdio.stderr);
 
     let ret = {
         let _cwd_guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -383,8 +380,8 @@ fn exit_with(code: c_int) -> ! {
 // ---------------------------------------------------------------------------
 
 /// Run `guest_file` natively. Does not return on success — the task's life is
-/// the native run, and it ends in `do_exit`. A negative errno means the caller
-/// should fall back to emulating it.
+/// the native run, and it ends in `do_exit`. `ENOEXEC` means the caller should
+/// fall back to emulating it, and any other errno is the `execve`'s own answer.
 ///
 /// Called on a guest thread, from `crates/kernel/execcalls`. `argv` and `envp`
 /// are packed lists of `argc` and however many NUL-terminated strings.
@@ -410,7 +407,7 @@ pub fn native_offload_exec(
     if let Some(entry) = offloadreg::find(&file)
         && let Some(handler) = entry.handler()
     {
-        exec_handler(handler, entry, &file, &args);
+        return exec_handler(handler, entry, &file, &args);
     }
 
     #[cfg(target_os = "macos")]

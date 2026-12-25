@@ -14,16 +14,26 @@ pub(super) enum Sink {
     Guest(fs_fdobj::Owned),
 }
 
+/// What a thread is to do.
+pub(super) type Work = Box<dyn FnOnce() + Send>;
+type Thread = std::thread::JoinHandle<()>;
+
+/// A host thread for `work`, if the host has one: a process may have only so
+/// many, and every guest thread is one. `std::thread::spawn` panics when it has
+/// not, which on a guest thread ended the emulator, every other session with it.
+///
+/// What asks for one takes this as a parameter, so that a test can refuse
+/// without using up the machine's.
+pub(super) fn host_thread(work: Work) -> std::io::Result<Thread> {
+    std::thread::Builder::new().name("iul-offload".into()).spawn(work)
+}
+
 /// Read a pipe until EOF and write everything to `sink`, converting a bare
 /// `\r` to `\n` so progress-bar output does not overwrite itself.
 ///
-/// Consumes `pipe_rd` however it ends. The C had this as a `pthread_t` the
-/// caller compared against 0, with neither the allocation nor the
-/// `pthread_create` checked — a failed malloc was a null dereference on the
-/// next line, and a failed create left the struct and the pipe end leaked and
-/// handed back an uninitialised `pthread_t` to join.
-pub(super) fn start_pipe_forward(pipe_rd: OwnedFd, sink: Sink) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+/// Consumes `pipe_rd` however it ends.
+fn forward(pipe_rd: OwnedFd, sink: Sink) -> Work {
+    Box::new(move || {
         let sink = sink;
         let mut pipe = std::fs::File::from(pipe_rd);
         let mut buf = [0u8; 4096];
@@ -58,6 +68,27 @@ fn write_all(sink: &Sink, mut bytes: &[u8]) {
         }
         bytes = &bytes[w as usize..];
     }
+}
+
+/// A standard stream of a native program: the write end it is given, and the
+/// thread that carries what it writes to where the guest's own goes. `None` for
+/// a stream the guest has closed.
+pub(super) type Output = Option<(OwnedFd, Thread)>;
+
+/// The guest's stdout and stderr as a native program has them. An error is the
+/// guest's to be told: the host has no pipe or no thread for one, and then
+/// neither is left behind.
+pub(super) fn outputs(
+    stdio: &Stdio,
+    mut thread: impl FnMut(Work) -> std::io::Result<Thread>,
+) -> Result<(Output, Output), c_int> {
+    let mut output = |to: &Option<fs_fdobj::Owned>| -> Result<Output, c_int> {
+        let Some(to) = to else { return Ok(None) };
+        let (rd, wr) = make_pipe().ok_or(guest_errno::c_int_::EMFILE)?;
+        let thread = thread(forward(rd, Sink::Guest(to.clone()))).map_err(|_| guest_errno::c_int_::EAGAIN)?;
+        Ok(Some((wr, thread)))
+    };
+    Ok((output(&stdio.stdout)?, output(&stdio.stderr)?))
 }
 
 /// A pipe, read end then write end, or nothing if the host refused one.
