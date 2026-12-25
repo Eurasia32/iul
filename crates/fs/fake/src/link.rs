@@ -15,12 +15,12 @@ pub fn fakefs_rs_link(mount: &ffi::mount,
     dst: &CStr,
 ) -> c_int {
     let (src_c, dst_c) = (src, dst);
-    if is_under_readonly_bind_mount(dst_c) {
+    if is_under_readonly_bind_mount(mount, dst_c) {
         return EROFS;
     }
 
-    let (src_t, dst_t) = (translate(src_c), translate(dst_c));
-    if leaves_its_mount(src_c, &src_t, dst_c, &dst_t) {
+    let (src_t, dst_t) = (translate(mount, src_c), translate(mount, dst_c));
+    if leaves_its_mount(mount, src_c, &src_t, dst_c, &dst_t) {
         return EXDEV;
     }
     // A hook-routed path cannot share a meta.db row -- there is none -- so a

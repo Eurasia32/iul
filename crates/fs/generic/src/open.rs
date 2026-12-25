@@ -212,6 +212,17 @@ fn open_inner(
     // `open(O_WRONLY|O_TRUNC)` of a running program emptied the program and
     // then answered ETXTBSY.
     let truncating = flags & ffi::O_TRUNC_ as c_int != 0 && !path_only;
+    let wants_write = flags & (ffi::O_WRONLY_ | ffi::O_RDWR_ | ffi::O_TRUNC_) as c_int != 0;
+    // Refuse write-intent opens of existing regular files on a read-only mount
+    // before touching the underlying filesystem, so realfs does not report
+    // host-mode EACCES over EROFS or record a write event.
+    if !creating && !path_only && wants_write && mount.get().read_only() {
+        if let Ok(st) = mount.stat(&path)
+            && is(st.mode, S_IFREG)
+        {
+            return Err(Errno::EROFS);
+        }
+    }
     // The mount's failure is its reference's to release, which `?` does by
     // dropping `mount` here; on the success path it is handed to the fd below.
     let nofollow = if own_link { ffi::O_NOFOLLOW_ as c_int } else { 0 };
@@ -260,7 +271,6 @@ fn open_inner(
     // before who is asking, as Linux's `sb_permission` is. A directory goes on
     // to be EISDIR; a device or a FIFO is written to without writing to the
     // mount.
-    let wants_write = flags & (ffi::O_WRONLY_ | ffi::O_RDWR_ | ffi::O_TRUNC_) as c_int != 0;
     if wants_write && !path_only && is(ty, S_IFREG) && fd.mount().is_some_and(ffi::mount::read_only) {
         return Err(Errno::EROFS);
     }

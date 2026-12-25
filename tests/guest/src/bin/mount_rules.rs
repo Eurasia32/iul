@@ -149,11 +149,22 @@ fn t_read_only(h: &mut Harness) {
     check_fails!(h, sys::open(&proc.p("self/comm"), libc::O_RDWR, 0), erofs, "open(O_RDWR) of a file");
     check!(h, sys::read_file(&proc.p("self/comm")).is_some(), "it reads: errno {}", sys::errno());
     check_fails!(h, sys::access(&proc.p("self/comm"), libc::W_OK), erofs, "access(W_OK) of a file");
+    let rofd = sys::open(&proc.p("self/comm"), libc::O_RDONLY, 0);
+    check!(h, rofd >= 0, "open(O_RDONLY) of a file on ro mount: errno {}", sys::errno());
+    check_fails!(h, unsafe { libc::ftruncate(rofd, 0) }, libc::EINVAL, "ftruncate on O_RDONLY fd");
+    check_fails!(h, unsafe { libc::fallocate(rofd, 0, 0, 16) }, libc::EBADF, "fallocate on O_RDONLY fd");
+    sys::close(rofd);
 
     // The control: the same mount without the flag takes all of it.
     h.group("rw");
     let rw = Mounted::new(h, "rw", "tmpfs", 0);
-    check!(h, sys::write_file(&rw.p("f"), b"x"), "a file");
+    check!(h, sys::write_file(&rw.p("f"), b"hello"), "a file");
+    let rw_rofd = sys::open(&rw.p("f"), libc::O_RDONLY, 0);
+    check!(h, rw_rofd >= 0, "open(O_RDONLY) on rw tmpfs: errno {}", sys::errno());
+    check_fails!(h, unsafe { libc::ftruncate(rw_rofd, 0) }, libc::EINVAL, "ftruncate on O_RDONLY tmpfs fd");
+    check_fails!(h, unsafe { libc::fallocate(rw_rofd, 0, 0, 64) }, libc::EBADF, "fallocate on O_RDONLY tmpfs fd");
+    sys::close(rw_rofd);
+    check!(h, sys::read_file(&rw.p("f")).as_deref() == Some(&b"hello"[..]), "O_RDONLY ftruncate/fallocate left contents intact");
     check!(h, sys::chmod(&rw.p("f"), 0o600) == 0, "chmod: errno {}", sys::errno());
     check!(h, sys::access(&rw.p("f"), libc::W_OK) == 0, "access(W_OK): errno {}", sys::errno());
     check!(h, sys::unlink(&rw.p("f")) == 0, "unlink: errno {}", sys::errno());
@@ -249,10 +260,11 @@ fn t_noexec(h: &mut Harness) {
         // By descriptor: `execveat(fd, "", AT_EMPTY_PATH)`.
         let fd = sys::open(&prog, libc::O_RDONLY, 0);
         let by_fd = unsafe {
-            let argv = [c"x".as_ptr(), std::ptr::null()];
+            let argv = [c"x".as_ptr(), c"report-ids".as_ptr(), std::ptr::null()];
+            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
             let pid = libc::fork();
             if pid == 0 {
-                libc::syscall(libc::SYS_execveat, fd, c"".as_ptr(), argv.as_ptr(), argv[1..].as_ptr(), libc::AT_EMPTY_PATH);
+                libc::syscall(libc::SYS_execveat, fd, c"".as_ptr(), argv.as_ptr(), envp.as_ptr(), libc::AT_EMPTY_PATH);
                 libc::_exit(sys::errno());
             }
             let mut st = 0;
@@ -267,6 +279,12 @@ fn t_noexec(h: &mut Harness) {
         check!(h, m1 == libc::MAP_FAILED && sys::errno() == libc::EPERM, "mmap(PROT_EXEC): {m1:?} errno {}", sys::errno());
         let m2 = map(libc::PROT_READ);
         check!(h, m2 != libc::MAP_FAILED, "mmap(PROT_READ): errno {}", sys::errno());
+        check_fails!(
+            h,
+            unsafe { libc::mprotect(m2, 4096, libc::PROT_READ | libc::PROT_EXEC) },
+            libc::EACCES,
+            "mprotect(PROT_EXEC) on noexec mount"
+        );
         unsafe { libc::munmap(m2, 4096) };
         sys::close(fd);
     }

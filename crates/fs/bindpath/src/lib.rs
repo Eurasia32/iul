@@ -38,23 +38,32 @@
 /// short can match a mount prefix that the whole path does not, and the caller
 /// would then translate it as if it belonged there.
 pub fn normalize(path: &str, out_len: usize) -> Option<String> {
-    let mut out = String::from("/");
-    for seg in path.split('/') {
-        if seg.is_empty() || seg == "." {
+    let bytes = normalize_bytes(path.as_bytes(), out_len)?;
+    // SAFETY: `path` was valid UTF-8 and we only kept/inserted ASCII `/` and
+    // untouched UTF-8 segments split on ASCII `/`.
+    Some(String::from_utf8(bytes).expect("UTF-8 input stays UTF-8"))
+}
+
+/// Byte-level lexical normalisation: same rules as [`normalize`], without
+/// failing open on non-UTF-8 path components.
+pub fn normalize_bytes(path: &[u8], out_len: usize) -> Option<Vec<u8>> {
+    let mut out = vec![b'/'];
+    for seg in path.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." {
             continue;
         }
-        if seg == ".." {
+        if seg == b".." {
             // Drop the last component. At the root there is nothing to drop,
             // and `..` there stays at the root rather than walking out of it.
-            if let Some(cut) = out.rfind('/') {
+            if let Some(cut) = out.iter().rposition(|&b| b == b'/') {
                 out.truncate(if cut == 0 { 1 } else { cut });
             }
             continue;
         }
         if out.len() > 1 {
-            out.push('/');
+            out.push(b'/');
         }
-        out.push_str(seg);
+        out.extend_from_slice(seg);
         if out.len() + 1 > out_len {
             return None;
         }
@@ -63,6 +72,75 @@ pub fn normalize(path: &str, out_len: usize) -> Option<String> {
         return None;
     }
     Some(out)
+}
+
+fn seg_eq(a: &[u8], b: &[u8], case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return a == b;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+        (Ok(sa), Ok(sb)) => sa.to_lowercase() == sb.to_lowercase(),
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// The remainder of `path` after `mount` at a component boundary, or `None`.
+///
+/// Both are expected to be normalised byte paths starting with `/`. When
+/// `case_insensitive` is set (for APFS/HFS+ case-insensitive host volumes),
+/// each component of `mount` is matched case-insensitively so `/RO` cannot
+/// bypass a bind mount registered at `/ro`.
+pub fn suffix_under_bytes<'a>(mount: &[u8], path: &'a [u8], case_insensitive: bool) -> Option<&'a [u8]> {
+    if mount == b"/" {
+        if !path.starts_with(b"/") {
+            return None;
+        }
+        return Some(if path == b"/" { b"" } else { path });
+    }
+    if !case_insensitive {
+        if !path.starts_with(mount) {
+            return None;
+        }
+        return matches!(path.get(mount.len()), None | Some(b'/')).then_some(&path[mount.len()..]);
+    }
+    if !mount.starts_with(b"/") || !path.starts_with(b"/") {
+        return None;
+    }
+    let mut pos = 1usize;
+    for mseg in mount[1..].split(|&b| b == b'/') {
+        if pos > path.len() {
+            return None;
+        }
+        let rest = &path[pos..];
+        let seg_len = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+        let pseg = &rest[..seg_len];
+        if pseg.is_empty() || !seg_eq(mseg, pseg, true) {
+            return None;
+        }
+        pos += seg_len;
+        if pos < path.len() {
+            // Advance past the separating `/` for the next component, or stop
+            // with `&path[pos..]` keeping its leading `/` if this was the last
+            // component of `mount`.
+            pos += 1;
+        }
+    }
+    // Back up one byte if we stepped past a trailing `/` after the final
+    // matched mount component, so the returned suffix starts with `/` (or is
+    // empty on an exact match).
+    if pos > 1 && path.get(pos - 1) == Some(&b'/') {
+        Some(&path[pos - 1..])
+    } else {
+        Some(&path[pos..])
+    }
+}
+
+/// Byte-level variant of [`is_under`], optionally case-insensitive.
+pub fn is_under_bytes(mount: &[u8], path: &[u8], case_insensitive: bool) -> bool {
+    suffix_under_bytes(mount, path, case_insensitive).is_some()
 }
 
 /// Is `path` the mount at `mount`, or under it?
@@ -76,13 +154,7 @@ pub fn normalize(path: &str, out_len: usize) -> Option<String> {
 /// registered at the root matched nothing but the root itself, and a read-only
 /// one protected nothing.
 pub fn is_under(mount: &str, path: &str) -> bool {
-    if mount == "/" {
-        return path.starts_with('/');
-    }
-    if !path.starts_with(mount) {
-        return false;
-    }
-    matches!(path.as_bytes().get(mount.len()), None | Some(b'/'))
+    is_under_bytes(mount.as_bytes(), path.as_bytes(), false)
 }
 
 /// A relative path from the directory `from` to the file `to`, both absolute
@@ -208,6 +280,18 @@ mod tests {
         assert!(!is_under("/foo", "/foo.txt"));
         assert!(!is_under("/foo/bar", "/foo"));
         assert!(!is_under("/foo", "/bar/foo"));
+    }
+
+    #[test]
+    fn byte_and_case_insensitive_matching_hold_on_boundaries_and_non_utf8() {
+        assert_eq!(normalize_bytes(b"/ro/sub/../\xff", BIG).as_deref(), Some(&b"/ro/\xff"[..]));
+        assert_eq!(suffix_under_bytes(b"/ro", b"/ro/\xff", false), Some(&b"/\xff"[..]));
+        assert_eq!(suffix_under_bytes(b"/ro", b"/RO", true), Some(&b""[..]));
+        assert_eq!(suffix_under_bytes(b"/mnt/ro", b"/MNT/RO/secret", true), Some(&b"/secret"[..]));
+        assert_eq!(suffix_under_bytes(b"/ro", b"/RO2/secret", true), None);
+        assert_eq!(suffix_under_bytes(b"/ro", b"/RO", false), None);
+        assert_eq!(suffix_under_bytes(b"/", b"/RO", true), Some(&b"/RO"[..]));
+        assert_eq!(suffix_under_bytes(b"/", b"/", true), Some(&b""[..]));
     }
 
     /// The root contains everything. The C required the byte after the prefix

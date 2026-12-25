@@ -45,11 +45,11 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
     fakefs_paths_changed_pub();
 
     let (src_c, dst_c) = (src, dst);
-    if is_under_readonly_bind_mount(src_c) || is_under_readonly_bind_mount(dst_c) {
+    if is_under_readonly_bind_mount(mount, src_c) || is_under_readonly_bind_mount(mount, dst_c) {
         return EROFS;
     }
-    let (src_t, dst_t) = (translate(src_c), translate(dst_c));
-    if leaves_its_mount(src_c, &src_t, dst_c, &dst_t) {
+    let (src_t, dst_t) = (translate(mount, src_c), translate(mount, dst_c));
+    if leaves_its_mount(mount, src_c, &src_t, dst_c, &dst_t) {
         return EXDEV;
     }
 
@@ -87,9 +87,13 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
     // Two names of one file: the host's rename does nothing and answers 0, and
     // moving the row all the same left the source a host file with no row --
     // not there to the guest, and in the way of making it again.
+    // `RENAME_NOREPLACE` still fails with `EEXIST` when `dst` exists.
     let inode = tx.path_inode(src_c.to_bytes());
     if inode != 0 && inode == tx.path_inode(dst_c.to_bytes()) {
         tx.rollback();
+        if flags & ffi::RENAME_NOREPLACE_ != 0 {
+            return guest_errno::c_int_::EEXIST;
+        }
         return 0;
     }
     if exchange {

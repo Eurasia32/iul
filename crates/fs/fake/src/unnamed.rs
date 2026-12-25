@@ -29,7 +29,7 @@ fn hidden_name(inode: u64) -> CString {
 pub fn fakefs_tmpfile(mount: &ffi::mount, dir: &CStr, flags: c_int, mode: c_int) -> Result<Box<ffi::fd>, Errno> {
     // A bind mount's files are host files at host paths; there is no hidden
     // place beside them.
-    if translate(dir).is_some() || is_under_bind_mount(dir) {
+    if translate(mount, dir).is_some() || is_under_bind_mount(mount, dir) {
         return Err(Errno::EOPNOTSUPP);
     }
     let root = mount.root().ok_or(Errno::EIO)?;
@@ -84,7 +84,7 @@ pub fn fakefs_link_unnamed(fd: &ffi::fd, mount: &ffi::mount, dst: &CStr) -> c_in
     let Some(name) = fd.unnamed.as_ref().and_then(|u| u.host.as_ref()) else {
         return guest_errno::c_int_::EOPNOTSUPP;
     };
-    if translate(dst).is_some() || is_under_bind_mount(dst) {
+    if translate(mount, dst).is_some() || is_under_bind_mount(mount, dst) {
         return guest_errno::c_int_::EXDEV;
     }
     let Some(root) = mount.root() else {

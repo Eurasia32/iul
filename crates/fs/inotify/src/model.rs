@@ -164,7 +164,12 @@ pub enum Change<'a> {
 /// halves are still queued.
 fn next_cookie() -> u32 {
     static COOKIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    COOKIE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    loop {
+        let c = COOKIE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if c != 0 {
+            return c;
+        }
+    }
 }
 
 /// One inotify descriptor.

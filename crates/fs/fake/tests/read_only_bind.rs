@@ -101,7 +101,74 @@ fn a_read_only_bind_mount_refuses_every_change() {
     assert_eq!(fs_generic::generic_fxattr(&fd, set), EROFS as isize);
     let fs = fd.mount().and_then(|m| m.fs).expect("a fakefs file has a mount");
     assert_eq!(fs.fsetattr(&fd, ffi::Attr::Mode(0o600)), EROFS);
+    assert_eq!(fs.futime(&fd, None, None, true), Some(EROFS));
     drop(fd);
+
+    // Non-UTF-8 paths under a read-only bind mount must not fail open.
+    let non_utf8 = CString::new(b"/ro/\xff".to_vec()).unwrap();
+    let err = fs_generic::generic_openat(
+        PWD,
+        &non_utf8,
+        (ffi::O_CREAT_ | ffi::O_RDWR_) as c_int,
+        0o644,
+    )
+    .err()
+    .map(|e| e.as_c_int());
+    assert_eq!(err, Some(EROFS));
+
+    // Case-folding volumes (default macOS/iOS APFS): uppercase spelling must
+    // still hit the read-only bind mount and nested read-only mount.
+    let nested_ro = base.join("nested_ro");
+    std::fs::create_dir_all(&nested_ro).unwrap();
+    std::fs::write(nested_ro.join("inner"), b"locked").unwrap();
+    bind("/rw/ro_sub", &nested_ro, true);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let case_insensitive = unsafe {
+        libc::pathconf(c(root.to_str().unwrap()).as_ptr(), libc::_PC_CASE_SENSITIVE) == 0
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let case_insensitive = false;
+    if case_insensitive {
+        let ro_open = fs_generic::generic_openat(
+            PWD,
+            c"/RO/doc",
+            (ffi::O_RDWR_ | ffi::O_CREAT_) as c_int,
+            0o644,
+        )
+        .err()
+        .map(|e| e.as_c_int());
+        assert_eq!(ro_open, Some(EROFS));
+        assert_eq!(setxattr("/RO/doc"), EROFS as isize);
+        assert_eq!(fs_generic::generic_unlinkat(PWD, c"/RO/doc"), EROFS);
+        let nested_open = fs_generic::generic_openat(
+            PWD,
+            c"/rw/RO_SUB/inner",
+            ffi::O_RDWR_ as c_int,
+            0o644,
+        )
+        .err()
+        .map(|e| e.as_c_int());
+        assert_eq!(nested_open, Some(EROFS));
+        assert_eq!(link("/rw/RO_SUB/inner", "/rw/pwn"), EXDEV);
+    }
+
+    // Mounting a second fakefs (like /dev/shm) must neither clear the root's
+    // bind mounts nor expose the root's /ro under /second/ro.
+    let second = base.join("second");
+    std::fs::create_dir_all(second.join("data")).unwrap();
+    assert_eq!(fakedb::db::create_at(&c(second.to_str().unwrap())), Ok(()));
+    fs_generic::mkdir_at(PWD, c"/second", 0o755);
+    assert_eq!(
+        fs_mount::mount(fakefs.0, &c(second.join("data").to_str().unwrap()), c"/second", c"", 0),
+        Ok(())
+    );
+    // Root's /ro is still enforced.
+    assert_eq!(utime("/ro/doc", 1), EROFS);
+    // /second/ro does not alias root's /ro bind mount.
+    assert_eq!(fs_generic::mkdir_at(PWD, c"/second/ro", 0o755), 0);
+    let second_fd = open("/second/ro/own", ffi::O_CREAT_ | ffi::O_RDWR_);
+    drop(second_fd);
+    assert!(!ro.join("own").exists());
 
     assert_eq!(std::fs::read(ro.join("doc")).unwrap(), b"original");
     assert_eq!(std::fs::metadata(ro.join("doc")).unwrap().modified().unwrap(), before);

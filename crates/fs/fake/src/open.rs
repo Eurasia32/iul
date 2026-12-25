@@ -59,11 +59,11 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
     // A write-intent open under a read-only bind mount is refused here rather
     // than by the mode bits: the guest runs as root and bypasses the DAC
     // check, so the 0555 on the mount directory blocks nothing.
-    if flags & oflags::WRITING != 0 && is_under_readonly_bind_mount(path_c) {
+    if flags & oflags::WRITING != 0 && is_under_readonly_bind_mount(mount, path_c) {
         return Err(Errno::EROFS);
     }
 
-    let bind = translate(path_c);
+    let bind = translate(mount, path_c);
     let via_hook = matches!(bind, Some((_, true)));
     let mut fd = match &bind {
         // A bind-mounted path is opened by its host path directly rather than
@@ -125,22 +125,27 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
         let mut tx = db.write();
         // The create's own answer, rather than a third lookup: it returns the
         // inode it made and 0 when it made none.
-        inode = match tx.path_stat(path_c.to_bytes()) {
-            Some((_, inode)) => inode,
-            None => tx.path_create(
-                path_c.to_bytes(),
-                &new_row(mode as u32 | libc::S_IFREG as u32, 0),
-            ),
-        };
-        // A commit that went back leaves no row, so the inode above names
-        // nothing and every later stat of this path answers ENOENT. Reported
-        // here instead.
-        if !tx.commit() {
-            inode = 0;
+        match tx.path_stat(path_c.to_bytes()) {
+            Some((_, existing)) => {
+                inode = existing;
+                tx.rollback();
+            }
+            None => {
+                inode = tx.path_create(
+                    path_c.to_bytes(),
+                    &new_row(mode as u32 | libc::S_IFREG as u32, 0),
+                );
+                // A commit that went back leaves no row, so the inode above names
+                // nothing and every later stat of this path answers ENOENT. Reported
+                // here instead.
+                if !tx.commit() {
+                    inode = 0;
+                }
+            }
         }
     }
     if inode == 0 {
-        if is_under_bind_mount(path_c) {
+        if is_under_bind_mount(mount, path_c) {
             inode = ensure_inode(mount, path_c);
         }
         if inode == 0 {

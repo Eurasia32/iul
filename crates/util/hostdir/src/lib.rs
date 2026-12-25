@@ -79,6 +79,11 @@ impl Stream {
     /// by `errno`, which it does not otherwise set -- so `errno` is cleared
     /// first.
     fn extend(&mut self) -> io::Result<bool> {
+        // Reserve ahead of `readdir` so an allocation failure cannot drop an
+        // entry already consumed from the host directory stream.
+        let no_room = |_| io::Error::from_raw_os_error(libc::ENOMEM);
+        self.seen.try_reserve(1).map_err(no_room)?;
+        self.names.try_reserve(256).map_err(no_room)?;
         clear_errno();
         // SAFETY: the stream is open and `&mut self` makes this the only call.
         let dirent = unsafe { libc::readdir(self.dir.as_ptr()) };
@@ -95,8 +100,6 @@ impl Stream {
         let name = unsafe { std::ffi::CStr::from_ptr(d.d_name.as_ptr()) }.to_bytes();
         // How many there are is the directory's to say, and a guest can make
         // as many as it likes: an error, not an abort.
-        let no_room = |_| io::Error::from_raw_os_error(libc::ENOMEM);
-        self.seen.try_reserve(1).map_err(no_room)?;
         self.names.try_reserve(name.len()).map_err(no_room)?;
         self.names.extend_from_slice(name);
         self.seen.push(Seen { ino: d.d_ino, kind: d.d_type, name_end: self.names.len() });

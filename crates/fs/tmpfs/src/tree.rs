@@ -556,6 +556,11 @@ pub fn rename(
             }
             both.old.by_index.insert(old_index, target);
             both.dest().by_index.insert(new_index, source);
+            drop(both);
+            old_parent.inode.lock().touch_mtime();
+            if !Arc::ptr_eq(old_parent, new_parent) {
+                new_parent.inode.lock().touch_mtime();
+            }
             return Ok(());
         }
         // A directory replaces an empty directory, and anything else replaces
