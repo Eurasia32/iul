@@ -88,7 +88,7 @@ fn every_hole_is_still_found() {
     held.map_nothing(base + 100, 700, RW).unwrap();
     held.move_pages(base + 200, base - 4096, 64);
     held.move_pages(base - 4096, base + 200, 64);
-    let holes = [base, base + 1, base + 511, base + 512, base + 513, base + 1000, top - 1];
+    let holes = [base, base + 1, base + 63, base + 64, base + 65, base + 511, base + 512, base + 513, base + 1000, top - 1];
     for &hole in &holes {
         assert!(held.pt(hole).is_some());
         held.unmap_always(hole, 1);

@@ -6,7 +6,7 @@ use guest_errno::Errno;
 use taskview::ffi;
 
 use crate::space::{Space, SpaceMut};
-use crate::tree::{self, PT_BITS, index};
+use crate::tree::{self, below, index};
 
 // ---------------------------------------------------------------------------
 // Reservations
@@ -161,7 +161,7 @@ impl Space<'_> {
     /// reservation.
     fn find_hole_high(&self, size: u64) -> u64 {
         let max = ffi::USER_ADDR_MAX_PAGE;
-        let l0_size = 1u64 << (PT_BITS * 3);
+        let l0_size = 1u64 << below(0);
         let mut page = 0x100000u64; // 4 GB
         let mut hole_start = page;
         let mut hole_size = 0u64;
