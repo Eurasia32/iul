@@ -105,34 +105,51 @@ const PRIO_PROCESS: c_int = 0;
 const PRIO_PGRP: c_int = 1;
 const PRIO_USER: c_int = 2;
 
-/// The group `which`/`who` names, with the lock held.
+/// The processes `which` and `who` name, with the lock held: one, every member
+/// of a process group, or every one of a user's. `who` of 0 is the caller's
+/// own. `ESRCH` when there is none.
 ///
-/// `who` of 0 means the caller's own, which is the only form anything uses in
-/// practice. `PRIO_USER` is not distinguished from the calling process: it
-/// would mean walking every task in the system to find the ones with a matching
-/// uid, and there is one uid here.
+/// The nice value is the process's here and a thread's on Linux, so a thread
+/// named by its tid is its process.
 ///
-/// TODO: revisit if the emulator ever grows real users.
-///
-/// `ESRCH` for a task with no group as well as for no task. That arm answered
-/// a null group until 2026-09-30, which both callers dereferenced; a task
-/// `find_live` returns has one, so it was not reached.
-fn priority_target(guard: &PidsGuard, which: c_int, who: c_int) -> Result<Group<'_>, Errno> {
-    if which != PRIO_PROCESS && which != PRIO_PGRP && which != PRIO_USER {
-        return Err(Errno::EINVAL);
-    }
-    let task = if who == 0 || which == PRIO_USER {
-        guard.me()
-    } else {
-        guard.find_live(who)
+/// Until 2026-12-25 a group was the one process whose pid is the group's, and
+/// a user was the caller itself whoever was named: `renice -u 1000` changed
+/// `renice`.
+fn priority_targets(guard: &PidsGuard, which: c_int, who: c_int) -> Result<Vec<Group<'_>>, Errno> {
+    let me = guard.me().ok_or(Errno::ESRCH)?;
+    let groups: Vec<Group<'_>> = match which {
+        PRIO_PROCESS => {
+            let task = if who == 0 { Some(me) } else { guard.find(who) };
+            task.and_then(|t| t.group()).into_iter().collect()
+        }
+        PRIO_PGRP => {
+            let pgid = if who == 0 { me.group().map_or(0, Group::pgid) } else { who };
+            (0..kernel_pids::pidreg_pgroup_len(guard.held(), pgid))
+                .filter_map(|i| kernel_pids::pgroup_at(guard.held(), pgid, i))
+                .collect()
+        }
+        // No list of a user's processes is kept, so this is the walk
+        // `ioprio_get` makes for the same question, and as rare.
+        PRIO_USER => {
+            let uid = if who == 0 { me.uid() } else { who as u32 };
+            (1..=ffi::MAX_PID as c_int)
+                .filter_map(|pid| guard.find(pid))
+                .filter(|t| t.is_leader() && t.uid() == uid)
+                .filter_map(|t| t.group())
+                .collect()
+        }
+        _ => return Err(Errno::EINVAL),
     };
-    task.and_then(|t| t.group()).ok_or(Errno::ESRCH)
+    if groups.is_empty() { Err(Errno::ESRCH) } else { Ok(groups) }
 }
 
+/// The highest priority among them, which is the largest answer.
 pub fn sys_getpriority(which: c_int, who: c_int) -> Result<i64, Errno> {
     strace!("getpriority({which}, {who})");
-    let nice = priority_target(&PidsGuard::take(), which, who)?.nice();
-    Ok(rlimit::to_getpriority(nice) as i64)
+    let guard = PidsGuard::take();
+    let groups = priority_targets(&guard, which, who)?;
+    let best = groups.iter().map(|g| rlimit::to_getpriority(g.nice())).max();
+    best.map(i64::from).ok_or(Errno::ESRCH)
 }
 
 pub fn sys_setpriority(which: c_int, who: c_int, prio: c_int) -> Result<(), Errno> {
@@ -142,20 +159,30 @@ pub fn sys_setpriority(which: c_int, who: c_int, prio: c_int) -> Result<(), Errn
     let caller_euid = taskview::with_current_creds(kernel_creds::Creds::euid).unwrap_or(0);
 
     let guard = PidsGuard::take();
-    let group = priority_target(&guard, which, who)?;
-    // The leader's ids, or `None` when every thread has exited and the leader
-    // has been reaped -- which the rule treats as "no owner to compare
-    // against" rather than as a refusal.
-    let leader = group.leader_task();
-    let ids = leader.map(|t| (t.creds().uid(), t.creds().euid()));
-    rlimit::may_set_priority(privileged, caller_euid, ids, prio, group.nice())
-        .map_err(Errno::from_negative_or_eio)?;
-    // `security_task_setnice`, after the two above.
-    if let Some(t) = leader {
-        may_set_sched(&t)?;
+    let set = |group: Group<'_>| -> Result<(), Errno> {
+        // The leader's ids, or `None` when every thread has exited and the
+        // leader has been reaped -- which the rule treats as "no owner to
+        // compare against" rather than as a refusal.
+        let leader = group.leader_task();
+        let ids = leader.map(|t| (t.creds().uid(), t.creds().euid()));
+        rlimit::may_set_priority(privileged, caller_euid, ids, prio, group.nice())
+            .map_err(Errno::from_negative_or_eio)?;
+        // `security_task_setnice`, after the two above.
+        if let Some(t) = leader {
+            may_set_sched(&t)?;
+        }
+        group.set_nice(prio);
+        Ok(())
+    };
+    // Each that may be changed is, and a refusal of any is the answer: the
+    // last one's, as `set_one_prio` hands it on.
+    let mut answer = Ok(());
+    for group in priority_targets(&guard, which, who)? {
+        if let Err(refused) = set(group) {
+            answer = Err(refused);
+        }
     }
-    group.set_nice(prio);
-    Ok(())
+    answer
 }
 
 /// The only scheduling policy this implements. A guest asking to *be* run under
