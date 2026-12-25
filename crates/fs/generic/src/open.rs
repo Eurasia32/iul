@@ -275,6 +275,17 @@ fn open_inner(
         return Err(Errno::EROFS);
     }
 
+    // What it is, before whether the caller may open it, as Linux's `do_open`
+    // and `may_open` have it: a directory cannot be written or emptied, nor a
+    // name that is one be created, and only one is opened with `O_DIRECTORY`.
+    let wants_file = (ffi::O_RDWR_ | ffi::O_WRONLY_ | ffi::O_CREAT_ | ffi::O_TRUNC_) as c_int;
+    if is(ty, S_IFDIR) && flags & wants_file != 0 && !path_only {
+        return Err(Errno::from_negative_or_eio(errno::EISDIR));
+    }
+    if !is(ty, S_IFDIR) && !is(ty, S_IFLNK) && flags & ffi::O_DIRECTORY_ as c_int != 0 {
+        return Err(Errno::from_negative_or_eio(errno::ENOTDIR));
+    }
+
     // Not for a file this call created. Linux does not permission-check one it
     // has just made -- you named the mode, you get the descriptor -- and
     // checking it means `open(path, O_CREAT|O_WRONLY, 0400)` fails after the
@@ -292,6 +303,8 @@ fn open_inner(
         } else {
             AC_R
         };
+        // Emptying it is writing to it, whatever it is then opened for.
+        let accmode = if truncating { accmode | AC_W } else { accmode };
         if let Err(e) = path::access(full.as_cstr().to_bytes(), &stat, accmode) {
             return Err(Errno::from_negative_or_eio(e));
         }
@@ -312,22 +325,14 @@ fn open_inner(
         return Err(Errno::from_negative_or_eio(errno::ELOOP));
     }
     // The type refusals, **before** a device's open rather than after it, as
-    // Linux's are: `O_DIRECTORY` is the path walk's question and `EISDIR` and
-    // `ENXIO` are `may_open`'s, so a device opened with `O_DIRECTORY` is
-    // refused without its driver hearing of it. They followed `dev_open` until
-    // 2026-10-01, which ran a terminal's open -- and its controlling-tty claim
-    // -- for a descriptor about to be refused.
+    // Linux's are, so a device that is refused is refused without its driver
+    // hearing of it. They followed `dev_open` until 2026-10-01, which ran a
+    // terminal's open -- and its controlling-tty claim -- for a descriptor
+    // about to be refused.
     if is(ty, S_IFSOCK) && !path_only {
         return Err(Errno::from_negative_or_eio(errno::ENXIO));
     }
-    // `O_CREAT` of a name that is a directory is EISDIR whatever the access
-    // mode, as Linux's `do_open` answers before `may_open`; a read-only one
-    // opened the directory here.
-    let wants_file = (ffi::O_RDWR_ | ffi::O_WRONLY_ | ffi::O_CREAT_) as c_int;
-    if is(ty, S_IFDIR) && flags & wants_file != 0 && !path_only {
-        return Err(Errno::from_negative_or_eio(errno::EISDIR));
-    }
-    if !is(ty, S_IFDIR) && flags & ffi::O_DIRECTORY_ as c_int != 0 {
+    if is(ty, S_IFLNK) && flags & ffi::O_DIRECTORY_ as c_int != 0 {
         return Err(Errno::from_negative_or_eio(errno::ENOTDIR));
     }
 
@@ -339,12 +344,17 @@ fn open_inner(
     // exec can hold -- so it cannot meet the device branch below. The
     // descriptor remembers that it took one so that close gives it back.
     let writing = flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int != 0 && !path_only;
-    if writing && is(ty, S_IFREG) {
+    // Linux ignores O_TRUNC on anything but a regular file, and on one this
+    // call made.
+    let truncating = truncating && is(ty, S_IFREG) && !creating;
+    if (writing || truncating) && is(ty, S_IFREG) {
         let err = fd.inode().map_or(0, fs_inode::inode_get_write_access);
         if err < 0 {
             return Err(Errno::from_negative_or_eio(err));
         }
-        fd.holds_write_access = true;
+        // A read-only one has it for the truncation alone, and gives it back
+        // there: the file can be run while it is open.
+        fd.holds_write_access = writing;
     }
 
     if (is(ty, S_IFBLK) || is(ty, S_IFCHR)) && !path_only {
@@ -378,17 +388,21 @@ fn open_inner(
     let fd = fd.into_owned();
 
     // And only now the truncation the caller asked for, through the same
-    // attribute an `ftruncate` sets. Linux ignores O_TRUNC on anything but a
-    // regular file, and on a read-only open.
-    if truncating && writing && is(ty, S_IFREG) {
+    // attribute an `ftruncate` sets. By name for a read-only open, which Linux
+    // truncates all the same: its host descriptor is not one that can.
+    if truncating {
         let size = ffi::Attr::Size(0);
-        let err = match fd.mount().and_then(|m| m.fs) {
-            Some(fs) => match super::killpriv::remove_privs(&fd) {
-                0 => fs.fsetattr(&fd, size),
+        let err = match fd.mount().and_then(|m| Some((m, m.fs?))) {
+            Some((mount, fs)) => match super::killpriv::remove_privs(&fd) {
+                0 if writing => fs.fsetattr(&fd, size),
+                0 => fs.setattr(mount, path.as_cstr(), size),
                 e => e,
             },
             None => errno::EPERM,
         };
+        if !writing && let Some(inode) = fd.inode() {
+            fs_inode::inode_put_write_access(inode);
+        }
         if err < 0 {
             return Err(Errno::from_negative_or_eio(err));
         }
