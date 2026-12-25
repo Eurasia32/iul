@@ -707,7 +707,7 @@ mod tests {
         // A count that disagrees with its bytes is a value the caller has to
         // handle rather than a walk off the end.
         let args = Args {
-            buf: b"one\0".to_vec(),
+            buf: b"one\0\0".to_vec(),
             count: 5,
         };
         assert_eq!(
