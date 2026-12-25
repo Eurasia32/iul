@@ -24,11 +24,12 @@ pub(super) fn exec_posix_spawn(
 ) -> c_int {
     use std::os::unix::process::ExitStatusExt;
 
-    let mut command = std::process::Command::new(OsStr::from_bytes(native_path.to_bytes()));
+    let program = Path::new(OsStr::from_bytes(native_path.to_bytes()));
+    let mut command = std::process::Command::new(program);
     // `argv[0]` is the **host** path, which `Command` sets from the program:
     // the program is being told what it is on this side.
     command.args(argv.iter().skip(1).map(|a| OsStr::from_bytes(a)));
-    command.env_clear().envs(build_native_env(envp));
+    command.env_clear().envs(build_native_env(program, envp));
 
     // The program and its arguments; not the environment, which is the
     // guest's and has no place in the host's log.
