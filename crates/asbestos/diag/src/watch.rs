@@ -21,6 +21,18 @@ struct Hit {
     from: u8,
 }
 
+impl Hit {
+    /// Whether it may have changed something in `lo..hi`.
+    ///
+    /// A gadget says where its store begins, and not how wide it is. The widest is `STP` of
+    /// two vectors, 32 bytes, so one that begins up to that much below counts: what is
+    /// watched is mostly one word, and `memcpy` does not begin there.
+    fn reaches(&self, lo: u64, hi: u64) -> bool {
+        let width = if self.from == 0 { 32 } else { 1 };
+        self.addr < hi && self.addr.saturating_add(width) > lo
+    }
+}
+
 /// A `Mutex` rather than an array of atomics: a record is six fields and has to
 /// land as one, and the ring is only written when a watchpoint is armed — which
 /// is never, in a build nobody is debugging.
@@ -186,7 +198,7 @@ pub fn watch_pages() -> [u64; 2] {
     ]
 }
 
-/// Is this address inside the window a watchpoint was armed with?
+/// Does this one reach into the window a watchpoint was armed with?
 ///
 /// **The filter applies to the `mem_ptr` records too.** It used to exempt them,
 /// and a sub-page window then filled the whole ring with page-granular fault
@@ -195,16 +207,10 @@ pub fn watch_pages() -> [u64; 2] {
 /// `task_race` deadlock came back empty. A filter narrower than a page excludes
 /// them by construction, which is what somebody arming one wants; arm it at
 /// page granularity to keep them.
-fn in_window(addr: u64) -> bool {
+fn in_window(hit: &Hit) -> bool {
     let (lo, hi) = watch_window();
-    if hi == 0 {
-        return true;
-    }
-    if addr >= lo && addr < hi {
-        return true;
-    }
     let (lo2, hi2) = (g_watch_lo2.load(Relaxed), g_watch_hi2.load(Relaxed));
-    hi2 != 0 && addr >= lo2 && addr < hi2
+    hi == 0 || hit.reaches(lo, hi) || hi2 != 0 && hit.reaches(lo2, hi2)
 }
 
 /// A racy, unlocked read of a guest `u32`, installed by
@@ -229,7 +235,7 @@ pub fn set_peek32_hook(f: unsafe fn(u64) -> u32) {
 }
 
 fn record(addr: u64, cpu_pc: u64, from: u8) {
-    if !in_window(addr) {
+    if !in_window(&Hit { addr, from, ..Hit::default() }) {
         return;
     }
     let field = match g_watch_field.load(Relaxed) {
@@ -287,9 +293,8 @@ pub unsafe extern "C" fn jit_watch_write_hit(cpu: *const emu_abi::cpu_state, add
     // SAFETY: the caller's contract; only this thread writes them.
     let (pc, regs) = unsafe { ((*cpu).pc, (*cpu).regs) };
     record(addr, pc, 0);
-    // The widest store is of sixteen bytes, and how wide this one is is not said.
     let field = g_watch_field.load(Relaxed);
-    if field == 0 || !(addr..addr + 16).contains(&field) {
+    if field == 0 || !(Hit { addr, ..Hit::default() }).reaches(field, field + 4) {
         return;
     }
     let Ok(mut f) = FIELD_REGS.lock() else { return };
@@ -336,7 +341,7 @@ pub fn dump_watch_hits(filter_lo: u64, filter_hi: u64) {
     let first = total as usize - kept;
     for k in 0..kept {
         let h = ring[(first + k) % WATCH_RING];
-        if filter_hi != 0 && (h.addr < filter_lo || h.addr >= filter_hi) {
+        if filter_hi != 0 && !h.reaches(filter_lo, filter_hi) {
             continue;
         }
         let from = match h.from {
@@ -376,4 +381,23 @@ pub fn dump_watch_hits(filter_lo: u64, filter_hi: u64) {
         "[watch-field] and at the last (pc={:#x}): x0={:#x} x8={:#x} x9={:#x} x19={:#x}",
         f.last_pc, f.last[0], f.last[8], f.last[9], f.last[19]
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store is recorded for the word it overwrites, wherever it begins.
+    #[test]
+    fn a_store_counts_for_what_it_may_overwrite() {
+        const WORD: u64 = 0x1010;
+        let reaches = |addr: u64, from: u8| Hit { addr, from, ..Hit::default() }.reaches(WORD, WORD + 4);
+        for addr in [WORD - 31, WORD - 16, WORD, WORD + 3] {
+            assert!(reaches(addr, 0), "{addr:#x}");
+        }
+        assert!(!reaches(WORD - 32, 0) && !reaches(WORD + 4, 0));
+        // Of a host-side write only the address is known, and it is one of many bytes.
+        assert!(reaches(WORD, 2) && !reaches(WORD - 1, 2));
+        assert!(!Hit { addr: u64::MAX, ..Hit::default() }.reaches(WORD, WORD + 4), "and nothing wraps");
+    }
 }
