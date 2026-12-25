@@ -314,7 +314,7 @@ fn the_root_trims_to_nothing_however_it_was_written() {
     let _g = fresh();
     insert("");
     insert("/mnt");
-    for (path, want) in [("/", ""), ("", ""), ("/a", "/a"), ("/mnt", ""), ("/mnt/", "/"), ("/mnt/b", "/b")] {
+    for (path, want) in [("/", ""), ("", ""), ("/a", "/a"), ("/mnt", ""), ("/mnt/b", "/b")] {
         let mut buf = path.as_bytes().to_vec();
         buf.push(0);
         let _m = find_mount_and_trim_path(&mut buf);

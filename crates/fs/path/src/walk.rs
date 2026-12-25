@@ -705,9 +705,6 @@ fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bool>>
 /// The mount's `stat` for an already-normalised absolute path, or `None` if
 /// there is no such name or the mount cannot answer.
 fn stat_of(path: &[u8]) -> Option<ffi::statbuf> {
-    // The root, which the walk spells as the empty path. Every mount wants a
-    // real one.
-    let path: &[u8] = if path.is_empty() { b"/" } else { path };
     with_mount(path, |mount, trimmed| {
         // As `lstat_component`: neither way of not answering is an error.
         let answer = mount.fs.and_then(|fs| fs.stat(mount, trimmed));
@@ -748,7 +745,6 @@ fn check_traversable(path: &[u8]) -> Result<()> {
 /// cannot be honoured by one syscall and missed by the next.
 pub fn access(path: &[u8], stat: &ffi::statbuf, want: c_int) -> Result<()> {
     fs_perm::access_check(stat, want).or_else(|e| {
-        let path: &[u8] = if path.is_empty() { b"/" } else { path };
         let granted = with_mount(path, |mount, trimmed| Ok(permits_despite_mode(mount, trimmed, want)));
         if granted == Ok(true) { Ok(()) } else { Err(e) }
     })
