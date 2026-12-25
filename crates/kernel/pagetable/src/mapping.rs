@@ -377,6 +377,10 @@ impl SpaceMut<'_> {
                 // `map_nothing` charges what it maps. A refusal leaves the
                 // pages reserved-only, which is what they were.
                 let _ = self.map_nothing(page, hole_end - page, flags | ffi::P_ANONYMOUS);
+            } else {
+                // And one taken away. A guard page in a writable reservation
+                // nothing had touched was left writable until 2026-12-25.
+                self.close_reserved(page, hole_end - page, flags)?;
             }
             page = hole_end;
         }

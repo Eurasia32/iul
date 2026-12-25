@@ -15,16 +15,62 @@ use crate::tree::{PT_BITS, index};
 impl SpaceMut<'_> {
     /// An address range promised but not yet backed -- V8's heap cage,
     /// reserved `PROT_NONE` and committed a chunk at a time.
+    ///
+    /// **It replaces whatever the range held**, mapped or reserved, which is
+    /// `MAP_FIXED`'s rule and what keeps [`SpaceMut::remove_reservations`]'
+    /// premise: reservations do not overlap each other. Until 2026-12-25 it
+    /// only recorded the range, so a mapped page under it kept its bytes and
+    /// its protection, and an earlier reservation under it answered first.
+    ///
+    /// Private memory only: each address space commits pages of its own, so a
+    /// reservation has no page for two of them to share.
     pub fn map_lazy(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
-        if self.reservations.try_reserve(1).is_err() {
+        debug_assert_eq!(flags & ffi::P_SHARED, 0, "a shared reservation");
+        // Room for this one and for the piece replacing may split off another,
+        // before anything is taken away.
+        if self.reservations.try_reserve(2).is_err() {
             return Err(Errno::ENOMEM);
         }
-        self.reservations.push(ffi::Reservation {
-            start,
-            pages,
-            flags: flags | ffi::P_ANONYMOUS,
+        if !self.space().is_hole(start, pages) {
+            self.unmap_always(start, pages);
+        }
+        self.reserve(start, pages, flags | ffi::P_ANONYMOUS);
+        Ok(())
+    }
+
+    /// Record `start..start + pages`, which nothing reserves, joining it to a
+    /// neighbour with the same protection. A guard page taken out of a
+    /// reservation and put back leaves the one it started with. Within the
+    /// capacity the caller has made sure of.
+    fn reserve(&mut self, start: u64, pages: u64, flags: c_uint) {
+        let mut new = ffi::Reservation { start, pages, flags };
+        self.reservations.retain(|r| {
+            let before = r.start + r.pages == new.start;
+            let after = new.start + new.pages == r.start;
+            if r.flags != flags || !(before || after) {
+                return true;
+            }
+            new.start = new.start.min(r.start);
+            new.pages += r.pages;
+            false
         });
-        self.changed();
+        self.reservations.push(new);
+    }
+
+    /// `mprotect` of a range that is all reserved and nowhere mapped, to no
+    /// access at all: there is still nothing to back, and what the first touch
+    /// is answered with changes. Opening one commits it instead
+    /// (`SpaceMut::change_protection`).
+    pub(crate) fn close_reserved(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
+        let flags = flags | ffi::P_ANONYMOUS;
+        if self.reservations.iter().all(|r| r.flags == flags || !r.overlaps(start, pages)) {
+            return Ok(());
+        }
+        if self.reservations.try_reserve(2).is_err() {
+            return Err(Errno::ENOMEM);
+        }
+        self.remove_reservations(start, pages);
+        self.reserve(start, pages, flags);
         Ok(())
     }
 
@@ -63,7 +109,8 @@ impl SpaceMut<'_> {
         });
         // The one allocation, and a refusal loses the tail -- which is what a
         // failed `malloc` of the node did before, and all a reservation is is a
-        // promise the guest has not yet taken up.
+        // promise the guest has not yet taken up. A caller that puts another
+        // in its place has made room for both first.
         if let Some(tail) = split_off
             && self.reservations.try_reserve(1).is_ok()
         {

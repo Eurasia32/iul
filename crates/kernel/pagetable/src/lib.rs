@@ -11,7 +11,7 @@
 //!
 //! # Two things that are not entries
 //!
-//! **A `MAP_NORESERVE` region is a reservation, not a mapping.** The JSC heap
+//! **A private `MAP_NORESERVE` region is a reservation, not a mapping.** The JSC heap
 //! cage and Go's page summaries ask for gigabytes of `PROT_NONE`; the range and
 //! its permissions are recorded and the pages are materialised on the fault
 //! that first touches them, because filling in a page table for four gigabytes

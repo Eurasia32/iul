@@ -102,3 +102,40 @@ fn an_interior_node_is_five_hundred_and_twelve_null_pointers() {
     );
     assert_eq!(size_of::<Option<Box<Leaf>>>(), size_of::<*mut ()>());
 }
+
+/// Reservations never overlap, and a guard page closed and opened again does
+/// not leave the list longer: a guest that does it for ever would otherwise
+/// make every fault in a reservation a longer search.
+#[test]
+fn reservations_stay_disjoint_and_join_up_again() {
+    use crate::memlock::{Held, WriteGuard};
+    let mem: *mut ffi::mem = Box::into_raw(Box::new(ffi::mem::default()));
+    unsafe { mem_init(mem) };
+    // SAFETY: just made, and this thread holds neither side of its lock.
+    let mut held = unsafe { WriteGuard::new(mem) };
+    let list = |held: &WriteGuard<'_>| {
+        let mut all: Vec<_> = held.space().reservations.iter().map(|r| (r.start, r.pages, r.flags & ffi::P_RWX)).collect();
+        all.sort_unstable();
+        all
+    };
+    let rw = ffi::P_READ | ffi::P_WRITE;
+    held.map_lazy(0x10_0000, 0x1000, rw).unwrap();
+    held.set_flags(0x10_0800, 1, ffi::P_NOACCESS as i32).unwrap();
+    assert_eq!(list(&held), [(0x10_0000, 0x800, rw), (0x10_0800, 1, 0), (0x10_0801, 0x7ff, rw)]);
+    // Closed already: nothing changes.
+    held.set_flags(0x10_0800, 1, ffi::P_NOACCESS as i32).unwrap();
+    assert_eq!(list(&held).len(), 3);
+    // Reserved again as it was, over the closed page and over pages either
+    // side of it.
+    held.map_lazy(0x10_07ff, 3, rw).unwrap();
+    assert_eq!(list(&held), [(0x10_0000, 0x1000, rw)], "one range again");
+    // Over the end of it, and over a page something has committed.
+    held.map_nothing(0x10_0fff, 1, rw).unwrap();
+    held.map_lazy(0x10_0f00, 0x1000, ffi::P_NOACCESS).unwrap();
+    assert_eq!(list(&held), [(0x10_0000, 0xf00, rw), (0x10_0f00, 0x1000, 0)]);
+    assert!(held.pt(0x10_0fff).is_none(), "the committed page went with what it was in");
+    held.unmap_always(0, ffi::MEM_PAGES);
+    assert_eq!(list(&held), []);
+    drop(held);
+    unsafe { mem_destroy(mem) };
+}
