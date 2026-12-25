@@ -75,7 +75,8 @@ impl SpaceMut<'_> {
     /// copy-on-write, moved where its later `mmap`s were placed.
     pub(crate) fn map_copy(&mut self, page: u64, slot: crate::copies::Slot, flags: c_uint) {
         let data = Data::in_slot(slot);
-        self.invalidate(page);
+        let was = self.space().pt(page).map_or(0, |entry| entry.flags());
+        self.invalidate(page, was);
         let pt = self.entry_new(page);
         let original = pt.take_data();
         pt.set_data(&data);
@@ -127,6 +128,7 @@ impl SpaceMut<'_> {
         }
         self.remove_reservations(start, pages);
 
+        let mut any = false;
         let mut page = start;
         while page < start + pages {
             let Some(pt) = self.space().pt(page) else {
@@ -134,7 +136,8 @@ impl SpaceMut<'_> {
                 continue;
             };
             let flags = pt.flags();
-            self.invalidate(page);
+            any = true;
+            self.invalidate(page, flags);
             // Per page, for an anonymous mapping. That is what makes a partial
             // unmap right: the mapping's reference count does not reach zero, but
             // the guest page is gone.
@@ -149,7 +152,10 @@ impl SpaceMut<'_> {
             drop(tree::entry_del(self.root, page));
             self.space().next_page(&mut page);
         }
-        self.changed();
+        // An `mmap` unmaps where it is going to map, and there is mostly nothing.
+        if any {
+            self.changed();
+        }
     }
 
     /// Map anonymous memory over a range.
@@ -485,8 +491,9 @@ impl SpaceMut<'_> {
         };
         let data = Arc::clone(data);
         // Not P_CODE: the copy's compiled blocks go with it.
-        let flags = (entry.flags() | ffi::P_COW) & !ffi::P_CODE;
-        self.invalidate(page);
+        let was = entry.flags();
+        let flags = (was | ffi::P_COW) & !ffi::P_CODE;
+        self.invalidate(page, was);
         let pt = self.entry_new(page);
         let copy = pt.take_data();
         pt.set_data(&data);
