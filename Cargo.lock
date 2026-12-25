@@ -2116,6 +2116,7 @@ dependencies = [
  "kernel-usercopy",
  "util-guestlock",
  "util-strace",
+ "util-timeabi",
 ]
 
 [[package]]
