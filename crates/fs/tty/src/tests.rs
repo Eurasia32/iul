@@ -76,13 +76,17 @@ unsafe fn is_controlling(raw: ops::TtyId) -> bool {
     // Rust's. This is what sees it: every path that reaches the callback in
     // these tests proves it is not holding the lock. Three were not, on
     // 2026-08-31.
+    //
+    // Asked again for a while, because in a test of two threads it may be the
+    // other one that has it, and that one lets go.
     let tty = unsafe { &*raw.as_ptr() };
-    let held = tty.try_lock();
-    assert!(
-        held.is_some(),
-        "is_controlling was asked with the terminal's own lock held"
-    );
-    drop(held);
+    let free = (0..2000).any(|_| {
+        tty.try_lock().is_some() || {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            false
+        }
+    });
+    assert!(free, "is_controlling was asked with the terminal's own lock held");
     CONTROLLING.lock().unwrap().contains(&raw)
 }
 fn sys_admin() -> bool {
