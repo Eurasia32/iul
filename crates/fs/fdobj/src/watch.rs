@@ -31,7 +31,8 @@ pub fn name_on<'a>(mount: &ffi::mount, path: &'a [u8]) -> Name<'a> {
     }
 }
 
-/// The file `fd` is open on was written (`IN_MODIFY`), had something other than
+/// The file `fd` is open on was opened, read or closed (`IN_OPEN`, `IN_ACCESS`,
+/// `IN_CLOSE_NOWRITE`), written (`IN_MODIFY`), had something other than
 /// its contents changed (`IN_ATTRIB`), or is being closed after an open for
 /// writing (`IN_CLOSE_WRITE`).
 ///

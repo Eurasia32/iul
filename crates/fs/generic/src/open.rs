@@ -373,6 +373,9 @@ fn open_inner(
     }
     // The driver has had its look; see the note where the flags are stored.
     fd.set_flags(fd.flags() & !ffi::O_NOCTTY_);
+    if !path_only {
+        fd_touched(&fd, inotify::IN_OPEN);
+    }
     // Published here, after every refusal; from now on a failure closes
     // through `fd_finalize`, which gives back the write access above.
     let fd = fd.into_owned();
@@ -514,6 +517,7 @@ fn reopen(file: &ffi::fd, flags: c_int) -> Result<fs_fdobj::Owned, Errno> {
     let ops = file.ops.ok_or(Errno::ENXIO)?;
     let new = ops.reopen(file, flags).map_err(Errno::from_negative_or_eio)?;
     new.set_flags(fs_fdobj::status::at_open(flags as u32));
+    fd_touched(&new, inotify::IN_OPEN);
     // A file and not a pipe: `O_TRUNC` says nothing about one of those.
     if truncating && is(st.mode, S_IFREG) {
         let fs = new.mount().and_then(|m| m.fs).ok_or(Errno::EPERM)?;

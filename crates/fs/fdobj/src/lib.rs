@@ -23,7 +23,7 @@
 //!    wake channel and it outlives the description if it has to;
 //! 2. `IN_CLOSE_WRITE`, which is what most inotify watchers actually wait for —
 //!    an editor writes a file and closes it, and that event is what says the
-//!    file is complete. Before the driver's close, because the descriptor is
+//!    file is complete — or `IN_CLOSE_NOWRITE`. Before the driver's close, because the descriptor is
 //!    what knows the file's name;
 //! 3. the BSD lock, which belongs to the **description** and not to a
 //!    descriptor sharing it, which is why it is here and not in a close;
@@ -157,9 +157,11 @@ fn fd_finalize(m: &mut ffi::fd) -> c_int {
         // ordinary dependency. What made it look like a cycle was that the
         // *wrapper* lives in `crates/fs/poll`, which does depend on this crate.
         pollset::poll_watchers_closed(&m.poll_watchers);
-        // While the descriptor can still say what it is open on.
-        if m.flags() & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0 {
-            watch::fd_touched(m, inotify::IN_CLOSE_WRITE);
+        // While the descriptor can still say what it is open on, which an
+        // `O_PATH` one never opened.
+        if !m.is_path_only() {
+            let writing = m.flags() & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0;
+            watch::fd_touched(m, if writing { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE });
         }
         if let Some(locks) = FD_LOCKS.get() {
             locks.flock_release(m);
