@@ -9,79 +9,24 @@ pub fn generic_renameat(
     dst_name: &CStr,
     flags: c_uint,
 ) -> c_int {
-    // Rename removes the source from its parent directory and puts a name in
-    // the destination's, so **both** parents need write permission -- the
-    // destination either way, because replacing an existing name changes that
-    // directory too.
-    let mut src = match normalize(
-        src_at,
-        src_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_DELETE) as c_int,
-    ) {
-        Ok(p) => p,
+    let mut src = match Entry::resolve(src_at, src_name, 0) {
+        Ok(e) => e,
         Err(e) => return e,
     };
-    let mut dst = match normalize(
-        dst_at,
-        dst_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE) as c_int,
-    ) {
-        Ok(p) => p,
+    let mut dst = match Entry::resolve(dst_at, dst_name, 0) {
+        Ok(e) => e,
         Err(e) => return e,
     };
-    if fs_mounttable::contains_mount_point(src.as_cstr()) {
-        return errno::EBUSY;
-    }
-    // A trailing slash on either name is a claim that it is a directory, and
-    // the walk enforces that only where the name *exists* -- so a destination
-    // that is not there yet arrives here having said "directory" and being
-    // about to become whatever the source is. Linux's `do_renameat2`:
-    //
-    //     if (flags & RENAME_NOREPLACE) ...
-    //     if (old_last.name[old_last.len] || new_last.name[new_last.len])
-    //             if (!d_is_dir(old_dentry)) -> ENOTDIR
-    //
-    // `rename("file", "other/")` used to move the file to `other`.
-    // Answered from the callers' strings, because a normalised path has had
-    // the slash taken off it.
-    let wrote_slash = |name: &CStr| name.to_bytes().last() == Some(&b'/');
-    if wrote_slash(src_name) || wrote_slash(dst_name) {
-        // The mount's own stat of the already-normalised source, the way
-        // `sticky_check` asks: going back through `generic_statat` would
-        // normalise a second time and it wants a directory descriptor this
-        // does not have.
-        let mut probe = PathBuf::new();
-        if probe.set(src.bytes()).is_ok() {
-            let mount = Mount::of(&mut probe);
-            let answer = mount.stat(&probe);
-            drop(mount);
-            if let Ok(st) = answer
-                && st.mode & S_IFMT != S_IFDIR
-            {
-                return errno::ENOTDIR;
-            }
-        }
-    }
-    let (src_full, dst_full) = (src.clone_buf(), dst.clone_buf());
-    // Both ends: the source leaves its directory, and an existing destination is
-    // removed from its own. sticky_check answers Ok for a destination that does
-    // not exist yet, which is the common case.
-    if let Err(e) = sticky_check(&src_full) {
+    let (src_full, dst_full) = (src.path.clone_buf(), dst.path.clone_buf());
+    let mount = Mount::of(&mut src.path);
+    let dst_mount = Mount::of(&mut dst.path);
+    if let Err(e) = may_rename(&mount, &src, &src_full, &dst_mount, &dst, &dst_full, flags) {
         return e;
-    }
-    if let Err(e) = sticky_check(&dst_full) {
-        return e;
-    }
-
-    let mount = Mount::of(&mut src);
-    let dst_mount = Mount::of(&mut dst);
-    if mount.as_ptr() != dst_mount.as_ptr() {
-        return errno::EXDEV;
     }
     let err = mount
             .fs()
             .rename(
-mount.get(), src.as_cstr(), dst.as_cstr(), flags);
+mount.get(), src.path.as_cstr(), dst.path.as_cstr(), flags);
     if err >= 0 {
         // One cookie for both halves, so a watcher can pair them.
         let cookie = inotify::next_cookie();
@@ -102,16 +47,74 @@ mount.get(), src.as_cstr(), dst.as_cstr(), flags);
     err
 }
 
+/// Whether the two names may be renamed, in the order Linux's `do_renameat2`
+/// asks. `src` and `dst` are relative to their mounts and the two `_full` paths
+/// are the guest's.
+///
+/// Measured by `fs_conformance`'s `last-component` and `rename-kinds`, and by
+/// `path_probe`.
+fn may_rename(
+    mount: &Mount,
+    src: &Entry,
+    src_full: &PathBuf,
+    dst_mount: &Mount,
+    dst: &Entry,
+    dst_full: &PathBuf,
+    flags: c_uint,
+) -> Result<(), c_int> {
+    if mount.as_ptr() != dst_mount.as_ptr() {
+        return Err(errno::EXDEV);
+    }
+    let exchange = flags & ffi::RENAME_EXCHANGE_ != 0;
+    let noreplace = flags & ffi::RENAME_NOREPLACE_ != 0;
+    // `.`, `..` and `/` cannot be moved or replaced: `rename("dir/.", "x")`
+    // moved `dir`.
+    if src.last != path::Last::Name {
+        return Err(errno::EBUSY);
+    }
+    if dst.last != path::Last::Name {
+        return Err(if noreplace { errno::EEXIST } else { errno::EBUSY });
+    }
+    // The source leaves its directory and a name goes into the destination's,
+    // so **both** parents need write permission -- the destination either way,
+    // because replacing an existing name changes that directory too.
+    path::check_parent_writable(src_full.bytes(), path::ParentWrite::IfPresent)?;
+    path::check_parent_writable(dst_full.bytes(), path::ParentWrite::Always)?;
+    if fs_mounttable::contains_mount_point(src_full.as_cstr()) {
+        return Err(errno::EBUSY);
+    }
+    let src_stat = mount.stat(&src.path)?;
+    let dst_stat = mount.stat(&dst.path);
+    if noreplace && dst_stat.is_ok() {
+        return Err(errno::EEXIST);
+    }
+    // A trailing slash is a claim that the name is a directory: what is moved
+    // has to be one, whichever of the two it was written on. An exchange moves
+    // both, so there each name answers for itself.
+    let not_a_directory = |st: &ffi::statbuf| st.mode & S_IFMT != S_IFDIR;
+    if exchange {
+        if dst.slash && not_a_directory(&dst_stat?) {
+            return Err(errno::ENOTDIR);
+        }
+    } else if dst.slash && not_a_directory(&src_stat) {
+        return Err(errno::ENOTDIR);
+    }
+    if src.slash && not_a_directory(&src_stat) {
+        return Err(errno::ENOTDIR);
+    }
+    // Both ends: the source leaves its directory, and an existing destination is
+    // removed from its own. sticky_check answers Ok for a destination that does
+    // not exist yet, which is the common case.
+    sticky_check(src_full)?;
+    sticky_check(dst_full)
+}
+
 pub fn symlink_at(
     target: &CStr,
     at: ffi::At<'_>,
     link_name: &CStr,
 ) -> c_int {
-    let mut link = match normalize(
-        at,
-        link_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut link = match new_name(at, link_name, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -155,6 +158,14 @@ pub unsafe extern "C" fn generic_symlinkat(
 }
 
 
+/// The path of a name about to be made: free, and in a directory the caller
+/// may write.
+pub(crate) fn new_name(at: ffi::At<'_>, name: &CStr, directory: bool) -> Result<PathBuf, c_int> {
+    let entry = Entry::resolve(at, name, ffi::N_PARENT_DIR_WRITE_CREATE)?;
+    entry.free(directory)?;
+    Ok(entry.path)
+}
+
 pub fn mknod_at(
     at: ffi::At<'_>,
     name: &CStr,
@@ -169,11 +180,7 @@ pub fn mknod_at(
     if !capable(taskview::caps::CAP_MKNOD) && (is(m, S_IFBLK) || is(m, S_IFCHR)) {
         return errno::EPERM;
     }
-    let mut path = match normalize(
-        at,
-        name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut path = match new_name(at, name, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -343,11 +350,7 @@ pub fn mkdir_at(
     name: &CStr,
     mode: u16,
 ) -> c_int {
-    let mut path = match normalize(
-        at,
-        name,
-        (ffi::N_SYMLINK_FOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut path = match new_name(at, name, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -389,23 +392,17 @@ pub unsafe extern "C" fn generic_mkdirat(
 
 
 pub fn generic_rmdirat(at: ffi::At<'_>, name: &CStr) -> c_int {
-    // Before the path is normalised, because normalising is what hides it:
-    // `dir/.` becomes `dir`, and this removed `dir`. Measured -- a real arm64
-    // kernel answers EINVAL for a last component of `.`, ENOTEMPTY for `..` and
-    // EBUSY for the root, and Linux's do_rmdir checks the *parsed* last
-    // component for exactly that reason.
-    let last = path::rmdir_last_component_bytes(name.to_bytes());
-    if last < 0 {
-        return last;
-    }
-    let mut path = match normalize(
-        at,
-        name,
-        (ffi::N_SYMLINK_FOLLOW | ffi::N_PARENT_DIR_WRITE_DELETE) as c_int,
-    ) {
-        Ok(p) => p,
+    let entry = match Entry::resolve(at, name, ffi::N_PARENT_DIR_WRITE_DELETE) {
+        Ok(e) => e,
         Err(e) => return e,
     };
+    match entry.last {
+        path::Last::Name => {}
+        path::Last::Dot => return errno::EINVAL,
+        path::Last::DotDot => return errno::ENOTEMPTY,
+        path::Last::Root => return errno::EBUSY,
+    }
+    let mut path = entry.path;
     if fs_mounttable::contains_mount_point(path.as_cstr()) {
         return errno::EBUSY;
     }

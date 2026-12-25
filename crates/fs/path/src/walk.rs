@@ -135,6 +135,21 @@ pub enum ParentWrite {
     IfPresent,
 }
 
+/// What becomes of a symlink in the last place. Everything before it is always
+/// followed, because the path continues through it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AtLast {
+    /// Followed: the file the path leads to is meant.
+    Follow,
+    /// Kept: `lstat`, `O_NOFOLLOW`. A trailing slash still follows it, because
+    /// it asks for the directory there -- `lstat("l/")` reports what `l` points
+    /// at.
+    Keep,
+    /// Kept, slash or no slash, and not looked at: the call is about the name.
+    /// See `crates/fs/generic`'s `entry`.
+    Name,
+}
+
 /// The resolved path, and whether the last component existed *if the walk had
 /// to find out*. It does for a create or a delete, to decide whether the parent
 /// check applies — and `generic_openat` wants the same answer, because a file
@@ -154,7 +169,7 @@ pub fn resolve(
     at: Option<&[u8]>,
     root: &[u8],
     input: &[u8],
-    follow: bool,
+    last: AtLast,
     parent_dir_write: ParentWrite,
     scope: Scope,
 ) -> Result<Resolved> {
@@ -218,7 +233,7 @@ pub fn resolve(
     // passes. `path_probe` measured a chain of forty being ELOOP here and
     // opening there.
     for _ in 0..=SYMLOOP_MAX {
-        match walk.pass(base.as_deref(), &remaining, follow)? {
+        match walk.pass(base.as_deref(), &remaining, last)? {
             Pass::Done(out, magic) => {
                 let last_existed = check_parent_writable(&out, parent_dir_write)?;
                 return Ok(Resolved {
@@ -334,7 +349,7 @@ impl Walk<'_> {
         if self.root == b"/" { b"" } else { self.root }
     }
 
-    fn pass(&mut self, base: Option<&[u8]>, input: &[u8], follow: bool) -> Result<Pass> {
+    fn pass(&mut self, base: Option<&[u8]>, input: &[u8], last: AtLast) -> Result<Pass> {
         let root = self.root;
         let root_floor = self.floor;
         let mut out: Vec<u8> = base.map(|b| b.to_vec()).unwrap_or_default();
@@ -399,9 +414,10 @@ impl Walk<'_> {
 
             // The last component is only followed when asked; everything before
             // it always is, because a path continues through it. A trailing
-            // slash makes the last one continue too.
+            // slash makes the last one continue too, unless the call is about
+            // the name.
             let is_last = rest.is_empty();
-            if !follow && is_last && !trailing_slash {
+            if is_last && (last == AtLast::Name || last == AtLast::Keep && !trailing_slash) {
                 continue;
             }
 
@@ -660,10 +676,13 @@ fn readlink(path: &[u8], known_link: bool) -> Result<Option<Link>> {
 
 /// The directory that holds `path`, which the caller is about to change.
 ///
+/// [`resolve`] asks it for a call with one name. A rename has two, and asks
+/// once it knows they are on one mount: `EXDEV` comes before either answer.
+///
 /// A parent that does not exist is not an error here, for the same reason a
 /// missing component is not in `check_traversable`: the operation itself
 /// reports `ENOENT`, and answering `EACCES` would mask it.
-fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bool>> {
+pub fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bool>> {
     if when == ParentWrite::No {
         return Ok(None);
     }

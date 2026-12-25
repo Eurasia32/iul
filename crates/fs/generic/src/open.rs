@@ -114,21 +114,39 @@ fn open_inner(
     // the mount's open runs the symlink is already gone. Leaving it unresolved
     // makes the S_ISLNK check below return ELOOP, as Linux does.
     //
+    // O_EXCL with O_CREAT is O_NOFOLLOW too, as in Linux's `build_open_flags`:
+    // the caller asks for a file nobody has put a name at, and a symlink is a
+    // name. Followed, a dangling one planted in /tmp had the file made wherever
+    // it pointed.
+    //
+    // A create through a trailing slash asks for a regular file at a name it
+    // spells as a directory. Linux answers EISDIR whatever is there, once the
+    // directories above it have been walked.
+    //
     // `last_existed` is whether O_CREAT is about to make this. The walk already
     // looks -- that is how it decides whether the parent-directory write check
     // applies to a create -- so this reuses its answer instead of asking again.
-    let walk_flags = (if flags & ffi::O_NOFOLLOW_ as c_int != 0 {
-        ffi::N_SYMLINK_NOFOLLOW
+    let create = flags & ffi::O_CREAT_ as c_int != 0;
+    let exclusive = create && flags & ffi::O_EXCL_ as c_int != 0;
+    let as_directory = create && name.to_bytes().last() == Some(&b'/');
+    let walk_flags = if as_directory {
+        ffi::N_NAME
     } else {
-        ffi::N_SYMLINK_FOLLOW
-    }) as c_int
-        | if flags & ffi::O_CREAT_ as c_int != 0 {
-            ffi::N_PARENT_DIR_WRITE_CREATE as c_int
+        let link = if exclusive || flags & ffi::O_NOFOLLOW_ as c_int != 0 {
+            ffi::N_SYMLINK_NOFOLLOW
         } else {
-            0
+            ffi::N_SYMLINK_FOLLOW
         };
+        link | if create { ffi::N_PARENT_DIR_WRITE_CREATE } else { 0 }
+    } as c_int;
     let resolved = crate::normalize::resolve_scoped(at, name.to_bytes(), walk_flags, how.scope)
         .map_err(Errno::from_negative_or_eio)?;
+    if as_directory {
+        return Err(Errno::EISDIR);
+    }
+    if exclusive && resolved.last_existed == Some(true) {
+        return Err(Errno::EEXIST);
+    }
     if let Some(file) = &resolved.magic {
         return reopen(file, flags);
     }
@@ -142,22 +160,7 @@ fn open_inner(
     // `open("new", O_CREAT|O_RDWR, 0400)` answered EACCES *and left the file
     // behind* -- an error and a file, where Linux hands back a writable
     // descriptor.
-    let creating = flags & ffi::O_CREAT_ as c_int != 0 && resolved.last_existed == Some(false);
-
-    // A create through a trailing slash. The walk refuses one whose last
-    // component *exists* and is not a directory; this is the other half, where
-    // nothing is there and the caller has asked for a regular file at a name it
-    // spelled as a directory. Linux's `do_last`:
-    //
-    //     if (nd->last.name[nd->last.len])   /* the byte after the name */
-    //             return -EISDIR;
-    //
-    // `open("new/", O_CREAT)` used to make a regular file called `new`.
-    // Answered from the *caller's* string, because the normalised path has had
-    // the slash taken off it and this is the only thing that still knows.
-    if creating && name.to_bytes().last() == Some(&b'/') {
-        return Err(Errno::EISDIR);
-    }
+    let creating = create && resolved.last_existed == Some(false);
 
     // `OPENAT2_REGULAR`, asked of what is there before the mount opens it, so
     // that a FIFO is refused rather than waited on and a device's driver
@@ -427,11 +430,7 @@ pub fn generic_link_unnamed(fd: &ffi::fd, dst_at: ffi::At<'_>, dst_name: &CStr) 
     if !unnamed.linkable {
         return errno::ENOENT;
     }
-    let mut dst = match super::normalize(
-        dst_at,
-        dst_name,
-        (ffi::N_SYMLINK_NOFOLLOW | ffi::N_PARENT_DIR_WRITE_CREATE) as c_int,
-    ) {
+    let mut dst = match crate::ops::new_name(dst_at, dst_name, false) {
         Ok(p) => p,
         Err(e) => return e,
     };

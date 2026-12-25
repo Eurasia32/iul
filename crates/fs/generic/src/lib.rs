@@ -19,6 +19,8 @@ mod open;
 
 // The shared Rust types and constants are re-exported by kernel-taskview.
 pub use open::{O_EMPTYPATH, O_PATH_FLAGS, OpenHow, generic_link_unnamed, generic_open, generic_openat, generic_openat2};
+mod entry;
+use entry::Entry;
 mod lookup;
 pub use lookup::{
     generic_accessat, generic_fd_is_mount_root, generic_linkat, generic_statat, generic_statat_root,
@@ -51,8 +53,8 @@ pub use taskview::ffi;
 
 mod errno {
     pub use guest_errno::c_int_::{
-        EBADF, EBUSY, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENXIO, EPERM, ETXTBSY,
-        EXDEV,
+        EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, ENXIO,
+        EPERM, ETXTBSY, EXDEV,
     };
 }
 
@@ -244,14 +246,8 @@ fn sticky_check(full: &PathBuf) -> Result<(), c_int> {
     let Some(slash) = bytes.iter().rposition(|&b| b == b'/') else {
         return Ok(());
     };
-    let dir_bytes = if slash == 0 {
-        b"/".as_slice()
-    } else {
-        &bytes[..slash]
-    };
-
     let mut dir = PathBuf::new();
-    if dir.set(dir_bytes).is_err() {
+    if dir.set(&bytes[..slash]).is_err() {
         return Ok(());
     }
     let dir_mount = Mount::of(&mut dir);
