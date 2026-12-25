@@ -405,7 +405,7 @@ mod tests {
         let (x0, x1) = (slot::dest(0), slot::source(1));
         // `x0` out of `x1`: the gadget, where it reads and its immediate.
         let of = |sf: u32, opc: u32, immr: u32, imms: u32| {
-            let mut b = crate::Builder::start(0);
+            let mut b = crate::Builder::start(0, &crate::harness::EMPTY);
             bitfield(&mut b.decoder(), 0x1300_0020 | sf << 31 | opc << 29 | sf << 22 | immr << 16 | imms << 10);
             let &[gadget, ops] = b.code() else { panic!("{:x?}", b.code()) };
             assert_eq!(ops >> 40 & 0xff, x0 / 8);
@@ -497,12 +497,10 @@ mod tests {
     #[test]
     fn a_move_wide_is_a_constant_at_its_own_width() {
         let words = |insns: &[u32]| {
-            crate::harness::with_guest_memory(0, insns, || {
-                let mut b = crate::Builder::start(0);
-                // SAFETY: the harness's memory, which needs no TLB.
-                unsafe { crate::step::gen_step(&mut b, std::ptr::null_mut()) };
-                (b.code().get(1..).map(<[u64]>::to_vec).unwrap_or_default(), b.ip() / 4)
-            })
+            let page = crate::harness::page(0, insns);
+            let mut b = crate::Builder::start(0, &page);
+            crate::step::gen_step(&mut b);
+            (b.code().get(1..).map(<[u64]>::to_vec).unwrap_or_default(), b.ip() / 4)
         };
         let mov = |sf: u32, opc: u32, hw: u32, rd: u32| {
             0x1280_0000 | (sf << 31) | (opc << 29) | (hw << 21) | (0x1234 << 5) | rd
@@ -527,7 +525,7 @@ mod tests {
         assert_eq!(words(&[mov(1, 2, 0, 7), mov(0, 3, 1, 7)]), (vec![x7, 0x1234], 1), "a movk of w7 clears the rest");
         assert_eq!(words(&[mov(0, 2, 0, 7), mov(0, 3, 2, 7)]).1, 1, "and one past the end of w7 is no instruction");
         // As many as a constant has, or a program of nothing else is one instruction.
-        assert_eq!(words(&[[mov(1, 2, 0, 7)].as_slice(), &[mov(1, 3, 1, 7); 5000]].concat()).1, 4);
+        assert_eq!(words(&[[mov(1, 2, 0, 7)].as_slice(), &[mov(1, 3, 1, 7); 1000]].concat()).1, 4);
     }
 
     /// `N` selects the width for a bitfield and must agree with `sf`, and a

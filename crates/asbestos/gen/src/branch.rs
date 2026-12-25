@@ -89,14 +89,7 @@ fn branch_imm(g: &mut Gen, insn: u32) -> c_int {
         return DECODED;
     }
 
-    branch(g, target)
-}
-
-/// End the block by going on at `target`.
-fn branch(g: &mut Gen, target: u64) -> c_int {
-    g.gadget(gadget_branch);
-    g.jump_slot(target);
-    BLOCK_ENDS
+    g.go_on(target)
 }
 
 /// The words every call begins with, which `gadget_ret` finds again through the
@@ -114,7 +107,7 @@ fn bcond(g: &mut Gen, insn: u32) -> c_int {
     let target = g.orig_ip().wrapping_add(decode::branch_imm19(insn) as u64);
     // `AL` and `NV` are always taken.
     if cond >= 14 {
-        return branch(g, target);
+        return g.go_on(target);
     }
     let fallthrough = g.ip();
     g.on_condition(|i| Some(BCOND[i]), cond, &[], target, fallthrough).expect("every condition has one")
@@ -175,18 +168,14 @@ fn branch_reg(g: &mut Gen, insn: u32) -> c_int {
 mod tests {
     use super::*;
 
-    use crate::harness::with_guest_memory;
-
     const AT: u64 = 0x7fff_1234_5000;
 
     /// The words `insn` compiles to at [`AT`], and the slots of the block.
     fn compiled(insn: u32) -> (Vec<u64>, [u32; 2]) {
-        with_guest_memory(AT, &[insn], || {
-            let mut b = crate::Builder::start(AT);
-            // SAFETY: the harness's memory, which needs no TLB.
-            assert_eq!(unsafe { crate::step::gen_step(&mut b, std::ptr::null_mut()) }, BLOCK_ENDS);
-            (b.code().to_vec(), b.0.jump_ip)
-        })
+        let page = crate::harness::page(AT, &[insn]);
+        let mut b = crate::Builder::start(AT, &page);
+        assert_eq!(crate::step::gen_step(&mut b), BLOCK_ENDS);
+        (b.code().to_vec(), b.0.jump_ip)
     }
 
     /// The two slots of a conditional branch: where it goes when the gadget's own

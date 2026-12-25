@@ -143,11 +143,13 @@ pub const BLOCK_ENDS: c_int = 0;
 /// freed it by hand, and `used` recorded the doubled capacity rather than the
 /// code -- which `crates/asbestos/dispatch`'s prebuilt fault path takes as the
 /// bound of the code array, so an offset into the unwritten tail passed it.
-pub struct Builder(State);
+pub struct Builder<'p>(State<'p>);
 
 /// `struct gen_state`, which C declared until the decoder was all Rust. Its
 /// `block`, `size` and `capacity` are `code`.
-struct State {
+struct State<'p> {
+    /// The instructions of the page the block is on.
+    page: &'p ffi::CodePage,
     ip: ffi::addr_t,
     orig_ip: ffi::addr_t,
     orig_ip_extra: u64,
@@ -157,16 +159,16 @@ struct State {
     jump_ip: [u32; 2],
     block_patch_ip: u32,
     last_insn: u32,
-    tlb: *mut ffi::tlb,
     b_follow_depth: u32,
     /// The place whose value `_value` is when the next gadget starts, if there is one.
     in_value: Option<u64>,
 }
 
-impl Builder {
-    /// Start a block at `addr`.
-    pub fn start(addr: ffi::addr_t) -> Builder {
+impl<'p> Builder<'p> {
+    /// Start a block at `addr`, which is on `page`.
+    pub fn start(addr: ffi::addr_t, page: &'p ffi::CodePage) -> Builder<'p> {
         Builder(State {
+            page,
             ip: addr,
             orig_ip: 0,
             orig_ip_extra: 0,
@@ -175,14 +177,13 @@ impl Builder {
             jump_ip: [0, 0],
             block_patch_ip: 0,
             last_insn: 0,
-            tlb: std::ptr::null_mut(),
             b_follow_depth: 0,
             in_value: None,
         })
     }
 
     /// The decoder over this block.
-    pub fn decoder(&mut self) -> Gen<'_> {
+    pub fn decoder(&mut self) -> Gen<'_, 'p> {
         Gen { st: &mut self.0 }
     }
 
@@ -230,7 +231,7 @@ thread_local! {
 /// pathological one is not worth keeping.
 const SCRATCH_KEEP: usize = 16 * 1024;
 
-impl Drop for Builder {
+impl Drop for Builder<'_> {
     fn drop(&mut self) {
         let mut code = std::mem::take(&mut self.0.code);
         if code.capacity() <= SCRATCH_KEEP {
@@ -242,31 +243,24 @@ impl Drop for Builder {
 
 /// The block being built, and the cursor into the guest's instruction stream.
 /// Made by [`Builder::decoder`].
-pub struct Gen<'a> {
-    st: &'a mut State,
+pub struct Gen<'a, 'p> {
+    st: &'a mut State<'p>,
 }
 
-impl Gen<'_> {
-    fn s(&self) -> &State {
+impl<'p> Gen<'_, 'p> {
+    fn s(&self) -> &State<'p> {
         self.st
     }
-    fn m(&mut self) -> &mut State {
+    fn m(&mut self) -> &mut State<'p> {
         self.st
     }
 
     /// Start on a new instruction: record where it is, so a fault reports its
-    /// address rather than the next one's, and bind this thread's TLB so the
-    /// peepholes can read ahead.
-    ///
-    /// # Safety
-    /// `tlb` is this thread's, live for as long as this decoder reads through
-    /// it -- [`Gen::peek`] does. It was a safe function storing a raw pointer
-    /// another safe function dereferenced until 2026-10-16.
-    pub unsafe fn begin(&mut self, tlb: *mut ffi::tlb) {
+    /// address rather than the next one's.
+    pub fn begin(&mut self) {
         let st = self.m();
         st.orig_ip = st.ip;
         st.orig_ip_extra = 0;
-        st.tlb = tlb;
     }
 
     /// Record the word being compiled. `asbestos/asbestos.c` reads it when a
@@ -409,23 +403,32 @@ impl Gen<'_> {
         BLOCK_ENDS
     }
 
+    /// End the block by going on at `target`.
+    pub fn go_on(&mut self, target: u64) -> c_int {
+        self.gadget(gadgets::gadget_branch);
+        self.jump_slot(target);
+        BLOCK_ENDS
+    }
+
     /// An instruction this decoder does not know. Ends the block.
     pub fn undefined(&mut self) -> c_int {
         self.interrupt(ffi::INT_UNDEFINED as c_int);
         BLOCK_ENDS
     }
 
-    /// The next instruction word, without consuming it. `None` if it is not
-    /// readable, which is a block that ends at a page boundary.
+    /// The next instruction word, without consuming it. `None` if it is on another
+    /// page, where another block begins.
     pub fn peek(&self) -> Option<u32> {
         self.peek_at(self.ip())
     }
 
     /// The word at `addr`, for a peephole looking two instructions ahead.
-    ///
     pub fn peek_at(&self, addr: u64) -> Option<u32> {
-        // SAFETY: `begin`'s contract: the TLB is this thread's.
-        unsafe { fetch(self.s().tlb, addr) }
+        let st = self.s();
+        (addr >> ffi::PAGE_BITS == st.addr >> ffi::PAGE_BITS).then(|| {
+            let word = &st.page[(addr % ffi::PAGE_SIZE as u64) as usize / 4];
+            u32::from_le(word.load(std::sync::atomic::Ordering::Relaxed))
+        })
     }
 
     /// A place the block can go on to: `target`, marked as a guest address by
@@ -483,7 +486,6 @@ impl Gen<'_> {
     /// would put the block's code in a page the invalidation index does not
     /// know it touches, so a write there would not throw the block away.
     pub fn follow(&mut self, target: u64, limit: u32) -> bool {
-        // SAFETY: the builder's own block, whose header `start` wrote.
         let block_page = self.s().addr >> 12;
         if target >> 12 != block_page
             || target <= self.orig_ip()
@@ -522,48 +524,6 @@ unsafe fn loads_first(_gadget: u64) -> bool {
     true
 }
 
-/// An instruction word read through the software TLB, which is
-/// `crates/emu/tlb`'s.
-///
-/// A thin wrapper rather than a direct call, because the `#[cfg(test)]` twin
-/// below is what lets a decoder test give the block its own memory. It was an
-/// `unsafe extern "C"` declaration until 2026-09-05; the C ABI is gone and the
-/// shape it made possible is not.
-///
-/// # Safety
-/// `tlb` is this thread's.
-#[cfg(not(test))]
-unsafe fn fetch(tlb: *mut ffi::tlb, addr: u64) -> Option<u32> {
-    unsafe { emu_tlb::access::Tlb::new(tlb) }.read_array(addr).map(u32::from_le_bytes)
-}
-
-/// The stand-in a test binary links instead, in the shape `gadgets!` already
-/// uses for the 742 gadget symbols.
-///
-/// It answers **not readable** by default, which is what a block ending at a
-/// page boundary looks like: `peek` gives `None` and no peephole fuses. That is
-/// what a test of a class decoder wants — one instruction in, one decision out —
-/// and without it a test could not link at all, which is why `dpimm::decode` had
-/// no test before.
-///
-/// A test that needs a *block* rather than an instruction gives it memory with
-/// [`harness::with_guest_memory`]. Defaulting to empty rather than to zeroes
-/// matters: a page of zeroes decodes as `udf #0`, which ends the block, so the
-/// two are not interchangeable.
-///
-/// # Safety
-/// None: `unsafe` only to match the real one's signature.
-#[cfg(test)]
-unsafe fn fetch(_tlb: *mut ffi::tlb, addr: u64) -> Option<u32> {
-    harness::GUEST.with(|g| {
-        let g = g.borrow();
-        let (base, bytes) = g.as_ref()?;
-        let at = addr.checked_sub(*base)? as usize;
-        let word = bytes.get(at..at + 4)?;
-        Some(u32::from_le_bytes(word.try_into().expect("four bytes")))
-    })
-}
-
 /* The five class decoders were `extern "C"` here while `asbestos/gen.c` still
  * held `gen_step` and dispatched to them one at a time. It does not: `gen_step`
  * is `step.rs` and calls them as Rust, so the four exports went with the C. */
@@ -586,32 +546,28 @@ unsafe fn fetch(_tlb: *mut ffi::tlb, addr: u64) -> Option<u32> {
 #[cfg(test)]
 pub(crate) mod harness {
     use super::*;
-    use std::cell::RefCell;
+    use std::sync::atomic::AtomicU32;
 
-    thread_local! {
-        /// The bytes `fetch` serves, and the guest address they start at.
-        pub(crate) static GUEST: RefCell<Option<(u64, Vec<u8>)>> = const { RefCell::new(None) };
-    }
+    /// A page of zeroes, for a test that hands a decoder its instruction: no peephole
+    /// takes a zero for the one it looks for.
+    pub(crate) static EMPTY: ffi::CodePage = [const { AtomicU32::new(0) }; _];
 
-    /// Run `f` with `words` readable at `base`, and nothing else readable.
-    ///
-    /// For a test that needs a whole *block*: without it the decoder cannot read
-    /// a second instruction, so every block is one instruction long.
-    pub(crate) fn with_guest_memory<R>(base: u64, words: &[u32], f: impl FnOnce() -> R) -> R {
-        let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        GUEST.with(|g| *g.borrow_mut() = Some((base, bytes)));
-        let out = f();
-        GUEST.with(|g| *g.borrow_mut() = None);
-        out
+    /// The page `at` is on, with `words` there and zeroes around them.
+    pub(crate) fn page(at: u64, words: &[u32]) -> Box<ffi::CodePage> {
+        let page = Box::new([const { AtomicU32::new(0) }; _]);
+        for (to, &word) in page[at as usize % ffi::PAGE_SIZE as usize / 4..].iter().zip(words) {
+            to.store(word.to_le(), std::sync::atomic::Ordering::Relaxed);
+        }
+        page
     }
 
     pub(crate) struct Decoder {
-        b: crate::Builder,
+        b: crate::Builder<'static>,
     }
 
     impl Decoder {
         pub(crate) fn new() -> Decoder {
-            Decoder { b: crate::Builder::start(0) }
+            Decoder { b: crate::Builder::start(0, &EMPTY) }
         }
 
         /// Hand `insn` to `f` and answer whether it was **decoded** — that is,

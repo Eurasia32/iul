@@ -74,7 +74,7 @@ mod lifecycle;
 pub use lifecycle::{mem_destroy, mem_init};
 
 mod mmu;
-pub use mmu::{mmu_code_page_intact, mmu_mark_code_page};
+pub use mmu::mmu_mark_code_page;
 
 mod mapping;
 

@@ -163,6 +163,19 @@ impl Tlb<'_> {
         (!p.is_null()).then(|| p.cast())
     }
 
+    /// The instructions of the page `addr` is on, or `None` if the guest may not read
+    /// them.
+    ///
+    /// # Safety
+    /// The calling thread keeps the lock on the address space that it holds for as long
+    /// as it has the answer: an access that has to map a page gives it up for that, so
+    /// there is none until then.
+    pub unsafe fn code_page<'p>(self, addr: u64) -> Option<&'p ffi::CodePage> {
+        // SAFETY: a page of guest memory, mapped for as long as the lock is held, and
+        // aligned as one. Other threads may write it, which the atomics are for.
+        self.read_ptr(page_base(addr)).map(|p| unsafe { &*p.cast::<ffi::CodePage>() })
+    }
+
     /// A host pointer to write `addr` through, resolving a miss.
     pub(crate) fn write_ptr(self, addr: u64) -> Option<*mut u8> {
         if let Some(p) = self.cached(addr, true) {

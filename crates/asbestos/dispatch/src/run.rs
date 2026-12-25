@@ -6,65 +6,6 @@ fn page_of(addr: u64) -> ffi::page_t {
     addr >> PAGE_BITS
 }
 
-/// The address space, as the W^X protocol sees it: a page can be marked as
-/// holding code, the mark can be checked, and `changes` is the sequence.
-struct Pages(*mut ffi::mmu);
-
-impl compile::CodePages for Pages {
-    fn mark(&self, page: ffi::page_t) -> c_int {
-        unsafe { pagetable::mmu_mark_code_page(self.0, page) }
-    }
-    fn intact(&self, page: ffi::page_t) -> bool {
-        unsafe { pagetable::mmu_code_page_intact(self.0, page) }
-    }
-    fn generation(&self) -> u64 {
-        unsafe { (*self.0).changes.load(Ordering::Acquire) }
-    }
-}
-
-/// A compiled block, as the protocol sees it: the page its last instruction is
-/// on, which is what decides whether a second page needs covering.
-struct Fresh(std::ptr::NonNull<Block>);
-
-impl compile::Compiled for Fresh {
-    fn end_page(&self) -> ffi::page_t {
-        page_of(unsafe { (*self.0.as_ptr()).end_addr() })
-    }
-}
-
-/// Compile the block at `ip` under the W^X seqlock. See [`compile`].
-///
-/// `_cache` is the proof the cache lock is held, which freeing a discarded
-/// block's chain links asks for.
-///
-/// # Safety
-/// `tlb` is live.
-unsafe fn compile_protected(
-    asbestos: &Asbestos,
-    _cache: &mut asbestos_blockcache::Cache,
-    ip: u64,
-    tlb: *mut Tlb,
-) -> *mut Block {
-    let pages = Pages(asbestos.mmu);
-    let counters = compile::Counters {
-        marks: &ST_WX_MARKS,
-        retries: &ST_WX_RETRIES,
-        giveups: &ST_WX_GIVEUPS,
-    };
-    let block = compile::compile_protected(
-        &pages,
-        page_of(ip),
-        &counters,
-        || {
-            let b = unsafe { asbestos_gen::compile::compile_raw(ip, tlb) };
-            std::ptr::NonNull::new(b).map(Fresh)
-        },
-        // SAFETY: a block no index ever held, under the cache lock.
-        |b| unsafe { asbestos_blockcache::chain::free_orphan(b.0.as_ptr()) },
-    );
-    block.map_or(std::ptr::null_mut(), |b| b.0.as_ptr())
-}
-
 /// The two block counts that end a quantum, and why there are two.
 ///
 /// With nobody waiting for the address space, letting go costs a lock release
@@ -327,10 +268,14 @@ impl<'a> Run<'a> {
         unsafe { quantum_over((*self.cpu).mmu, self.cycle(), since) }
     }
 
-    /// Whether there is an instruction to read at `ip`.
-    fn fetchable(&self, ip: u64) -> bool {
+    /// The page of instructions `ip` is on, if the guest may read it.
+    ///
+    /// # Safety
+    /// `emu_tlb::access::Tlb::code_page`'s: nothing maps a page while the answer is used.
+    unsafe fn code_page<'p>(&self, ip: u64) -> Option<&'p ffi::CodePage> {
         // SAFETY: this thread's TLB, and it is in the address space: `new`'s contract.
-        unsafe { emu_tlb::access::Tlb::new(self.tlb) }.read_array::<4>(ip).is_some()
+        // The rest is the caller's.
+        unsafe { emu_tlb::access::Tlb::new(self.tlb).code_page(ip) }
     }
 
     /// A fault with no address, recorded in the frame for `handle_interrupt`.
@@ -411,6 +356,14 @@ impl<'a> Run<'a> {
         self.leave(INT_GPF)
     }
 
+    /// The same for a pc between two instructions, which is `SIGBUS`: one was read across
+    /// them until 2026-12-26, and run.
+    fn leave_on_misaligned_pc(self, pc: u64) -> c_int {
+        // SAFETY: `new`'s contract.
+        unsafe { (*self.frame).cpu.segfault_was_align = true };
+        self.leave_on_bad_pc(pc, pc)
+    }
+
     fn count(&self, counter: &AtomicU64) {
         if self.counting {
             counter.fetch_add(1, Ordering::Relaxed);
@@ -444,9 +397,10 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     // Before the lock, because a page that is only promised is mapped here: that
     // takes the address space's lock for writing, which waits for every other thread
     // in it, and one of those may be waiting for this one.
-    if !run.fetchable(ip) {
+    // SAFETY: what follows reads the page and maps none.
+    let Some(page) = (unsafe { run.code_page(ip) }) else {
         return std::ptr::null_mut();
-    }
+    };
 
     // One release however many ways out: the compile failure below used to
     // write its own, four lines from the other.
@@ -455,11 +409,16 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     if block.is_null() {
         // Until the block is in the index, or there is not going to be one.
         let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
-        // SAFETY: the TLB is this thread's (`Run::new`).
-        block = unsafe { compile_protected(run.asbestos, &mut cache, ip, run.tlb) };
-        if block.is_null() {
-            return std::ptr::null_mut();
+        // Marked before it is read, so that what is stored to it from now on is seen: see
+        // `asbestos_blockcache`. It is mapped, or there would not have been a page.
+        // SAFETY: the address space this thread is in, whose lock it holds for the quantum.
+        if unsafe { pagetable::mmu_mark_code_page(run.asbestos.mmu, page_of(ip)) } > 0 {
+            ST_WX_MARKS.fetch_add(1, Ordering::Relaxed);
         }
+        let Some(fresh) = asbestos_gen::compile::compile(ip, page) else {
+            return std::ptr::null_mut();
+        };
+        block = fresh.as_ptr();
         // SAFETY: just compiled, owned by nothing else.
         unsafe { cache.insert(block) };
         run.count(&ST_BLOCK_COMPILE);
@@ -594,6 +553,11 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
         // the callee has now returned.
         if ip == ffi::PREBUILT_SENTINEL {
             return run.leave(INT_PREBUILT_RET);
+        }
+
+        // An instruction is four bytes, and where four of them begin.
+        if !ip.is_multiple_of(4) {
+            return run.leave_on_misaligned_pc(ip);
         }
 
         // Symbol-level offload, if an embedder registered anything. Lossless:

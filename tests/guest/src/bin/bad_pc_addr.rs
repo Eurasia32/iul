@@ -119,6 +119,11 @@ fn load_fault_address(addr: u64) -> Option<u64> {
 fn main() {
     let mut h = Harness::new();
     h.group("bad-pc");
+    // Two bytes into code that is there: the CPU has no instruction to run at one, and
+    // the interpreter read the four bytes across two of them.
+    let between = returns_seven as *const () as u64 + 2;
+    let got = fault_address(between);
+    check!(h, got == Some(between), "a pc between two instructions: si_addr {got:#x?}");
     let tagged = 0x0001_0000_0000_4000u64;
     let got = fault_address(tagged);
     check!(h, got == Some(tagged), "a non-canonical pc: si_addr {got:#x?}");

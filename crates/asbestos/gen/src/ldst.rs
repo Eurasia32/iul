@@ -240,7 +240,7 @@ impl Moved {
     }
 }
 
-impl Gen<'_> {
+impl Gen<'_, '_> {
     /// An access at `rn + offset`. `at` is where it is a base, and what is there
     /// is written back in the modes that do.
     fn access_at(&mut self, access: &Access, mode: Mode, at: u64, offset: i64, moved: Moved) {

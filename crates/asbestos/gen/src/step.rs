@@ -10,7 +10,7 @@
 //! of it. Deleted rather than moved, the way `cpu_single_step` was.
 
 use crate::classify::{Class, classify};
-use crate::{DECODED, ffi};
+use crate::DECODED;
 use std::ffi::c_int;
 
 /// Compile one instruction into the block.
@@ -18,25 +18,19 @@ use std::ffi::c_int;
 /// Answers 1 to keep going and 0 to end the block, which is what `gen_step`'s
 /// caller in `asbestos/asbestos.c` treats as `continue` and `stop`.
 ///
-/// # Safety
-/// `tlb` is this thread's.
 /// Not `#[unsafe(no_mangle)]` since 2026-09-06, for the reason
 /// `tools/dead-exports.py` now reports: no C source or assembly names it,
 /// no `ffi::` reaches it, and no header the embedder example compiles
 /// against declares it. An export nobody can reach is an optimisation
 /// barrier, and this one is on the block-compile path.
-pub unsafe fn gen_step(b: &mut crate::Builder, tlb: *mut ffi::tlb) -> c_int {
+pub fn gen_step(b: &mut crate::Builder) -> c_int {
     let mut g = b.decoder();
-    // SAFETY: the caller's contract.
-    unsafe { g.begin(tlb) };
+    g.begin();
 
     let Some(insn) = g.peek() else {
-        // The instruction is not readable, which is a block that ran off the
-        // end of a mapping. The guest gets the fault at that address, and from the
-        // dispatch loop: this block is thrown away with *its* page, and not when
-        // there is something to read on the next. Until 2026-12-26 the fault was
-        // compiled into it.
-        return g.exit();
+        // Past the end of the page, where another block begins.
+        let next = g.ip();
+        return g.go_on(next);
     };
     g.consume(1);
     g.set_last_insn(insn);

@@ -52,11 +52,11 @@ pub(super) unsafe fn name_the_faulting_instruction(frame: *mut Frame, tlb: *mut 
     }
     let (pc, used) = unsafe { ((*block).addr, (*block).used()) };
     let offset = cursor.wrapping_sub(Block::code(block) as u64) as usize / size_of::<u64>();
-    let at = if (1..used).contains(&offset) {
-        unsafe { asbestos_gen::compile::guest_pc_at_offset(pc, tlb, offset) }
-    } else {
-        None
-    };
+    // SAFETY: this thread's TLB, between two blocks; what has the page maps none.
+    let page = unsafe { emu_tlb::access::Tlb::new(tlb).code_page(pc) };
+    let at = page
+        .filter(|_| (1..used).contains(&offset))
+        .and_then(|page| asbestos_gen::compile::guest_pc_at_offset(pc, page, offset));
     // The block's start is the next best answer.
     unsafe { (*frame).cpu.pc = at.filter(|&at| at >= pc).unwrap_or(pc) };
 }

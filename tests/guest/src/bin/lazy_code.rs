@@ -12,13 +12,19 @@
 //!   the page before, which did not change at all: the first call was right, for it came
 //!   back from the handler to the second page, and the next one faulted.
 //!
+//! - `reserved`: the code runs into a page of a reservation that nothing has touched, which
+//!   is mapped by being read. The compiler read it while it held the lock on the blocks, and
+//!   mapping it waits for every other thread that is running, any of which may be waiting
+//!   for that lock: the program stopped for good.
+//!
 //! The handler has no `IC IVAU` to do. Linux makes the caches agree when it maps a page
 //! that may be executed.
 
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 use guest_tests::{Harness, check};
-use libc::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
+use libc::{MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
 
 const PAGE: usize = 4096;
 const NOP: u32 = 0xd503_201f;
@@ -90,12 +96,20 @@ fn in_child(handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void)
             sa.sa_sigaction = handler as *const () as usize;
             sa.sa_flags = libc::SA_SIGINFO;
             libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGILL, &sa, std::ptr::null_mut());
             let p = libc::mmap(std::ptr::null_mut(), 2 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             libc::munmap(p, 2 * PAGE);
             libc::_exit(f(p as usize));
         }
         let mut status = 0;
-        libc::waitpid(pid, &mut status, 0);
+        let start = Instant::now();
+        while libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 {
+            if start.elapsed() > Duration::from_secs(60) {
+                libc::kill(pid, libc::SIGKILL);
+                return 102;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { -libc::WTERMSIG(status) }
     }
 }
@@ -147,14 +161,70 @@ fn runs_on(at: usize) -> i32 {
     answer(&[(first, 10), (faults, 1), (second, 10), (after, 1), (third, 11), (fourth, 12), (FAULTS.load(SeqCst), 2)])
 }
 
+/// The zeroes of the page that was mapped are no instruction, and the call is over.
+extern "C" fn return_from_it(_s: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    // SAFETY: the kernel's, of this signal.
+    let m = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext };
+    if m.pc as usize != AT.load(SeqCst) {
+        // SAFETY: may be called here.
+        unsafe { libc::_exit(103) };
+    }
+    (m.pc, m.regs[0]) = (m.regs[30], 42);
+}
+
+/// Write `code` at `at`, as a JIT does.
+fn publish(at: usize, code: &[u32]) {
+    // SAFETY: a page that may be written and executed.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u32, code.len());
+        std::arch::asm!("dc cvau, {p}", "dsb ish", "ic ivau, {p}", "dsb ish", "isb", p = in(reg) at);
+    }
+}
+
+fn reserved(_: usize) -> i32 {
+    const RWX: i32 = PROT_READ | PROT_WRITE | PROT_EXEC;
+    static OVER: AtomicBool = AtomicBool::new(false);
+    // Large enough for nothing of it to be mapped before it is touched.
+    // SAFETY: a mapping of its own.
+    let at = unsafe { libc::mmap(std::ptr::null_mut(), 512 << 20, RWX, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) };
+    assert_ne!(at, libc::MAP_FAILED);
+    let at = at as usize;
+    let others: Vec<_> = (0..3u16)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let mine = at + (400 << 20) + i as usize * PAGE;
+                let mut right = true;
+                while !OVER.load(SeqCst) {
+                    publish(mine, &returns(i));
+                    right &= call(mine) == i as i32;
+                }
+                right
+            })
+        })
+        .collect();
+    let mut wrong = 0;
+    for i in 0..500 {
+        let entry = at + 2 * i * PAGE + PAGE - 8;
+        AT.store(entry + 8, SeqCst);
+        publish(entry, &[NOP, NOP]);
+        wrong += (call(entry) != 42) as i32;
+    }
+    OVER.store(true, SeqCst);
+    answer(&[(wrong, 0), (others.into_iter().map(|t| t.join().unwrap() as i32).sum(), 3)])
+}
+
 fn main() {
     let mut t = Harness::new();
-    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 3] =
-        [("unmapped", map_it, unmapped), ("prot-none", let_it_be_read, prot_none), ("runs-on", map_it, runs_on)];
+    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 4] = [
+        ("unmapped", map_it, unmapped),
+        ("prot-none", let_it_be_read, prot_none),
+        ("runs-on", map_it, runs_on),
+        ("reserved", return_from_it, reserved),
+    ];
     for (name, handler, case) in cases {
         t.group(name);
         let r = in_child(handler, case);
-        check!(t, r == 0, "answered {r}: the step that went wrong, 100 for a fault that keeps coming, or minus a signal");
+        check!(t, r == 0, "answered {r}: the step that went wrong, 100 for a fault that keeps coming, 102 for no end, or minus a signal");
     }
     std::process::exit(t.finish());
 }

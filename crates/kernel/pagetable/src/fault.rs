@@ -400,10 +400,6 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
                 ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
                 held.changed();
             });
-            // Order the bump before the caller's store: a compiling thread that
-            // observes the torn bytes must also observe the bump when it
-            // verifies.
-            std::sync::atomic::fence(Ordering::SeqCst);
         }
 
         if entry.flags() & ffi::P_COW == 0 {
