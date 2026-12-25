@@ -171,13 +171,13 @@ fn xar_by_zero_is_a_plain_xor() {
 
 #[test]
 fn sm3_and_sm4_match_the_hardware() {
-    // Measured on the emulator rather than the CPU: Apple Silicon implements
-    // neither FEAT_SM3 nor FEAT_SM4, so `crypto_probe` prints "no FEAT_SM3"
-    // there. These pin what the C did, so the port is checked even though the
-    // behaviour itself is not.
+    // Apple Silicon implements neither FEAT_SM3 nor FEAT_SM4, so `crypto_probe`
+    // prints "no FEAT_SM3" there. SM3's is the definition worked out by hand, and
+    // what qemu answers; it pinned what the C did until 2026-12-26, which was wrong
+    // in the last word. SM4's is what the C did, and qemu agrees with that one.
     assert_eq!(
         sm::sm3partw1(ABCD, [5, 6, 7, 8], [9, 10, 11, 12]),
-        [0xf4f1b0b5, 0x3df8387e, 0x8a0c4ec9, 0xdd5fbf35]
+        [0xf4f1b0b5, 0x3df8387e, 0x8a0c4ec9, 0x9c0ffe65]
     );
     assert_eq!(
         sm::sm4e(ABCD, [5, 6, 7, 8]),
