@@ -10,7 +10,7 @@
 use asbestos_gadgets as _;
 use iul as _;
 
-use fs_fake::{fakefs, fakefs_bind_mount};
+use fs_fake::{fakefs, fakefs_bind_mount, fakefs_bind_unmount};
 use guest_errno::c_int_::ENOENT;
 use std::ffi::{CStr, CString, c_int};
 use taskview::ffi;
@@ -53,6 +53,13 @@ fn a_walk_asks_the_host_only_about_what_is_the_hosts() {
     assert_eq!(stat(c"/d").err(), Some(ENOENT));
     assert_eq!(walk(c"/d").map(of), Ok((ffi::S_IFDIR | 0o711, 1000, 0)));
 
+    // Such a name is free: what makes one is told that it is there only if it is.
+    assert_eq!(fs_generic::mkdir_at(PWD, c"/d", 0o700), 0);
+    assert_eq!(stat(c"/d").map(|s| s.mode), Ok(ffi::S_IFDIR | 0o700));
+    let create = (ffi::O_CREAT_ | ffi::O_WRONLY_) as c_int;
+    std::fs::remove_file(root.join("data/l")).unwrap();
+    drop(fs_generic::generic_openat(PWD, c"/l", create, 0o600).unwrap_or_else(|e| panic!("{}", e.as_c_int())));
+
     // And what a directory that is open is called, for as long as it is.
     let called = |fd: &ffi::fd| {
         let mut buf = [0u8; 256];
@@ -78,8 +85,26 @@ fn a_walk_asks_the_host_only_about_what_is_the_hosts() {
     // SAFETY: two NUL-terminated paths.
     assert_eq!(unsafe { fakefs_bind_mount(c"/m".as_ptr(), host.as_ptr(), false) }, 0);
     assert!(walk(c"/m/in").is_ok());
+    let jail = open(c"/m");
     std::fs::remove_dir(bound.join("in")).unwrap();
     assert_eq!(walk(c"/m/in").err(), Some(ENOENT));
+
+    // A task whose root is there has no place to be while the mount is gone, and has its
+    // root again when it is back.
+    let root_of = |fs: &fsinfo::FsInfo| {
+        let mut buf = [0u8; 256];
+        assert_eq!(fs_generic::normalize::root_path_of(&fs.bases(), &mut buf), 0);
+        (String::from_utf8(ffi::path_bytes(&buf).to_vec()).unwrap(), fs.bases().root_is_top)
+    };
+    let of_task = |f: &dyn Fn(&fsinfo::FsInfo) -> (String, bool)| taskview::with_current_fs(f).unwrap();
+    assert_eq!(of_task(&root_of), ("/".into(), true));
+    taskview::with_current_fs(|fs| fs.chroot(jail)).unwrap();
+    assert_eq!(of_task(&root_of), ("/m".into(), false));
+    // SAFETY: NUL-terminated paths.
+    assert_eq!(unsafe { fakefs_bind_unmount(c"/m".as_ptr()) }, 0);
+    assert!(!of_task(&root_of).1);
+    assert_eq!(unsafe { fakefs_bind_mount(c"/m".as_ptr(), host.as_ptr(), false) }, 0);
+    assert_eq!(of_task(&root_of), ("/m".into(), false));
 
     let _ = std::fs::remove_dir_all(&base);
 }

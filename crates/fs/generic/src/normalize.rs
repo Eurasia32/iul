@@ -156,10 +156,18 @@ pub fn root_path_of(bases: &fsinfo::Bases, buf: &mut [u8]) -> c_int {
         return ffi::fill_path(buf, b"/");
     };
     let err = crate::generic_getpath(root, buf);
-    if err >= 0 && ffi::path_bytes(buf) == b"/" {
+    if err >= 0 && ffi::path_bytes(buf) == b"/" && is_top(root) {
         taskview::with_current_fs(|fs| fs.root_is_top(root));
     }
     err
+}
+
+/// Whether `root` is the root of the mount at `/`. "/" is also what a filesystem answers
+/// for a directory that it cannot place, which is one behind a bind mount that the embedder
+/// has taken away and may put back; a task confined there is not to be let out for good.
+fn is_top(root: &ffi::fd) -> bool {
+    root.mount().is_some_and(|mount| mount.point.is_empty())
+        && fs_fdobj::fd_fstat(root).is_ok_and(|st| crate::generic_fd_is_mount_root(root, &st))
 }
 
 /// A normalised path is a sequence of `/name`: no empty component and no

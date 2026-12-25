@@ -439,14 +439,21 @@ impl Walk<'_> {
             // A mount that cannot answer — no `stat` operation, or a name that
             // is not there — falls through to what this did before, so nothing
             // that depended on the old order changes.
-            let answer = lstat_component(&out);
-            let component_stat = answer.as_ref().and_then(|a| a.as_ref().ok()).copied();
-            let maybe_link = match &component_stat {
-                Some(st) => st.mode & S_IFMT == ffi::S_IFLNK,
-                None => true,
+            let mut answer = lstat_component(&out);
+            let is_link = answer.as_ref().and_then(|a| a.as_ref().ok()).map(|st| st.mode & S_IFMT == ffi::S_IFLNK);
+            let link = match is_link {
+                Some(false) => None,
+                _ => match readlink(&out, is_link.is_some()) {
+                    // Known to the mount, and gone when it is read: removed in between, or
+                    // a row of `meta.db` whose host file is missing. It is not there.
+                    Err(ENOENT) if is_link.is_some() => {
+                        answer = Some(Err(ENOENT));
+                        None
+                    }
+                    read => read?,
+                },
             };
-            let known_link = component_stat.is_some();
-            let link = if maybe_link { readlink(&out, known_link)? } else { None };
+            let component_stat = answer.as_ref().and_then(|a| a.as_ref().ok()).copied();
             if link.is_some() && self.scope.no_symlinks {
                 // Before anything else is asked of the link, as Linux's
                 // `pick_link` does: a dangling one is `ELOOP` too.
@@ -604,13 +611,16 @@ fn split_component(path: &[u8]) -> (&[u8], &[u8]) {
     (component, tail)
 }
 
+/// What [`ffi::FsOps::stat`] answers.
+type Answer = Option<std::result::Result<ffi::statbuf, c_int>>;
+
 /// What the mount says `path` is, without following it.
 ///
 /// `None` when the mount has no `stat` operation, which is not an error at this
 /// point: the caller falls back to asking the old way. `Some(Err)` is a name
 /// the mount looked for and did not find, which the caller needs to tell apart
 /// for a component the path continues through.
-fn lstat_component(path: &[u8]) -> Option<std::result::Result<ffi::statbuf, c_int>> {
+fn lstat_component(path: &[u8]) -> Answer {
     with_mount(path, |mount, trimmed| Ok(mount.fs.and_then(|fs| fs.stat_on_the_way(mount, trimmed))))
         .ok()
         .flatten()
@@ -709,7 +719,10 @@ pub fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bo
     // answers it first and the ordering is observable -- see [`ParentWrite`].
     let mut existed = None;
     if when != ParentWrite::Always {
-        let exists = stat_of(path).is_some();
+        // Of the filesystem and not of what it remembers of the name: a create that is
+        // told "taken" of a name that `stat` and `unlink` do not find could never be made.
+        // It is one question more only for a name that is there.
+        let exists = stat_of(path, |fs, mount, name| fs.stat(mount, name)).is_some();
         existed = Some(exists);
         if exists != (when == ParentWrite::IfPresent) {
             return Ok(existed);
@@ -718,7 +731,7 @@ pub fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bo
     if when == ParentWrite::IfMissing {
         writable()?;
     }
-    let Some(stat) = stat_of(parent) else {
+    let Some(stat) = stat_of(parent, |fs, mount, name| fs.stat_on_the_way(mount, name)) else {
         // A parent that is not there is not an error here, for the same reason
         // a missing component is not in `check_traversable`: the operation
         // itself reports ENOENT, and answering EACCES would mask it.
@@ -733,12 +746,12 @@ pub fn check_parent_writable(path: &[u8], when: ParentWrite) -> Result<Option<bo
     Ok(existed)
 }
 
-/// The mount's `stat` for an already-normalised absolute path, or `None` if
+/// What the mount answers `ask` for an already-normalised absolute path, or `None` if
 /// there is no such name or the mount cannot answer.
-fn stat_of(path: &[u8]) -> Option<ffi::statbuf> {
+fn stat_of(path: &[u8], ask: impl FnOnce(&dyn ffi::FsOps, &ffi::mount, &CStr) -> Answer) -> Option<ffi::statbuf> {
     with_mount(path, |mount, trimmed| {
         // As `lstat_component`: neither way of not answering is an error.
-        let answer = mount.fs.and_then(|fs| fs.stat_on_the_way(mount, trimmed));
+        let answer = mount.fs.and_then(|fs| ask(fs, mount, trimmed));
         Ok(answer.and_then(std::result::Result::ok))
     })
     // No mount for it is the same answer as no such name: the operation
