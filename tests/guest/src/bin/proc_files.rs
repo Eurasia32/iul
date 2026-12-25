@@ -40,15 +40,21 @@ fn main() {
     check!(h, parts.len() == 2, "two fields: {uptime:?}");
     if parts.len() == 2 {
         check!(h, parts[0] > 0.0, "the first is how long we have been up: {}", parts[0]);
-        // The second is idle time summed over every processor, so on anything
-        // with more than one it is larger -- often several times. Reporting the
-        // uptime twice is what a kernel that has not implemented it does, and
-        // anything computing an idle fraction from the pair then sees 100%.
-        check!(h, parts[1] > parts[0],
-            "the second is idle time over all processors, so it is larger: {} vs {}",
-            parts[1], parts[0]);
+        // The second is idle time summed over every processor, which is
+        // `/proc/stat`'s idle column in seconds. Reporting the uptime twice is
+        // what a kernel that has not implemented it does, and anything
+        // computing an idle fraction from the pair then sees 100%.
+        //
+        // This asked for more idle time than uptime until 2026-12-25, which a
+        // machine that has been busy since it started does not have.
+        let stat = read("/proc/stat");
+        let idle = stat.lines().find(|l| l.starts_with("cpu "))
+            .and_then(|l| fields(l).get(3).copied()).unwrap_or(0) as f64 / 100.0;
+        check!(h, (parts[1] - idle).abs() <= 1.0,
+            "the second is /proc/stat's idle time over all processors: {} vs {idle}", parts[1]);
+        check!(h, (parts[1] - parts[0]).abs() > 0.01, "and not the uptime again: {uptime:?}");
     } else {
-        for _ in 0..2 {
+        for _ in 0..3 {
             check!(h, false, "two fields");
         }
     }
