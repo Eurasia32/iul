@@ -478,6 +478,9 @@ impl PtEntry {
     /// the write side. What the others did with the page is over: each let its
     /// entry go under its own space's write lock, with no thread of that space
     /// inside it, and the count carries that here.
+    ///
+    /// **`false` holds for no time at all**: the others let go under their own
+    /// locks. So ask once, and do what the answer was.
     pub(crate) fn only_owner(&self) -> bool {
         self.private_memory() && self.data.as_ref().is_some_and(|d| d.single(self.offset))
     }

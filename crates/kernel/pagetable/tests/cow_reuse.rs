@@ -12,6 +12,7 @@
 
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use pagetable::memlock::{Held, ReadGuard, WriteGuard};
 use taskview::ffi;
@@ -222,4 +223,51 @@ fn a_fork_racing_stores_is_still_a_snapshot() {
         }
         stop.store(true, Ordering::Relaxed);
     });
+}
+
+/// `MADV_DONTNEED` while the other side of a fork is on its way out: it exits,
+/// or calls `execve`, or copies the pages by storing to them, and each lets go
+/// of them one at a time under its own lock. Whatever the discard finds of that,
+/// the pages read zero in the end.
+///
+/// What this side has alone was zeroed first and what is shared replaced after,
+/// with the question asked again in between, so a page let go of in that moment
+/// was neither. `crate::discard`'s own test makes the moment; this looks for
+/// any other, for a second.
+#[test]
+fn a_discard_racing_the_other_side_letting_go_leaves_nothing() {
+    const FIRST: u64 = 0x1000;
+    const PAGES: u64 = 1024;
+    let parent = Mem::new();
+    parent.write().map_nothing(FIRST, PAGES, RW).unwrap();
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut round = 0;
+    while Instant::now() < until {
+        (0..PAGES).for_each(|i| parent.store(FIRST + i, 0xdead));
+        let child = parent.fork(FIRST, PAGES);
+        let go = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !go.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                for page in FIRST..FIRST + PAGES {
+                    if round % 2 == 0 {
+                        child.write().unmap_always(page, 1);
+                    } else {
+                        child.store(page, 1);
+                    }
+                }
+            });
+            go.store(true, Ordering::Release);
+            let (mut at, end) = (FIRST, FIRST + PAGES);
+            while at < end {
+                let next = parent.read().discard(at, end - at).unwrap();
+                at = next.unwrap_or(end);
+            }
+        });
+        let kept = (0..PAGES).filter(|&i| parent.load(FIRST + i) != 0).count();
+        assert_eq!(kept, 0, "round {round}: {kept} of {PAGES} pages kept what they held");
+        round += 1;
+    }
 }
