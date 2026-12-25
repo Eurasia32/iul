@@ -75,7 +75,7 @@ use std::ffi::{CStr, c_char, c_int, c_ulong};
 /// is 4096; this is the larger, so a buffer sized by it holds either.
 const PATH_MAX: usize = 4096;
 
-use guest_errno::c_int_::{EINVAL, EIO, ENAMETOOLONG, ENOENT, EROFS, EXDEV};
+use guest_errno::c_int_::{EBUSY, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, EROFS, EXDEV};
 
 // ------------------------------------------------------- the bind-mount edge
 
@@ -127,6 +127,25 @@ pub(crate) fn is_under_bind_mount(path: &CStr) -> bool {
 /// are not enough to stop a write under a read-only mount.
 pub(crate) fn is_under_readonly_bind_mount(path: &CStr) -> bool {
     bindmount::bindmount_is_read_only(path)
+}
+
+/// Why the guest may not take the name `path` away, if a bind mount is at it:
+/// Linux's `EBUSY`, or the `EROFS` of a read-only mount the name is *in*, which
+/// comes first. The mount's own flag is about what is under it.
+///
+/// The path is translated like any under the mount, so an operation that did
+/// not ask went to the host's directory: `rmdir` removed it.
+pub(crate) fn mount_point_refusal(path: &CStr) -> Option<c_int> {
+    if !bindmount::bindmount_is_point(path) {
+        return None;
+    }
+    let bytes = path.to_bytes();
+    let parent = match bytes.iter().rposition(|&b| b == b'/') {
+        Some(0) | None => &b"/"[..],
+        Some(at) => &bytes[..at],
+    };
+    let parent = std::ffi::CString::new(parent).expect("part of a C string");
+    Some(if is_under_readonly_bind_mount(&parent) { EROFS } else { EBUSY })
 }
 
 /// The `meta.db` this mount is backed by.

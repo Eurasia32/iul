@@ -80,6 +80,16 @@ impl Table {
         self.find(path).is_some()
     }
 
+    /// Whether a mount is at `path` itself.
+    pub fn is_point(&self, path: &str) -> bool {
+        self.mounts.iter().any(|mount| mount.path == path)
+    }
+
+    /// Whether a mount is at `path` or anywhere below it.
+    pub fn holds_point(&self, path: &str) -> bool {
+        self.mounts.iter().any(|mount| bindpath::is_under(path, &mount.path))
+    }
+
     /// A host path back to the guest path it is reachable at.
     ///
     /// Longest match here too: taking the first matching host prefix returned
@@ -399,5 +409,24 @@ mod tests {
         assert!(!table.is_read_only("/mnt/f"));
         assert_eq!(table.translate("/mnt/f"), None);
         assert_eq!(table.resolve("/host/f"), None);
+    }
+
+    /// Which names a removal and a rename may not take: the point itself, and
+    /// for a rename anything it would carry the point away with.
+    #[test]
+    fn a_point_is_known_from_its_own_path_and_from_above() {
+        let table = table_of(&[("/a/b", "/host", false), ("/a/b/c/d", "/other", true)]);
+        for (path, point, holds) in [
+            ("/a/b", true, true),
+            ("/a/b/c/d", true, true),
+            ("/a", false, true),
+            ("/", false, true),
+            ("/a/b/c", false, true),
+            ("/a/b/x", false, false),
+            ("/a/bb", false, false),
+            ("/a/b/c/d/e", false, false),
+        ] {
+            assert_eq!((table.is_point(path), table.holds_point(path)), (point, holds), "{path}");
+        }
     }
 }

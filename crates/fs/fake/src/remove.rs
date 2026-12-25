@@ -1,10 +1,12 @@
 //! Unlink and rmdir operations for fakefs.
 
-use std::ffi::{CStr, c_int};
+use std::ffi::{CStr, OsStr, c_int};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use crate::{
-    EROFS, ensure_inode, ffi, is_under_bind_mount,
-    is_under_readonly_bind_mount, mount_db, translate,
+    EBUSY, EISDIR, EROFS, ensure_inode, ffi, is_under_bind_mount,
+    is_under_readonly_bind_mount, mount_db, mount_point_refusal, translate,
 };
 
 // ------------------------------------------------------------- removal
@@ -24,6 +26,11 @@ fn remove(mount: &ffi::mount,
     what: Remove,
 ) -> c_int {
     let path_c = path;
+    if let Some(e) = mount_point_refusal(path_c) {
+        // An `unlink` is told that it is a directory before that it is busy.
+        let dir = || translate(path_c).is_some_and(|(host, _)| Path::new(OsStr::from_bytes(&host)).is_dir());
+        return if e == EBUSY && matches!(what, Remove::Unlink) && dir() { EISDIR } else { e };
+    }
     if is_under_readonly_bind_mount(path_c) {
         return EROFS;
     }

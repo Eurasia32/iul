@@ -215,6 +215,18 @@ pub fn bindmount_is_read_only(path: &CStr) -> bool {
     normalized_query(path, Table::is_read_only)
 }
 
+/// Whether a bind mount is at `path` itself, so that the name is not the
+/// guest's to remove.
+pub fn bindmount_is_point(path: &CStr) -> bool {
+    normalized_query(path, Table::is_point)
+}
+
+/// Whether a bind mount is at `path` or below it, so that a rename would leave
+/// the table naming a path the mount is no longer at.
+pub fn bindmount_holds_point(path: &CStr) -> bool {
+    normalized_query(path, Table::holds_point)
+}
+
 /// A `&CStr` since 2026-09-29. It took a `*const c_char`, was a *safe* `fn`,
 /// and dereferenced it -- so the `# Safety` on the two `unsafe fn`s above it
 /// was the only thing keeping the pointer honest, and nothing stopped a third

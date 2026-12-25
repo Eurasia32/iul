@@ -3,8 +3,8 @@
 use std::ffi::{CStr, c_int};
 
 use crate::{
-    EINVAL, EROFS, EXDEV, fakefs_paths_changed_pub, ffi,
-    is_under_readonly_bind_mount, mount_db, translate,
+    EBUSY, EINVAL, EROFS, EXDEV, fakefs_paths_changed_pub, ffi,
+    is_under_readonly_bind_mount, mount_db, mount_point_refusal, translate,
 };
 
 // ------------------------------------------------------------------ rename
@@ -36,6 +36,16 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
         && (fakedb::is_under(src.to_bytes(), dst.to_bytes()) || fakedb::is_under(dst.to_bytes(), src.to_bytes()))
     {
         return EINVAL;
+    }
+    if let Some(e) = mount_point_refusal(src).or_else(|| mount_point_refusal(dst)) {
+        return e;
+    }
+    // Nor a directory with a mount below it. On Linux the mount goes along; the
+    // table here names its point by path, so what was read-only under the old
+    // name would not be under the new one. `EBUSY`, as `generic_renameat` says
+    // for a mount in the mount table.
+    if bindmount::bindmount_holds_point(src) || exchange && bindmount::bindmount_holds_point(dst) {
+        return EBUSY;
     }
     // A rename moves guest paths, including those of directories somebody has
     // open, so the cached directory paths are stale from here on. Bumped
