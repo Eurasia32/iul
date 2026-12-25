@@ -623,31 +623,3 @@ mmla ummla, umull, umull2, uaddlp
     dsb sy
     isb
     gret
-
-/*
- * MSR FPCR, Xt with FZ16 kept.
- *
- * `msr_fpcr` in math.S stores what the *host* reads back, which is right for
- * every bit the host's arithmetic honours and wrong for FPCR.FZ16 (bit 19):
- * half-precision arithmetic is done in software here (`crates/asbestos/
- * features::fp16`), so the bit has to be the guest's whether or not the host
- * has it -- an A9 reads it back clear, an M-series reads it back set. It is
- * ORed into the stored copy from the value written.
- * Code stream: [gadget addr][rt]
- */
-.gadget msr_fpcr_fz16
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x8, x8, #0x1f
-    add x9, _cpu, #CPU_x0
-    mov x10, #0
-    cmp x8, #31
-    b.eq 1f
-    ldr x10, [x9, x8, lsl #3]
-1:  and x11, x10, #0x80000
-    msr fpcr, x10
-    mrs x10, fpcr
-    orr x10, x10, x11
-    str w10, [_cpu, #CPU_fpcr]
-    gret
-

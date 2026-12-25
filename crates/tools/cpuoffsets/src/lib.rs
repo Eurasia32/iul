@@ -166,9 +166,10 @@ pub fn text() -> String {
         &[("changes", offset_of!(ffi::mmu, changes))],
     );
 
-    // Two plain constants the gadgets compare against, not offsets.
+    // Plain constants the gadgets use, not offsets.
     let _ = writeln!(out, "#define MEM_READ {}", taskview::ffi::MEM_READ);
     let _ = writeln!(out, "#define MEM_WRITE {}", taskview::ffi::MEM_WRITE);
+    let _ = writeln!(out, "#define FPCR_GUEST_BITS {}", ffi::FPCR_GUEST_BITS);
 
     out
 }

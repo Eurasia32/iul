@@ -3413,19 +3413,28 @@ msub_store:
     b 2f
 1:  mov x10, #0
 2:
-    // The host's first, which is what the FP gadgets below actually round by.
+    // The fields of the CPU the guest is told about, and no others: the host may
+    // have more, and a bit that is RES0 to the guest would switch one on. See
+    // `emu_abi::FPCR_GUEST_BITS`. There was no constant here until 2026-12-25, on
+    // the argument that the host drops what it does not have, which is about
+    // the host's features and not the guest's.
+    mov w11, #(FPCR_GUEST_BITS & 0xffff)
+    movk w11, #(FPCR_GUEST_BITS >> 16), lsl #16
+    and w10, w10, w11
+    // The host's register, which is what the FP gadgets below actually round by.
     // Storing the value and stopping meant a guest's fesetround was recorded,
     // read back correctly by fegetround, and ignored by every arithmetic
     // instruction after it.
     msr fpcr, x10
-    // Then read it **back** and keep that. FPCR has undefined bits, and a CPU
-    // drops them: writing all ones and reading it gives 0x07ffbf07 on this
-    // host. Keeping the raw value instead told a guest that a field it had
-    // just set was in effect -- exception trapping, for one, which this
-    // emulator does not do -- when the arithmetic is done by the host FPU that
-    // dropped it. Reading the host's back is right on whatever host it is, and
-    // is the reason there is no constant here.
-    mrs x10, fpcr
+    // Then read it **back** and keep that: of what the guest may set, the host
+    // drops what it does not have, and the arithmetic is the host's. Keeping
+    // the value written told a guest that a field was in effect when it was not.
+    mrs x11, fpcr
+    // Except FZ16. Half-precision arithmetic is done in software
+    // (`asbestos_features::fp16`), so that bit is the guest's whether or not the
+    // host has it: an A9 reads it back clear.
+    and w10, w10, #0x80000
+    orr w10, w10, w11
     str w10, [_cpu, #CPU_fpcr]
     gret
 
