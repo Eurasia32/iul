@@ -312,6 +312,8 @@ fn a_later_member_replaces_the_name_and_not_a_shared_file() {
             Member::file(b"./first", b"original"),
             link_to_first(b"./second"),
             Member::file(b"./second", b"changed"),
+            // A link to itself is what is there.
+            link_to_first(b"./first"),
             // And the other kinds that can take a name over.
             Member::file(b"./third", b"a file first"),
             Member::new(b"./third", FileType::Fifo, 0o600),
