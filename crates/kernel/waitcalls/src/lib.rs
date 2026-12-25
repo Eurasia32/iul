@@ -48,10 +48,17 @@ pub fn sys_waitid(
     id: c_int,
     info_addr: u64,
     options: c_int,
+    rusage_addr: u64,
 ) -> Result<(), Errno> {
-    strace!("waitid({idtype}, {id}, {info_addr:#x}, {options:#x})");
+    strace!("waitid({idtype}, {id}, {info_addr:#x}, {options:#x}, {rusage_addr:#x})");
     let mut info = kernel_sigqueue::SigInfo::default();
-    let res = waitid_wait(idtype, id, &mut info, options);
+    let mut rusage = [0u8; RUSAGE_SIZE];
+    let res = waitid_wait(idtype, id, &mut info, &mut rusage, options);
+    // The argument the man page leaves out: what `wait4` answers, for the child
+    // this call found and only then.
+    if res == Ok(true) && rusage_addr != 0 && GuestMem.write(rusage_addr, &rusage) != 0 {
+        return Err(Errno::EFAULT);
+    }
     // Linux writes the siginfo **whatever the answer was**, and the write
     // happens before the answer is returned: `SYSCALL_DEFINE5(waitid)` takes
     // the error from `kernel_waitid`, then fills the buffer with zeros and only
@@ -67,17 +74,18 @@ pub fn sys_waitid(
     if info_addr != 0 && GuestMem.write(info_addr, kernel_sigqueue::as_bytes(&info)) != 0 {
         return Err(Errno::EFAULT);
     }
-    res
+    res.map(drop)
 }
 
-/// The wait itself, filling `info` for a child it found and leaving it zeroed
-/// for one it did not. Answers 0 or a negative errno.
+/// The wait itself, filling `info` and `rusage` for a child it found and
+/// leaving `info` zeroed for one it did not. Answers which of the two it was.
 fn waitid_wait(
     idtype: c_int,
     id: c_int,
     info: &mut kernel_sigqueue::SigInfo,
+    rusage: &mut [u8; RUSAGE_SIZE],
     options: c_int,
-) -> Result<(), Errno> {
+) -> Result<bool, Errno> {
     // Here rather than in the wait loop, which `wait4` also uses -- and that
     // one hands P_ALL the id -1 it was given.
     //
@@ -105,7 +113,7 @@ fn waitid_wait(
     let asked_nohang = options & WNOHANG != 0;
     let options = if nonblock { options | WNOHANG } else { options };
 
-    let res = do_wait(idtype, id, kernel_sigqueue::as_bytes_mut(info), None, options);
+    let res = do_wait(idtype, id, kernel_sigqueue::as_bytes_mut(info), Some(rusage), options);
     if res < 0 {
         // Whatever the loop wrote before failing is not an answer.
         kernel_sigqueue::as_bytes_mut(info).fill(0);
@@ -116,10 +124,10 @@ fn waitid_wait(
         if nonblock && !asked_nohang {
             return Err(Errno::EAGAIN);
         }
-        return Ok(());
+        return Ok(false);
     }
     kernel_sigqueue::childinfo::decode_in_place(info);
-    Ok(())
+    Ok(true)
 }
 
 /// `struct rusage_` is 144 bytes; only the two timevals are filled.
