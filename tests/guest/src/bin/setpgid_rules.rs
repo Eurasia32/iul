@@ -289,8 +289,9 @@ fn main() {
         let r = unsafe { libc::kill(mover, sig) };
         check!(h, r == 0, "kill({sig}): r={r} errno={}", errno());
     }
-    let r = unsafe { libc::sched_getscheduler(mover) };
-    check!(h, r == libc::SCHED_OTHER, "sched_getscheduler: r={r} errno={}", errno());
+    // musl's wrapper is `ENOSYS` and asks nobody.
+    let r = unsafe { libc::syscall(libc::SYS_sched_getscheduler, mover) };
+    check!(h, r == i64::from(libc::SCHED_OTHER), "sched_getscheduler: r={r} errno={}", errno());
     let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
     let r = unsafe {
         libc::syscall(libc::SYS_prlimit64, mover, libc::RLIMIT_NOFILE, 0usize, &raw mut lim)

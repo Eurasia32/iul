@@ -13,7 +13,8 @@
 //! - the direction is the description's access mode -- writable means into
 //!   the pipe, so an `O_RDWR` FIFO or `/proc/self/fd` reopen is written to;
 //! - `nr_segs` is `unsigned long` and `import_iovec` takes an `unsigned int`,
-//!   so `1 << 32 | 1` is one segment;
+//!   so `1 << 32 | 1` is one segment -- up to Linux 7.2; 7.4 answers `EINVAL`,
+//!   and `uname` here says 7.0;
 //! - nothing to move is 0 even on a descriptor that is not a pipe; with
 //!   something to move, a non-pipe is `EBADF`;
 //! - only `SPLICE_F_NONBLOCK` makes it non-blocking: both directions wait on a
@@ -44,7 +45,9 @@ pub fn sys_vmsplice(fd_no: c_int, iov_addr: u64, nr_segs: u64, flags: c_uint) ->
         m if m == ffi::O_RDONLY_ => false,
         _ => return Err(Errno::EBADF),
     };
-    let (vectors, total) = read_iovec(iov_addr, nr_segs)?;
+    // `import_iovec`'s `unsigned int`, which `readv` and its family do not go
+    // through with a register they have not checked: see the module comment.
+    let (vectors, total) = read_iovec(iov_addr, u64::from(nr_segs as u32))?;
     if total == 0 {
         return Ok(0);
     }
