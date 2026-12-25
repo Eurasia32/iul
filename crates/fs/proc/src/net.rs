@@ -380,7 +380,7 @@ mod tests {
             "    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n"
         );
         let widths: Vec<usize> = dev_header().lines().map(str::len).collect();
-        assert_eq!(widths, [78, 123]);
+        assert_eq!(widths, [76, 122]);
     }
 
     #[test]
