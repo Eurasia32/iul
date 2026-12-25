@@ -10,7 +10,7 @@
 use asbestos_gadgets as _;
 use iul as _;
 
-use fs_fake::{fakefs, fakefs_bind_mount, fakefs_bind_unmount};
+use fs_fake::{fakefs, fakefs_bind_mount, fakefs_bind_unmount, fakefs_rs_mount_db};
 use guest_errno::c_int_::ENOENT;
 use std::ffi::{CStr, CString, c_int};
 use taskview::ffi;
@@ -35,6 +35,7 @@ fn a_walk_asks_the_host_only_about_what_is_the_hosts() {
     assert_eq!(kernel_boot::become_first_process(), 0);
 
     let mount = fs_mounttable::mount_find(c"/");
+    let db = fakefs_rs_mount_db(&mount).expect("the root is a fakefs");
     let walk = |p: &CStr| fakefs.0.stat_on_the_way(&mount, p).expect("it can say");
     let stat = |p: &CStr| fakefs.0.stat(&mount, p).expect("it can say");
     let of = |s: ffi::statbuf| (s.mode, s.uid, s.gid);
@@ -58,6 +59,10 @@ fn a_walk_asks_the_host_only_about_what_is_the_hosts() {
     assert_eq!(stat(c"/d").map(|s| s.mode), Ok(ffi::S_IFDIR | 0o700));
     let create = (ffi::O_CREAT_ | ffi::O_WRONLY_) as c_int;
     std::fs::remove_file(root.join("data/l")).unwrap();
+    // And what removes one takes away what is left of it.
+    assert!(db.lookup_path(b"/l").is_some());
+    assert_eq!(fs_generic::generic_unlinkat(PWD, c"/l"), ENOENT);
+    assert!(db.lookup_path(b"/l").is_none());
     drop(fs_generic::generic_openat(PWD, c"/l", create, 0o600).unwrap_or_else(|e| panic!("{}", e.as_c_int())));
 
     // And what a directory that is open is called, for as long as it is.

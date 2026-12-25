@@ -98,12 +98,18 @@ fn remove(mount: &ffi::mount,
         Some(host) => what.host(host).err().unwrap_or(0),
         None => what.realfs(mount, path),
     };
-    if err < 0 {
+    // A row whose host file is gone goes too, or nothing could ever take the name away: a
+    // full disk or the app's end came between the two when it was removed.
+    if err < 0 && err != ENOENT {
         tx.rollback();
         return err;
     }
     let ino = tx.unlink(path_c.to_bytes());
     tx.commit();
+    if err < 0 {
+        fs_inode::inode_check_orphaned(mount, ino);
+        return err;
+    }
     if via_bind {
         record_unlink(path_c);
     }
