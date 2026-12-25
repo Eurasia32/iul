@@ -138,7 +138,11 @@ extern "C" fn report(sig: i32, info: *mut libc::siginfo_t, _c: *mut c_void) {
         _ => "another code",
     };
     let at = [(&SP, "sp"), (&FRAME, "the frame"), (&PC, "pc")];
-    let at = at.iter().find(|(v, _)| v.load(SeqCst) == addr).map_or(if addr == 0 { "0" } else { "somewhere else" }, |&(_, n)| n);
+    let at = match at.iter().find(|(v, _)| v.load(SeqCst) == addr) {
+        _ if addr == 0 => "0",
+        Some((_, name)) => name,
+        None => "somewhere else",
+    };
     for s in [name, ", ", code, ", at ", at, "\n"] {
         say(s);
     }

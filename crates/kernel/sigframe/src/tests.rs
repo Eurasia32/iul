@@ -34,6 +34,10 @@ fn the_offsets_are_the_ones_linux_fixes() {
     assert!(FRAME_SIZE.is_multiple_of(16), "the frame keeps sp 16-aligned");
 }
 
+fn parsed(frame: &[u8]) -> Frame {
+    decode(frame.try_into().expect("a whole frame"))
+}
+
 fn sample() -> Regs {
     let mut r = Regs::default();
     for (i, reg) in r.regs.iter_mut().enumerate() {
@@ -74,11 +78,11 @@ fn a_frame_round_trips() {
     let mut buf = vec![0u8; FRAME_SIZE];
     encode(&mut buf, &info, stack, 0xdead_0000_beef_0000, &regs);
 
-    let got = decode(&buf).expect("decode");
+    let got = parsed(&buf);
     assert_eq!(got.regs, regs);
     assert_eq!(got.stack, stack);
     assert_eq!(got.sigmask, 0xdead_0000_beef_0000);
-    assert!(got.have_fpsimd);
+    assert!(got.valid);
 }
 
 /// The siginfo goes in whole. It used to be written 48 bytes at a time
@@ -113,7 +117,7 @@ fn the_write_stops_after_the_terminator() {
     );
     // And what was written still parses, which is the only thing the
     // shorter write may not break.
-    assert!(decode(&buf).is_some());
+    assert!(parsed(&buf).valid);
 }
 
 /// FPSIMD need not be the first record. The C read it from offset 0 and
@@ -136,89 +140,73 @@ fn fpsimd_is_found_after_another_record() {
     put_u32(&mut buf, res + ESR_SIZE + FPSIMD_SIZE, 0);
     put_u32(&mut buf, res + ESR_SIZE + FPSIMD_SIZE + 4, 0);
 
-    let got = decode(&buf).expect("decode");
+    let got = parsed(&buf);
     assert!(
-        got.have_fpsimd,
+        got.valid,
         "fpsimd was not found behind the esr record"
     );
     assert_eq!(got.regs.vregs, regs.vregs);
     assert_eq!(got.regs.fpcr, regs.fpcr);
 }
 
-/// No FPSIMD record at all is legal, and is not the same as one full of
-/// zeroes: Linux leaves the FP state alone. The caller is told which.
+/// Each chain Linux refuses, one change away from one that it takes: what `sigreturn_probe`
+/// has of a real kernel. The general registers are there either way, and the floating-point
+/// ones only of a frame that is one.
 #[test]
-fn a_frame_without_fpsimd_says_so() {
-    let mut buf = vec![0u8; FRAME_SIZE];
-    encode(&mut buf, &[0u8; INFO_SIZE], Stack::default(), 0, &sample());
-    let res = UC_OFFSET + UC_MCONTEXT + SC_RESERVED;
-    put_u32(&mut buf, res, 0);
-    put_u32(&mut buf, res + 4, 0);
-    let got = decode(&buf).expect("decode");
-    assert!(!got.have_fpsimd);
-    assert_eq!(
-        got.regs.vregs, [0u128; 32],
-        "and nothing was read into them"
-    );
-}
-
-/// `rt_sigreturn` reads whatever the guest left on its stack, so the chain
-/// is untrusted input. None of these may hang or read out of bounds.
-#[test]
-fn a_hostile_chain_terminates() {
-    let base = {
-        let mut b = vec![0u8; FRAME_SIZE];
-        encode(
-            &mut b,
-            &[0u8; INFO_SIZE],
-            Stack::default(),
-            0,
-            &Regs::default(),
-        );
-        b
+fn a_chain_that_makes_no_sense_is_no_frame() {
+    let with = |change: &dyn Fn(&mut [u8])| {
+        let mut buf = vec![0u8; FRAME_SIZE];
+        encode(&mut buf, &[0u8; INFO_SIZE], Stack::default(), 0, &sample());
+        change(&mut buf[UC_OFFSET + UC_MCONTEXT + SC_RESERVED..]);
+        let got = parsed(&buf);
+        assert_eq!((got.regs.regs, got.regs.sp, got.regs.pc), (sample().regs, sample().sp, sample().pc));
+        assert_eq!(got.regs.vregs, if got.valid { sample().vregs } else { [0; 32] });
+        got.valid
     };
-    let res = UC_OFFSET + UC_MCONTEXT + SC_RESERVED;
-
-    // A size of zero with a non-zero magic would not advance the cursor.
-    let mut buf = base.clone();
-    put_u32(&mut buf, res, FPSIMD_MAGIC);
-    put_u32(&mut buf, res + 4, 0);
-    assert!(decode(&buf).is_some());
-
-    // A size below the header is the same trap by another route.
-    let mut buf = base.clone();
-    put_u32(&mut buf, res, ESR_MAGIC);
-    put_u32(&mut buf, res + 4, 4);
-    assert!(decode(&buf).is_some());
-
-    // A size past the end of the reserved area.
-    let mut buf = base.clone();
-    put_u32(&mut buf, res, FPSIMD_MAGIC);
-    put_u32(&mut buf, res + 4, 0xFFFF_FFFF);
-    assert!(decode(&buf).is_some());
-
-    // An FPSIMD record that claims to be well-formed but is too short to
-    // hold the registers must not be read as though it were.
-    let mut buf = base.clone();
-    put_u32(&mut buf, res, FPSIMD_MAGIC);
-    put_u32(&mut buf, res + 4, 16);
-    let got = decode(&buf).expect("decode");
-    assert!(!got.have_fpsimd);
-
-    // A chain with no terminator at all: records that tile the whole area.
-    let mut buf = base.clone();
-    let mut at = res;
-    while at + 16 <= res + SC_RESERVED_LEN {
-        put_u32(&mut buf, at, ESR_MAGIC);
-        put_u32(&mut buf, at + 4, 16);
-        at += 16;
+    let record = |at: &mut [u8], magic: u32, size: u32| {
+        put_u32(at, 0, magic);
+        put_u32(at, 4, size);
+    };
+    // A second record, and the end after `size` more bytes, or sixteen.
+    let then = |magic: u32, size: u32| {
+        with(&|records| {
+            record(&mut records[FPSIMD_SIZE..], magic, size);
+            record(&mut records[FPSIMD_SIZE + 16..], 0, 0);
+        })
+    };
+    assert!(then(0, 0) && then(ESR_MAGIC, 16), "these are");
+    assert!(!then(0x1234_5678, 16), "one nobody knows");
+    for size in [0, 4, 8, 12, 20, SC_RESERVED_LEN as u32, 0xffff_fff0, u32::MAX] {
+        assert!(!then(ESR_MAGIC, size), "of {size} bytes");
     }
-    assert!(decode(&buf).is_some());
+    assert!(!then(0, 16), "an end that has a size");
+    for magic in [EXTRA_MAGIC, SVE_MAGIC] {
+        assert!(!then(magic, 32), "{magic:#x}");
+    }
+    assert!(!with(&|r| record(r, 0, 0)), "no FPSIMD record");
+    for size in [16, FPSIMD_SIZE as u32 - 16, FPSIMD_SIZE as u32 + 16] {
+        assert!(!with(&|r| record(r, FPSIMD_MAGIC, size)), "one of {size} bytes");
+    }
+    assert!(!then(FPSIMD_MAGIC, FPSIMD_SIZE as u32), "two");
+    // Records up to the end, and none that says so.
+    let full = |r: &mut [u8]| (FPSIMD_SIZE..SC_RESERVED_LEN).step_by(16).for_each(|at| record(&mut r[at..], ESR_MAGIC, 16));
+    assert!(!with(&full));
+    assert!(with(&|r| {
+        full(r);
+        record(&mut r[SC_RESERVED_LEN - 16..], 0, 0);
+    }));
 }
 
-/// A frame shorter than the ABI's is refused rather than read past.
+/// The flags are the program's to change, and the rest of `pstate` is not.
 #[test]
-fn a_short_frame_is_refused() {
-    assert!(decode(&[]).is_none());
-    assert!(decode(&vec![0u8; FRAME_SIZE - 1]).is_none());
+fn a_pstate_of_another_mode_is_no_frame() {
+    let valid = |pstate: u64| {
+        let mut buf = vec![0u8; FRAME_SIZE];
+        encode(&mut buf, &[0u8; INFO_SIZE], Stack::default(), 0, &Regs { pstate, ..sample() });
+        parsed(&buf).valid
+    };
+    assert!(valid(0) && valid(0xf000_0000) && valid(1 << 24) && valid(1 << 20) && valid(1 << 5));
+    for bit in [0, 1, 2, 3, 4, 6, 7, 8, 9] {
+        assert!(!valid(1 << bit), "bit {bit}");
+    }
 }

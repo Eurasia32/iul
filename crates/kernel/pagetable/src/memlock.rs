@@ -333,6 +333,11 @@ pub trait Held {
         self.space().pt(page)
     }
 
+    /// Whether anything is mapped at `page` or above.
+    fn mapped_from(&self, page: u64) -> bool {
+        self.pt(page).is_some() || self.space().next_mapped(page).is_some()
+    }
+
     /// Step to the next page that could hold a mapping.
     fn next_page(&self, page: &mut u64) {
         self.space().next_page(page)

@@ -521,8 +521,8 @@ unsafe fn deliver_pending(task: *mut ffi::task, queue: kernel_sighand::Queue<'_>
 /// `rt_sigreturn(2)`: put back what the frame on the guest's stack says.
 ///
 /// Every byte of the frame is untrusted -- the guest may hand this whatever it
-/// likes -- so the decoder answers `None` rather than trusting a length, and a
-/// frame that cannot be read or parsed is a `SIGSEGV`.
+/// likes -- and one that is none is a `SIGSEGV` for the address its `sp` says, with the
+/// registers it had: Linux has put those back by the time it finds out.
 ///
 /// Returns the **whole** restored `x0`: the dispatcher must not touch `x0`
 /// after this, because the register state came from the frame.
@@ -534,17 +534,26 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
     // ARM64 keeps sp pointing at the start of the frame.
     let sp = unsafe { (*cpu).sp };
 
+    if !sp.is_multiple_of(16) {
+        return no_frame(sp);
+    }
     let mut frame = [0u8; FRAME_SIZE];
     if GuestMem::current().read(sp, &mut frame) != 0 {
-        crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, kernel_info());
-        return Err(Errno::EFAULT);
+        // Linux reads a frame word by word, and a word that is not there is zero.
+        let mut its_sp = [0u8; 8];
+        let there = GuestMem::current().read(sp.wrapping_add(sigframe::SP_OFFSET as u64), &mut its_sp) == 0;
+        return no_frame(if there { u64::from_le_bytes(its_sp) } else { 0 });
     }
-    let Some(decoded) = sigframe::decode(&frame) else {
-        crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, kernel_info());
-        return Err(Errno::EFAULT);
-    };
+    let decoded = sigframe::decode(&frame);
 
-    unsafe { restore_regs(cpu, &decoded.regs, decoded.have_fpsimd) };
+    // SAFETY: this thread's own CPU, and no gadget is running.
+    unsafe { restore_regs(cpu, &decoded.regs, decoded.valid) };
+    if !decoded.valid {
+        taskview::with_current_queue(|queue| {
+            queue.lock().queue_mut().set_blocked(kernel_sigdisp::maskable(decoded.sigmask));
+        });
+        return no_frame(decoded.regs.sp);
+    }
 
     taskview::with_current_queue(|queue| {
         let mut guard = queue.lock();
@@ -567,6 +576,23 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
     // over it would corrupt what was restored. Both answers here are for a
     // reader rather than for the guest.
     Ok(unsafe { (*cpu).regs[0] as i64 })
+}
+
+/// What Linux's `arm64_notify_segfault` does about a frame that is none: a `SIGSEGV` for
+/// `addr`, which is what the program has for a stack. "Not mapped" is for an address with
+/// nothing above it either, which takes one above the stack.
+fn no_frame(addr: u64) -> Result<i64, Errno> {
+    let above = addr >> 48 != 0 || {
+        let held = pagetable::memlock::ReadGuard::current();
+        held.is_none_or(|held| !pagetable::memlock::Held::mapped_from(&held, addr >> ffi::PAGE_BITS))
+    };
+    let mut info = ffi::siginfo_ {
+        code: if above { ffi::SEGV_MAPERR_ } else { ffi::SEGV_ACCERR_ } as c_int,
+        ..Default::default()
+    };
+    info.__bindgen_anon_1.fault.addr = addr;
+    crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, info);
+    Err(Errno::EFAULT)
 }
 
 #[cfg(test)]

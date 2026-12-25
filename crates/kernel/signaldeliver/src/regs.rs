@@ -32,17 +32,17 @@ pub(super) fn snapshot_regs(cpu: &ffi::cpu_state) -> Regs {
 
 /// Restore the registers carried by a signal frame.
 ///
-/// No FPSIMD record means leave the floating-point state alone.
+/// A frame that is none has no floating-point state, and leaves this one alone.
 ///
 /// # Safety
 /// `cpu` is live, and this is the host thread that runs it.
-pub(super) unsafe fn restore_regs(cpu: *mut ffi::cpu_state, regs: &Regs, have_fpsimd: bool) {
+pub(super) unsafe fn restore_regs(cpu: *mut ffi::cpu_state, regs: &Regs, floating_point: bool) {
     unsafe {
         (*cpu).regs = regs.regs;
         (*cpu).sp = regs.sp;
         (*cpu).pc = regs.pc;
         taskview::cpu::set_pstate(cpu, regs.pstate);
-        if have_fpsimd {
+        if floating_point {
             (*cpu).fpsr = regs.fpsr;
             (*cpu).fpcr = regs.fpcr;
             for (reg, v) in (*cpu).fp.iter_mut().zip(regs.vregs.iter()) {
