@@ -16,10 +16,17 @@
 //!   is mapped by being read. The compiler read it while it held the lock on the blocks, and
 //!   mapping it waits for every other thread that is running, any of which may be waiting
 //!   for that lock: the program stopped for good.
+//! - `taken-back`: the code has run, and the page may not be read any more. What had been
+//!   compiled from it ran on.
+//! - `discarded`: `MADV_DONTNEED` of a page that another thread is running. When it is over
+//!   there are zeroes, whatever the other thread was compiling meanwhile.
+//! - `raced`: four threads branch to the page at once. Each gets the signal with the page's
+//!   address, whichever of them has mapped it by then.
 //!
 //! The handler has no `IC IVAU` to do. Linux makes the caches agree when it maps a page
 //! that may be executed.
 
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
@@ -142,6 +149,16 @@ fn prot_none(at: usize) -> i32 {
     answer(&[(first, 9), (faults, 1), (second, 9), (FAULTS.load(SeqCst), 1)])
 }
 
+fn taken_back(at: usize) -> i32 {
+    AT.store(at, SeqCst);
+    code_page(at, 0, &returns(9));
+    let first = call(at);
+    protect(at, PROT_NONE);
+    let second = call(at);
+    let faults = FAULTS.load(SeqCst);
+    answer(&[(first, 9), (second, 9), (faults, 1)])
+}
+
 fn runs_on(at: usize) -> i32 {
     let entry = PAGE - 8;
     AT.store(at + PAGE, SeqCst);
@@ -165,7 +182,7 @@ fn runs_on(at: usize) -> i32 {
 extern "C" fn return_from_it(_s: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // SAFETY: the kernel's, of this signal.
     let m = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext };
-    if m.pc as usize != AT.load(SeqCst) {
+    if m.pc as usize & !(PAGE - 1) != AT.load(SeqCst) {
         // SAFETY: may be called here.
         unsafe { libc::_exit(103) };
     }
@@ -205,7 +222,7 @@ fn reserved(_: usize) -> i32 {
     let mut wrong = 0;
     for i in 0..500 {
         let entry = at + 2 * i * PAGE + PAGE - 8;
-        AT.store(entry + 8, SeqCst);
+        AT.store(at + (2 * i + 1) * PAGE, SeqCst);
         publish(entry, &[NOP, NOP]);
         wrong += (call(entry) != 42) as i32;
     }
@@ -213,13 +230,92 @@ fn reserved(_: usize) -> i32 {
     answer(&[(wrong, 0), (others.into_iter().map(|t| t.join().unwrap() as i32).sum(), 3)])
 }
 
+fn discarded(at: usize) -> i32 {
+    map(at, PROT_READ | PROT_WRITE | PROT_EXEC);
+    AT.store(at, SeqCst);
+    static OVER: AtomicBool = AtomicBool::new(false);
+    let other = std::thread::spawn(move || {
+        while !OVER.load(SeqCst) {
+            call(at);
+        }
+    });
+    let mut old = 0;
+    for _ in 0..20_000 {
+        publish(at, &returns(5));
+        // SAFETY: the page is this test's.
+        unsafe { libc::madvise(at as *mut _, PAGE, libc::MADV_DONTNEED) };
+        old += (call(at) == 5) as i32;
+    }
+    OVER.store(true, SeqCst);
+    other.join().unwrap();
+    answer(&[(old, 0)])
+}
+
+/// The page is there once the first thread that asks has made it.
+extern "C" fn map_it_once(_s: i32, info: *mut libc::siginfo_t, _c: *mut libc::c_void) {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    static BEGUN: AtomicUsize = AtomicUsize::new(0);
+    // SAFETY: the kernel's siginfo.
+    let at = unsafe { (*info).si_addr() } as usize;
+    if at != AT.load(SeqCst) {
+        // SAFETY: may be called here.
+        unsafe { libc::_exit(101) };
+    }
+    if BEGUN.swap(at, SeqCst) != at {
+        // Made elsewhere and moved, so that no thread finds it half written.
+        // SAFETY: a page of its own, to where nothing can be read.
+        unsafe {
+            let made = libc::mmap(std::ptr::null_mut(), PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as usize;
+            code_page(made, 0, &returns(VALUE.load(SeqCst) as u16));
+            let moved = libc::mremap(made as *mut _, PAGE, PAGE, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, at);
+            assert_eq!(moved as usize, at);
+        }
+        MADE.store(at, SeqCst);
+    }
+    while MADE.load(SeqCst) != at {
+        std::hint::spin_loop();
+    }
+}
+
+fn raced(_: usize) -> i32 {
+    const ROUNDS: usize = 300;
+    // Kept, or the threads' stacks would go there.
+    // SAFETY: a mapping of its own.
+    let at = unsafe { libc::mmap(std::ptr::null_mut(), ROUNDS * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) } as usize;
+    VALUE.store(13, SeqCst);
+    let (start, end) = (Barrier::new(4), Barrier::new(4));
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let (start, end) = (&start, &end);
+                s.spawn(move || {
+                    let mut wrong = 0;
+                    for page in (0..ROUNDS).map(|i| at + i * PAGE) {
+                        if i == 0 {
+                            AT.store(page, SeqCst);
+                        }
+                        start.wait();
+                        wrong += (call(page) != 13) as i32;
+                        end.wait();
+                    }
+                    wrong
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum::<i32>().min(99)
+    })
+}
+
 fn main() {
     let mut t = Harness::new();
-    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 4] = [
+    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 7] = [
         ("unmapped", map_it, unmapped),
         ("prot-none", let_it_be_read, prot_none),
         ("runs-on", map_it, runs_on),
+        ("taken-back", let_it_be_read, taken_back),
         ("reserved", return_from_it, reserved),
+        ("discarded", return_from_it, discarded),
+        ("raced", map_it_once, raced),
     ];
     for (name, handler, case) in cases {
         t.group(name);
