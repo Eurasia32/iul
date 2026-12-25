@@ -176,8 +176,8 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// And the TLB with them, for when the *mapping* changed rather than the
-    /// blocks.
+    /// And the TLB with them, for a host fault inside a gadget: something cached
+    /// here pointed at memory that is not there.
     fn drop_everything(&self) {
         // SAFETY: `new`'s contract.
         unsafe { emu_tlb::tlb_flush(self.tlb) };
@@ -189,7 +189,27 @@ impl<'a> Run<'a> {
     #[inline]
     fn mappings_moved(&self) -> bool {
         // SAFETY: `new`'s contract; the TLB's address space is live with it.
-        unsafe { (*self.tlb).mem_changes as u64 != (*(*self.tlb).mmu).changes.load(Ordering::Acquire) }
+        // Thirty-two bits of it, which is what the TLB records and the gadgets
+        // compare.
+        unsafe { (*self.tlb).mem_changes != (*(*self.tlb).mmu).changes.load(Ordering::Acquire) as u32 }
+    }
+
+    /// Note that the address space has moved on. **Nothing is thrown away**:
+    ///
+    /// - a TLB entry carries the generation it was filled at, and every lookup
+    ///   refuses one that is not current;
+    /// - a block, a cached pointer to one and a return target are about the bytes
+    ///   of a page, not where the page is. A mapping change that replaces a page
+    ///   invalidates its blocks, and `invalidate_gen` says so.
+    ///
+    /// This filled the TLB, the block cache and the return cache with nothing --
+    /// 320 KB of stores and then every hot block looked up again under the
+    /// process-wide cache lock -- in every running thread, for each `mmap` or
+    /// copy-on-write fault of any other. `emu_tlb::tlb_refresh` had stopped doing
+    /// the same on the way in from a syscall, for the first of the two reasons.
+    fn note_mappings_moved(&self) {
+        // SAFETY: `new`'s contract; the address space is the one it was.
+        unsafe { emu_tlb::tlb_refresh(self.tlb, (*self.tlb).mmu) };
     }
 
     /// The block in the per-thread cache slot `ip` uses.
@@ -528,11 +548,11 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
         // nothing registered, no match, or a handler that declines all fall
         // through to the gadgets.
         if offloadsym::native_offload_sym_active() {
-            // A handler copies guest memory by value, so the TLB has to be
-            // fresh: after a `fork` or an `mmap` its entries point into the
-            // parent's copy-on-write pages.
+            // A handler copies guest memory by value, through the same lookup as
+            // everything else: after a `fork` or an `mmap` the entries that point
+            // into the parent's copy-on-write pages are stale by their stamps.
             if run.mappings_moved() {
-                run.drop_everything();
+                run.note_mappings_moved();
             }
             // SAFETY: this thread's CPU and TLB, between blocks.
             let dispatched =
@@ -594,10 +614,10 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
             crash_retries = 0;
         }
 
-        // Every block, because another thread's `mmap` invalidates every host
-        // pointer this thread has cached.
+        // Every block: the gadgets leave a chain for this loop when the
+        // generation they were told is not the current one.
         if run.mappings_moved() {
-            run.drop_everything();
+            run.note_mappings_moved();
         }
 
         if interrupt == INT_NONE && run.take_poke() {
@@ -648,6 +668,72 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quantum on an address space whose generation is `changes`, with nothing
+    /// mapped in it and no gadget to run.
+    fn with_run(changes: u64, f: impl FnOnce(&Run<'_>, &ffi::mmu)) {
+        let mut mmu = ffi::mmu { changes: AtomicU64::new(changes), ..Default::default() };
+        let jit = Asbestos::create(&raw mut mmu);
+        mmu.asbestos = jit;
+        let tlb = emu_tlb::tlb_new();
+        let mut cpu = Cpu::default();
+        let mut frame = Frame::new_boxed();
+        // SAFETY: all of it is this thread's, and live until it is freed here,
+        // after the quantum is left.
+        unsafe {
+            emu_tlb::tlb_refresh(tlb, &raw mut mmu);
+            let run = Run::new(&raw mut cpu, tlb, Asbestos::of(jit).unwrap(), &raw mut *frame);
+            f(&run, &mmu);
+            run.leave(INT_NONE);
+            emu_tlb::tlb_free(tlb);
+            Asbestos::free(jit);
+        }
+    }
+
+    /// Another thread's `mmap` moves the address space's generation. What this
+    /// thread has cached stays where it is: the translations are refused by their
+    /// stamps, and the blocks are still the blocks. An invalidation is what
+    /// empties the block caches.
+    #[test]
+    fn a_remap_elsewhere_throws_no_cache_away() {
+        with_run(0, |run, mmu| {
+            // Pointers, as everything on the frame and the TLB is reached.
+            let (frame, tlb) = (run.frame, run.tlb);
+            let block: *mut Block = std::ptr::dangling_mut();
+            run.set_cached(0x1000, block);
+            // SAFETY: the quantum's frame and TLB, with no gadget running.
+            unsafe {
+                (*frame).ret_cache[3] = 1;
+                (*tlb).entries[7].page = 0x7000;
+            }
+
+            mmu.changes.fetch_add(1, Ordering::Release);
+            assert!(run.mappings_moved());
+            run.note_mappings_moved();
+            assert!(!run.mappings_moved(), "and is not asked about again");
+            assert_eq!(run.cached(0x1000), block, "the block cache");
+            // SAFETY: as above.
+            let (target, page, stamp) =
+                unsafe { ((*frame).ret_cache[3], (*tlb).entries[7].page, (*tlb).entries[7].gen_ as u64) };
+            assert_eq!(target, 1, "the return targets");
+            assert_eq!(page, 0x7000, "the translations");
+            assert_ne!(stamp, mmu.changes.load(Ordering::Relaxed), "stale by their stamps");
+
+            run.asbestos.invalidate_gen.fetch_add(1, Ordering::Relaxed);
+            assert!(run.block_cache_stale());
+            run.drop_block_caches();
+            assert!(run.cached(0x1000).is_null());
+            // SAFETY: as above.
+            assert_eq!(unsafe { (*frame).ret_cache[3] }, 0);
+        });
+    }
+
+    /// The TLB keeps thirty-two bits of a counter that has sixty-four. Compared
+    /// whole, the two never agreed again once it passed the first.
+    #[test]
+    fn a_generation_past_thirty_two_bits_can_still_be_current() {
+        with_run((1 << 32) + 5, |run, _| assert!(!run.mappings_moved()));
+    }
 
     #[test]
     fn the_quantum_has_two_bounds_and_the_short_one_needs_a_waiter() {
