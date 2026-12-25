@@ -771,6 +771,45 @@ fn a_short_write_never_splits_a_newline() {
     tty::release(&master);
 }
 
+/// Unlike `tcsetattr`, `tcflush` is about the end it names. On a master it
+/// threw away what had been typed for the slave and kept what the slave had
+/// written.
+#[test]
+fn a_flush_drops_the_input_of_the_end_it_names() {
+    let _serial = setup();
+    for on_master in [true, false] {
+        let (master, m, s) = raw_pair();
+        assert_eq!(tty::write(&m, b"abc", true), 3);
+        assert_eq!(tty::write(&s, b"defgh", true), 5);
+        let named = if on_master { &m } else { &s };
+        assert_eq!(ioctl::ioctl(named, ioctl::TCFLSH, Arg::Value(ioctl::TCIFLUSH)), 0);
+        assert_eq!((queued(&s), queued(&m)), if on_master { (3, 0) } else { (0, 5) });
+        tty::release(&master);
+    }
+}
+
+fn queued(open: &tty::Open) -> u32 {
+    let mut n = u32::MAX;
+    assert_eq!(ioctl::ioctl(open, ioctl::FIONREAD, Arg::Word(&mut n)), 0);
+    n
+}
+
+/// What `FIONREAD` counts is what a read could have, which is lines while the
+/// terminal is read by the line, and is each end's own: the master was told
+/// about the slave's. The numbers are Linux's.
+#[test]
+fn fionread_counts_what_the_end_it_names_can_read() {
+    let _serial = setup();
+    for (typed, want) in [(&b"abc"[..], 0), (b"abc\n", 4), (b"abc\nde", 4), (b"abc\nde\nf", 7), (b"abc\x04", 3), (b"\x04", 0), (b"a\n\x04b\nc", 4)] {
+        let (master, m, s) = raw_pair();
+        s.tty().lock().termios.lflags = tty::ICANON;
+        assert_eq!(tty::write(&m, typed, true), typed.len() as isize);
+        assert_eq!(tty::write(&s, b"xy", true), 2);
+        assert_eq!((queued(&s), queued(&m)), (want, 2), "{typed:?}");
+        tty::release(&master);
+    }
+}
+
 /// A reader waiting for input and a write longer than the buffer: the writer
 /// filled it and waited for the reader, which nobody had told.
 #[test]

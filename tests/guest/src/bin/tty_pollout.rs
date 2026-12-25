@@ -8,6 +8,7 @@
 //! then blocked.
 
 use guest_tests::{Harness, check, cpath};
+use std::time::Duration;
 
 fn open_pty() -> Option<(i32, i32)> {
     unsafe {
@@ -49,6 +50,53 @@ fn pollout(fd: i32) -> bool {
     let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
     unsafe { libc::poll(&mut p, 1, 0) };
     p.revents & libc::POLLOUT != 0
+}
+
+/// `tcflush` and `FIONREAD` are about the end they name, where `tcsetattr` is
+/// about the slave whichever end it is given.
+fn t_a_queue_is_one_ends(h: &mut Harness) {
+    h.group("whose-queue");
+    let queued = |fd: i32| {
+        std::thread::sleep(Duration::from_millis(20));
+        let mut n = -1;
+        unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut n) };
+        n
+    };
+    for on_master in [true, false] {
+        let Some((master, slave)) = open_pty() else {
+            check!(h, false, "opening a pty");
+            return;
+        };
+        unsafe {
+            libc::write(master, b"abc".as_ptr().cast(), 3);
+            libc::write(slave, b"defgh".as_ptr().cast(), 5);
+        }
+        let before = (queued(slave), queued(master));
+        check!(h, before == (3, 5), "both have input: {before:?}");
+        unsafe { libc::tcflush(if on_master { master } else { slave }, libc::TCIFLUSH) };
+        let after = (queued(slave), queued(master));
+        let want = if on_master { (3, 0) } else { (0, 5) };
+        check!(h, after == want, "tcflush, on the master: {on_master}, leaves {after:?}");
+
+        // Read by the line, a line is counted when it is one.
+        unsafe {
+            libc::tcflush(slave, libc::TCIFLUSH);
+            let mut t: libc::termios = std::mem::zeroed();
+            libc::tcgetattr(slave, &mut t);
+            t.c_lflag |= libc::ICANON;
+            t.c_cc[libc::VEOF] = 4;
+            libc::tcsetattr(slave, libc::TCSANOW, &t);
+        }
+        for (typed, want) in [(&b"ab"[..], 0), (b"c\nde", 4), (b"\n\x04f", 7)] {
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) };
+            let got = queued(slave);
+            check!(h, got == want, "after {typed:?} more, {got} bytes can be read, not {want}");
+        }
+        unsafe {
+            libc::close(slave);
+            libc::close(master);
+        }
+    }
 }
 
 fn main() {
@@ -112,5 +160,6 @@ fn main() {
     check!(h, n == 1, "and accepts a write: {n}");
 
     unsafe { libc::close(slave); libc::close(master); }
+    t_a_queue_is_one_ends(&mut h);
     std::process::exit(h.finish());
 }
