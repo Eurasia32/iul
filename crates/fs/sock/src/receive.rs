@@ -53,6 +53,9 @@ pub(crate) fn receive(
     bufs: &mut [IoSliceMut<'_>],
     ask: Ask,
 ) -> Result<(host::Received, Vec<fs_fdobj::Owned>), Errno> {
+    if ask.flags & libc::MSG_OOB != 0 && sock.is_tcp() {
+        return urgent(sock, bufs, ask.flags & libc::MSG_PEEK != 0).map(|got| (got, Vec::new()));
+    }
     let ask = Ask { control: ask.control || sock.is_unix(), ..ask };
     let stream = sock.ty() == guest::SOCK_STREAM;
     let got = collect(sock.real()?, stream, sock.nonblocking(), bufs, ask)?;
@@ -62,9 +65,24 @@ pub(crate) fn receive(
             then();
         }
     }
+    if sock.is_tcp() && got.bytes > 0 && ask.flags & libc::MSG_PEEK == 0 {
+        sock.state().urgent.read_on(sock.real()?);
+    }
     let id = got.rights.as_ref().and_then(rights::redeem);
     let message = id.and_then(|id| unixpeer::with_table(|t| t.take(sock.peer(), id)));
     Ok((got, message.map_or_else(Vec::new, |m| m.fds)))
+}
+
+/// `MSG_OOB`: one byte, or an error, and never a wait -- Linux's is `EAGAIN`
+/// for a blocking caller too. With nowhere to put it, it is taken all the same.
+fn urgent(sock: &Sock<'_>, bufs: &mut [IoSliceMut<'_>], peek: bool) -> Result<host::Received, Errno> {
+    let byte = sock.state().urgent.take(sock.real()?, peek).map_err(rx_err)?;
+    let room = bufs.iter_mut().find(|b| !b.is_empty());
+    let (bytes, flags) = if room.is_some() { (1, libc::MSG_OOB) } else { (0, libc::MSG_OOB | libc::MSG_TRUNC) };
+    if let Some(room) = room {
+        room[0] = byte;
+    }
+    Ok(host::Received { flags, ..host::Received::of(bytes) })
 }
 
 /// [`receive`], given what it asks a socket.

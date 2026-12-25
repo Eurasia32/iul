@@ -63,6 +63,8 @@ pub use buffer::{sys_recvfrom, sys_sendto};
 
 mod receive;
 
+mod urgent;
+
 mod send;
 
 mod rights;
@@ -261,6 +263,12 @@ impl<'a> Sock<'a> {
 
     fn is_unix(&self) -> bool {
         self.domain() == guest::PF_LOCAL
+    }
+
+    /// What can carry an urgent byte. Linux's unix streams can too, and the
+    /// host's cannot: a send of one is `EOPNOTSUPP`.
+    fn is_tcp(&self) -> bool {
+        matches!(self.domain(), guest::PF_INET | guest::PF_INET6) && self.ty() == guest::SOCK_STREAM
     }
 
     /// A netlink socket, which is a pair rather than a host socket.

@@ -386,6 +386,19 @@ pub trait FdOps: AsAny + Send + Sync + 'static {
         false
     }
 
+    /// Whether an urgent byte can come to this descriptor. The host's `poll`
+    /// neither reports one nor wakes for it, so whoever wants `POLLPRI` asks
+    /// [`FdOps::urgent`] and waits another way.
+    fn carries_urgent(&self, _fd: &fd) -> bool {
+        false
+    }
+
+    /// Whether there is one that has not been taken. A host call, so for a
+    /// caller that wants `POLLPRI`.
+    fn urgent(&self, _fd: &fd) -> bool {
+        false
+    }
+
     /// Whether this driver is ready in both directions for ever, so that a
     /// poll set need not watch it.
     ///

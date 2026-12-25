@@ -854,6 +854,7 @@ run "descriptor passing" "$IUL" -r "$ROOTFS" /bin/sh -c \
 run "which message a descriptor came with" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /tmp/unixmsg; /tmp/unix_messages /tmp/unixmsg'
 run "MSG_WAITALL, MSG_PEEK and MSG_WAITFORONE" "$IUL" -r "$ROOTFS" /tmp/recv_flags
+run "TCP's urgent byte, and who is told of it" "$IUL" -r "$ROOTFS" /tmp/urgent_data
 
 # Timestamps, access checks, filesystem statistics and the rename flags -- what
 # a build system compares to decide what to rebuild, and what an atomic write

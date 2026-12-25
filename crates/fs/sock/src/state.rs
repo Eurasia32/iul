@@ -137,6 +137,9 @@ pub(super) struct SocketState {
     /// for ever. See `crate::send`.
     pub(super) refused: std::sync::Arc<AtomicBool>,
 
+    /// What a TCP socket's urgent byte has come to. See `crate::urgent`.
+    pub(super) urgent: crate::urgent::Urgent,
+
     /// On an IPv6 socket, which pktinfo the guest asked for: `IP_PKTINFO`
     /// (Linux applies it to the IPv4 datagrams a dual-stack socket receives;
     /// Darwin refuses it) and `IPV6_RECVPKTINFO`. The host is asked for the
@@ -225,8 +228,11 @@ pub(super) fn state_of(fd: &ffi::fd) -> Option<&SocketState> {
 }
 
 /// The host's poll bits for this socket, less a `POLLOUT` that is not so
-/// ([`SocketState::refused`]), and with its own `SHUT_WR` read as Linux reads
-/// it.
+/// ([`SocketState::refused`]) and any `POLLPRI`, and with its own `SHUT_WR` read
+/// as Linux reads it.
+///
+/// Darwin's `POLLPRI` on a socket comes with a hangup and means nothing;
+/// `crate::urgent` knows of the one that does.
 ///
 /// Darwin reports a socket that has shut its own writing side as `POLLHUP`
 /// and not writable. Linux keeps it writable -- the write is EPIPE -- and
@@ -237,6 +243,7 @@ pub(super) fn state_of(fd: &ffi::fd) -> Option<&SocketState> {
 /// udp_probe).
 pub(super) fn host_revents(fd: &ffi::fd, revents: c_int) -> c_int {
     let hup = libc::POLLHUP as c_int;
+    let revents = revents & !c_int::from(libc::POLLPRI);
     let Some(state) = state_of(fd) else {
         return revents;
     };

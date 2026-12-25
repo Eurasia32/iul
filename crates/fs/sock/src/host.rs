@@ -363,6 +363,45 @@ pub(crate) fn pending_len(fd: BorrowedFd<'_>) -> HostResult<usize> {
     Ok(n.max(0) as usize)
 }
 
+/// Whether an urgent byte's mark is ahead or here: what the host's `select`
+/// calls an exceptional condition, and its `poll` says nothing of. Asking
+/// changes nothing. See `crate::urgent`.
+pub(crate) fn has_mark(fd: BorrowedFd<'_>) -> bool {
+    use rustix::event::{FdSetElement, Timespec, fd_set_insert, fd_set_num_elements, select};
+    let nfds = fd.as_raw_fd() + 1;
+    // One word for most, and as many as a number past `FD_SETSIZE` needs.
+    let (mut few, mut many) = ([FdSetElement::default(); 32], Vec::new());
+    let words = fd_set_num_elements(1, nfds);
+    let set = if words <= few.len() {
+        &mut few[..words]
+    } else {
+        many.resize(words, FdSetElement::default());
+        &mut many[..]
+    };
+    fd_set_insert(set, fd.as_raw_fd());
+    // SAFETY: the one descriptor in the set is borrowed, so it is open.
+    unsafe { select(nfds, None, None, Some(set), Some(&Timespec { tv_sec: 0, tv_nsec: 0 })) }.is_ok_and(|n| n > 0)
+}
+
+/// Whether the socket has been read up to an urgent byte's mark.
+pub(crate) fn at_mark(fd: BorrowedFd<'_>) -> HostResult<bool> {
+    /// Darwin's `_IOR('s', 7, int)`, which `libc` does not have.
+    const SIOCATMARK: libc::c_ulong = 0x4004_7307;
+    let mut at: c_int = 0;
+    // SAFETY: the request writes one `int`, and `at` is one.
+    check(unsafe { libc::ioctl(fd.as_raw_fd(), SIOCATMARK, &raw mut at) } as isize)?;
+    Ok(at != 0)
+}
+
+/// The urgent byte, **taken**: a host `MSG_PEEK` is no gentler. Never waits.
+pub(crate) fn recv_urgent(fd: BorrowedFd<'_>) -> HostResult<u8> {
+    let mut byte = [0u8; 1];
+    match recv(fd, &mut byte, libc::MSG_OOB | libc::MSG_DONTWAIT)? {
+        0 => Err(HostErrno::INVAL),
+        _ => Ok(byte[0]),
+    }
+}
+
 /// Whether something is waiting to be received, without waiting for it.
 pub(crate) fn readable_now(fd: BorrowedFd<'_>) -> bool {
     let mut p = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
