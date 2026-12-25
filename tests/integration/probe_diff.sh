@@ -596,6 +596,12 @@ known_ok() {
             echo decode-no-mte ;;
         # ...and `ADDG`/`SUBG`, the immediate forms of the same feature.
         "  addsubg "*) echo decode-no-mte ;;
+        # ...and `STGP`, the store of a pair and a tag, in its three addressing
+        # forms. It shares `opc` 01 with LDPSW, which is a load and base ISA, so
+        # these are the L0 lines alone, and only the refusal is excused: it ran
+        # as a 32-bit STP until 2026-12-25, which the recording agreed with.
+        "  ldstp opc1 V0 op1 L0 -> SIGILL"|"  ldstp opc1 V0 op2 L0 -> SIGILL"|"  ldstp opc1 V0 op3 L0 -> SIGILL")
+            echo decode-no-mte ;;
         # faultread: a `read` into a buffer the caller cannot write. Linux's
         # answer is not one rule, it is one per driver: a pipe keeps its bytes
         # and a regular file keeps its offset, while an eventfd, a signalfd, a
