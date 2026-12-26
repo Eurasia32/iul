@@ -22,15 +22,11 @@ use super::*;
 ///
 /// # The block comes from `last_block`, not from `pc`
 ///
-/// `cpu->pc` is not even reliably the *current block's* address. `inline_chain`
-/// writes it, and the other two ways into a block — `fiber_ret_chain` and the
-/// return cache's hit path — do not: both set `last_block` and keep running. So
-/// after a chained transition the pc names some earlier block entirely, which
-/// makes the defect wider than "the start of the block it is in".
-///
-/// `last_block` is maintained on every path, and the cursor check ties the two
-/// together: a cursor written by the faulting gadget that lands inside
-/// `last_block`'s code is proof that block was the one running.
+/// `last_block` is maintained on every path into a block (`inline_chain`,
+/// `ret_cache`, `fiber_ret_chain`, and the dispatch loop), whereas
+/// `fiber_ret_chain` does not rewrite `cpu->pc` on a chained hop. The cursor
+/// check ties the two together: a cursor written by the faulting gadget that
+/// lands inside `last_block`'s code is proof that block was the one running.
 ///
 /// # Everything is checked rather than assumed
 ///

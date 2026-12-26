@@ -9,15 +9,18 @@
 //! # The three that do something
 //!
 //! Most of what is here is architecturally a no-op in an emulator whose memory
-//! is the host's. Three are not:
+//! is the host's. Four are not:
 //!
 //! - **`IC IVAU`**, which is the guest saying "I rewrote the code at this
-//!   address". It must not be a no-op: the interpreter otherwise only notices
-//!   a code change through a write-TLB miss, so a store through an
-//!   already-writable entry leaves the translated block stale. JavaScriptCore
-//!   repatches its JIT code in place and issues `DC CVAU` + `IC IVAU` per
-//!   cache line; treating this as nothing left the pre-patch translation
-//!   running.
+//!   address". It throws the page's blocks away. The interpreter otherwise only
+//!   notices a code change through a write-TLB miss on the page that was
+//!   *stored* to, which a store through another mapping of the memory is not,
+//!   and which a store can slip past while another thread compiles;
+//!   `crates/asbestos/blockcache` has both.
+//! - **`ISB`**, which is the guest saying "fetch what follows again". It ends
+//!   the block, because the rest of it was translated before the barrier. A
+//!   thread that rewrites the instructions it is about to reach ran the old
+//!   ones otherwise.
 //! - **The barriers**, because guest threads are real host threads sharing
 //!   real memory, so a guest barrier has to be a host barrier.
 //! - **`CLREX`**, which clears the exclusive monitor. It was a no-op until
@@ -33,7 +36,6 @@
 //! `DCZID_EL0`'s block size drives `memset`. `tests/guest/src/bin/sysreg_probe.rs`
 //! compares every one of them against a real CPU.
 
-use crate::features::gadget_mrs_const;
 use crate::gadgets::*;
 use crate::{BLOCK_ENDS, DECODED, Gen};
 use std::ffi::c_int;
@@ -198,10 +200,15 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
                 g.gadget(gadget_clrex);
                 return DECODED;
             }
-            // `DSB`, `DMB`, `ISB`, at any domain and ordering.
-            4..=6 => {
+            // `DSB` and `DMB`, at any domain and ordering.
+            4 | 5 => {
                 g.gadget(gadget_dmb);
                 return DECODED;
+            }
+            // `ISB`: the barrier, and the instructions after it fetched again.
+            6 => {
+                g.gadget(gadget_dmb);
+                return g.exit();
             }
             // `DSB nXS` (FEAT_XS), which is a `DSB` over a subset of what an
             // ordinary one covers — so issuing the full barrier is stronger
@@ -224,7 +231,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
 
     // `IC IVAU`: the guest telling the interpreter it rewrote code here.
     if insn & 0xffff_ffe0 == 0xd50b_7520 {
-        g.slow_call(emu_tlb::access::slow_ic_ivau, (insn & 0x1f) as u64);
+        g.slow_call(asbestos_blockcache::slow_ic_ivau, (insn & 0x1f) as u64);
         return DECODED;
     }
 
@@ -265,16 +272,12 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
     // Everything else readable goes through one gadget with a register id.
     if insn & 0xfff0_0000 == 0xd530_0000 {
         if let Some(value) = feature_register(insn) {
-            g.gadget(gadget_mrs_const);
-            g.emit(rt);
-            g.emit(value);
+            g.constant(rt as u32, value);
             return DECODED;
         }
         match readable(insn) {
             Some(Read::Const(value)) => {
-                g.gadget(gadget_mrs_const);
-                g.emit(rt);
-                g.emit(value);
+                g.constant(rt as u32, value);
                 return DECODED;
             }
             Some(Read::Live(which)) => {
@@ -286,11 +289,9 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
             None => {}
         }
         // And the rest of the ID block reads as zero rather than trapping; see
-        // `reads_as_zero`. `MOVZ` of nothing is the whole implementation, which
-        // is why this needs no gadget or register id of its own.
+        // `reads_as_zero`.
         if reads_as_zero(insn) {
-            g.gadget(gadget_movz);
-            g.emit(rt | (1 << 32));
+            g.constant(rt as u32, 0);
             return DECODED;
         }
     }
@@ -390,6 +391,21 @@ mod tests {
         }
     }
 
+    /// `ISB` ends the block. The instructions after it are fetched again, and a
+    /// block that ran on through one had translated them already.
+    #[test]
+    fn an_isb_ends_the_block() {
+        let ends = |insn: u32| {
+            let mut b = crate::Builder::start(0);
+            decode(&mut b.decoder(), insn) == BLOCK_ENDS
+        };
+        assert!(ends(0xd503_3fdf), "isb");
+        assert!(ends(0xd503_30df), "isb #0: every option is the same barrier");
+        assert!(!ends(0xd503_3bbf), "dmb ish");
+        assert!(!ends(0xd503_3b9f), "dsb ish");
+        assert!(!ends(0xd50b_7520), "ic ivau, x0");
+    }
+
     /// The ID block reads as zero rather than trapping, and the value matters as
     /// much as the fact: zero is the architecture's "this feature is absent",
     /// which is true of every extension this interpreter does not implement.
@@ -419,16 +435,13 @@ mod tests {
         assert!(!reads_as_zero(mrs(3, 0, 4, 0)), "another op1");
         assert!(!reads_as_zero(mrs(0, 1, 4, 0)), "another CRn");
 
-        // And the decoder emits a `MOVZ` of nothing for one, into the register
-        // the instruction names.
+        // And the decoder emits a constant zero for one, into the register the
+        // instruction names.
         let mut d = Decoder::new();
         assert!(
             d.decodes(decode, mrs(0, 0, 6, 2)),
             "ID_AA64ISAR2_EL1 decodes"
         );
-        let (gadget, operand) = d.last_pair();
-        assert_eq!(gadget, gadget_movz as *const () as usize as u64);
-        assert_eq!(operand & 0x1f, 7, "into the register MRS names");
-        assert_eq!((operand >> 16) & 0xffff, 0, "and the immediate is zero");
+        assert_eq!(d.last_pair(), (7, 0), "the register MRS names, and zero");
     }
 }

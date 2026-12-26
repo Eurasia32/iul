@@ -8,7 +8,7 @@ use kernel_sighand as _;
 use kernel_sigqueue as _;
 
 /// An address space for a test: an identity, and the host address its pages
-/// answer.
+/// answer, which is a place in a file when `ino` is not 0.
 ///
 /// **0 means "not a shared page"**, and that is the rule the whole keying rests
 /// on: a private mapping is copy-on-write, so its host address changes the
@@ -21,6 +21,7 @@ use kernel_sigqueue as _;
 struct TestSpace {
     id: usize,
     shared_host: u64,
+    ino: u64,
 }
 
 impl Space for TestSpace {
@@ -34,9 +35,10 @@ impl Space for TestSpace {
         None
     }
     fn backing(&self, _addr: u64) -> Backing {
-        match self.shared_host {
-            0 => Backing::Private,
-            host => Backing::Shared(host),
+        match (self.shared_host, self.ino) {
+            (0, _) => Backing::Private,
+            (host, 0) => Backing::Shared(host),
+            (offset, ino) => Backing::SharedFile { dev: 1, ino, offset },
         }
     }
 }
@@ -44,8 +46,8 @@ impl Space for TestSpace {
 /// The identity a futex is looked up by, which is two rules and not one.
 #[test]
 fn a_shared_futex_is_one_futex_from_either_address_space() {
-    let space_a = &TestSpace { id: 1, shared_host: 0 };
-    let space_b = &TestSpace { id: 2, shared_host: 0 };
+    let space_a = &TestSpace { id: 1, shared_host: 0, ino: 0 };
+    let space_b = &TestSpace { id: 2, shared_host: 0, ino: 0 };
 
     // A private futex is the address space *and* the guest address, so two
     // processes waiting on the same guest address are two futexes -- which is
@@ -62,8 +64,8 @@ fn a_shared_futex_is_one_futex_from_either_address_space() {
     // A shared futex on a shared page is the page. Different address spaces
     // and even different guest addresses -- the same page can be mapped
     // anywhere -- are one futex.
-    let shared_a = &TestSpace { id: 1, shared_host: 0xdead_0000 };
-    let shared_b = &TestSpace { id: 2, shared_host: 0xdead_0000 };
+    let shared_a = &TestSpace { id: 1, shared_host: 0xdead_0000, ino: 0 };
+    let shared_b = &TestSpace { id: 2, shared_host: 0xdead_0000, ino: 0 };
     assert_eq!(
         key_of(shared_a, Word { addr: 0x1000, private: false }).unwrap(),
         key_of(shared_b, Word { addr: 0x9000, private: false }).unwrap()
@@ -73,6 +75,16 @@ fn a_shared_futex_is_one_futex_from_either_address_space() {
         key_of(shared_a, Word { addr: 0x1000, private: false }).unwrap(),
         key_of(shared_a, Word { addr: 0x1000, private: true }).unwrap()
     );
+
+    // A page of a file is the file's, wherever each side mapped it: another
+    // byte of it, or the same byte of another file, is another futex, and so
+    // is anonymous memory whose host address is the same number.
+    let shared = |ino, at| key_of(&TestSpace { id: 1, shared_host: at, ino }, Word { addr: 0x1000, private: false }).unwrap();
+    let file = &TestSpace { id: 2, shared_host: 0x1004, ino: 7 };
+    assert_eq!(key_of(file, Word { addr: 0x9000, private: false }).unwrap(), shared(7, 0x1004));
+    assert_ne!(shared(7, 0x1004), shared(7, 0x2004));
+    assert_ne!(shared(7, 0x1004), shared(8, 0x1004));
+    assert_ne!(shared(7, 0x1004), shared(0, 0x1004));
 
     // A page that is not shared falls back to the address space, whatever the
     // flag said. This is Linux's rule -- get_futex_key uses the mm key unless
@@ -119,7 +131,7 @@ impl TestWord {
 }
 
 fn key(addr: u64) -> Key {
-    Key { space: 1, addr }
+    Key::Private { space: 1, addr }
 }
 
 fn table_() -> Arc<Table> {
@@ -149,7 +161,7 @@ fn an_empty_bitset_is_einval() {
     let t = table_();
     let w = TestWord::at(7);
     assert_eq!(t.wait(key(0x1000), 7, 0, None, &w.reader()), EINVAL);
-    assert_eq!(wake(&TestSpace { id: 1, shared_host: 0 }, Word { addr: 0, private: true }, 1, 0), Err(EINVAL));
+    assert_eq!(wake(&TestSpace { id: 1, shared_host: 0, ino: 0 }, Word { addr: 0, private: true }, 1, 0), Err(EINVAL));
 }
 
 // --- waking -------------------------------------------------------------
@@ -177,7 +189,6 @@ fn a_waiter_is_woken() {
     assert_eq!(waiter.join().unwrap(), 0);
 }
 
-/// The thing a broadcast cannot do on its own.
 #[test]
 fn waking_one_of_three_wakes_exactly_one() {
     let t = table_();
@@ -230,7 +241,7 @@ fn a_waiter_in_another_address_space_is_not_woken() {
         let (t, w) = (Arc::clone(&t), Arc::clone(&w));
         std::thread::spawn(move || {
             t.wait(
-                Key { space: 1, addr: 0x1000 },
+                Key::Private { space: 1, addr: 0x1000 },
                 7,
                 !0,
                 Some(Instant::now() + Duration::from_millis(200)),
@@ -241,7 +252,7 @@ fn a_waiter_in_another_address_space_is_not_woken() {
     while t.waiters_on(key(0x1000)) == 0 {
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(t.wake(Key { space: 2, addr: 0x1000 }, 99, !0).unwrap(), 0);
+    assert_eq!(t.wake(Key::Private { space: 2, addr: 0x1000 }, 99, !0).unwrap(), 0);
     assert_eq!(waiter.join().unwrap(), ETIMEDOUT);
 }
 
@@ -339,23 +350,20 @@ fn a_timeout_is_etimedout() {
     assert_eq!(t.waiters_on(key(0x1000)), 0, "and it left the queue");
 }
 
-/// A deadline, not a duration: wakeups meant for other waiters are normal here,
-/// and re-arming the timeout on each one would make the call wait for ever
-/// under load.
+/// A deadline, not a duration: a thread can be run with nothing decided about
+/// it, and re-arming the timeout each time would make the call wait for longer
+/// than it was asked to.
 #[test]
-fn other_peoples_wakeups_do_not_extend_the_deadline() {
+fn being_run_for_nothing_does_not_extend_the_deadline() {
     let t = table_();
     let w = TestWord::at(7);
 
-    // A second waiter on another address, woken repeatedly, so the broadcast
-    // reaches the one under test without being for it.
     let noise = {
-        let (t, w) = (Arc::clone(&t), Arc::clone(&w));
+        let t = Arc::clone(&t);
         std::thread::spawn(move || {
             for _ in 0..6 {
                 std::thread::sleep(Duration::from_millis(25));
-                t.wake(key(0x2000), 99, !0).unwrap();
-                let _ = &w;
+                t.run_for_nothing();
             }
         })
     };

@@ -38,6 +38,11 @@ impl<T> Interior<T> {
 /// The leaves: 512 entries, allocated together.
 pub(crate) struct Leaf {
     entries: [PtEntry; PT_ENTRIES],
+    /// How many of them are mapped, so that a walk can pass over a leaf that
+    /// is empty -- one stays allocated once its pages are unmapped -- and the
+    /// search for a hole over one that is full. [`put`] and [`entry_del`] keep
+    /// it, and are the only two that fill or empty an entry.
+    mapped: usize,
 }
 
 pub(crate) type L2 = Interior<Leaf>;
@@ -61,15 +66,14 @@ fn slot(l0: &L0, page: u64) -> Option<&PtEntry> {
     Some(&leaf.entries[index(page, 3)])
 }
 
-/// As [`slot`], for writing.
-fn slot_mut(l0: &mut L0, page: u64) -> Option<&mut PtEntry> {
+/// The leaf `page` is in, for writing; `None` as [`slot`].
+fn leaf_mut(l0: &mut L0, page: u64) -> Option<&mut Leaf> {
     if page >= ffi::MEM_PAGES {
         return None;
     }
     let l1 = l0.children[index(page, 0)].as_deref_mut()?;
     let l2 = l1.children[index(page, 1)].as_deref_mut()?;
-    let leaf = l2.children[index(page, 2)].as_deref_mut()?;
-    Some(&mut leaf.entries[index(page, 3)])
+    l2.children[index(page, 2)].as_deref_mut()
 }
 
 /// The entry for `page`, or `None` when nothing is mapped there.
@@ -78,9 +82,19 @@ pub(crate) fn lookup(l0: &L0, page: u64) -> Option<&PtEntry> {
     slot(l0, page).filter(|entry| entry.data().is_some())
 }
 
-/// The entry for `page`, creating the levels above it. `pgdir_used` counts the
-/// L1 nodes, which is what `struct mem` reports it as.
-pub(crate) fn entry_new<'a>(l0: &'a mut L0, pgdir_used: &mut c_int, page: u64) -> &'a mut PtEntry {
+/// Map `page`: `data` from `offset` into it, with `flags`, creating the levels
+/// above it. `pgdir_used` counts the L1 nodes, which is what `struct mem`
+/// reports it as. Answers what the entry held, whose drop is the caller's to
+/// place, as [`entry_del`]'s is.
+#[must_use = "what was mapped there; dropping it is the unmap"]
+pub(crate) fn put(
+    l0: &mut L0,
+    pgdir_used: &mut c_int,
+    page: u64,
+    data: Arc<crate::Data>,
+    offset: usize,
+    flags: u32,
+) -> Option<Arc<crate::Data>> {
     // A mapping is made only after its range was checked against the address
     // space; one above it would alias a low page, as `slot` explains.
     debug_assert!(page < ffi::MEM_PAGES, "a mapping above the address space: page {page:#x}");
@@ -96,9 +110,12 @@ pub(crate) fn entry_new<'a>(l0: &'a mut L0, pgdir_used: &mut c_int, page: u64) -
     let leaf = l2.children[index(page, 2)].get_or_insert_with(|| {
         Box::new(Leaf {
             entries: std::array::from_fn(|_| PtEntry::default()),
+            mapped: 0,
         })
     });
-    &mut leaf.entries[index(page, 3)]
+    let was = leaf.entries[index(page, 3)].put(data, offset, flags);
+    leaf.mapped += usize::from(was.is_none());
+    was
 }
 
 /// Forget the mapping at `page`, leaving the leaf allocated.
@@ -109,16 +126,74 @@ pub(crate) fn entry_new<'a>(l0: &'a mut L0, pgdir_used: &mut c_int, page: u64) -
 /// can run [`crate::Data::drop`].
 #[must_use = "this is the entry's reference; dropping it is the unmap"]
 pub(crate) fn entry_del(l0: &mut L0, page: u64) -> Option<Arc<crate::Data>> {
-    slot_mut(l0, page)?.take_data()
+    let leaf = leaf_mut(l0, page)?;
+    let was = leaf.entries[index(page, 3)].take_data();
+    leaf.mapped -= usize::from(was.is_some());
+    was
 }
 
-/// The leaf holding `page`, or the first page past the absent subtree it is
-/// in -- an L0 child covers 2^27 pages, an L1 child 2^18, an L2 child 512.
+/// The leaf holding `page`, if there is one with anything mapped in it, or the
+/// first page past the empty subtree it is in -- an L0 child covers 2^27
+/// pages, an L1 child 2^18, an L2 child 512.
 fn leaf_of(l0: &L0, page: u64) -> Result<&Leaf, u64> {
-    let past = |level: u32| ((page >> (PT_BITS * (3 - level))) + 1) << (PT_BITS * (3 - level));
-    let l1 = l0.children[index(page, 0)].as_deref().ok_or_else(|| past(0))?;
-    let l2 = l1.children[index(page, 1)].as_deref().ok_or_else(|| past(1))?;
-    l2.children[index(page, 2)].as_deref().ok_or_else(|| past(2))
+    leaf_at(l0, page).map_err(|level| {
+        let bits = PT_BITS * (3 - level);
+        ((page >> bits) + 1) << bits
+    })
+}
+
+/// [`leaf_of`], answering the level the subtree hangs from: 0 to 2.
+fn leaf_at(l0: &L0, page: u64) -> Result<&Leaf, u32> {
+    let l1 = l0.children[index(page, 0)].as_deref().ok_or(0u32)?;
+    let l2 = l1.children[index(page, 1)].as_deref().ok_or(1u32)?;
+    l2.children[index(page, 2)].as_deref().filter(|leaf| leaf.mapped != 0).ok_or(2)
+}
+
+/// Scan **downward** from `start` for `size` free pages above `floor`,
+/// stepping over an empty subtree or a full leaf at a time. The first page of
+/// the hole.
+///
+/// It asked for every page from the root until 2026-12-25, twice, so a search
+/// that began above a gigabyte of mappings made half a million walks, with
+/// `mem->lock` held for writing.
+pub(crate) fn find_hole_below(root: Option<&L0>, start: u64, size: u64, floor: u64) -> Option<u64> {
+    // One past the hole being measured; `None` while what is above is mapped.
+    let mut hole_end: Option<u64> = None;
+    let mut page = start;
+    while page > floor {
+        // What is free from `page` down, or full: the lowest page of it.
+        let (from, free) = match root.map_or(Err(0), |l0| leaf_at(l0, page)) {
+            Err(level) => {
+                let bits = PT_BITS * (3 - level);
+                ((page >> bits) << bits, true)
+            }
+            Ok(leaf) => {
+                let slots = &leaf.entries[..=index(page, 3)];
+                let base = page - (slots.len() as u64 - 1);
+                let mapped = slots[slots.len() - 1].data().is_some();
+                // The run of slots like this one, unless the leaf is full.
+                let run = if leaf.mapped == PT_ENTRIES {
+                    slots.len()
+                } else {
+                    slots.iter().rev().take_while(|e| e.data().is_some() == mapped).count()
+                };
+                (base + (slots.len() - run) as u64, !mapped)
+            }
+        };
+        if free {
+            let end = *hole_end.get_or_insert(page + 1);
+            if end.saturating_sub(from.max(floor + 1)) >= size {
+                return Some(end - size);
+            }
+        } else {
+            hole_end = None;
+        }
+        if from == 0 {
+            break;
+        }
+        page = from - 1;
+    }
+    None
 }
 
 /// Step to the next page that could hold a mapping, skipping whole unallocated
