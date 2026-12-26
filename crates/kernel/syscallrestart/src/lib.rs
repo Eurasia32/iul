@@ -154,6 +154,9 @@ pub fn classify(num: u64, args: &[u64; 6]) -> Restart {
         NR_SENDFILE64 | NR_SPLICE | NR_TEE | NR_COPY_FILE_RANGE => Restart::IfHandlerAsks,
         // Blocking waits with no deadline of their own.
         NR_WAIT4 | NR_WAITID | NR_FLOCK | NR_FCNTL | NR_IOCTL => Restart::IfHandlerAsks,
+        // `SYSLOG_ACTION_READ`, the one that waits: `syslog_print`'s
+        // `wait_event_interruptible`.
+        NR_SYSLOG => Restart::IfHandlerAsks,
         // POSIX message queues: `wq_sleep` answers `ERESTARTSYS`, and the
         // deadline is an *absolute* `CLOCK_REALTIME` time, so running the call
         // again from the top waits for exactly what is left. `mqueue_probe`

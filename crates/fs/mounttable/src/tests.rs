@@ -7,6 +7,7 @@
 //! accessors, because the table held raw pointers.
 
 use super::*;
+use std::ffi::CString;
 
 fn fake(point: &str) -> Arc<ffi::mount> {
     Arc::new(ffi::mount {
@@ -192,52 +193,6 @@ fn the_guard_is_balanced_on_every_path_including_through_a_c_field() {
     drop(b);
     assert_eq!(count(), 0);
     assert!(mounts_take_point(c"").is_ok(), "and now it can be unmounted");
-}
-
-/// Halting takes the mounts one at a time and stops at the first in use,
-/// answering its point rather than spinning on it.
-#[test]
-fn taking_the_first_stops_at_one_in_use() {
-    let _g = fresh();
-    insert("");
-    let dev = insert("/dev");
-    let held = unsafe { MountRef::retain(dev) };
-    let mine = current_mounts();
-    assert_eq!(take_first(&mine).map(|r| r.err()), Some(Some(c"/dev".to_owned())));
-    assert_eq!(mounts_len(), 2, "nothing was taken");
-    drop(held);
-    assert!(take_first(&mine).is_some_and(|r| r.is_ok()));
-    assert!(take_first(&mine).is_some_and(|r| r.is_ok()));
-    assert!(take_first(&mine).is_none());
-}
-
-/// Halting reaches every namespace's table, not only the halting thread's:
-/// a mount only another namespace has is taken too, and a busy table is
-/// passed over rather than ending the walk.
-#[test]
-fn halting_takes_every_namespaces_mounts() {
-    let _g = fresh();
-    let dev = insert("/dev");
-    let held = unsafe { MountRef::retain(dev) };
-    let theirs = taskview::nsproxy::Inherit::inherit(&*current_mounts());
-    theirs.with(|t| {
-        let only_theirs = Arc::new(ffi::mount { point: c"/only-theirs".to_owned(), ..Default::default() });
-        t.mounts.insert(0, only_theirs);
-    });
-    let mut busy_tables = Vec::new();
-    let mut taken = Vec::new();
-    let mut busy_points = Vec::new();
-    while let Some(r) = mounts_take_first_anywhere(&mut busy_tables) {
-        match r {
-            Ok(m) => taken.push(m.point.clone()),
-            Err(p) => busy_points.push(p),
-        }
-    }
-    assert_eq!(busy_points, [c"/dev".to_owned()], "ours is busy and passed over");
-    assert!(taken.contains(&c"/only-theirs".to_owned()), "a mount only the other namespace has: {taken:?}");
-    assert!(theirs.with(|t| t.mounts.is_empty()), "the other namespace's table is emptied");
-    drop(held);
-    current_mounts().with(|t| t.mounts.clear());
 }
 
 /// A new namespace's copy of a mount is the same filesystem with its own

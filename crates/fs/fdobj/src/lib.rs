@@ -388,10 +388,15 @@ pub unsafe extern "C" fn fd_close(fd: *mut ffi::fd) -> c_int {
 /// shim is here and the operation is `fdtable::replace_range`. The symbol, the
 /// signature and `tests/integration/sbm_api_test.c` are unchanged.
 ///
+/// The reference `source` carries is taken **only on success**, the table's own
+/// rule, and `displaced` is written then and not otherwise. An error closed it
+/// until 2026-12-26 while both callers there are close it after one: a
+/// description freed twice, on any thread's next use of the memory.
+///
 /// # Safety
 ///
-/// `table` is live, `source` carries one transferable reference, and
-/// `out_displaced` is writable for `count` entries.
+/// `table` is live or null, `source` carries one reference or is null, and
+/// `out_displaced` is null or writable for `count` entries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fdtable_replace_range(
     table: *mut ffi::fdtable,
@@ -405,36 +410,32 @@ pub unsafe extern "C" fn fdtable_replace_range(
     if source.is_null() || out_displaced.is_null() {
         return EBADF;
     }
-    let source: *mut ffi::fd = source.cast();
-    // SAFETY: the caller's contract.
-    let owned = unsafe { Owned::from_raw(source) };
-    let mut displaced = Vec::new();
     // SAFETY: the caller's contract; null is `EBADF`, as the table answered.
     let Some(table) = (unsafe { table.as_ref() }) else {
-        let _ = owned.close();
         return EBADF;
     };
-    let err = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // A reference of the table's own, so that every way out but one leaves the
+    // caller's where it is, a panic among them.
+    // SAFETY: the caller's contract.
+    let owned = unsafe { Owned::retain(source.cast()) };
+    let mut displaced = Vec::new();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         table.replace_range(owned, first, count, cloexec != 0, limit, &mut displaced)
     })) {
-        Ok(Ok(())) => 0,
-        // The reference comes back when the table refuses, which is what the C
-        // contract says: the caller closes what it handed over. Releasing it
-        // here would be the double release `f_close` and `dup3` both had for
-        // one run; see this crate's `fd_release_owned`.
-        Ok(Err((error, fd))) => {
-            let _ = fd.close();
-            error
-        }
-        Err(_) => EINVAL,
-    };
-    // Whatever it managed, handed back as raw payloads for the caller to close
-    // -- which is what the C contract says and why the release is not here.
+        Ok(Ok(())) => {}
+        Ok(Err((error, _))) => return error,
+        Err(_) => return EINVAL,
+    }
+    // SAFETY: the caller's contract, and it does not use this one again.
+    drop(unsafe { Owned::from_raw(source.cast()) });
+    // Handed back as raw payloads for the caller to close.
     for (offset, slot) in displaced.into_iter().enumerate() {
         let raw = slot.map_or(std::ptr::null_mut(), |o| o.into_raw().cast());
+        // SAFETY: the caller's contract; the table answers one for each of
+        // `count`.
         unsafe { out_displaced.add(offset).write(raw) };
     }
-    err
+    0
 }
 
 // ------------------------------------------------------- the table's vtable

@@ -37,7 +37,7 @@
 //! with a reference to a mount whose umount was already running.
 
 
-use std::ffi::{CStr, CString, c_int};
+use std::ffi::{CStr, c_int};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 
@@ -69,19 +69,9 @@ struct Table {
 /// a namespace made from it ([`taskview::nsproxy::Inherit`]).
 pub struct Mounts(Mutex<Table>);
 
-/// Every table there is, weakly, so that halting can unmount every
-/// namespace's mounts and not only the halting thread's
-/// ([`mounts_take_first_anywhere`]). Pruned of dead entries as tables are
-/// made.
-static TABLES: Mutex<Vec<std::sync::Weak<Mounts>>> = Mutex::new(Vec::new());
-
 impl Mounts {
-    fn registered(table: Table) -> Arc<Mounts> {
-        let m = Arc::new(Mounts(Mutex::new(table)));
-        let mut all = TABLES.lock().unwrap_or_else(|p| p.into_inner());
-        all.retain(|w| w.strong_count() != 0);
-        all.push(Arc::downgrade(&m));
-        m
+    fn new(table: Table) -> Arc<Mounts> {
+        Arc::new(Mounts(Mutex::new(table)))
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Table) -> T) -> T {
@@ -113,7 +103,7 @@ impl Drop for Table {
 
 impl taskview::nsproxy::Inherit for Mounts {
     fn fresh() -> Arc<Mounts> {
-        Mounts::registered(Table::default())
+        Mounts::new(Table::default())
     }
 
     /// Every mount copied: its own id and an idle count, the superblock
@@ -128,7 +118,7 @@ impl taskview::nsproxy::Inherit for Mounts {
             let new = |old| ids[ids.partition_point(|&(id, _)| id < old)].1;
             t.mounts.iter().map(|m| Arc::new(m.copy(new(m.id)))).collect()
         });
-        Mounts::registered(Table { mounts: copied })
+        Mounts::new(Table { mounts: copied })
     }
 }
 
@@ -388,56 +378,6 @@ pub fn mounts_take_point(point: &CStr) -> Result<Arc<ffi::mount>, c_int> {
         let at = t.mounts.iter().position(|m| point_of(m) == point).ok_or(EINVAL)?;
         take_at(t, at)
     })
-}
-
-/// The first mount in table order, taken out -- or, for one still in use, its
-/// point. `None` once the table is empty. It was `mounts_at(i)`, which
-/// answered a pointer "only valid until the next umount".
-fn take_first(table: &Mounts) -> Option<Result<Arc<ffi::mount>, CString>> {
-    table.with(|t| {
-        let first = t.mounts.first()?;
-        let point = first.point.clone();
-        Some(take_at(t, 0).map_err(|_| point))
-    })
-}
-
-/// For halting, which removes every mount of **every** mount namespace: a
-/// namespace's own mounts are in no other table, and a fakefs among them
-/// would otherwise exit with its database open. The calling thread's table
-/// first, as it always was; then the others; then the parked mounts of
-/// tables already gone, now that whatever was busy in them has exited.
-///
-/// Each answer is as [`take_first`]'s for one table: a mount taken out, or
-/// the point of one still in use, which ends that table. `None` once nothing
-/// is left to take.
-pub fn mounts_take_first_anywhere(skip: &mut Vec<usize>) -> Option<Result<Arc<ffi::mount>, CString>> {
-    let mine = current_mounts();
-    let mut tables = vec![Arc::clone(&mine)];
-    tables.extend(
-        TABLES
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .filter(|t| !Arc::ptr_eq(t, &mine)),
-    );
-    for table in &tables {
-        let key = Arc::as_ptr(table) as usize;
-        if skip.contains(&key) {
-            continue;
-        }
-        match take_first(table) {
-            Some(Ok(m)) => return Some(Ok(m)),
-            Some(Err(point)) => {
-                skip.push(key);
-                return Some(Err(point));
-            }
-            None => {}
-        }
-    }
-    let mut parked = PARKED.lock().unwrap_or_else(|p| p.into_inner());
-    let at = parked.iter().position(|m| !busy(m))?;
-    Some(Ok(parked.swap_remove(at)))
 }
 
 /// Is anything mounted at or under `path`?
