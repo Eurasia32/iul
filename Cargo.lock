@@ -28,6 +28,7 @@ name = "asbestos-diag"
 version = "0.1.2"
 dependencies = [
  "asbestos-jitstate",
+ "emu-abi",
  "iul-buildcfg",
  "libc",
  "util-currentpid",
