@@ -14,6 +14,8 @@ util-errno = { path = "../../util/errno" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C
 # declaration; nothing here goes through it.
 fs-fdobj = { path = "../../fs/fdobj" }
+# A listing is `IN_ACCESS`.
+inotify = { path = "../../fs/inotify" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 dirent = { path = "../dirent" }

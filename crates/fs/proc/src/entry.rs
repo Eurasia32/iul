@@ -39,7 +39,7 @@ pub(crate) fn proc_entry_stat(entry: &mut ffi::proc_entry, stat: &mut ffi::statb
     // The owner is the task's, when there is one. When there is not, the
     // default buffer already says root, which is what /proc's own files
     // are owned by.
-    if let Some((uid, gid)) = crate::pidsnap::dump_owner(entry.pid, stat.mode) {
+    if let Some((uid, gid)) = crate::pidsnap::dump_owner_of(entry, stat.mode) {
         stat.uid = uid;
         stat.gid = gid;
     }
@@ -62,7 +62,7 @@ fn nlink(entry: &ffi::proc_entry, mode: u32) -> u32 {
     };
     match meta.links {
         ffi::Links::One => 1,
-        ffi::Links::Threads => 2 + crate::pidsnap::threads(entry.pid).unwrap_or(0) as u32,
+        ffi::Links::Threads => 2 + crate::pidsnap::threads_of(entry).unwrap_or(0) as u32,
         ffi::Links::Subdirs => {
             let children = meta.children.unwrap_or_default();
             2 + children.iter().filter(|c| is_dir(c.mode as u32)).count() as u32

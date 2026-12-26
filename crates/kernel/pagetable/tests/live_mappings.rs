@@ -102,7 +102,7 @@ fn every_host_mapping_is_freed_by_the_last_page_that_points_at_it() {
     // necessary, and what keeps every invariant `pt_unmap_always` relies on.
     // The count must not move at all.
     assert_eq!(unsafe { mem_lock.map(0x2000, 2, host_pages(2), 0, 0) }, Ok(()));
-    mem_lock.move_pages(0x2000, 0x4000, 2);
+    mem_lock.move_pages(0x2000, 0x4000, 2).unwrap();
     assert_eq!(live(), 1, "a move does not make a second mapping");
     assert_eq!(mem_lock.unmap(0x4000, 2), Ok(()));
     assert_eq!(live(), 0, "and the move left nothing behind at the source");

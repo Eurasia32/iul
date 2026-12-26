@@ -155,6 +155,7 @@ fn a_value_goes_from_one_instruction_to_the_next() {
         (0xa940_1865, true, "ldp x5, x6, [x3]"),
         (0x3dc0_0060, true, "ldr q0, [x3]"),
         (0x9e67_0060, true, "fmov d0, x3"),
+        (0x9e62_0060, true, "scvtf d0, x3"),
         (0xd51b_d043, true, "msr tpidr_el0, x3"),
     ] {
         assert_eq!(entered(&[LDR, next]), [false, there], "{what}");

@@ -22,17 +22,19 @@
 //!
 //! Here an endpoint is a number in a map. A peer that has closed is a number
 //! that is not in it; there is no pointer to be stale. The one lock is kept —
-//! deliberately, so the ordering against `scm_send_lock` and the descriptor
-//! table is exactly what it was — but nothing outside can hold a reference
-//! into what it protects.
+//! but nothing outside can hold a reference into what it protects, and it is
+//! never held across a host call.
 //!
-//! # What is still C's
+//! # Descriptors in flight
 //!
-//! A control message. `ControlMessage` holds retained descriptor addresses, and
-//! the descriptor layer owns those; the queue here transports address values
-//! and [`Table::drain`] hands them back for `fs-sock` to release. That is the
-//! same split `crates/fs/inotify` uses: the registry is Rust's, the thing being
-//! registered stays where its lifetime is managed.
+//! A `ControlMessage` owns the descriptors one `sendmsg` passed, and waits here
+//! while the message is on the host's socket. The message itself carries the
+//! [`ScmId`] (`fs-sock`'s `rights` puts it on the wire), so what a receive gets
+//! is what came with the bytes it was given. They were matched by order before:
+//! sent in one order, handed out in the same, with a process-wide lock across
+//! the host's `sendmsg` to keep the two orders equal. One `read` of a message
+//! with descriptors, which asks for none, put every later one off by one; and a
+//! sender blocked on a full socket held the lock against every other sender.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -70,20 +72,33 @@ impl ControlMessage {
 
 /// Which queued control message.
 ///
-/// Handed out by [`Table::queue`] so that a `sendmsg` failing *after* it has
-/// queued can take its message back. Never reused, for the reason
+/// Handed out by [`Table::queue`] and carried by the message on the wire, which
+/// is how the receiver knows which descriptors came with the bytes it was
+/// given ([`Table::take`]). A `sendmsg` failing *after* it has queued takes its
+/// message back by it. Never reused, for the reason
 /// [`Table::open`] gives about endpoint handles: an id whose message has been
 /// received answers "gone" rather than reaching the next one queued.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ScmId(u64);
 
+impl ScmId {
+    /// As it goes on the wire.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+
+    /// And as it comes off. A number nobody handed out names nothing.
+    pub fn from_number(n: u64) -> ScmId {
+        ScmId(n)
+    }
+}
+
 /// Where [`Table::queue`] put a control message.
 ///
 /// Three `c_int` constants — `QUEUED_NOWHERE`, `QUEUED_PEER`, `QUEUED_OWN` —
 /// until 2026-09-16, of which the only caller outside this crate's tests
-/// compared against one. "Nowhere" is the `None`, and it is not a *place*: the
-/// message is dropped and its descriptors released, which a third variant
-/// carrying an id could not say.
+/// compared against one. "Nowhere" is not a *place*: it is the `Err`, with the
+/// descriptors, which a third variant carrying an id could not say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Queued {
     /// To the peer's inbox, to be received.
@@ -122,10 +137,27 @@ pub const UNIX_NAME_MAX: usize = 108;
 /// `copy_peercred` and its copy of the listener's address), so `SO_PEERCRED`
 /// and `getpeername` answer before anyone has accepted. Superseded by the
 /// real peer once the handshake is claimed.
+///
+/// For a datagram socket, which is never accepted, this is all there ever is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Expected {
     cred: Ucred,
     name: Vec<u8>,
+    /// The socket id connected to.
+    id: u64,
+    /// A datagram socket's, so what it sends goes there at once.
+    datagram: bool,
+}
+
+/// What a client left for the socket `accept` will make for it, having closed
+/// before that: who it was and the descriptors it had sent. The bytes wait on
+/// the host's side of the connection, and these with them.
+struct LeftBehind {
+    cred: Ucred,
+    name: Vec<u8>,
+    messages: Vec<ControlMessage>,
+    /// The listener's socket id. When it closes nobody will accept.
+    listener: u64,
 }
 
 #[derive(Default)]
@@ -152,14 +184,19 @@ struct Endpoint {
     /// Control messages sent before this socket had a peer, which is every one
     /// sent between `connect` and the server's `accept`. The message goes out
     /// on the wire either way, so the descriptors wait here and `accept`
-    /// splices them onto the socket it creates, ahead of anything sent from
-    /// then on. Their order is the order they went out.
+    /// moves them to the socket it creates.
     ///
     /// This used to be a wait: `sendmsg` blocked until a peer appeared, and a
     /// listener that simply stops accepting never ends that — six runs in
     /// eight of the socket race probe hung there.
     outbox: Vec<ControlMessage>,
+    /// Datagram senders this socket had no room for, to be told when it has
+    /// received something. See [`Table::when_read`].
+    refused: Vec<WhenRead>,
 }
+
+/// What to do for a sender once there may be room for it.
+pub type WhenRead = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 pub struct Table {
@@ -167,6 +204,8 @@ pub struct Table {
     /// Handshake id to the endpoint that published it. `connect` adds, and the
     /// `accept` that reads that id off the wire takes it away.
     pending: HashMap<u64, u64>,
+    /// Handshakes whose client closed before they were claimed.
+    left_behind: HashMap<u64, LeftBehind>,
     /// Socket id to the bound endpoint, for a client to find the listener
     /// it is connecting to. `bind` adds; the endpoint's close removes.
     bound: HashMap<u64, u64>,
@@ -196,12 +235,14 @@ impl Table {
         Some(h)
     }
 
-    /// The socket has closed. Its peer is told, its handshake is withdrawn,
-    /// and whatever it still holds is left for [`Table::drain`].
+    /// The socket has closed. Its peer is told, and what it was holding comes
+    /// back to be released -- **not under this table's lock**, since a
+    /// descriptor in flight can be a unix socket too: the messages it had not
+    /// received, and those it sent that now nobody will.
     ///
-    /// Returns the messages it was holding, in both directions: the ones it
-    /// had not received and the ones it sent to a connection nobody accepted.
-    /// Nothing will collect either now.
+    /// What it sent to a connection still waiting to be accepted is not among
+    /// them: that waits for the `accept`, as the bytes do.
+    #[must_use]
     pub fn close(&mut self, h: u64) -> Vec<ControlMessage> {
         let Some(mut ep) = self.endpoints.remove(&h) else {
             return Vec::new();
@@ -212,12 +253,26 @@ impl Table {
         {
             other.peer = None;
         }
-        self.pending.retain(|_, owner| *owner != h);
+        let mut left: Vec<ControlMessage> = ep.inbox.drain(..).collect();
+        let handshake = self.pending.iter().find(|&(_, &owner)| owner == h).map(|(&id, _)| id);
+        if let Some(handshake) = handshake {
+            self.pending.remove(&handshake);
+            if let Some(to) = &ep.expected
+                && self.bound.contains_key(&to.id)
+                && self.left_behind.try_reserve(1).is_ok()
+            {
+                let messages = std::mem::take(&mut ep.outbox);
+                let waiting = LeftBehind { cred: ep.cred, name: ep.name, messages, listener: to.id };
+                self.left_behind.insert(handshake, waiting);
+            }
+        }
+        left.append(&mut ep.outbox);
         if let Some(id) = ep.socket_id {
             self.bound.remove(&id);
+            for (_, gone) in self.left_behind.extract_if(|_, l| l.listener == id) {
+                left.extend(gone.messages);
+            }
         }
-        let mut left: Vec<ControlMessage> = ep.inbox.drain(..).collect();
-        left.append(&mut ep.outbox);
         left
     }
 
@@ -239,7 +294,10 @@ impl Table {
     /// address connected to -- so that `SO_PEERCRED` and `getpeername`
     /// answer before the server's `accept` links the two. `false` when the
     /// listener is not one of ours, which leaves both unanswered as before.
-    pub fn expect_peer(&mut self, h: u64, id: u64, name: &[u8]) -> bool {
+    ///
+    /// A `datagram` socket gets the name and no credentials, which is what
+    /// Linux says of one: 0, -1, -1 (measured).
+    pub fn expect_peer(&mut self, h: u64, id: u64, name: &[u8], datagram: bool) -> bool {
         let Some(cred) = self
             .bound
             .get(&id)
@@ -248,6 +306,7 @@ impl Table {
         else {
             return false;
         };
+        let cred = if datagram { Ucred { pid: 0, uid: u32::MAX, gid: u32::MAX } } else { cred };
         let name = &name[..name.len().min(UNIX_NAME_MAX)];
         let mut owned = Vec::new();
         if owned.try_reserve_exact(name.len()).is_err() {
@@ -256,10 +315,17 @@ impl Table {
         owned.extend_from_slice(name);
         match self.endpoints.get_mut(&h) {
             Some(ep) => {
-                ep.expected = Some(Expected { cred, name: owned });
+                ep.expected = Some(Expected { cred, name: owned, id, datagram });
                 true
             }
             None => false,
+        }
+    }
+
+    /// `connect(AF_UNSPEC)`: dissolve a datagram socket's remembered peer.
+    pub fn clear_expected(&mut self, h: u64) {
+        if let Some(ep) = self.endpoints.get_mut(&h) {
+            ep.expected = None;
         }
     }
 
@@ -285,12 +351,21 @@ impl Table {
     ///
     /// `None` for an id that is not outstanding — a peer that is not one of
     /// ours, or one whose connect has already given up. The connection still
-    /// works; it just has no peer credentials and no `SCM_RIGHTS`.
+    /// works; it just has no peer credentials and no `SCM_RIGHTS`. Also for a
+    /// client that has closed since, whose descriptors and identity `h` gets
+    /// all the same.
     ///
     /// The claimed endpoint's outbox comes back with it: those messages went
     /// out before there was a socket to receive them, and they belong at the
     /// head of this one's inbox.
     pub fn claim(&mut self, h: u64, id: u64) -> Option<u64> {
+        if let Some(left) = self.left_behind.remove(&id) {
+            if let Some(ep) = self.endpoints.get_mut(&h) {
+                ep.expected = Some(Expected { cred: left.cred, name: left.name, id: 0, datagram: false });
+                ep.inbox.extend(left.messages);
+            }
+            return None;
+        }
         let peer = self.pending.remove(&id)?;
         if !self.endpoints.contains_key(&peer) || !self.endpoints.contains_key(&h) {
             return None;
@@ -364,31 +439,67 @@ impl Table {
         }
     }
 
-    /// A control message this socket is sending. It goes to the peer's inbox,
-    /// or onto this socket's own outbox if there is no peer yet.
+    /// The endpoint that receives what `h` sends: for a datagram the socket
+    /// bound to id `to` or connected to, and otherwise the peer.
+    fn receiver(&self, h: u64, to: Option<u64>) -> Option<u64> {
+        let connected = |e: &Expected| e.datagram.then_some(e.id);
+        let named = to.or_else(|| self.endpoints.get(&h)?.expected.as_ref().and_then(connected));
+        named.and_then(|id| self.bound.get(&id).copied()).or_else(|| self.peer_of(h))
+    }
+
+    /// The socket `h` sends to had no room for a datagram: have `then` run once
+    /// it has received one, or closed. The host says nothing about either to the
+    /// sender. False if that socket is not one of ours, or there is no memory to
+    /// remember it with; `then` is dropped.
+    pub fn when_read(&mut self, h: u64, then: WhenRead) -> bool {
+        let to = self.receiver(h, None);
+        let Some(ep) = to.and_then(|to| self.endpoints.get_mut(&to)) else {
+            return false;
+        };
+        let room = ep.refused.try_reserve(1).is_ok();
+        if room {
+            ep.refused.push(then);
+        }
+        room
+    }
+
+    /// `h` has received a message, or is about to close: whom to tell. For the
+    /// caller to run **with this table unlocked**, since telling a poller asks
+    /// it questions.
+    #[must_use]
+    pub fn read(&mut self, h: u64) -> Vec<WhenRead> {
+        self.endpoints.get_mut(&h).map_or_else(Vec::new, |ep| std::mem::take(&mut ep.refused))
+    }
+
+    /// A control message this socket is sending: to the peer's inbox; for a
+    /// datagram, to that of the socket bound to id `to` or connected to; or
+    /// onto this socket's own outbox if there is no peer yet.
     ///
-    /// **The descriptors are taken by value**, so `None` — no such endpoint,
-    /// no peer's endpoint, or a queue that cannot grow — releases them here
-    /// rather than leaving the caller holding a raw pointer it has to
-    /// remember to free. That free was written out at three call sites in
-    /// `crates/fs/sock`.
-    pub fn queue(&mut self, h: u64, fds: Vec<fs_fdobj::Owned>) -> Option<Queued> {
+    /// Where it waits decides only who releases it if it is never received.
+    /// The receiver finds it by the id on the wire, not by its place here.
+    ///
+    /// `Err` gives the descriptors back -- no such endpoint, or a queue that
+    /// cannot grow -- for the caller to release once this table's lock is not
+    /// held, which closing a unix socket takes.
+    pub fn queue(&mut self, h: u64, to: Option<u64>, fds: Vec<fs_fdobj::Owned>) -> Result<Queued, Vec<fs_fdobj::Owned>> {
+        let to = self.receiver(h, to);
+        let Some(ep) = self.endpoints.get_mut(&to.unwrap_or(h)) else {
+            return Err(fds);
+        };
+        let room = if to.is_some() { ep.inbox.try_reserve(1) } else { ep.outbox.try_reserve(1) };
+        if room.is_err() {
+            return Err(fds);
+        }
         self.next_scm += 1;
-        let scm = ControlMessage {
-            id: ScmId(self.next_scm),
-            fds,
-        };
-        let id = scm.id;
-        let Some(peer) = self.peer_of(h) else {
-            let ep = self.endpoints.get_mut(&h)?;
-            ep.outbox.try_reserve(1).ok()?;
+        let id = ScmId(self.next_scm);
+        let scm = ControlMessage { id, fds };
+        if to.is_some() {
+            ep.inbox.push_back(scm);
+            Ok(Queued::Peer(id))
+        } else {
             ep.outbox.push(scm);
-            return Some(Queued::Own(id));
-        };
-        let other = self.endpoints.get_mut(&peer)?;
-        other.inbox.try_reserve(1).ok()?;
-        other.inbox.push_back(scm);
-        Some(Queued::Peer(id))
+            Ok(Queued::Own(id))
+        }
     }
 
     /// Take a queued message back out, for a send that failed after queueing.
@@ -408,6 +519,11 @@ impl Table {
                 return Some(ep.outbox.remove(i));
             }
         }
+        for waiting in self.left_behind.values_mut() {
+            if let Some(i) = waiting.messages.iter().position(|m| m.id == id) {
+                return Some(waiting.messages.remove(i));
+            }
+        }
         None
     }
 
@@ -419,21 +535,34 @@ impl Table {
             .map_or(0, |ep| ep.inbox.iter().map(|m| m.fds.len()).sum())
     }
 
-    /// The next control message for this socket, or `None`.
-    pub fn take(&mut self, h: u64) -> Option<ControlMessage> {
-        self.endpoints.get_mut(&h)?.inbox.pop_front()
+    /// The descriptors that came with a message `h` has received, by the id it
+    /// carried. `None` for an id that names nothing, which is another process's.
+    ///
+    /// Not "the next one": a message taken by a `read` says nothing about its
+    /// descriptors, and when these were handed out in order they went to
+    /// whichever message was asked about next.
+    pub fn take(&mut self, h: u64, id: ScmId) -> Option<ControlMessage> {
+        if let Some(inbox) = self.endpoints.get_mut(&h).map(|ep| &mut ep.inbox)
+            && let Some(i) = inbox.iter().position(|m| m.id == id)
+        {
+            return inbox.remove(i);
+        }
+        // Received before the `accept` that would have moved it, or by a socket
+        // it was not addressed to by a name this table knows.
+        self.unqueue(id)
     }
 
-    /// The next thing this endpoint is holding that has to be freed.
-    ///
-    /// The inbox first, then the outbox: the order does not matter to a caller
-    /// that frees them all, and taking one at a time keeps the interface free
-    /// of arrays. Called in a loop before [`Table::close`].
-    pub fn drain_one(&mut self, h: u64) -> Option<ControlMessage> {
-        if let Some(scm) = self.take(h) {
-            return Some(scm);
+    /// Inspect the descriptors for `id` without removing them (for `MSG_PEEK`).
+    pub fn peek(&self, h: u64, id: ScmId) -> Option<Vec<fs_fdobj::Owned>> {
+        if let Some(m) = self.endpoints.get(&h).and_then(|ep| ep.inbox.iter().find(|m| m.id == id)) {
+            return Some(m.fds.clone());
         }
-        self.endpoints.get_mut(&h)?.outbox.pop()
+        self.endpoints
+            .values()
+            .flat_map(|ep| ep.inbox.iter().chain(ep.outbox.iter()))
+            .chain(self.left_behind.values().flat_map(|w| w.messages.iter()))
+            .find(|m| m.id == id)
+            .map(|m| m.fds.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -441,11 +570,11 @@ impl Table {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.endpoints.is_empty()
+        self.endpoints.is_empty() && self.left_behind.is_empty()
     }
 
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.left_behind.len()
     }
 
     /// For `/proc/iul/objects`: endpoints, and handshakes still outstanding.
@@ -453,16 +582,14 @@ impl Table {
     /// `sock_close` that skipped `unixpeer_close` shows up as an endpoint that
     /// never goes.
     pub fn counts(&self) -> (usize, usize) {
-        (self.endpoints.len(), self.pending.len())
+        (self.endpoints.len(), self.pending.len() + self.left_behind.len())
     }
 }
 
 // --------------------------------------------------------------- C binding
 //
-// One lock, as `peer_lock` was, so the ordering against scm_send_lock and the
-// descriptor table is exactly what it was. Nothing outside can hold a
-// reference into what it protects: every call takes a handle and returns a
-// value.
+// One lock, as `peer_lock` was. Nothing outside can hold a reference into what
+// it protects: every call takes a handle and returns a value.
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
 

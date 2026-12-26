@@ -180,6 +180,11 @@ pub const P_DONTFORK: u32 = 1 << 13;
 /// the bit.
 pub const P_WIPEONFORK: u32 = 1 << 14;
 
+/// `MAP_NORESERVE`: Linux's `VM_NORESERVE`. Of a reservation only, and never of a page:
+/// what it is made of counts against [`ANON_MMAP_LIMIT_PAGES`] when it is touched, and
+/// otherwise when it is mapped or opened. An `mprotect` clears it.
+pub const P_NORESERVE: u32 = 1 << 15;
+
 pub const ANON_MMAP_LIMIT_PAGES: u32 = 1048576;
 
 pub const TLB_BITS: u32 = 13;

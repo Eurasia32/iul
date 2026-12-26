@@ -252,8 +252,8 @@ static int boot(const char *rootfs) {
     if ((err = make_dev()) < 0)
         return err;
 
-    // Init has to exist and must not exit: kernel/exit.c ends the host process
-    // when it does. It also must not read a terminal — it has none — so it
+    // Init has to exist and must not exit: every session goes with it, and no
+    // other can be started. It also must not read a terminal — it has none — so it
     // sleeps. ServerBox's does the same, and its comment records what happened
     // when it was a shell instead.
     char argv[256];
@@ -634,9 +634,8 @@ TEST(the_device_nodes_work) {
     CHECK_EQ_INT(strcmp(out, "via-dev-tty"), 0);
 }
 
-// init outlives every session. If it had exited, kernel/exit.c would have ended
-// this process and nothing after it would run — so reaching here at all is half
-// the assertion; the other half is that a session still works afterwards.
+// init outlives every session: one can still be started, which none can once
+// init has gone (`crates/kernel/boot/tests/exit_hook.rs` is that half).
 TEST(init_is_still_up_at_the_end) {
     char out[256];
     CHECK_EQ_INT(run("echo still-here", out, sizeof(out), 15000), 0);

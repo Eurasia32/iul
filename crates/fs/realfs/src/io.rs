@@ -3,7 +3,6 @@
 use std::os::fd::BorrowedFd;
 use std::os::raw::{c_int, c_void};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::OFlags;
 
 use crate::errno::{Result, flat, rx};
@@ -31,7 +30,7 @@ use crate::{errno, ffi, record};
 /// So the question after an EINTR is whether *this task* has something pending.
 /// If it does, the guest gets `EINTR` and the syscall layer delivers the signal
 /// — restarting the call afterwards if the handler asked for `SA_RESTART`.
-fn retrying<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> Result<T> {
+pub fn retrying<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> Result<T> {
     loop {
         match call() {
             Err(rustix::io::Errno::INTR) if !taskview::current_signal_pending() => {}
@@ -87,8 +86,7 @@ pub fn realfs_interrupted_before_blocking(fd: &ffi::fd, events: c_int) -> bool {
         Ok(flags) if !flags.contains(OFlags::NONBLOCK) => {}
         _ => return false,
     }
-    let mut probe = [PollFd::from_borrowed_fd(host, PollFlags::from_bits_retain(events as _))];
-    matches!(poll(&mut probe, Some(&Timespec::default())), Ok(0))
+    pollnow::try_ready_now(host, events as libc::c_short) == Some(0)
 }
 
 /// The host descriptor, or `EBADF` for a description with none -- which a

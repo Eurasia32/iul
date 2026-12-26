@@ -9,7 +9,7 @@ use pollset::{WakeSet, Watchers};
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ttyreg::Registry;
 use util_guestlock::{GuestGuard, GuestLock, Woke};
 
@@ -132,6 +132,10 @@ pub struct State {
     /// the last close, which is what stops a process that set it and died
     /// from making the terminal unusable.
     pub exclusive: bool,
+    /// True when an external/console driver accepted the leading `\r` of an
+    /// `OPOST | ONLCR` `\r\n` expansion without taking the trailing `\n`, so a
+    /// caller retrying from `\n` emits only `\n` rather than `\r\r\n`.
+    pub split_nl: bool,
     pub winsize: Winsize,
     pub termios: Termios,
     /// `c_ispeed` and `c_ospeed`, which only `TCGETS2`/`TCSETS2` carry.
@@ -174,6 +178,7 @@ impl State {
             // usable as soon as it exists.
             locked: kind == Kind::PtySlave,
             exclusive: false,
+            split_nl: false,
             winsize: Winsize::default(),
             termios: default_termios(kind),
             // 38400, which is what `INIT_C_CFLAG`'s `B38400` names and what
@@ -230,6 +235,10 @@ fn default_termios(kind: Kind) -> Termios {
 /// callback. What is installed here is always `crates/fs/ttydev`'s
 /// `external_write`, which loads the embedder's own `extern "C"` pointer out
 /// of `tty_driver_ops` and calls that; no C hands a value to this type.
+///
+/// Answers how many bytes it took, or a negative errno; fewer than all is a
+/// short write to the program, which writes the rest again. `whole_bytes` in
+/// `io.rs` says what 0 means.
 ///
 /// A `&Tty` and a slice since 2026-10-17; it was an `unsafe fn` over a raw
 /// terminal, a `*const c_void` and a length, whose one caller had all three
@@ -333,8 +342,23 @@ impl Tty {
         self.state.notify(PRODUCED);
     }
 
-    pub fn notify_consumed(&self) {
+    /// Input that was queued here is gone, read or thrown away: tell whoever
+    /// waits to write to this terminal.
+    ///
+    /// Two kinds of waiter, and until 2026-12-25 only the first was told. One
+    /// is blocked in a write, on this terminal's condition. The other waits in
+    /// `poll` or `epoll_wait` for the *other* end of the pair to be writable,
+    /// which is a question about this queue (`io::has_room`). No host
+    /// descriptor stands behind a terminal, so nothing else tells it either:
+    /// `poll` found out with its next one-second look, and an epoll set, which
+    /// asks a member again only when that member says something, never.
+    ///
+    /// Not with either end's lock held, as [`Tty::wake_pollers`].
+    pub fn made_room(&self) {
         self.state.notify(CONSUMED);
+        if let Some(writer) = self.other() {
+            writer.wake_pollers(POLL_WRITE);
+        }
     }
 
     /// Whether this is a master whose slave has been opened and has no open
@@ -641,11 +665,16 @@ pub(crate) fn pty_set_attrs(num: c_int, uid: u32, gid: u32, perms: u32) -> bool 
     })
 }
 
-pub(crate) fn pty_set_attr(num: c_int, which: c_int, value: u32) -> bool {
+pub(crate) fn pty_update_attrs(
+    num: c_int,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    perms: Option<u32>,
+) -> bool {
     with_terminals(|terminals| {
         terminals
             .registry(Kind::PtySlave)
-            .set_attr(num, which, value)
+            .update_attrs(num, uid, gid, perms)
     })
 }
 
@@ -809,7 +838,7 @@ pub fn hangup(tty: &Arc<Tty>) {
         session
     };
     tty.notify_produced();
-    tty.notify_consumed();
+    tty.made_room();
     // Without the terminal's lock: a watcher may ask the description for its
     // readiness, and answering that takes it. This used to be an open-coded
     // copy of poll_wakeup with a trylock, because it is reached from a terminal

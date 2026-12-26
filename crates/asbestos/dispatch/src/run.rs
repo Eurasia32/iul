@@ -271,7 +271,7 @@ impl<'a> Run<'a> {
     ///
     /// # Safety
     /// `emu_tlb::access::Tlb::code_page`'s: nothing maps a page while the answer is used.
-    unsafe fn code_page<'p>(&self, ip: u64) -> Option<&'p ffi::CodePage> {
+    unsafe fn code_page(&self, ip: u64) -> Option<&'a ffi::CodePage> {
         // SAFETY: this thread's TLB, and it is in the address space: `new`'s contract.
         // The rest is the caller's.
         unsafe { emu_tlb::access::Tlb::new(self.tlb).code_page(ip) }
@@ -412,8 +412,15 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     // SAFETY: the address space this thread is in; what follows reads the page and maps
     // none.
     let found = unsafe {
-        let changes = &(*run.asbestos.mmu).changes;
-        still_there(changes, || run.code_page(ip), || run.asbestos.cache())
+        let mmu = run.asbestos.mmu;
+        let changes = &(*mmu).changes;
+        let page_num = page_of(ip);
+        still_there(
+            changes,
+            || run.code_page(ip),
+            || run.asbestos.cache(),
+            |page| pagetable::mmu_code_page_matches(mmu, page_num, (*page as *const ffi::CodePage).cast()),
+        )
     };
     let Some((page, mut cache)) = found else {
         return std::ptr::null_mut();
@@ -443,24 +450,35 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
 }
 
 /// What `look` finds, once `lock` has been waited for: looked for again if the address
-/// space has changed meanwhile. `None` if there is nothing.
+/// space has changed meanwhile, and always verified by `still_valid` under the held lock.
+/// `None` if there is nothing or the page did not stay valid.
 ///
 /// The thread's lock on the address space keeps the page mapped, and does not keep a file
 /// as long as it was. One that is cut short while this thread waits says so by the
-/// generation, and a page past its end cannot be read: the host raises `SIGBUS`, which
-/// ends the emulator outside of a gadget.
+/// generation or by `still_valid`, and a page past its end cannot be read: the host raises
+/// `SIGBUS`, which ends the emulator outside of a gadget.
 ///
 /// Not for ever: other threads that compile from pages that can be written move the
-/// generation each time.
-fn still_there<T, G>(changes: &AtomicU64, mut look: impl FnMut() -> Option<T>, mut lock: impl FnMut() -> G) -> Option<(T, G)> {
+/// generation each time, so after the retry budget is spent we accept `there` only if
+/// `still_valid` confirms it is still safe to read.
+fn still_there<T, G>(
+    changes: &AtomicU64,
+    mut look: impl FnMut() -> Option<T>,
+    mut lock: impl FnMut() -> G,
+    mut still_valid: impl FnMut(&T) -> bool,
+) -> Option<(T, G)> {
     let mut tries = 16;
     loop {
         let before = changes.load(Ordering::Acquire);
         let there = look()?;
         let held = lock();
         tries -= 1;
-        if tries == 0 || changes.load(Ordering::Acquire) == before {
+        let unchanged = changes.load(Ordering::Acquire) == before;
+        if (unchanged || tries == 0) && still_valid(&there) {
             return Some((there, held));
+        }
+        if tries == 0 {
+            return None;
         }
     }
 }
@@ -744,10 +762,6 @@ mod tests {
         }
     }
 
-    /// Another thread's `mmap` moves the address space's generation. What this
-    /// thread has cached stays where it is: the translations are refused by their
-    /// stamps, and the blocks are still the blocks. An invalidation is what
-    /// empties the block caches.
     /// What the lock was waited for is looked at again if anything has changed since, with
     /// the lock let go: looking may map a page, which waits for threads that wait for it.
     #[test]
@@ -772,16 +786,21 @@ mod tests {
                 held.set(true);
                 Held(&held)
             };
-            let (found, guard) = still_there(&changes, look, lock).unwrap();
+            let (found, guard) = still_there(&changes, look, lock, |_| true).unwrap();
             assert!(held.get() && found == looked.get(), "the last look is the one that counts");
             drop(guard);
             looked.get()
         };
         assert_eq!((looks(0), looks(1), looks(3)), (1, 2, 4));
         assert_eq!(looks(u32::MAX), 16, "and not for ever");
-        assert!(still_there(&AtomicU64::new(1), || None::<()>, || unreachable!("nothing to wait for") as ()).is_none());
+        assert!(still_there(&AtomicU64::new(1), || None::<()>, || unreachable!("nothing to wait for") as (), |_| true).is_none());
+        assert!(still_there(&AtomicU64::new(1), || Some(()), || (), |_| false).is_none());
     }
 
+    /// Another thread's `mmap` moves the address space's generation. What this
+    /// thread has cached stays where it is: the translations are refused by their
+    /// stamps, and the blocks are still the blocks. An invalidation is what
+    /// empties the block caches.
     #[test]
     fn a_remap_elsewhere_throws_no_cache_away() {
         with_run(emu_tlb::next_generation(), |run, mmu| {

@@ -110,7 +110,10 @@ fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
 /// Is a fault at `page` the stack growing down, and is it within `RLIMIT_STACK`?
 ///
 /// Answers the first already-mapped page above it, which is where the growth
-/// stops.
+/// stops. Only if that is the stack's: what is reserved below the stack is a mapping of
+/// its own, and Linux grows no stack through one. Reserved ranges were passed over until
+/// 2026-12-26, so a load from a `PROT_NONE` one a little below the stack was answered with
+/// a page.
 ///
 /// The limit gets 128 KB of slack, because userspace derives its own stack
 /// bound as `SP_at_entry - RLIMIT_STACK` while this counts from the stack VMA's
@@ -123,12 +126,8 @@ fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
 ///
 /// Called on a guest thread -- `rlimit` reads `current`.
 fn growsdown_to(space: Space<'_>, page: u64) -> Option<u64> {
-    let above = space.next_mapped(page)?;
-    let above_flags = space
-        .pt(above)
-        .expect("next_mapped answers a mapped page")
-        .flags();
-    if above_flags & ffi::P_GROWSDOWN == 0 {
+    let (above, flags) = space.above(page)?;
+    if flags & ffi::P_GROWSDOWN == 0 {
         return None;
     }
     const SLACK: u64 = 131072;
@@ -171,51 +170,71 @@ const MAX_GROW: u64 = 256;
 /// have resolved the same fault.
 ///
 /// As [`growsdown_to`], on a guest thread.
-fn resolve_absent(held: &mut ReadHeld, page: u64) -> bool {
+pub(crate) fn reservation_allows(flags: u32, kind: c_int) -> bool {
+    let write = kind == ffi::MEM_WRITE as c_int || kind == ffi::MEM_WRITE_PTRACE as c_int;
+    let ptrace = kind == ffi::MEM_WRITE_PTRACE as c_int;
+    if flags & ffi::P_GUARD != 0 {
+        return false;
+    }
+    if flags & ffi::P_NOACCESS != 0 && !ptrace {
+        return false;
+    }
+    if write && !ptrace && flags & ffi::P_WRITE == 0 {
+        return false;
+    }
+    true
+}
+
+fn resolve_absent(held: &mut ReadHeld, page: u64, kind: c_int) -> bool {
     // Under the read lock: decide what kind of absence this is.
-    let grow_to = growsdown_to(held.space(), page);
-    let reservation_flags = if grow_to.is_none() {
-        let Some(res) = held.space().find_reservation(page) else {
-            return false; // not the guest's page, and never was
-        };
-        // A copy, so the lock being dropped below takes nothing from under it.
-        Some(res.flags & !ffi::P_GROWSDOWN)
-    } else {
-        None
-    };
+    let reservation = held.space().find_reservation(page);
+    if let Some(r) = reservation {
+        if !reservation_allows(r.flags, kind) {
+            return false;
+        }
+    }
+    let grow_to = if reservation.is_some() { None } else { growsdown_to(held.space(), page) };
+    if grow_to.is_none() && reservation.is_none() {
+        return false; // not the guest's page, and never was
+    }
 
     held.upgraded(|space| {
-        // Another thread may have mapped it while the lock was down. A
-        // host refusal leaves the page absent, which the caller's lookup
-        // then reports.
-        if space.space().pt(page).is_none() {
-            let _ = match grow_to {
-                // Both charge what they map, inside `map_nothing`.
-                Some(above) => {
-                    let end = above.min(page + MAX_GROW);
-                    let count = end - page;
-                    // `P_READ` too, and the *same* flags the initial stack page
-                    // has -- `crates/kernel/execcalls` maps that one
-                    // `P_READ | P_WRITE | P_GROWSDOWN`.
-                    //
-                    // Two things went wrong without it, and the second is why
-                    // it was worth finding. A grown stack page read as `-w-p`
-                    // in `/proc/<pid>/maps`, which is a combination no kernel
-                    // produces on the one region every program reads from
-                    // constantly -- the same defect `brk` had. And because the
-                    // flags differed from the top page's, the maps walk
-                    // **split the stack in two**: glibc's
-                    // `pthread_getattr_np` finds the mapping holding
-                    // `__libc_stack_end`, takes the previous mapping's end as
-                    // the floor, and so computed a stack of exactly one page.
-                    // Python 3.14 asks it at startup and aborts with
-                    // "Unrecoverable stack overflow (used 4 kB)" before
-                    // running a line, which is every `python3` on Ubuntu and
-                    // every `apt install` that pulls one in.
-                    space.map_nothing(page, count, ffi::P_READ | ffi::P_WRITE | ffi::P_GROWSDOWN)
-                }
-                None => space.map_nothing(page, 1, reservation_flags.unwrap_or(0)),
+        // Asked under this lock and not carried over: an `mprotect` may have come
+        // between, and what it said is what holds.
+        if space.space().find_reservation(page).is_some() {
+            return space.commit_reserved(page, kind);
+        }
+        if grow_to.is_none() {
+            return;
+        }
+        // Re-verify stack growth under the write lock in case the stack above
+        // was unmapped or replaced while the lock was dropped.
+        let now = space.space();
+        if now.pt(page).is_none() && now.find_reservation(page).is_none() {
+            let Some(above) = growsdown_to(now, page) else {
+                return;
             };
+            let end = above.min(page + MAX_GROW);
+            let count = end - page;
+            // `P_READ` too, and the *same* flags the initial stack page
+            // has -- `crates/kernel/execcalls` maps that one
+            // `P_READ | P_WRITE | P_GROWSDOWN`.
+            //
+            // Two things went wrong without it, and the second is why
+            // it was worth finding. A grown stack page read as `-w-p`
+            // in `/proc/<pid>/maps`, which is a combination no kernel
+            // produces on the one region every program reads from
+            // constantly -- the same defect `brk` had. And because the
+            // flags differed from the top page's, the maps walk
+            // **split the stack in two**: glibc's
+            // `pthread_getattr_np` finds the mapping holding
+            // `__libc_stack_end`, takes the previous mapping's end as
+            // the floor, and so computed a stack of exactly one page.
+            // Python 3.14 asks it at startup and aborts with
+            // "Unrecoverable stack overflow (used 4 kB)" before
+            // running a line, which is every `python3` on Ubuntu and
+            // every `apt install` that pulls one in.
+            let _ = space.map_nothing(page, count, ffi::P_READ | ffi::P_WRITE | ffi::P_GROWSDOWN);
         }
     });
     true
@@ -368,7 +387,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
     let write = kind == ffi::MEM_WRITE as c_int || kind == ffi::MEM_WRITE_PTRACE as c_int;
     let ptrace = kind == ffi::MEM_WRITE_PTRACE as c_int;
 
-    if held.space().pt(page).is_none() && !resolve_absent(&mut held, page) {
+    if held.space().pt(page).is_none() && !resolve_absent(&mut held, page, kind) {
         return std::ptr::null_mut();
     }
 
@@ -454,7 +473,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         //
         // The flag as it is now, and once for both: a page that was marked in
         // between would lose the mark and keep its blocks.
-        if entry.flags() & ffi::P_CODE != 0 {
+        if entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 {
             held.page_written(page, || {
                 entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
                 ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
@@ -486,6 +505,30 @@ unsafe fn translate(mmu: *mut ffi::mmu, addr: u64, kind: c_int) -> *mut c_void {
     unsafe { mem_ptr(mem_of(mmu), addr, kind).cast() }
 }
 
+/// A TLB read that never resolves a fault or upgrades `mem->lock`.
+/// Used by the block compiler while holding `asbestos.cache()` so lock order
+/// `mem->lock -> asbestos.cache()` is never inverted.
+unsafe fn translate_read_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
+    // SAFETY: as `translate`.
+    let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
+    let space = held.space();
+    let Some(entry) = space.pt(addr >> ffi::PAGE_BITS) else {
+        return std::ptr::null_mut();
+    };
+    let flags = entry.flags();
+    if flags & (ffi::P_GUARD | ffi::P_NOACCESS) != 0 {
+        return std::ptr::null_mut();
+    }
+    if flags & ffi::P_ANONYMOUS == 0 && entry.past_eof_or_zapped() {
+        return std::ptr::null_mut();
+    }
+    entry
+        .host()
+        .unwrap()
+        .wrapping_add((addr & PAGE_MASK) as usize)
+        .cast()
+}
+
 /// A TLB fill for a *store*, which must not fault and must not change anything.
 ///
 /// W^X: never stamp a writable entry for a page holding compiled code. Stores
@@ -508,6 +551,7 @@ unsafe fn translate_write_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void 
 /// What `emu_tlb` dispatches a miss through, installed by `mem_init`.
 pub(crate) const TRANSLATOR: emu_tlb::Translator = emu_tlb::Translator {
     translate,
+    translate_read_nofault,
     translate_write_nofault,
 };
 

@@ -46,6 +46,8 @@ pub const MSG_DONTWAIT: c_int = 0x40;
 pub const MSG_EOR: c_int = 0x80;
 pub const MSG_WAITALL: c_int = 0x100;
 pub const MSG_NOSIGNAL: c_int = 0x4000;
+/// `recvmmsg` alone: wait for the first message and not for the others.
+pub const MSG_WAITFORONE: c_int = 0x1_0000;
 pub const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 
 // Option levels.
@@ -61,6 +63,8 @@ pub const SO_SNDBUF: c_int = 7;
 pub const SO_RCVBUF: c_int = 8;
 pub const SO_KEEPALIVE: c_int = 9;
 pub const SO_OOBINLINE: c_int = 10;
+/// Whether the socket has been read up to the urgent byte's mark.
+pub const SIOCATMARK: c_int = 0x8905;
 pub const SO_PRIORITY: c_int = 12;
 pub const SO_LINGER: c_int = 13;
 pub const SO_REUSEPORT: c_int = 15;
