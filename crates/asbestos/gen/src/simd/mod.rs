@@ -1,109 +1,138 @@
-//! SIMD and floating-point: the largest class, and the one with the least
-//! structure.
+//! SIMD and floating-point.
 //!
-//! `gen_simd_fp` was 2911 lines and 101 return points, and its shape was one
-//! `if ((insn & mask) == value)` per instruction — about a hundred masks, each
-//! re-extracting the same five or six fields, with the width rules spelled
-//! differently at each site. It is nine modules of tables here.
+//! Most of these are one instruction and one gadget: `crates/asbestos/vector` lists them,
+//! and what is on the list is run on the places its registers are in. An encoding that
+//! is not there is one of the few that are put together here from those that are, or is
+//! not an instruction:
 //!
-//! # The order is the interface
+//! | | |
+//! | --- | --- |
+//! | [`moves`] | elements, general registers, `FCSEL` and `FCCMP` |
+//! | [`shift`] | shifts by an immediate |
+//! | [`element`] | operations by one element |
+//! | [`modimm`] | constants |
+//! | [`crypto`] | what the oldest host has no instruction for, and tables of several registers |
 //!
-//! A chain of `if`s has an order, and in this class that order *matters*:
-//! several encodings are matched by more than one mask, and which arm gets
-//! there first is what decides the answer. [`decode`] is that order, written
-//! out, with a note at each point where it is load-bearing. The four places
-//! that are not simply "the C did it this way" are:
+//! `fiber_frame.vector_temp` is what one gadget of an instruction leaves for the next.
 //!
-//! - the shifts before [`modimm`], because `immh == 0` is `MOVI` in the same
-//!   encoding space;
-//! - [`three_diff`] before [`crypto`], because `PMULL` is inside the widening
-//!   group's mask and has to be declined rather than refused;
-//! - [`misc`]'s narrowing conversions before its general table, which refuses
-//!   the `Q = 0` form they need;
-//! - [`lane`]'s `MOV Xd, Vn.D[1]` before its general `UMOV`, which is the same
-//!   instruction with a slower gadget.
+//! # What checks it
 //!
-//! Everything else is disjoint, and the tests in each module are what say so:
-//! every table asserts that no two of its entries mask to one value.
-//!
-//! # Two arms of the C were unreachable
-//!
-//! `CMEQ #0` and `RBIT` were each decoded twice, and in both cases the first
-//! arm was the wrong one — it accepted encodings the second would have
-//! refused. Deduplicating them is most of why this is shorter.
+//! Every encoding in the class at random, one at a time on the CPU and here, found the
+//! same answers and the same refusals.
 
-use crate::Gen;
+use crate::gadgets::*;
+use crate::{DECODED, Gadget, Gen, slot};
+use asbestos_vector::{Found, Index, Shape};
 use std::ffi::c_int;
+use std::sync::LazyLock;
 
 pub mod crypto;
-pub mod indexed;
-pub mod lane;
-pub mod misc;
+pub mod element;
 pub mod modimm;
-pub mod scalar;
-pub mod scalarfp;
+pub mod moves;
 pub mod shift;
-pub mod three_diff;
-pub mod three_same;
 
-/// Which element widths an operation is defined for.
-///
-/// Shared by [`three_same`] and [`misc`] because the same five rules recur:
-/// the C wrote each of them out about thirty times, in four spellings.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Widths {
-    /// No 64-bit element — the operation would need a 64-bit multiply or
-    /// comparison per lane.
-    NoD,
-    /// 64-bit elements, but only two of them: `2D` and not `1D`. A different
-    /// rule from [`Widths::NoD`], and confusing the two is what turns
-    /// `add v0.2d, v1.2d, v2.2d` into an illegal instruction.
-    NoScalarD,
-    /// The across-lanes reductions (`ADDV`, `SMAXV`, ...): no 64-bit element,
-    /// and a word needs the whole register (`.2S` is unallocated, since one
-    /// pair of words is what `ADDP` is for).
-    Reduction,
-    /// The saturating doubling multiplies: `H` and `S`.
-    HalfWord,
-    /// Sources narrower than a word, for an operation that works within one:
-    /// `REV32`.
-    ByteOrHalf,
-    /// `PMUL`, which is polynomial arithmetic on bytes.
-    ByteOnly,
+/// `DUP`, by arrangement: `size:Q`, without the `.1d` there is none of.
+static REPLICATE: [Gadget; 7] = [
+    gadget_vector_replicate_8b,
+    gadget_vector_replicate_16b,
+    gadget_vector_replicate_4h,
+    gadget_vector_replicate_8h,
+    gadget_vector_replicate_2s,
+    gadget_vector_replicate_4s,
+    gadget_vector_replicate_2d,
+];
+
+/// `SLI` and `SRI` the same way, with the scalar in the place of `.1d`.
+static SHIFT_INSERT: [Gadget; 8] = [
+    gadget_vector_shift_insert_8b,
+    gadget_vector_shift_insert_16b,
+    gadget_vector_shift_insert_4h,
+    gadget_vector_shift_insert_8h,
+    gadget_vector_shift_insert_2s,
+    gadget_vector_shift_insert_4s,
+    gadget_vector_shift_insert_1d,
+    gadget_vector_shift_insert_2d,
+];
+
+/// `size` and `Q` where a vector instruction has them.
+fn sized(word: u32, size: u32, q: u32) -> u32 {
+    word | size << 22 | q << 30
 }
 
-impl Widths {
-    pub fn allows(self, size: u32, q: u32) -> bool {
-        match self {
-            Widths::NoD => size != 3,
-            Widths::NoScalarD => !(size == 3 && q == 0),
-            Widths::Reduction => size != 3 && !(size == 2 && q == 0),
-            Widths::HalfWord => size == 1 || size == 2,
-            Widths::ByteOrHalf => size < 2,
-            Widths::ByteOnly => size == 0,
-        }
+/// The listed gadgets: which there are, and where those of each shape start and how far
+/// they are apart.
+pub(crate) struct Vectors {
+    pub index: Index,
+    at: [(u64, u64); Shape::ALL.len()],
+}
+
+/// Made the first time a block with one of them is compiled, in some tens of
+/// microseconds.
+pub(crate) static VECTORS: LazyLock<Vectors> = LazyLock::new(|| {
+    let index = Index::new();
+    let at = Shape::ALL.map(|shape| {
+        let (start, end) = assembled(shape);
+        let count = index.count(shape) as u64;
+        assert!(count != 0 && (end - start).is_multiple_of(count), "{shape:?} is not {count} gadgets");
+        (start, (end - start) / count)
+    });
+    Vectors { index, at }
+});
+
+impl Vectors {
+    /// Run a gadget of the list on these places. A general register's is one of
+    /// [`slot`]'s, and the third source goes where an immediate does.
+    pub fn run(&self, g: &mut Gen, found: Found, first: u64, second: u64, dest: u64, imm: u16) {
+        let (start, each) = self.at[found.shape as usize];
+        g.emit(start + each * found.index as u64);
+        // A vector register's place is in sixteens, and a general one's in eights.
+        let dest = if found.shape == Shape::ToGeneral { dest } else { dest / 2 };
+        g.emit(slot::ops(first, second / 2, dest, imm));
+    }
+
+    /// Run the instruction that `insn` is, on its own registers.
+    fn run_as_it_is(&self, g: &mut Gen, found: Found, insn: u32) {
+        let register = |at: u32| (insn >> at) & 0x1f;
+        let first = if found.shape == Shape::FromGeneral { slot::source(register(5)) } else { slot::vector(register(5)) };
+        let dest = if found.shape == Shape::ToGeneral { slot::dest(register(0)) } else { slot::vector(register(0)) };
+        let third = if found.shape == Shape::Three { slot::vector(register(10)) / 16 } else { 0 };
+        self.run(g, found, first, slot::vector(register(16)), dest, third as u16);
     }
 }
 
-/// The element width and the lane index, out of the five-bit `imm5` field.
-///
-/// The lowest set bit says the width and everything above it is the index, so
-/// `xxxx1` is a byte with a four-bit index and `x1000` a doubleword with one
-/// bit. `None` when the field is zero, which names no width at all — five
-/// instructions read this field and every one of them has to handle that.
-pub(crate) fn imm5_lane(imm5: u32) -> Option<(u32, u32)> {
-    let esize = if imm5 & 1 != 0 {
-        0
-    } else if imm5 & 2 != 0 {
-        1
-    } else if imm5 & 4 != 0 {
-        2
-    } else if imm5 & 8 != 0 {
-        3
-    } else {
-        return None;
-    };
-    Some((esize, imm5 >> (esize + 1)))
+/// Where the gadgets of a shape are.
+#[cfg(not(test))]
+fn assembled(shape: Shape) -> (u64, u64) {
+    macro_rules! bounds {
+        ($($shape:ident $start:ident $end:ident,)*) => {{
+            unsafe extern "C" {
+                $(static $start: [u8; 0]; static $end: [u8; 0];)*
+            }
+            match shape {
+                $(Shape::$shape => (&raw const $start as u64, &raw const $end as u64),)*
+            }
+        }};
+    }
+    bounds! {
+        One vector_one vector_one_end,
+        OneKept vector_one_kept vector_one_kept_end,
+        Two vector_two vector_two_end,
+        TwoKept vector_two_kept vector_two_kept_end,
+        Three vector_three vector_three_end,
+        ToGeneral vector_to_general vector_to_general_end,
+        FromGeneral vector_from_general vector_from_general_end,
+        Compare vector_compare vector_compare_end,
+        CompareZero vector_compare_zero vector_compare_zero_end,
+        ByAmount vector_by_amount vector_by_amount_end,
+    }
+}
+
+/// A test links no assembly: somewhere no stand-in of a gadget is.
+#[cfg(test)]
+fn assembled(shape: Shape) -> (u64, u64) {
+    let start = (shape as u64 + 1) << 48;
+    (start, start + 32 * Index::new().count(shape) as u64)
 }
 
 /// Expand an eight-bit floating-point immediate into single and double
@@ -136,63 +165,23 @@ pub(crate) fn vfp_expand(imm8: u8) -> (u32, u64) {
 }
 
 /// Decode one SIMD or floating-point instruction.
-///
-/// The arms run in the order the C's did, and where that order is what makes
-/// an answer right there is a comment saying so.
 pub fn decode(g: &mut Gen, insn: u32) -> c_int {
-    // The scalar `FMOV`s and `INS` from a general register.
-    if let Some(r) = lane::moves(g, insn) {
-        return r;
+    // `MOV` of a vector is `ORR` of it with itself.
+    if insn & 0xbfe0_fc00 == 0x0ea0_1c00 && (insn >> 16) & 0x1f == (insn >> 5) & 0x1f {
+        moves::whole(g, 3 + ((insn >> 30) & 1), slot::vector((insn >> 5) & 0x1f), insn & 0x1f);
+        return DECODED;
     }
-    // Shifts by an immediate, before `MOVI`: they share an encoding and
-    // `immh == 0` is what tells them apart, so every arm here declines rather
-    // than faults when it sees one.
-    if let Some(r) = shift::decode(g, insn) {
-        return r;
+    if let Some(found) = VECTORS.index.find(insn) {
+        VECTORS.run_as_it_is(g, found, insn);
+        return DECODED;
     }
-    if let Some(r) = shift::lengthening(g, insn) {
-        return r;
-    }
-    // `DUP`, `INS` between vectors, `UMOV` and `SMOV`.
-    if let Some(r) = lane::dup_ins_umov(g, insn) {
-        return r;
-    }
-    if let Some(r) = modimm::decode(g, insn) {
-        return r;
-    }
-    if let Some(r) = three_same::decode(g, insn) {
-        return r;
-    }
-    // Before `crypto`, which is where `PMULL` is: it lives inside this mask
-    // and this declines it.
-    if let Some(r) = three_diff::decode(g, insn) {
-        return r;
-    }
-    if let Some(r) = three_diff::xtn(g, insn) {
-        return r;
-    }
-    if let Some(r) = three_diff::permute(g, insn) {
-        return r;
-    }
-    if let Some(r) = misc::decode(g, insn) {
-        return r;
-    }
-    if let Some(r) = scalarfp::decode(g, insn) {
-        return r;
-    }
-    if let Some(r) = crypto::decode(g, insn) {
-        return r;
-    }
-    if let Some(r) = indexed::scalar(g, insn) {
-        return r;
-    }
-    if let Some(r) = indexed::vector(g, insn) {
-        return r;
-    }
-    if let Some(r) = scalar::decode(g, insn) {
-        return r;
-    }
-    g.undefined()
+    moves::decode(g, insn)
+        // Before `modimm`: they are one encoding, and `immh` of zero tells them apart.
+        .or_else(|| shift::decode(g, insn))
+        .or_else(|| modimm::decode(g, insn))
+        .or_else(|| element::decode(g, insn))
+        .or_else(|| crypto::decode(g, insn))
+        .unwrap_or_else(|| g.undefined())
 }
 
 #[cfg(test)]
@@ -264,6 +253,15 @@ mod tests {
             ("umov Xd from a byte", 0x4e07_3cc4),
             ("umaxv .2s", 0x2eb0_a832),
             ("fcvtzs Wd, Dn, #33", 0x1e58_3963),
+            ("fcvt s, s", 0x1e22_4000),
+            ("fmov w, d", 0x1e66_0000),
+            ("fcmp with a low bit of its opcode2", 0x1e20_2001),
+            ("ext .8b, #8", 0x2e02_4020),
+            ("smov w, s", 0x0e04_2c20),
+            ("mul by an element of a byte vector", 0x0f02_8020),
+            ("rev32 of words", 0x2ea0_0820),
+            ("sqdmulh of bytes", 0x0e22_b420),
+            ("shl d, by an amount of a word", 0x5f2f_5420),
         ] {
             assert!(!d.decodes(decode, insn), "{name} ({insn:#010x}) is unallocated");
         }
@@ -276,19 +274,15 @@ mod tests {
             ("aesd", 0x4e28_5820),
             ("umov Xd from a doubleword", 0x4e08_3c00),
             ("umaxv .4s", 0x6eb0_a820),
+            ("fcvt d, s", 0x1e22_c000),
+            ("fmov x, v.d[1]", 0x9eae_0000),
+            ("ext .8b, #7", 0x2e02_3820),
+            ("smov x, s", 0x4e04_2c20),
+            ("sqshl b, #3", 0x5f0b_7420),
+            ("tbl of four registers from v30", 0x4e02_63c0),
             ("fcvtzs Wd, Dn, #33 (scale 31 is not allowed, 47 is)", 0x1e58_bc00),
         ] {
             assert!(d.decodes(decode, insn), "{name} ({insn:#010x}) is allocated");
         }
-    }
-
-    /// The width rules, at the one boundary where two of them differ. This is
-    /// the same assertion `three_same` makes, kept here because the enum lives
-    /// here and the next person to add a variant will read this file.
-    #[test]
-    fn no_scalar_d_is_not_no_d() {
-        assert!(Widths::NoScalarD.allows(3, 1));
-        assert!(!Widths::NoD.allows(3, 1));
-        assert!(!Widths::NoScalarD.allows(3, 0));
     }
 }

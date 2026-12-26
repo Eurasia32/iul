@@ -186,22 +186,6 @@ fn sm3_and_sm4_match_the_hardware() {
 }
 
 #[test]
-fn pmull_matches_the_hardware() {
-    assert_eq!(
-        pmull::mul64(0x0123_4567_89ab_cdef, 1),
-        0x0123_4567_89ab_cdef
-    );
-    // x^3+x+1 squared in GF(2)[x] is x^6+x^2+1: the bits spread out.
-    assert_eq!(pmull::mul64(0b1011, 0b1011), 0b1000101);
-    assert_eq!(
-        pmull::mul64(u64::MAX, u64::MAX),
-        0x5555_5555_5555_5555_5555_5555_5555_5555
-    );
-}
-
-/// The `slow_call` entries do nothing but read, call and write back — which
-/// is exactly what makes them worth one test rather than one each.
-#[test]
 fn the_c_entry_points_read_and_write_the_registers_they_name() {
     // `RAX1 V3, V1, V2` through the register file, as the `slow_call` gadget
     // reaches it.

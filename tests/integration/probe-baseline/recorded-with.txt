@@ -4,4 +4,5 @@ kernel:   7.2.12-orbstack-00394-gbecdd6130068
 probes:   95
 by:       tests/integration/probe_diff.sh --record
 amended:  2026-12-25, path_probe line 41, on 7.0.0-1020-azure (arm64); every other line of that probe was the same there
+added:    2026-12-26, program_probe, on 7.0.0-1020-azure (arm64, Neoverse-V3); the same three times over, and on qemu
 added:    2026-12-26, sigreturn_probe, on 7.0.0-1020-azure (arm64, Neoverse-N2); the same three times over

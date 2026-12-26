@@ -22,5 +22,7 @@ doctest = false
 # same headers. A library call rather than a nested `cargo run`, which is what
 # a build script cannot do.
 cpuoffsets = { path = "../../tools/cpuoffsets" }
+# The list `vector.S` is written from.
+asbestos-vector = { path = "../vector" }
 iul-buildcfg = { path = "../../util/buildcfg" }
 cc = "1"

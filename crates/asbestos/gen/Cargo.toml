@@ -24,6 +24,8 @@ emu-tlb = { path = "../../emu/tlb" }
 # The cryptographic instructions, which the decoder emits as `slow_call`s.
 asbestos-crypto = { path = "../crypto" }
 asbestos-offloadprebuilt = { path = "../offloadprebuilt" }
+# Which vector instructions are a gadget by themselves, and which gadget.
+asbestos-vector = { path = "../vector" }
 # What `IC IVAU` calls, which is the block cache's own business.
 asbestos-blockcache = { path = "../blockcache" }
 # The ID register values a guest reads, from the table HWCAP is built from.

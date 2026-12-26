@@ -1,0 +1,15 @@
+[package]
+name = "asbestos-vector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "asbestos_vector"
+crate-type = ["rlib"]
+
+# Nothing. `crates/asbestos/gadgets`' build script makes the gadgets out of this and
+# `crates/asbestos/gen` looks them up in it, and the two agree because it is one
+# list, so it can depend on neither.
+[dependencies]

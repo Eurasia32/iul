@@ -386,6 +386,9 @@ pub struct fiber_frame {
     /// [`tlb::block_cache`], or null when every indirect branch must go through
     /// the dispatch loop. Set for each quantum.
     pub invalidate_gen: *const std::sync::atomic::AtomicU32,
+    /// `temp`, for a vector: a multiple of sixteen bytes into the frame, as the
+    /// vector registers are.
+    pub vector_temp: [u64; 2usize],
     pub ret_cache: [std::ffi::c_long; 4096usize],
 }
 
@@ -401,7 +404,7 @@ impl fiber_frame {
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_frame>() == 33744,
+        std::mem::size_of::<fiber_frame>() == 33760,
         "Size of fiber_frame"
     );
     assert!(
@@ -433,7 +436,7 @@ const _: () = {
         "Offset of field: fiber_frame::invalidate_gen"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, ret_cache) == 976,
+        std::mem::offset_of!(fiber_frame, ret_cache) == 992,
         "Offset of field: fiber_frame::ret_cache"
     );
 };

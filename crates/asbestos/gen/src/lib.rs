@@ -119,6 +119,12 @@ pub(crate) mod slot {
     /// Between two gadgets of one instruction.
     pub const TEMP: u64 = offset_of!(fiber_frame, temp) as u64;
 
+    /// The same for a vector.
+    pub const VECTOR_TEMP: u64 = {
+        assert!(offset_of!(fiber_frame, vector_temp).is_multiple_of(16));
+        offset_of!(fiber_frame, vector_temp) as u64
+    };
+
     /// The word a gadget with up to three places and an immediate takes; the
     /// layout is at the top of `control.S`. The first source is a whole offset,
     /// so that the load of it is also what takes it out of the word.
@@ -129,6 +135,8 @@ pub(crate) mod slot {
         const { assert!(offset_of!(fiber_frame, temp) / 8 < 1 << 8) };
         const { assert!(offset_of!(fiber_frame, zero) / 4 < 1 << 8) };
         const { assert!((REGS + 31 * 8) / 4 < 1 << 8) };
+        const { assert!(VECTOR_TEMP / 16 < 1 << 8) };
+        const { assert!((FP + 31 * 16) / 16 < 1 << 8) };
         debug_assert!(first < (1 << 32), "first offset {first} overflows 32 bits");
         debug_assert!(second.is_multiple_of(8) && second / 8 < (1 << 8), "second offset {second} out of range");
         debug_assert!(dest.is_multiple_of(8) && dest / 8 < (1 << 8), "dest offset {dest} out of range");
