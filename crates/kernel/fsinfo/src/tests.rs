@@ -106,7 +106,7 @@ fn a_reader_holds_a_reference_across_a_concurrent_replacement() {
     let fs = FsInfo::default();
     fs.chdir(fd(1));
 
-    let (pwd, _root) = fs.pwd_and_root();
+    let Bases { pwd, .. } = fs.bases();
     let pwd = pwd.expect("a working directory");
     assert_eq!(tag(&pwd), 1);
 
@@ -127,10 +127,31 @@ fn the_pair_is_read_together() {
     let fs = FsInfo::default();
     fs.chdir(fd(1));
     fs.chroot(fd(2));
-    let (pwd, root) = fs.pwd_and_root();
+    let Bases { pwd, root, .. } = fs.bases();
     assert_eq!((pwd.as_ref().map(tag), root.as_ref().map(tag)), (Some(1), Some(2)));
     assert_eq!(fs.pwd().as_ref().map(tag), Some(1));
     assert_eq!(fs.root().as_ref().map(tag), Some(2));
+}
+
+/// That the root is the top of the tree is known of that root, by whoever has it, and not
+/// of the next.
+#[test]
+fn only_the_root_that_was_asked_about_is_the_top() {
+    let _g = reset();
+    let fs = FsInfo::default();
+    fs.chroot(fd(1));
+    assert!(!fs.bases().root_is_top, "nobody has asked");
+    let first = fs.root().unwrap();
+    fs.root_is_top(&first);
+    assert!(fs.bases().root_is_top && fs.duplicate().bases().root_is_top);
+
+    fs.chroot(fd(2));
+    assert!(!fs.bases().root_is_top, "another root");
+    fs.root_is_top(&first);
+    assert!(!fs.bases().root_is_top, "and an answer that comes too late is not about it");
+    fs.root_is_top(&fs.root().unwrap());
+    fs.reset_root();
+    assert!(!fs.bases().root_is_top);
 }
 
 /// A task with neither has none of either, and a copy of it is still empty.
@@ -138,7 +159,7 @@ fn the_pair_is_read_together() {
 fn an_empty_context_hands_out_nothing() {
     let _g = reset();
     let fs = FsInfo::default();
-    let (pwd, root) = fs.pwd_and_root();
+    let Bases { pwd, root, .. } = fs.bases();
     assert!(pwd.is_none() && root.is_none());
     let child = fs.duplicate();
     assert!(child.pwd().is_none() && child.root().is_none());

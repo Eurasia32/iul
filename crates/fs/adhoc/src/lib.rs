@@ -498,8 +498,9 @@ mod layout {
         // until the socket member shrank, 120 until `ops` became fat, 128
         // until `change_path` did, 136 until `inotify_path` did, 144 until
         // `fs_data` did, 160 until `dir` did, 168 until `driver_state` did,
-        // 176 until `unnamed` did, 184 until `inotify_path` went.
-        assert_eq!(std::mem::offset_of!(ffi::fd, stat), 168);
+        // 176 until `unnamed` did, 184 until `inotify_path` went, 168 until
+        // `opened_as` came on 2026-12-26.
+        assert_eq!(std::mem::offset_of!(ffi::fd, stat), 184);
         // Before `ops`, so this one did not move.
         assert_eq!(std::mem::offset_of!(ffi::fd, type_), 12);
         // Also after the union: 104 until 2026-09-04, 112 until 2026-09-05,

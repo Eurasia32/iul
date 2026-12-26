@@ -17,7 +17,7 @@
 
 use std::ffi::c_int;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use taskview::ffi;
 
@@ -319,11 +319,23 @@ impl<'a> SpaceMut<'a> {
     /// Bump the change generation, so another thread's TLB coherence check
     /// forces a re-translate.
     pub(crate) fn changed(&self) {
-        self.changes.fetch_add(1, Ordering::Release);
+        emu_tlb::space_changed(self.changes);
     }
 
-    /// Any compiled blocks for `page` are about to be wrong.
-    pub(crate) fn invalidate(&self, page: u64) {
+    /// Any compiled blocks for `page` are about to be wrong. `flags` are its entry's,
+    /// and say whether there can be any: a block is compiled from pages that
+    /// [`crate::mmu_mark_code_page`] has marked, and what takes the mark away throws the
+    /// blocks away with it, one that is still being compiled as well: see
+    /// `asbestos_blockcache`.
+    ///
+    /// The block cache was asked for every page until 2026-12-26. It has a list for
+    /// each of 1024 numbers a page can have, and a program with as many pages of code
+    /// has something on all of them: 40% of what `node` took to start was walking them
+    /// for the pages of its heap.
+    pub(crate) fn invalidate(&self, page: u64, flags: u32) {
+        if flags & ffi::P_CODE == 0 {
+            return;
+        }
         if let Some(asbestos) = self.asbestos {
             asbestos.invalidate_page(page);
         }
@@ -378,16 +390,17 @@ impl ReadHeld {
     /// the W^X clear, whose flag is atomic.
     pub(crate) fn changed(&self) {
         // SAFETY: the live address space this handle names; one atomic field.
-        unsafe { (*self.0).mmu.changes.fetch_add(1, Ordering::Release) };
+        emu_tlb::space_changed(unsafe { &(*self.0).mmu.changes });
     }
 
-    /// As [`SpaceMut::invalidate`], which the read lock also permits: the
-    /// cache has its own lock.
-    pub(crate) fn invalidate(&self, page: u64) {
+    /// Throw away the compiled blocks of a page that is about to be stored to, and
+    /// take its mark off with `unmark`. The read lock permits it: the cache has its own.
+    pub(crate) fn page_written(&self, page: u64, unmark: impl FnOnce()) {
         // SAFETY: as `SpaceMut::from_raw`; the read lock also excludes
         // `mem_destroy`.
-        if let Some(asbestos) = unsafe { asbestos_blockcache::Asbestos::of((*self.0).mmu.asbestos) } {
-            asbestos.invalidate_page(page);
+        match unsafe { asbestos_blockcache::Asbestos::of((*self.0).mmu.asbestos) } {
+            Some(asbestos) => asbestos.page_written(page, unmark),
+            None => unmark(),
         }
     }
 }

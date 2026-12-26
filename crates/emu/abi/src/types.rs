@@ -6,7 +6,9 @@ use super::{addr_t, cpu_state, page_t};
 #[derive(Debug, Default)]
 pub struct mmu {
     pub asbestos: *mut asbestos,
-    /// Every mapping change, counted. Written by the thread that changes the
+    /// The generation: a new number for every mapping change, from
+    /// `emu_tlb::next_generation`, so never one that another address space has
+    /// had, and never 0. Written by the thread that changes the
     /// mapping and read by every thread's TLB, so atomic -- an `AtomicU64`
     /// since 2026-10-16, where it was a `u64` that every Rust access reached
     /// through `AtomicU64::from_ptr`. The gadgets read it with a plain `ldr`.
@@ -22,9 +24,12 @@ pub struct mmu {
     /// quantum at the next block. One shared, almost-never-written word against
     /// a lock release and re-acquire on every quantum.
     pub writers_waiting: *const std::sync::atomic::AtomicI32,
+    /// Which address space this is: a number no other has had or will have, where the
+    /// address of this is the next one's after it is freed. Never 0.
+    pub space: u64,
 }
 const _: () = {
-    assert!(std::mem::size_of::<mmu>() == 24, "Size of mmu");
+    assert!(std::mem::size_of::<mmu>() == 32, "Size of mmu");
     assert!(std::mem::align_of::<mmu>() == 8, "Alignment of mmu");
     assert!(
         std::mem::offset_of!(mmu, asbestos) == 0,
@@ -83,7 +88,9 @@ const _: () = {
 pub struct tlb {
     pub mmu: *mut mmu,
     pub dirty_page: page_t,
-    pub mem_changes: std::ffi::c_uint,
+    /// The generation of `mmu` this thread last noted, all of it: thirty-two
+    /// bits until 2026-12-26, beside four of padding.
+    pub mem_changes: u64,
     /// One of the return values of `tlb_handle_miss`, `tlb_read`/`tlb_write`
     /// and the two cross-page helpers, carried in the struct because the
     /// assembly's calling convention has nowhere else to put it. `emu/tlb.h`
@@ -105,9 +112,12 @@ pub struct tlb {
     /// and `tlb_refresh` each `libc::free`d by hand. `None` is the all-zero
     /// bit pattern, which is what `tlb_new`'s zeroed allocation relies on.
     pub frame: Option<Box<fiber_frame>>,
+    /// The address space ([`mmu::space`]) that [`tlb::block_cache`] and the frame's
+    /// return cache are of, and 0 for a table that has had none.
+    pub space: u64,
 }
 const _: () = {
-    assert!(std::mem::size_of::<tlb>() == 294960, "Size of tlb");
+    assert!(std::mem::size_of::<tlb>() == 294968, "Size of tlb");
     assert!(std::mem::align_of::<tlb>() == 8, "Alignment of tlb");
     assert!(
         std::mem::offset_of!(tlb, mmu) == 0,
@@ -226,14 +236,16 @@ pub struct asbestos {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct fiber_block {
     pub addr: addr_t,
     pub end_addr: addr_t,
     pub used: usize,
     pub jump_ip: [*mut std::ffi::c_ulong; 2usize],
     pub old_jump_ip: [std::ffi::c_ulong; 2usize],
-    pub hash_next: *mut fiber_block,
+    /// Which node of its cache is this block's, or `u32::MAX` for one that is in
+    /// none. The cache's alone, under its lock.
+    pub node: u32,
     /// Set under the cache lock when the block is invalidated, and read
     /// **without** it by the dispatch loop before it tries to chain -- so an
     /// atomic since 2026-10-17. It was a `bool`, and that read raced the
@@ -241,9 +253,24 @@ pub struct fiber_block {
     pub is_jetsam: std::sync::atomic::AtomicBool,
     pub code: [std::ffi::c_ulong; 0],
 }
+
+impl Default for fiber_block {
+    fn default() -> Self {
+        Self {
+            addr: 0,
+            end_addr: 0,
+            used: 0,
+            jump_ip: [std::ptr::null_mut(); 2],
+            old_jump_ip: [0; 2],
+            node: u32::MAX,
+            is_jetsam: std::sync::atomic::AtomicBool::new(false),
+            code: [],
+        }
+    }
+}
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_block>() == 72,
+        std::mem::size_of::<fiber_block>() == 64,
         "Size of fiber_block"
     );
     assert!(
@@ -271,15 +298,15 @@ const _: () = {
         "Offset of field: fiber_block::old_jump_ip"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, hash_next) == 56,
-        "Offset of field: fiber_block::hash_next"
+        std::mem::offset_of!(fiber_block, node) == 56,
+        "Offset of field: fiber_block::node"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, is_jetsam) == 64,
+        std::mem::offset_of!(fiber_block, is_jetsam) == 60,
         "Offset of field: fiber_block::is_jetsam"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, code) == 72,
+        std::mem::offset_of!(fiber_block, code) == 64,
         "Offset of field: fiber_block::code"
     );
     // The code follows the header with no padding, which `fiber_block::layout`
@@ -312,7 +339,7 @@ impl fiber_block {
     /// the allocation fails.
     pub fn alloc(mut header: Self, code: &[std::ffi::c_ulong]) -> Option<std::ptr::NonNull<Self>> {
         header.used = code.len();
-        // SAFETY: the layout is never zero-sized: the header is 72 bytes.
+        // SAFETY: the layout is never zero-sized: the header is 64 bytes.
         let b = std::ptr::NonNull::new(unsafe { std::alloc::alloc(Self::layout(code.len())) }.cast::<Self>())?;
         // SAFETY: `b` is fresh, sized for the header and `code.len()` words.
         unsafe {

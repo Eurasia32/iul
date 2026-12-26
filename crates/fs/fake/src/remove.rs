@@ -99,8 +99,30 @@ fn remove(mount: &ffi::mount,
         Some(host) => what.host(host).err().unwrap_or(0),
         None => what.realfs(mount, path),
     };
-    if err < 0 {
+    // A row whose host file is gone goes too, or nothing could ever take the name away: a
+    // full disk or the app's end came between the two when it was removed.
+    if err < 0 && err != ENOENT {
         tx.rollback();
+        return err;
+    }
+    if err == ENOENT {
+        let stale = tx.path_stat(path_c.to_bytes());
+        if !tx.sound() {
+            tx.rollback();
+            return crate::EIO;
+        }
+        let Some((row, ino)) = stale else {
+            tx.rollback();
+            return err;
+        };
+        if row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+            tx.delete_tree(path_c.to_bytes());
+        } else {
+            tx.unlink(path_c.to_bytes());
+        }
+        if tx.commit() && ino != 0 {
+            fs_inode::inode_check_orphaned(mount, ino);
+        }
         return err;
     }
     let ino = tx.unlink(path_c.to_bytes());
