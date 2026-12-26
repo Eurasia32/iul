@@ -258,11 +258,11 @@ impl Default for fiber_block {
     fn default() -> Self {
         Self {
             addr: 0,
-            end_addr: 0,
-            used: 0,
-            jump_ip: [std::ptr::null_mut(); 2],
-            old_jump_ip: [0; 2],
+            exit_to: [0; 2],
+            exit_at: [0; 2],
             node: u32::MAX,
+            used: 0,
+            last: 0,
             is_jetsam: std::sync::atomic::AtomicBool::new(false),
             code: [],
         }
@@ -318,6 +318,7 @@ impl fiber_block {
 
     /// Say that the word at `at` is one of the two exits, and goes to `target`.
     pub fn set_exit(&mut self, exit: usize, at: usize, target: addr_t) {
+        assert!(at != 0, "exit slot cannot be at offset 0");
         // Of 48 bits, as an address has, and is taken out of the word again with. A
         // branch at one end of the address space may name the other.
         let to = (target.wrapping_sub(self.addr) << 16) as i64 >> 16;

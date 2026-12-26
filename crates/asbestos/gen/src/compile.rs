@@ -137,7 +137,7 @@ pub unsafe fn guest_pc_at_offset(ip: u64, tlb: *mut ffi::tlb, offset: usize) -> 
         if more == crate::BLOCK_ENDS {
             break;
         }
-        if b.ip() - ip >= ffi::PAGE_SIZE as u64 - 15 {
+        if b.ip() - ip >= ffi::PAGE_SIZE as u64 - 15 || b.code().len() >= ffi::fiber_block::MAX_CODE - 256 {
             break;
         }
     }

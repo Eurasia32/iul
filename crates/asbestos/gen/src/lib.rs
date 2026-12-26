@@ -526,10 +526,11 @@ const INSTRUCTION: u64 = 4;
 unsafe fn loads_first(gadget: u64, place: u64) -> bool {
     // LDR X10, [X1, W22, UXTW]
     const FIRST: u32 = 0xf876_482a;
-    // LDR X10, [X1, #0]: the offset is in eights, from bit 10 on.
+    // LDR X10, [X1, #0]: the offset is in eights, from bit 10 on (12-bit imm).
     const FIXED: u32 = 0xf940_002a;
     let begins = unsafe { (gadget as *const u32).read() };
-    begins == FIRST || begins == FIXED | ((place / 8) as u32) << 10
+    begins == FIRST
+        || (place.is_multiple_of(8) && place < (1 << 15) && begins == FIXED | ((place / 8) as u32) << 10)
 }
 
 /// The stand-ins for the gadgets have no such instruction, so here they all do.

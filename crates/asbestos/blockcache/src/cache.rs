@@ -711,10 +711,9 @@ mod table_tests {
         // Collide c_blk's guest addr with b's host code address.
         let c_blk = block(b_code & chain::FAKE_IP_PC_MASK, (b_code & chain::FAKE_IP_PC_MASK) + 3);
         unsafe {
-            let slot = (&raw mut (*a).code).cast::<u64>();
+            let slot = Block::code(a).add(1);
             *slot = FAKE | 0x2000;
-            (*a).jump_ip[0] = slot;
-            (*a).old_jump_ip[0] = FAKE | 0x2000;
+            (*a).set_exit(0, 1, 0x2000);
             let (ha, hb, hc) = (c.insert(a), c.insert(b), c.insert(c_blk));
             c.try_chain(a, b);
             assert_eq!(c.chained_into(hb), 1);
