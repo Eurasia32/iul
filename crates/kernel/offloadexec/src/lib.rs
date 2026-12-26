@@ -16,11 +16,12 @@
 //!
 //! # Which host path a guest path is
 //!
-//! [`host_path_for_guest`] is the one answer, and bind mounts win. This kernel
-//! bind-mounts guest directories onto real host locations outside the fakefs
-//! `data/` tree, and a native handler that ignored them would read and write
-//! the wrong files while the guest saw a filesystem that had diverged from
-//! itself.
+//! `paths.rs` is the one answer: what the guest's own `open` would come to, and
+//! where the filesystem that has it keeps it. A native program that is told
+//! anything else reads and writes the wrong files while the guest sees a
+//! filesystem that has diverged from itself, or files that are not the guest's.
+//! Where there is no answer -- a file on a tmpfs has no host path -- the program
+//! is emulated, if the guest has one of that name.
 //!
 //! The C did this with `char[PATH_MAX]` buffers and a `snprintf` whose
 //! truncation it checked in three of the five places. A truncated path is not a
@@ -28,44 +29,24 @@
 //! of a path names a directory — so `scan_dir_for_new_files` would have
 //! registered a guest path as pointing at a host file it does not name. A
 //! `PathBuf` cannot truncate.
-//!
-//! # The cwd is process-wide, and this is a multithreaded process
-//!
-//! An in-process handler resolves its own relative paths, so it needs the
-//! host's working directory changed under it — and there is nothing to pass it
-//! instead, since it is an arbitrary function. Two offloads at once used to
-//! interleave: the second read the *first's* changed cwd as its "original", and
-//! restoring afterwards left the process in the fakefs data directory
-//! permanently. [`CWD_LOCK`] serialises them.
-//!
-//! What remains, and is recorded rather than closed: another thread's
-//! *relative* host path resolves against the handler's cwd while it runs. The
-//! engine's own file operations do not — realfs opens through
-//! `openat(mount->root_fd, …)` — so this is a hazard for work an embedder does
-//! on its own threads.
-//!
-//! The spawn path needs none of it: `posix_spawn_file_actions_addchdir_np`
-//! gives the child its own cwd and never touches the parent's.
-
 
 use std::ffi::{CStr, CString, OsStr, c_char, c_int};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 // The shared Rust types and constants are re-exported by kernel-taskview.
 use taskview::ffi;
 
-use guest_errno::c_int_::ENOEXEC;
+use guest_errno::c_int_::{EINTR, ENOEXEC};
 
 use logline::printk;
 mod registration;
-use registration::{contains, register_new_files};
+use registration::register_new_files;
+mod cwd;
 mod paths;
-use paths::{host_cwd, host_path_for_guest, root_source};
 mod pipes;
-use pipes::{Sink, make_pipe, start_pipe_forward};
+use pipes::{host_thread, outputs};
 mod signals;
 use signals::arm_signal_forwarding;
 #[cfg(target_os = "macos")]
@@ -109,23 +90,14 @@ fn dylib_path() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// Tell `crates/kernel/signaldeliver` how to forward a signal to a host process
-/// running an offloaded binary.
-///
-/// Called from both registration entry points, which are the only two ways a
-/// task can come to be running one — so a signal cannot reach a proxy before
-/// this has run, and there is no ordering to get wrong. Idempotent after the
-/// first, which is an acquire load that fails.
-///
-/// It is a hook because the alternative is a cycle: this crate ends a finished
-/// offload with `do_exit`, which depends on `signaldeliver` for the five signals
-/// an exit sends.
-///
 /// # Safety
-/// `iul.h`'s contract: `spec` is a NUL-terminated `name` or `name=path`.
+/// `iul.h`'s contract: `spec` is null or a NUL-terminated `name` or `name=path`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_add(spec: *const c_char) -> c_int {
-    // SAFETY: the caller's contract.
+    if spec.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller's contract, and not null.
     add(unsafe { std::ffi::CStr::from_ptr(spec) })
 }
 
@@ -147,14 +119,17 @@ pub fn add(spec: &std::ffi::CStr) -> c_int {
 }
 
 /// # Safety
-/// `guest_name` is a NUL-terminated string.
+/// `guest_name` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_add_handler(
     guest_name: *const c_char,
-    handler: offloadreg::HandlerFn,
+    handler: Option<offloadreg::HandlerFn>,
 ) -> c_int {
+    let (false, Some(handler)) = (guest_name.is_null(), handler) else {
+        return -1;
+    };
     arm_signal_forwarding();
-    // SAFETY: the caller's contract.
+    // SAFETY: the caller's contract, and not null.
     offloadreg::offload_add_handler(unsafe { std::ffi::CStr::from_ptr(guest_name) }, handler)
 }
 
@@ -163,9 +138,12 @@ pub unsafe extern "C" fn native_offload_add_handler(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_set_abort_handler(
     guest_name: *const c_char,
-    abort_fn: offloadreg::AbortFn,
+    abort_fn: Option<offloadreg::AbortFn>,
 ) -> c_int {
-    // SAFETY: the caller's contract.
+    if guest_name.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller's contract, and not null.
     offloadreg::offload_set_abort_handler(unsafe { std::ffi::CStr::from_ptr(guest_name) }, abort_fn)
 }
 
@@ -178,6 +156,50 @@ pub fn native_offload_lookup(guest_path: &std::ffi::CStr) -> Option<&'static std
 // ---------------------------------------------------------------------------
 // What an offloaded execve does to the task
 // ---------------------------------------------------------------------------
+
+/// The `execve` has succeeded: end what this process was, as one that is
+/// emulated does. `Err` is the status of a process that was killed first, or
+/// whose other thread's `execve` is the one that succeeds.
+///
+/// Until 2026-12-26 the program ran beside the threads of the one it replaced,
+/// and with a thread in its place the process went on when it had ended: the
+/// parent waited for ever. A descriptor table shared with another process was
+/// the one the close-on-exec pass closed in.
+fn begin_new_exec(guest_file: &[u8]) -> Result<(), c_int> {
+    let old_tid = exitcalls::de_thread()?;
+    // No table for it: what an emulated exec does past the point of no return.
+    fdcalls::unshare_files().map_err(|_| ffi::SIGSEGV_ as c_int)?;
+    // The robust list, the PI futexes and the `set_tid_address` word, while the
+    // address space they are in is still this one. As if another process shared
+    // it, which nothing here has to know: with none, nobody sees the word.
+    futexcalls::futex_exec_release(old_tid, true);
+    apply_exec_semantics(guest_file);
+    Ok(())
+}
+
+/// The status of this process, if it has been killed.
+///
+/// Whoever kills it looks for what it runs with `pids_lock` held. So asked once
+/// that is published, either they find it or this finds them.
+fn killed() -> Option<c_int> {
+    let _pids = kernel_pids::PidsGuard::take();
+    dying()
+}
+
+/// The status this process has been given, or will have as soon as this thread
+/// looks at its signals, which it does not in a native program: a SIGQUIT is left
+/// for the thread that dumps the core. Until 2026-12-26 one that came before the
+/// program was running was not seen at all, and it ran to its end.
+fn dying() -> Option<c_int> {
+    let given = taskview::current_must_leave().map(|status| status as c_int);
+    given.or_else(|| {
+        // Whose tracer has it first.
+        if taskview::with_current_ptrace(|p| p.is_traced()) == Some(true) {
+            return None;
+        }
+        taskview::with_current_queue(|queue| queue.fatal()).flatten()
+    })
+}
 
 /// The parts of `execve` that still apply when the program runs natively.
 ///
@@ -221,9 +243,15 @@ struct Stdio {
 impl Stdio {
     fn take() -> Stdio {
         let get = |n| {
-            taskview::with_current_fdtable(|table| table.lookup_retain(n))
-                .flatten()
-                
+            taskview::with_current_fdtable(|table| {
+                // Descriptors marked FD_CLOEXEC close across execve and must not
+                // be retained for the native program or forwarding threads.
+                if table.cloexec(n).unwrap_or(false) {
+                    return None;
+                }
+                table.lookup_retain(n)
+            })
+            .flatten()
         };
         Stdio {
             stdin: get(0),
@@ -232,47 +260,21 @@ impl Stdio {
         }
     }
 
-    /// The host descriptor behind one of the three, or -1 for one with none
-    /// -- a guest pipe or a pty -- which the callers read as "nothing to
-    /// give the child". It was 0 for those until 2026-09-29, which is the
-    /// emulator's own stdin.
-    fn real_fd(fd: &Option<fs_fdobj::Owned>) -> c_int {
-        fd.as_ref()
-            .and_then(|fd| fd.host())
-            .map_or(-1, |h| std::os::fd::AsRawFd::as_raw_fd(&h))
-    }
-}
-
-/// The host working directory, held for the length of an in-process handler's
-/// run. See the module comment.
-static CWD_LOCK: Mutex<()> = Mutex::new(());
-
-/// A temporary change of the host process's working directory, put back when
-/// it goes out of scope.
-struct Chdir {
-    saved: Option<PathBuf>,
-}
-
-impl Chdir {
-    fn to(dir: Option<&Path>) -> Chdir {
-        let Some(dir) = dir else {
-            return Chdir { saved: None };
-        };
-        let Ok(saved) = std::env::current_dir() else {
-            return Chdir { saved: None };
-        };
-        if std::env::set_current_dir(dir).is_err() {
-            return Chdir { saved: None };
+    /// The host descriptor behind stdin if opened for reading (not O_PATH / O_WRONLY).
+    fn stdin_host(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        let fd = self.stdin.as_ref()?;
+        let flags = fd.flags();
+        if flags & ffi::O_PATH_ != 0 || flags & ffi::O_ACCMODE_ == ffi::O_WRONLY_ {
+            return None;
         }
-        Chdir { saved: Some(saved) }
+        fd.host()
     }
-}
 
-impl Drop for Chdir {
-    fn drop(&mut self) {
-        if let Some(saved) = self.saved.take() {
-            let _ = std::env::set_current_dir(saved);
-        }
+    /// The host descriptor behind stdin, or -1 for one with none (a guest pipe,
+    /// pty, O_PATH, or write-only descriptor), which the callers read as
+    /// "nothing to give the child".
+    fn stdin_real_fd(&self) -> c_int {
+        self.stdin_host().map_or(-1, |h| std::os::fd::AsRawFd::as_raw_fd(&h))
     }
 }
 
@@ -281,91 +283,97 @@ impl Drop for Chdir {
 // ---------------------------------------------------------------------------
 
 /// Call a handler on this thread, with its output forwarded and its paths
-/// translated. Never returns: it ends in `do_exit`.
+/// translated. It ends in `do_exit`, and comes back only with an errno, from
+/// before anything the guest can see has happened.
 fn exec_handler(
     handler: offloadreg::HandlerFn,
     entry: &'static offloadreg::Entry,
     guest_file: &[u8],
     argv: &[Vec<u8>],
-) -> ! {
-    let root = root_source();
+) -> c_int {
+    let name = String::from_utf8_lossy(guest_file);
+    let not_on_the_host = |what: &str| {
+        printk(&format!("native_offload: [builtin] {name}: {what} is no file or directory of the host's"));
+        ENOEXEC
+    };
     // Unlike the spawn path, which redirects through DYLD interpose, an
     // in-process handler needs explicit translation: it calls the host's own
-    // `open`. A URL is not a filesystem path and is passed through.
-    let translated: Vec<CString> = argv
-        .iter()
-        .map(|a| {
-            let want = root.is_some() && a.starts_with(b"/") && !contains(a, b"://");
-            let bytes = if want {
-                host_path_for_guest(a)
-                    .map(|p| p.into_os_string().into_vec())
-                    .unwrap_or_else(|| a.clone())
-            } else {
-                a.clone()
-            };
-            CString::new(bytes).unwrap_or_default()
-        })
-        .collect();
+    // `open`.
+    let mut translated = Vec::with_capacity(argv.len());
+    for (i, arg) in argv.iter().enumerate() {
+        // The first is what it was called, which it does not open and may go by: a program
+        // of many names has each as a link to it.
+        let Some(given) = (if i == 0 { Some(arg.clone()) } else { paths::argument(arg) }) else {
+            return not_on_the_host(&String::from_utf8_lossy(arg));
+        };
+        translated.push(CString::new(given).unwrap_or_default());
+    }
+    let Some(pwd) = paths::host_pwd() else {
+        return not_on_the_host("the working directory");
+    };
+    let cwd = match cwd::Cwd::take(pwd.host().expect("a directory of the host's")) {
+        Ok(Some(cwd)) => cwd,
+        // Killed, which it finds on its way back to the guest.
+        Ok(None) => return EINTR,
+        Err(e) => return not_on_the_host(&format!("the working directory ({e})")),
+    };
+    drop(pwd);
     let mut ptrs: Vec<*mut c_char> = translated
         .iter()
         .map(|s| s.as_ptr() as *mut c_char)
         .collect();
     ptrs.push(std::ptr::null_mut());
 
-    printk(&format!(
-        "native_offload: [builtin] {} (pid {})",
-        String::from_utf8_lossy(guest_file),
-        taskview::current_pid()
-    ));
+    printk(&format!("native_offload: [builtin] {name} (pid {})", taskview::current_pid()));
 
     let stdio = Stdio::take();
-    let handler_stdin = Stdio::real_fd(&stdio.stdin);
-    let out_pipe = stdio.stdout.as_ref().and_then(|_| make_pipe());
-    let err_pipe = stdio.stderr.as_ref().and_then(|_| make_pipe());
-
-    apply_exec_semantics(guest_file);
-
+    let handler_stdin = stdio.stdin_real_fd();
     // The forwarding threads write through the guest's fd_ops, so the output
-    // reaches a tty driver rather than a host descriptor. Each thread holds a
-    // reference of its own.
-    let forward = |rd: Option<OwnedFd>, fd: &Option<fs_fdobj::Owned>| {
-        rd.zip(fd.clone()).map(|(rd, fd)| start_pipe_forward(rd, Sink::Guest(fd)))
+    // reaches a tty driver rather than a host descriptor. Before the exec is
+    // one, since the host may refuse either of them.
+    let (out, err) = match outputs(&stdio, host_thread) {
+        Ok(both) => both,
+        Err(e) => return e,
     };
-    let (out_rd, out_wr) = out_pipe.unzip();
-    let (err_rd, err_wr) = err_pipe.unzip();
-    let out_thread = forward(out_rd, &stdio.stdout);
-    let err_thread = forward(err_rd, &stdio.stderr);
+    let (out_wr, out_ended) = out.unzip();
+    let (err_wr, err_ended) = err.unzip();
 
-    let ret = {
-        let _cwd_guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _chdir = Chdir::to(host_cwd().as_deref());
-
+    let mut ran = false;
+    let status = begin_new_exec(guest_file).map_or_else(|status| status, |()| {
         // Publish which offload this task is running, so a signal can find the
         // abort callback while the handler is in flight, and only then. The
         // entry is leaked by the registry, which outlives every task.
         let _offload = taskview::enter_native_offload(entry);
-        handler(
+        if let Some(status) = killed() {
+            return status;
+        }
+        ran = true;
+        let ret = handler(
             argv.len() as c_int,
             ptrs.as_mut_ptr(),
             handler_stdin,
             out_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
             err_wr.as_ref().map_or(-1, |wr| wr.as_raw_fd()),
-        )
-    };
+        );
+        printk(&format!("native_offload: [builtin] {name} exited with code {ret}"));
+        // The part of it `exit` keeps.
+        (ret & 0xff) << 8
+    });
+    drop(cwd);
 
     // The write ends, so the forwarding threads see EOF.
     drop((out_wr, err_wr));
-    for t in [out_thread, err_thread].into_iter().flatten() {
-        let _ = t.join();
+    for ended in [out_ended, err_ended].into_iter().flatten() {
+        ended.wait(|| dying().is_some());
     }
+    // Killed while what it wrote was on its way, which is while it runs to everybody else.
+    let status = dying().unwrap_or(status);
     drop(stdio);
 
-    printk(&format!(
-        "native_offload: [builtin] {} exited with code {ret}",
-        String::from_utf8_lossy(guest_file)
-    ));
-    register_new_files(argv);
-    exit_with(ret << 8)
+    if ran {
+        register_new_files(argv);
+    }
+    exit_with(status)
 }
 
 /// `do_exit`, which never returns.
@@ -383,8 +391,8 @@ fn exit_with(code: c_int) -> ! {
 // ---------------------------------------------------------------------------
 
 /// Run `guest_file` natively. Does not return on success — the task's life is
-/// the native run, and it ends in `do_exit`. A negative errno means the caller
-/// should fall back to emulating it.
+/// the native run, and it ends in `do_exit`. `ENOEXEC` means the caller should
+/// fall back to emulating it, and any other errno is the `execve`'s own answer.
 ///
 /// Called on a guest thread, from `crates/kernel/execcalls`. `argv` and `envp`
 /// are packed lists of `argc` and however many NUL-terminated strings.
@@ -410,7 +418,7 @@ pub fn native_offload_exec(
     if let Some(entry) = offloadreg::find(&file)
         && let Some(handler) = entry.handler()
     {
-        exec_handler(handler, entry, &file, &args);
+        return exec_handler(handler, entry, &file, &args);
     }
 
     #[cfg(target_os = "macos")]

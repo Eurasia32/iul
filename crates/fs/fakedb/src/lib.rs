@@ -40,6 +40,7 @@
 // C is the VFS operations that use it.
 /// The database itself. Public because `crates/fs/fake` opens and closes it
 /// -- the mount owns the connection and the C ABI is only how *C* reaches it.
+mod cache;
 pub mod db;
 pub use db::{Db, InodeT, Tx};
 

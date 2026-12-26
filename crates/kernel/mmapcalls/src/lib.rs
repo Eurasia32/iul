@@ -225,6 +225,9 @@ fn survey(held: &impl Held, first: u64, pages: u64, prot: c_int) -> Stop {
         // memfd under F_SEAL_WRITE, and mprotect answers EACCES for a VMA
         // without it. Without this the host's own refusal answered, after the
         // guest's flags had already been changed.
+        //
+        // Nor may a file of a `noexec` mount be mapped first and made
+        // executable after: VM_MAYEXEC, the same way.
         let fd = x.data().and_then(|d| d.fd());
         let eacces = (prot & P_EXEC != 0
             && (mmflags::deny_write_exec(mm_flags, x.flags, prot as u32)
