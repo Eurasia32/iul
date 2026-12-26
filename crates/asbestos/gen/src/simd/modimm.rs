@@ -112,10 +112,11 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
     let hi = if q != 0 { pat } else { 0 };
 
     Some(if is_orr_bic {
-        // The operation on a register that has the constant.
-        set(g, slot::VECTOR_TEMP, lo, hi);
+        // Look up the gadget before emitting anything so a lookup miss leaves
+        // the code stream untouched.
         let word = if op != 0 { 0x0e60_1c00 } else { 0x0ea0_1c00 };
         let gadget = VECTORS.index.find(word | q << 30)?;
+        set(g, slot::VECTOR_TEMP, lo, hi);
         VECTORS.run(g, gadget, rd, slot::VECTOR_TEMP, rd, 0);
         DECODED
     } else if op != 0 {
