@@ -345,7 +345,7 @@ const fn build() -> Table {
     at_res!(t, 92, sys_personality, 1);
     at_val!(t, 93, sys_exit, 1);
     at_val!(t, 94, sys_exit_group, 1);
-    at_res!(t, 95, sys_waitid, 4);
+    at_res!(t, 95, sys_waitid, 5);
     at_val!(t, 96, sys_set_tid_address, 1);
     at_res!(t, 97, sys_unshare, 1);
     at_res!(t, 98, sys_futex, 6);

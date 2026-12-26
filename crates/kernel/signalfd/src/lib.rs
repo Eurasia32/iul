@@ -154,6 +154,36 @@ mod tests {
         assert_eq!((r.addr, r.status, r.tid), (0, 0, 0));
     }
 
+    /// `sigqueue`, `mq_notify` and `rt_sigqueueinfo` pass a value along, whatever
+    /// the signal.
+    #[test]
+    fn a_signal_sent_with_a_value_reports_it_and_its_sender() {
+        for signo in [36, SIGCHLD, SIGSEGV] {
+            for code in [-1 /* SI_QUEUE */, -3 /* SI_MESGQ */] {
+                let mut b = info(signo, code);
+                put32(&mut b, KILL_PID, 1234);
+                put32(&mut b, KILL_UID, 501);
+                put64(&mut b, RT_VALUE, 0x1_0000_002a);
+                let r = describe(&b);
+                assert_eq!((r.pid, r.uid), (1234, 501), "signal {signo}");
+                assert_eq!((r.int_, r.ptr), (42, 0x1_0000_002a), "signal {signo}");
+                assert_eq!((r.status, r.addr, r.utime), (0, 0, 0), "signal {signo}");
+            }
+        }
+    }
+
+    /// `kill(pid, SIGCHLD)` is no child's exit, and passes no value.
+    #[test]
+    fn a_sent_sigchld_is_not_a_childs() {
+        for code in [0, SI_KERNEL] {
+            let mut b = info(SIGCHLD, code);
+            put32(&mut b, KILL_PID, 9);
+            put32(&mut b, CHLD_STATUS, 7);
+            let r = describe(&b);
+            assert_eq!((r.pid, r.status, r.int_), (9, 0, 0), "code {code}");
+        }
+    }
+
     /// The whole 128 bytes are written. A reader that finds its own bytes in
     /// the tail reads them as fields.
     #[test]

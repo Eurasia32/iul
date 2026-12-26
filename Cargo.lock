@@ -345,6 +345,7 @@ version = "0.1.2"
 dependencies = [
  "dirent",
  "fs-fdobj",
+ "inotify",
  "kernel-taskview",
  "kernel-usercopy",
  "util-errno",
@@ -1453,6 +1454,7 @@ dependencies = [
  "fs-adhoc",
  "fs-fdobj",
  "fs-generic",
+ "fs-perm",
  "fs-poll",
  "inotify",
  "kernel-mmapcalls",
@@ -2471,6 +2473,7 @@ dependencies = [
  "kernel-epoll",
  "kernel-eventfd",
  "kernel-fsinfo",
+ "kernel-grouprusage",
  "kernel-groupstop",
  "kernel-hoststats",
  "kernel-mmapcalls",

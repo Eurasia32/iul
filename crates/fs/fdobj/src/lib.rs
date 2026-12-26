@@ -23,7 +23,7 @@
 //!    wake channel and it outlives the description if it has to;
 //! 2. `IN_CLOSE_WRITE`, which is what most inotify watchers actually wait for —
 //!    an editor writes a file and closes it, and that event is what says the
-//!    file is complete. Before the driver's close, because the descriptor is
+//!    file is complete — or `IN_CLOSE_NOWRITE`. Before the driver's close, because the descriptor is
 //!    what knows the file's name;
 //! 3. the BSD lock, which belongs to the **description** and not to a
 //!    descriptor sharing it, which is why it is here and not in a close;
@@ -157,9 +157,11 @@ fn fd_finalize(m: &mut ffi::fd) -> c_int {
         // ordinary dependency. What made it look like a cycle was that the
         // *wrapper* lives in `crates/fs/poll`, which does depend on this crate.
         pollset::poll_watchers_closed(&m.poll_watchers);
-        // While the descriptor can still say what it is open on.
-        if m.flags() & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0 {
-            watch::fd_touched(m, inotify::IN_CLOSE_WRITE);
+        // While the descriptor can still say what it is open on, which an
+        // `O_PATH` one never opened.
+        if !m.is_path_only() {
+            let writing = m.flags() & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0;
+            watch::fd_touched(m, if writing { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE });
         }
         if let Some(locks) = FD_LOCKS.get() {
             locks.flock_release(m);
@@ -292,6 +294,33 @@ impl NewFd {
     }
 }
 
+/// Another description of the file `fd` is open on, for a driver's
+/// `FdOps::reopen`: the same driver, mount, inode and type. What the driver
+/// keeps per description is its own to add, and the flags are the caller's.
+///
+/// `ETXTBSY` for a program that is running, as any open of one for writing.
+pub fn another_of(fd: &ffi::fd, flags: c_int) -> Result<NewFd, c_int> {
+    let mut new = NewFd::new(fd.ops);
+    if let Some(mount) = fd.mount() {
+        // SAFETY: `fd` holds a reference to its mount for as long as it is
+        // open, and it is open for the length of this borrow.
+        new.set_mount(unsafe { fs_mounttable::MountRef::retain(std::ptr::from_ref(mount).cast_mut()) });
+    }
+    new.type_ = fd.type_;
+    new.stat = fd.stat;
+    new.inode = fd.inode.clone();
+    let writing = flags as u32 & ffi::O_PATH_ == 0
+        && flags as u32 & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0;
+    if writing && u32::from(fd.type_) & 0o170000 == 0o100000 {
+        let err = new.inode().map_or(0, fs_inode::inode_get_write_access);
+        if err < 0 {
+            return Err(err);
+        }
+        new.holds_write_access = true;
+    }
+    Ok(new)
+}
+
 /// A description a filesystem's `open` built, which is unpublished by
 /// construction: `FsOps::open` answers a `Box`.
 ///
@@ -321,12 +350,17 @@ impl std::ops::DerefMut for NewFd {
 
 impl Drop for NewFd {
     fn drop(&mut self) {
-        if let Some(fd) = self.0.take()
-            && !fd.mount.is_null()
-        {
-            // SAFETY: `set_mount` stored a `MountRef::into_raw`, and nothing
-            // else has seen this description.
-            drop(unsafe { fs_mounttable::MountRef::from_raw(fd.mount) });
+        if let Some(fd) = self.0.take() {
+            if fd.holds_write_access
+                && let Some(inode) = fd.inode()
+            {
+                fs_inode::inode_put_write_access(inode);
+            }
+            if !fd.mount.is_null() {
+                // SAFETY: `set_mount` stored a `MountRef::into_raw`, and nothing
+                // else has seen this description.
+                drop(unsafe { fs_mounttable::MountRef::from_raw(fd.mount) });
+            }
         }
     }
 }

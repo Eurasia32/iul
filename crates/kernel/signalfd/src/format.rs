@@ -16,6 +16,8 @@ pub(crate) const SI_UNION: usize = 16;
 
 pub(crate) const KILL_PID: usize = SI_UNION;
 pub(crate) const KILL_UID: usize = SI_UNION + 4;
+/// `si_value`, for a signal sent with one.
+pub(crate) const RT_VALUE: usize = SI_UNION + 8;
 
 pub(crate) const CHLD_PID: usize = SI_UNION;
 pub(crate) const CHLD_UID: usize = SI_UNION + 4;
@@ -61,7 +63,11 @@ pub(crate) const SIGBUS: i32 = 7;
 pub(crate) const SIGFPE: i32 = 8;
 pub(crate) const SIGSEGV: i32 = 11;
 pub(crate) const SIGCHLD: i32 = 17;
+pub(crate) const SI_SIGIO: i32 = -5;
 pub(crate) const SI_TIMER: i32 = -2;
+/// The codes above 0 and below this describe an event. This one is the
+/// kernel's word for "sent by nobody", and has a sender's layout.
+pub(crate) const SI_KERNEL: i32 = 0x80;
 
 pub(crate) const SIGKILL: u32 = 9;
 pub(crate) const SIGSTOP: u32 = 19;
@@ -98,50 +104,54 @@ pub(crate) fn u64_at(b: &[u8], at: usize) -> u64 {
 
 /// Read a `siginfo_t` and say what a `signalfd` reports for it.
 ///
-/// The whole of the rule, in one place. `si_code` is what decides, and its
-/// sign matters: a *positive* code means the kernel raised the signal and the
-/// union describes the event, while a negative one means somebody sent it and
-/// the union describes the sender. A fault with `si_code <= 0` is a `kill(2)`
-/// of `SIGSEGV`, not a segfault, and reporting an address for it would be
+/// The whole of the rule, in one place, and Linux's `siginfo_layout`. `si_code`
+/// is what decides: between 0 and `SI_KERNEL` the kernel raised the signal for
+/// something that happened and the union describes that, and otherwise
+/// somebody sent it and the union describes the sender -- with, below 0, the
+/// value passed along. A fault with `si_code <= 0` is a `kill(2)` of
+/// `SIGSEGV`, not a segfault, and reporting an address for it would be
 /// reporting the sender's pid as a memory address.
+///
+/// The value was left out until 2026-12-25, so `sigqueue`, `mq_notify` and
+/// anything else that passes one read as 0 through a signalfd; and a `SIGCHLD`
+/// was a child's whoever sent it, which made the value its exit status.
 pub fn describe(info: &[u8]) -> Record {
     assert!(info.len() >= SIGINFO_BYTES, "siginfo is 128 bytes");
     let signo = i32_at(info, SI_SIGNO);
     let code = i32_at(info, SI_CODE);
-    let mut r = Record {
+    let head = Record {
         signo: signo as u32,
         errno: i32_at(info, SI_ERRNO),
         code,
         ..Record::default()
     };
+    let sent = Record { pid: u32_at(info, KILL_PID), uid: u32_at(info, KILL_UID), ..head };
 
-    if signo == SIGCHLD {
-        r.pid = u32_at(info, CHLD_PID);
-        r.uid = u32_at(info, CHLD_UID);
-        r.status = i32_at(info, CHLD_STATUS);
-        r.utime = u64_at(info, CHLD_UTIME);
-        r.stime = u64_at(info, CHLD_STIME);
-        return r;
+    match (signo, code) {
+        (SIGCHLD, 1..SI_KERNEL) => Record {
+            pid: u32_at(info, CHLD_PID),
+            uid: u32_at(info, CHLD_UID),
+            status: i32_at(info, CHLD_STATUS),
+            utime: u64_at(info, CHLD_UTIME),
+            stime: u64_at(info, CHLD_STIME),
+            ..head
+        },
+        (SIGILL | SIGFPE | SIGSEGV | SIGBUS | SIGTRAP, 1..SI_KERNEL) => {
+            Record { addr: u64_at(info, FAULT_ADDR), ..head }
+        }
+        (_, SI_TIMER) => Record {
+            tid: u32_at(info, TIMER_ID),
+            overrun: u32_at(info, TIMER_OVERRUN),
+            ptr: u64_at(info, TIMER_VALUE),
+            int_: i32_at(info, TIMER_VALUE),
+            ..head
+        },
+        // `SI_SIGIO` uses Linux's `_sigpoll` layout (`si_band`, `si_fd`), not
+        // `_rt` (`si_pid`, `si_uid`, `si_value`), so do not read sigval from it.
+        (_, SI_SIGIO) => head,
+        (_, ..=-1) => Record { ptr: u64_at(info, RT_VALUE), int_: i32_at(info, RT_VALUE), ..sent },
+        _ => sent,
     }
-
-    if matches!(signo, SIGILL | SIGFPE | SIGSEGV | SIGBUS | SIGTRAP) && code > 0 {
-        r.addr = u64_at(info, FAULT_ADDR);
-        return r;
-    }
-
-    if code == SI_TIMER {
-        r.tid = u32_at(info, TIMER_ID);
-        r.overrun = u32_at(info, TIMER_OVERRUN);
-        r.ptr = u64_at(info, TIMER_VALUE);
-        r.int_ = i32_at(info, TIMER_VALUE);
-        return r;
-    }
-
-    // Everything else that reaches a signalfd was sent by somebody: kill,
-    // tkill, sigqueue, or the kernel on their behalf.
-    r.pid = u32_at(info, KILL_PID);
-    r.uid = u32_at(info, KILL_UID);
-    r
 }
 
 /// Lay the record out as the 128 bytes a reader indexes.

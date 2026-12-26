@@ -115,8 +115,12 @@ fn owner_of(fd: &ffi::fd, ofd: bool) -> Owner {
 /// one -- from either `F_GETLK` or `F_OFD_GETLK`. This reported the pid of
 /// whoever took it until 2026-09-04, which is a process that may have closed
 /// the description or exited while the lock lives on.
+///
+/// The process's, whichever thread asks: it was the calling thread's own until
+/// 2026-12-25, so a daemon that locks its pid file from a worker was reported
+/// as a number `kill` and `ps` do not list.
 fn record_pid(ofd: bool) -> i32 {
-    if ofd { -1 } else { taskview::current_pid() }
+    if ofd { -1 } else { taskview::current_tgid() }
 }
 
 /// Called by `sys_fcntl` with a live descriptor and a valid `struct flock_`.
@@ -130,9 +134,12 @@ pub fn fcntl_getlk(fd: &ffi::fd, flock: &mut ffi::flock_) -> c_int {
 }
 
 pub fn fcntl_getlk_owned(fd: &ffi::fd, flock: &mut ffi::flock_, ofd: bool) -> c_int {
-    let Ok(Some(kind)) = kind_from_guest(flock.type_) else {
-        // F_UNLCK is not a question worth asking.
-        return EINVAL;
+    let kind = match kind_from_guest(flock.type_) {
+        Ok(Some(kind)) => Some(kind),
+        // Of an open file description, F_UNLCK asks what it holds itself in
+        // the range; of a process it is no question.
+        Ok(None) if ofd => None,
+        _ => return EINVAL,
     };
     let inode = match inode_of(fd) {
         Ok(i) => i,
@@ -153,13 +160,18 @@ pub fn fcntl_getlk_owned(fd: &ffi::fd, flock: &mut ffi::flock_, ofd: bool) -> c_
     let request = posix::Record {
         start,
         end,
-        kind,
+        kind: kind.unwrap_or(posix::Kind::Read),
         owner: owner_of(fd, ofd),
         pid: record_pid(ofd),
         file: std::ptr::from_ref(fd) as usize,
     };
 
-    match guard.locks().posix.conflict(&request) {
+    let locks = guard.locks();
+    let found = match kind {
+        Some(_) => locks.posix.conflict(&request),
+        None => locks.posix.held_in(&request),
+    };
+    match found {
         Some(held) => {
             flock.type_ = match held.kind {
                 posix::Kind::Read => ffi::F_RDLCK_ as u16,

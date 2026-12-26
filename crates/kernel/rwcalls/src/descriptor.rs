@@ -15,7 +15,7 @@ pub(crate) fn fd_read(fd: &Fd, buf: &mut [u8]) -> i64 {
         return guest_errno::i64_::EBADF;
     }
     let (ops, caps) = (fd.driver(), fd.caps());
-    if caps.read {
+    let res = if caps.read {
         ops.read(fd, buf) as i64
     } else if caps.read_at {
         let off = fd.offset();
@@ -25,8 +25,18 @@ pub(crate) fn fd_read(fd: &Fd, buf: &mut [u8]) -> i64 {
         }
         res
     } else {
-        no_method(fd, false)
+        return no_method(fd, false);
+    };
+    was_read(fd, res)
+}
+
+/// What a driver's read answered, once whoever is watching the file has been
+/// told: `IN_ACCESS`, which a read at the end is not.
+pub(crate) fn was_read(fd: &ffi::fd, res: i64) -> i64 {
+    if res > 0 {
+        fs_fdobj::watch::fd_touched(fd, inotify::IN_ACCESS);
     }
+    res
 }
 
 /// What to answer when the descriptor's file has no `read` or `write` method.
@@ -143,6 +153,11 @@ pub(crate) fn pread_at(fd: &Fd, buf: &mut [u8], off: i64) -> i64 {
 // nothing else ever did. The export and its prototype in `fs/fd.h` went on
 // 2026-09-04.
 pub(crate) fn fd_pread_slice(fd: &ffi::fd, buf: &mut [u8], off: i64) -> i64 {
+    was_read(fd, pread_untold(fd, buf, off))
+}
+
+/// The same for a caller that says once itself that the file was read.
+pub(crate) fn pread_untold(fd: &ffi::fd, buf: &mut [u8], off: i64) -> i64 {
     if fd.is_path_only() {
         return guest_errno::i64_::EBADF;
     }

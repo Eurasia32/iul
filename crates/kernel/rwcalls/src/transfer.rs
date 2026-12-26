@@ -7,8 +7,8 @@ use usercopy::GuestMem;
 
 use guest_errno::Errno;
 
-use crate::descriptor::{opened_for, remove_privs, wrote};
-use crate::{Fd, ffi, pread_at, pwrite_at};
+use crate::descriptor::{opened_for, pread_untold, remove_privs, was_read, wrote};
+use crate::{Fd, ffi, pwrite_at};
 use kernel_copyloop as copyloop;
 
 // ---------------------------------------------------------------------------
@@ -117,6 +117,7 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
     };
     let mut c = copyloop::Copier::new(cursor(*in_off), cursor(*out_off), len);
     let mut buf = [0u8; 4096];
+    let mut told = false;
 
     while let Some(chunk) = c.next_chunk(buf.len() as u32) {
         let chunk = chunk as usize;
@@ -128,10 +129,10 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
         // what to do with it: report the errno if nothing has moved, and the
         // running total if something has.
         let nread = match c.read_at() {
-            // pread_at, not a plain read: reading from the descriptor's own
+            // Positional, not a plain read: reading from the descriptor's own
             // position would copy the wrong bytes and move a descriptor the
             // caller never asked it to move.
-            Some(at) => pread_at(in_fd, &mut buf[..chunk], at),
+            Some(at) => pread_untold(in_fd, &mut buf[..chunk], at),
             None => {
                 let ops = in_fd.driver();
                 if in_fd.caps().read {
@@ -170,6 +171,11 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
                     }
                 }
             };
+            // Once for the copy, and only once bytes actually moved: a failing
+            // first write (e.g. EAGAIN on a full pipe) transfers nothing.
+            if nwritten > 0 && !std::mem::replace(&mut told, true) {
+                was_read(in_fd, nwritten);
+            }
         }
 
         // Only an input reading from its own position has anything to give

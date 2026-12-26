@@ -147,6 +147,9 @@ pub fn classify(num: u64, args: &[u64; 6]) -> Restart {
         // nothing -- a partial transfer returns the count, not `EINTR`.
         NR_READ | NR_WRITE | NR_READV | NR_WRITEV | NR_PREAD | NR_PWRITE | NR_PREADV
         | NR_PWRITEV | NR_PREADV2 | NR_PWRITEV2 => Restart::IfHandlerAsks,
+        // A FIFO waiting for its other end. Nothing has been made by then: a
+        // name that was not there is a regular file and does not wait.
+        NR_OPENAT | NR_OPENAT2 => Restart::IfHandlerAsks,
         // Same argument, for the calls that move bytes between two descriptors.
         NR_SENDFILE64 | NR_SPLICE | NR_TEE | NR_COPY_FILE_RANGE => Restart::IfHandlerAsks,
         // Blocking waits with no deadline of their own.
@@ -198,6 +201,9 @@ pub fn classify(num: u64, args: &[u64; 6]) -> Restart {
         // [`Block`].
         NR_CLOCK_NANOSLEEP if args[1] & 1 != 0 => Restart::OnlyWithoutHandler,
         NR_RT_SIGSUSPEND => Restart::OnlyWithoutHandler,
+        // `ERESTARTNOHAND` in `ipc/msg.c`. `semop` next to it is a plain
+        // `EINTR`.
+        NR_MSGSND | NR_MSGRCV => Restart::OnlyWithoutHandler,
         // futex2's two waits take an **absolute** deadline, so re-running one
         // waits until the same instant rather than the full duration again --
         // and Linux answers `ERESTARTSYS` for both whatever the timeout.
@@ -516,6 +522,23 @@ mod tests {
         r.set_block(block);
         r.entered(0x1004, nr::NR_GETPID, &[0; 6]);
         assert!(r.take_block().is_none(), "any other syscall drops it");
+    }
+
+    /// `fifo_open` answers `ERESTARTSYS`.
+    #[test]
+    fn an_open_that_waits_for_the_other_end_goes_on() {
+        for n in [nr::NR_OPENAT, nr::NR_OPENAT2] {
+            assert_eq!(classify(n, &[0; 6]), Restart::IfHandlerAsks);
+        }
+    }
+
+    /// `^Z` and `fg` do not end a wait for a message, and a handler does.
+    #[test]
+    fn a_wait_on_a_message_queue_outlives_a_stop() {
+        for n in [nr::NR_MSGSND, nr::NR_MSGRCV] {
+            assert_eq!(classify(n, &[0; 6]), Restart::OnlyWithoutHandler);
+        }
+        assert_eq!(classify(nr::NR_SEMTIMEDOP, &[0; 6]), Restart::Never);
     }
 
     /// An absolute sleep and an absolute futex deadline run again from the
