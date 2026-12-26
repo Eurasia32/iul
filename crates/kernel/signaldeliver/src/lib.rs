@@ -335,8 +335,9 @@ fn blockable(sig: c_int) -> bool {
 /// and queues `info` under one `sighand` lock acquisition, and clears init's
 /// `unkillable` flag when no user handler is installed.
 ///
-/// Whether there is none, so that the signal is the end of the process unless a tracer
-/// takes it.
+/// Returns `true` when the fault signal is unhandled (`SIG_DFL`) so it will
+/// terminate the process unless a tracer takes it; returns `false` when a user
+/// handler is installed or no live task/queue exists.
 pub fn force_deliver_signal(sig: c_int, info: SigInfo) -> bool {
     if current().is_null() {
         return false;

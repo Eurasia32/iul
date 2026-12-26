@@ -138,31 +138,6 @@ fn the_reported_masks_are_bit_n_minus_one() {
 }
 
 /// Signals above 32 were not looked at at all.
-/// A fault's signal gets through whatever the process has said of it, and the answer says
-/// whether anything of the process's will see it.
-#[test]
-fn a_forced_signal_says_whether_it_is_handled() {
-    const SIGILL: c_int = 4;
-    for (what, disposition, blocked, unhandled) in [
-        ("default", handler(SIG_DFL), false, true),
-        ("ignored", handler(SIG_IGN), false, true),
-        ("handled", handler(0x1000), false, false),
-        ("handled and blocked", handler(0x1000), true, true),
-    ] {
-        let sh = SigHand::new();
-        let mut signals = Signals::default();
-        let queue = qu(&sh, &raw mut signals);
-        {
-            let mut guard = queue.lock();
-            guard.table_mut().set(SIGILL, disposition);
-            guard.queue_mut().set_blocked(if blocked { kernel_sigqueue::mask_of(SIGILL) } else { 0 });
-        }
-        let (arrival, said) = queue.force_deliver(SIGILL, Default::default(), true);
-        assert!(arrival.queued, "{what}");
-        assert_eq!(said, unhandled, "{what}");
-    }
-}
-
 #[test]
 fn a_realtime_signal_is_reported() {
     let sh = SigHand::new();
@@ -333,6 +308,55 @@ fn deliver_ignores_the_disposition() {
         qu(&sh, &raw mut q).deliver(sig, info, true).queued,
         "deliver does not"
     );
+}
+
+/// A fault's signal gets through whatever the process has said of it, and the
+/// answer says whether the signal is unhandled (`SIG_DFL`).
+#[test]
+fn a_forced_signal_says_whether_it_is_handled() {
+    const SIGILL: c_int = 4;
+    let bit = kernel_sigqueue::mask_of(SIGILL);
+    for (what, disposition, blocked, unhandled, expected_handler) in [
+        ("default", handler(SIG_DFL), false, true, SIG_DFL),
+        ("default and blocked", handler(SIG_DFL), true, true, SIG_DFL),
+        ("ignored", handler(SIG_IGN), false, true, SIG_DFL),
+        ("ignored and blocked", handler(SIG_IGN), true, true, SIG_DFL),
+        ("handled", handler(0x1000), false, false, 0x1000),
+        ("handled and blocked", handler(0x1000), true, true, SIG_DFL),
+    ] {
+        let sh = SigHand::new();
+        let mut signals = Signals::default();
+        let queue = qu(&sh, &raw mut signals);
+        {
+            let mut guard = queue.lock();
+            guard.table_mut().set(SIGILL, disposition);
+            guard.queue_mut().set_blocked(if blocked { bit } else { 0 });
+        }
+        let (arrival, said) = queue.force_deliver(SIGILL, info_for(SIGILL), true);
+        assert!(arrival.queued, "{what}");
+        assert_eq!(said, unhandled, "{what}");
+        let guard = queue.lock();
+        assert_eq!(guard.table().handler(SIGILL), expected_handler, "{what}: handler");
+        assert_eq!(guard.queue().blocked() & bit, 0, "{what}: unblocked");
+    }
+
+    // Already pending and blocked: standard signal coalesces (`queued == false`)
+    // while still resetting to unblocked `SIG_DFL` and reporting `unhandled == true`.
+    let sh = SigHand::new();
+    let mut signals = Signals::default();
+    let queue = qu(&sh, &raw mut signals);
+    {
+        let mut guard = queue.lock();
+        guard.table_mut().set(SIGILL, handler(0x1000));
+        guard.queue_mut().set_blocked(bit);
+        assert!(guard.queue_mut().arrive(SIGILL, info_for(SIGILL), true).queued);
+    }
+    let (arrival, said) = queue.force_deliver(SIGILL, info_for(SIGILL), true);
+    assert!(!arrival.queued, "standard signal coalesces when already pending");
+    assert!(said, "coalesced blocked fault signal is still unhandled");
+    let guard = queue.lock();
+    assert_eq!(guard.table().handler(SIGILL), SIG_DFL);
+    assert_eq!(guard.queue().blocked() & bit, 0);
 }
 
 #[test]
