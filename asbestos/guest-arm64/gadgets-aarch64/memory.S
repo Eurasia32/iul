@@ -350,8 +350,9 @@ make_lane 64, ldr,  str,  x, 2d
     address imm
     and _addr, _addr, #0x00ffffffffffffff
 .if \bits > 8
-    tst _addr, #(\bits / 8 - 1)
-    b.ne ldxr_misaligned
+    and x8, _addr, #15
+    cmp x8, #(16 - \bits / 8)
+    b.hi ldxr_misaligned
 .endif
     load_prep \bits, ldxr\bits
     \load \w\()11, [_host]
