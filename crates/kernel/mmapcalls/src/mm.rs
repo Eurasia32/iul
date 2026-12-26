@@ -419,7 +419,15 @@ pub(crate) fn map_file_pages(
     // rather than one here and one in the page table's unmap. `shared` is
     // recorded so the page table can say when the mapping is gone; see
     // `crates/kernel/memfdcalls`' `shared_mapping_gone`.
-    guard.set_file_backing(page, fd.clone(), offset as usize, flags & ffi::MMAP_SHARED != 0);
+    // Asked after `memfd_mmap` has counted it, or not. A seal that comes in between leaves
+    // it counted for good, which refuses another seal; asked before, one that was not
+    // counted would take another's place.
+    let sharing = if flags & ffi::MMAP_SHARED != 0 {
+        pagetable::Sharing::Shared { may_write: shared_may_write(fd) }
+    } else {
+        pagetable::Sharing::Private
+    };
+    guard.set_file_backing(page, fd.clone(), offset as usize, sharing);
     0
 }
 

@@ -122,11 +122,17 @@ struct Memfd {
     /// change and which is the host's user anyway.
     uid: AtomicU32,
     gid: AtomicU32,
-    /// Live `MAP_SHARED` mappings made while writes were possible: Linux's
-    /// `i_mmap_writable`, counted up in [`memfd_mmap`] and down by the page
-    /// table through [`fd_shared_mapping_gone`]. `F_SEAL_WRITE` is `EBUSY`
-    /// while it is non-zero.
+    /// Live `MAP_SHARED` mappings, counted up in [`memfd_mmap`] and down by the
+    /// page table through [`fd_shared_mapping_gone`].
     shared_maps: AtomicU32,
+    /// Those of them that are writable or could be made so: Linux's
+    /// `i_mmap_writable`. `F_SEAL_WRITE` is `EBUSY` while it is non-zero.
+    ///
+    /// Until 2026-12-26 this was the count above, so a peer that had mapped a file
+    /// read-only kept it from being sealed; and one made under
+    /// `F_SEAL_FUTURE_WRITE`, which was not counted, was when it went, and let the
+    /// file be sealed with a writable mapping still there.
+    writable_maps: AtomicU32,
 }
 
 // ------------------------------------------------------------- the descriptor
@@ -329,6 +335,7 @@ fn make(
         uid: AtomicU32::new(uid),
         gid: AtomicU32::new(gid),
         shared_maps: AtomicU32::new(0),
+        writable_maps: AtomicU32::new(0),
     };
     {
         fd.real_fd = Some(host);
@@ -431,7 +438,7 @@ pub fn memfd_add_seals(fd: &ffi::fd, seals: c_uint) -> Result<(), Errno> {
                 cur,
                 seals,
                 executable,
-                m.shared_maps.load(Ordering::Acquire),
+                m.writable_maps.load(Ordering::Acquire),
             ) {
                 Ok(new) => Some(new),
                 Err(e) => {
@@ -448,13 +455,15 @@ pub fn memfd_add_seals(fd: &ffi::fd, seals: c_uint) -> Result<(), Errno> {
 
 /// The page table has dropped the last page of a `MAP_SHARED` mapping of
 /// `fd`. Nothing unless `fd` is a memfd; see `kernel/memfd.h`.
-pub fn fd_shared_mapping_gone(fd: &ffi::fd) {
+pub fn fd_shared_mapping_gone(fd: &ffi::fd, may_write: bool) {
     if let Some(m) = state(fd) {
-        // Only the mappings that were counted come back down: one made under
-        // a write seal was not, and the seal cannot have gone since.
-        let _ = m
-            .shared_maps
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        let one_less = |count: &AtomicU32| {
+            let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        };
+        one_less(&m.shared_maps);
+        if may_write {
+            one_less(&m.writable_maps);
+        }
         if let Some(tell) = m.on_unmapped {
             tell(fd);
         }

@@ -94,6 +94,8 @@ pub struct Data {
     /// the last page of one goes, which is what lets a memfd refuse
     /// `F_SEAL_WRITE` with `EBUSY` while one exists.
     shared: AtomicBool,
+    /// And one that an `mprotect` could make writable; see [`Sharing::Shared`].
+    may_write: AtomicBool,
     /// `[heap]`, `[vdso]` or `[vvar]`, which `/proc/<pid>/maps` prints. Null,
     /// or a `&'static CStr` -- [`Data::set_name`] takes nothing else, which
     /// is what lets [`Data::name`] hand one back safely.
@@ -176,6 +178,7 @@ impl Data {
             fd: std::sync::OnceLock::new(),
             file_offset: AtomicUsize::new(0),
             shared: AtomicBool::new(false),
+            may_write: AtomicBool::new(false),
             name: AtomicPtr::new(std::ptr::null_mut()),
             eof: std::sync::OnceLock::new(),
             origin: std::sync::OnceLock::new(),
@@ -236,9 +239,10 @@ impl Data {
     ///
     /// Safe since 2026-10-17. It took a `*mut fd` and retained it, on a
     /// promise that the descriptor was live and the backing unset.
-    pub fn set_file_backing(&self, fd: fs_fdobj::Owned, file_offset: usize, shared: bool) {
+    pub fn set_file_backing(&self, fd: fs_fdobj::Owned, file_offset: usize, sharing: Sharing) {
         self.file_offset.store(file_offset, Relaxed);
-        self.shared.store(shared, Relaxed);
+        self.shared.store(sharing != Sharing::Private, Relaxed);
+        self.may_write.store(sharing == Sharing::Shared { may_write: true }, Relaxed);
         if let Some(eof) = crate::eof::Eof::new(fd.clone(), file_offset) {
             let _ = self.eof.set(eof);
         }
@@ -259,6 +263,16 @@ impl Data {
     pub(crate) fn origin(&self) -> Option<&Origin> {
         self.origin.get()
     }
+}
+
+/// How a file is mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// `MAP_PRIVATE`: nothing reaches the file.
+    Private,
+    /// `MAP_SHARED`, and whether it is or could be made writable: Linux's `VM_MAYWRITE`,
+    /// which a description open for reading does not give, nor a sealed memfd.
+    Shared { may_write: bool },
 }
 
 impl Drop for Data {
@@ -283,7 +297,7 @@ impl Drop for Data {
             // **before** its reference goes -- which is why the notification is
             // here rather than after the handle falls out of scope.
             if self.shared.load(Relaxed) {
-                crate::shared_mapping_gone(&fd);
+                crate::shared_mapping_gone(&fd, self.may_write.load(Relaxed));
             }
         }
     }

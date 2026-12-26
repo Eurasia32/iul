@@ -373,7 +373,7 @@ fn load_entry(
         // Not shared: an ELF segment is mapped MAP_PRIVATE above. The
         // reference is taken by `set_file_backing` and given back by the
         // mapping's destructor.
-        held.set_file_backing(at.map_page, file.share(), at.file_offset as usize, false);
+        held.set_file_backing(at.map_page, file.share(), at.file_offset as usize, pagetable::Sharing::Private);
     }
 
     if at.tail_len != 0 {

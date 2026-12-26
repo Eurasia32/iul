@@ -118,6 +118,28 @@ fn t_memfd(h: &mut Harness) {
         unsafe { libc::close(fd) };
     }
 
+    // What a peer has mapped to read does not keep it from being sealed, and what could
+    // be written does, whatever else has been mapped and has gone.
+    let fd = make(c"mapped");
+    write(fd, b"mapped");
+    let ro = open(&link(fd), libc::O_RDONLY);
+    let seal = |fd, seals: i32| if unsafe { libc::fcntl(fd, 1033, seals) } == 0 { 0 } else { sys::errno() };
+    let unmap = |at| unsafe { libc::munmap(at, 4096) };
+    let writable = map(fd, libc::PROT_READ | libc::PROT_WRITE);
+    check!(h, seal(fd, 8) == libc::EBUSY, "F_SEAL_WRITE with a writable mapping");
+    check!(h, seal(fd, 16) == 0, "F_SEAL_FUTURE_WRITE with one: errno {}", sys::errno());
+    let later = map(fd, libc::PROT_READ);
+    check!(h, later != libc::MAP_FAILED && unmap(later) == 0, "a mapping made after that, and gone");
+    check!(h, seal(fd, 8) == libc::EBUSY, "F_SEAL_WRITE with the writable one still there");
+    unmap(writable);
+    let read_only = map(ro, libc::PROT_READ);
+    check!(h, read_only != libc::MAP_FAILED, "a mapping by a read-only description");
+    check!(h, seal(fd, 8) == 0, "F_SEAL_WRITE with that: errno {}", sys::errno());
+    unmap(read_only);
+    for fd in [fd, ro] {
+        unsafe { libc::close(fd) };
+    }
+
     // A program in one, by its name in /proc: `runc` runs itself so.
     let fd = make(c"program");
     let me = std::fs::read("/proc/self/exe").expect("this program");

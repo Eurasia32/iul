@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use taskview::ffi::{self, FdOps as _};
 
-use super::rules::{chmod_refused, mapping_counts, mmap_refused, truncate_refused, write_refused};
+use super::rules::{chmod_refused, may_be_written, mmap_refused, truncate_refused, write_refused};
 use guest_errno::c_int_::{EBADF, EINVAL, EIO, ENFILE, ENOENT, EPERM};
 use guest_errno::{Errno, isize_};
 
@@ -165,8 +165,11 @@ pub(super) unsafe fn memfd_mmap(fd: &ffi::fd,
         return EPERM;
     }
     let err = unsafe { realfs::map::realfs_mmap(fd, mem, start, pages, offset, prot, flags) };
-    if err >= 0 && mapping_counts(seals, shared) {
+    if err >= 0 && shared {
         m.shared_maps.fetch_add(1, Ordering::AcqRel);
+        if may_be_written(seals, allows(fd, true)) {
+            m.writable_maps.fetch_add(1, Ordering::AcqRel);
+        }
     }
     err
 }
