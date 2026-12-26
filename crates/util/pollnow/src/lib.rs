@@ -16,8 +16,10 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::OnceLock;
 
 /// The end of a pipe that can be written, since nobody does; and the other end, without
-/// which it could not be. `None` while the host has no descriptors for it.
-fn always_ready() -> Option<libc::pollfd> {
+/// which it could not be. `None` while the host has no descriptors for it, or on first
+/// initialization if either newly allocated endpoint collides with a descriptor in `asked`
+/// (which would turn a `POLLNVAL` into readiness on this private pipe).
+fn always_ready(asked: &[libc::pollfd]) -> Option<libc::pollfd> {
     static PIPE: OnceLock<(OwnedFd, OwnedFd)> = OnceLock::new();
     let (_, write) = match PIPE.get() {
         Some(pipe) => pipe,
@@ -25,6 +27,10 @@ fn always_ready() -> Option<libc::pollfd> {
             let pipe = rustix::pipe::pipe().ok()?;
             for end in [&pipe.0, &pipe.1] {
                 rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC).ok()?;
+            }
+            let (r, w) = (pipe.0.as_raw_fd(), pipe.1.as_raw_fd());
+            if asked.iter().any(|p| p.fd == r || p.fd == w) {
+                return None;
             }
             PIPE.get_or_init(|| pipe)
         }
@@ -42,7 +48,7 @@ pub fn poll_now(fds: &mut [libc::pollfd], asked: usize) -> c_int {
     if asked == 0 {
         return 0;
     }
-    let ready = if asked < fds.len() { always_ready() } else { None };
+    let ready = if asked < fds.len() { always_ready(&fds[..asked]) } else { None };
     let mut with_sentinel = ready.is_some();
     if let Some(ready) = ready {
         fds[asked] = ready;
