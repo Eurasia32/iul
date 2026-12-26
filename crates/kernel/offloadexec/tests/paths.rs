@@ -65,6 +65,12 @@ fn tree() -> &'static std::path::Path {
         assert_eq!(fs_mount::mount(tmpfs::tmpfs.0, c"tmpfs", c"/tmpfs", c"", 0), Ok(()));
         process(|| {
             assert_eq!(fs_generic::symlink_at(c"/in.txt", PWD, c"/link"), 0);
+            assert_eq!(fs_generic::symlink_at(c"in.txt", PWD, c"/beside"), 0);
+            // Where only the host has a file, and a directory.
+            let outside = root().join("../outside").canonicalize().unwrap();
+            assert_eq!(fs_generic::symlink_at(&c(outside.to_str().unwrap()), PWD, c"/out"), 0);
+            assert_eq!(fs_generic::symlink_at(&c(outside.parent().unwrap().to_str().unwrap()), PWD, c"/outdir"), 0);
+            assert_eq!(fs_generic::mkdir_at(PWD, c"/x:", 0o755), 0);
             assert_eq!(fs_generic::mkdir_at(PWD, c"/fake/dir", 0o755), 0);
             drop(guest_file("/fake/real"));
             assert_eq!(fs_generic::symlink_at(c"/fake/real", PWD, c"/fake/link"), 0);
@@ -120,6 +126,21 @@ fn an_argument_is_the_file_the_guest_means() {
         ("/", "/", "https://example.com/a/../b", "https://example.com/a/../b".into()),
         ("/", "/", "in..txt", "in..txt".into()),
         ("/", "/dir", "./x", "./x".into()),
+        ("/", "/", "s/../X/", "s/../X/".into()),
+        ("/", "/", "-I../../include", "-I../../include".into()),
+        ("/", "/", "a word, and/or two", "a word, and/or two".into()),
+        ("/", "/", "dir/none/x", "dir/none/x".into()),
+        // Unless it is a link that the host follows to somewhere else, or not at all.
+        ("/", "/", "link", at("in.txt")),
+        ("/", "/", "beside", "beside".into()),
+        ("/", "/fake", "link", in_fake("real")),
+        ("/", "/", "fake/link", in_fake("real")),
+        ("/", "/fake", "null", "/dev/null".into()),
+        // Nor is a name a URL that is one of a directory here.
+        ("/", "/", "x://../../../../outside", at("outside")),
+        ("/", "/", "file:///in.txt", format!("file://{}", at("in.txt"))),
+        ("/", "/", "file:/../../outside", format!("file:{}", at("outside"))),
+        ("/", "/dir", "file:x", "file:x".into()),
     ]
     .into_iter()
     .enumerate()
@@ -137,7 +158,19 @@ fn an_argument_is_the_file_the_guest_means() {
 #[test]
 fn a_file_the_host_does_not_have_is_not_offloaded() {
     tree();
-    for (cwd, arg) in [("/", "/tmpfs/x"), ("/tmpfs", "/in.txt")] {
+    for (cwd, arg) in [
+        ("/", "/tmpfs/x"),
+        ("/", "tmpfs/x"),
+        ("/tmpfs", "/in.txt"),
+        // Links to what the guest does not have and the host does.
+        ("/", "/out"),
+        ("/", "out"),
+        ("/", "/outdir/new"),
+        ("/", "outdir/new"),
+        ("/dir", "../out"),
+        ("/", "file:///out"),
+        ("/", "file:///%2e%2e/outside"),
+    ] {
         let run = exec(&["show", "refused", arg], move || enter("/", cwd));
         assert_eq!(run.errno(), Some(ENOEXEC), "{arg} from {cwd}");
     }

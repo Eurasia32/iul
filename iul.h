@@ -484,15 +484,20 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
  * The other threads of the process are gone when the handler is called, as
  * `execve` says, and the status is the low 8 bits of what it returns.
  *
- * An argument that is an absolute path, or has a `..` in it, comes as the host
- * path of the file the guest's own `open` would reach: through its symlinks, the
- * root `fs_chroot` gave the session, bind mounts, and no further up than that
- * root. Any other relative path is left for the working directory to mean, and a
- * path inside an option (`--out=/x`) is not seen. When an argument or the working
- * directory is somewhere the host has no file for, such as a tmpfs, the handler
- * is not called and the guest's own program of that name runs. Until 2026-12-25
- * the path was joined to the root filesystem's directory as it was typed, which
- * did none of this, and let `/../x` name a file of the application's.
+ * An argument that is a path comes as the host path of the file the guest's own
+ * `open` would reach: through its symlinks, the root `fs_chroot` gave the session,
+ * bind mounts, and no further up than that root. A relative one comes as it was
+ * typed when it means that file in the working directory too, and so does what is
+ * no path. When an argument or the working directory is somewhere the host has no
+ * file for, such as a tmpfs, or a link that only the host could follow, the
+ * handler is not called and the guest's own program of that name runs. Until
+ * 2026-12-25 the path was joined to the root filesystem's directory as it was
+ * typed, which did none of this, and let `/../x` name a file of the application's.
+ *
+ * **That is a translation and does not confine the handler**, which runs as the
+ * application does. A path in an option (`--out=/x`, a filter's `movie=/x`) or in a
+ * file the handler reads (a playlist, an archive) is not seen, and is the host's
+ * unless the handler sees to it.
  *
  * The macOS CLI also offloads to a host binary through `posix_spawn`:
  *

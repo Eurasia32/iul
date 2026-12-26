@@ -102,9 +102,11 @@ pub(super) fn register_new_files(argv: &[Vec<u8>]) {
     let mut dirs: Vec<Place> = Place::of(b".").into_iter().collect();
     // From 1: argv[0] is the program, not a file it was asked about.
     for arg in argv.iter().skip(1) {
-        if !arg.contains(&b'/') || contains(arg, b"://") {
+        let url = super::paths::in_file_url(arg);
+        if !arg.contains(&b'/') || url.is_none() && contains(arg, b"://") {
             continue;
         }
+        let arg = url.map_or(arg.as_slice(), |(_, path)| path);
         // Both as a file, which may be one the scan passes over, and as a
         // directory to scan for pattern-generated siblings.
         let Ok(file) = Place::of(arg) else {

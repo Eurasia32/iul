@@ -123,6 +123,35 @@ fn a_handler_is_asked_to_stop_for_the_signal_that_ends_its_process() {
     }
 }
 
+/// A SIGQUIT is left for the thread that dumps the core, and this one takes no signal
+/// once it is in the handler: it is looked for before.
+#[test]
+fn a_signal_that_came_before_the_handler_is_not_lost() {
+    let _serial = serial();
+    handlers();
+    const SIGQUIT: c_int = 3;
+    let calls = CALLS.load(Ordering::SeqCst);
+    let late = exec(&["answers-5"], || {
+        let out = guest_file("/out");
+        (0..3).for_each(|_| install(&out));
+        assert_eq!(kernel_boot::iul_kill_process_group(taskview::current_pid(), SIGQUIT), 0);
+    });
+    assert_eq!(late.status(), Some(SIGQUIT));
+    assert_eq!(CALLS.load(Ordering::SeqCst), calls, "it was not called");
+
+    // Nor by one that waits for its directory.
+    let first = run(&["holds"], "/dir");
+    wait_until_held();
+    let waits = run(&["answers-5"], "/");
+    assert_eq!(waits.status_within(Duration::from_millis(300)), None);
+    waits.kill(SIGQUIT);
+    assert_eq!(waits.errno(), Some(guest_errno::c_int_::EINTR), "which goes back to the guest to die");
+    HELD.lock().unwrap().1 = true;
+    CHANGED.notify_all();
+    assert_eq!(first.status(), Some(6 << 8));
+    assert_eq!(CALLS.load(Ordering::SeqCst), calls);
+}
+
 #[test]
 fn a_handler_that_runs_on_does_not_stop_the_others() {
     let _serial = serial();

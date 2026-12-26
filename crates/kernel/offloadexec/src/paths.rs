@@ -89,35 +89,103 @@ fn under(dir: &Path, path: &[u8]) -> PathBuf {
     }
 }
 
-/// Whether an argument is a path that means one file to the guest and another,
-/// or none, to the host: an absolute one, and one that climbs.
-///
-/// A relative path that does not climb is the working directory's, which the
-/// program runs in. A URL is not a path: ffmpeg is routinely given one.
-fn is_path(arg: &[u8]) -> bool {
-    !contains(arg, b"://") && (arg.starts_with(b"/") || arg.split(|&b| b == b'/').any(|part| part == b".."))
-}
-
 /// What an in-process handler is given for `arg`, which calls the host's own
 /// `open`. `None` when it names a file the host does not have, such as one on a
-/// tmpfs or in `/proc`.
+/// tmpfs or in `/proc`, or one that only the host would find by it.
+///
+/// As it was typed, if the host finds the guest's file by that in the working
+/// directory, or finds nothing as the guest does: most arguments are not paths,
+/// and a path that needs no change is what the program prints. Otherwise as the
+/// host path of the file.
+///
+/// Until 2026-12-26 a relative argument was looked at if it had a `..` in it and
+/// at no other time. `ln -s /etc/passwd l; mytool l` opened the host's file on a
+/// realfs and the text of the link on a fakefs, an `x://../..` climbed out of the
+/// root, and `sed 's/../X/'` was given a path for a script.
 pub(super) fn argument(arg: &[u8]) -> Option<Vec<u8>> {
-    if !is_path(arg) {
+    // What an option holds is the program's own to say.
+    if arg.is_empty() || arg.starts_with(b"-") {
         return Some(arg.to_vec());
     }
-    let mut host = match Place::of(arg) {
-        Ok(place) => device(arg).unwrap_or_else(|| place.host())?,
-        // It names nothing, or was no path in the first place. The same nothing
-        // under the guest's root, and not whatever the host has by that name.
-        Err(_) => under(&host_root()?, &lexically(arg)?),
+    if let Some((lead, path)) = in_file_url(arg) {
+        // `%` is a character to some programs and the start of one to others, and a file
+        // that two of them read differently is none to be given.
+        let host = if path.contains(&b'%') { None } else { argument(path) };
+        return Some([lead, &host?].concat());
     }
-    .into_os_string()
-    .into_vec();
+    // What the host makes of it as it is, and whether it stops at the first name in it,
+    // as it does in most text with a slash.
+    let typed = if arg.starts_with(b"/") {
+        None
+    } else {
+        let here = Place::of(b".").ok()?.host()?;
+        let first = arg.split(|&b| b == b'/').find(|part| !matches!(*part, b"" | b"."));
+        let stops = first.is_some_and(|name| arg.len() > name.len() && here.join(OsStr::from_bytes(name)).symlink_metadata().is_err());
+        if stops {
+            return Some(arg.to_vec());
+        }
+        Some(under(&here, arg))
+    };
+    let host = match Place::of(arg) {
+        Ok(place) => {
+            let host = device(arg).unwrap_or_else(|| place.host())?;
+            if !climbs(arg) && typed.is_some_and(|typed| same(&typed, &host)) {
+                return Some(arg.to_vec());
+            }
+            host
+        }
+        // It names nothing, or nothing that is for this guest to see. The same nothing
+        // under the guest's root; or, if the host has something there, a link that leads
+        // out of it or a file the guest may not read, no answer.
+        Err(_) => {
+            if !climbs(arg) && typed.is_some_and(|typed| !reaches(&typed)) {
+                return Some(arg.to_vec());
+            }
+            let root = host_root()?;
+            let host = under(&root, &lexically(arg)?);
+            let leaves = |dir: PathBuf| root.canonicalize().map_or(true, |root| !dir.starts_with(root));
+            if host.symlink_metadata().is_ok() || host.parent()?.canonicalize().is_ok_and(leaves) {
+                return None;
+            }
+            host
+        }
+    };
+    let mut host = host.into_os_string().into_vec();
     // `rsync` is told something by it.
     if arg.ends_with(b"/") && !host.ends_with(b"/") {
         host.push(b'/');
     }
     Some(host)
+}
+
+/// The path in a `file:` URL, which names a file of the host's as a path does, and what
+/// is before it.
+pub(super) fn in_file_url(arg: &[u8]) -> Option<(&[u8], &[u8])> {
+    let slashes = arg.strip_prefix(b"file:")?.iter().take_while(|&&b| b == b'/').count();
+    Some(arg.split_at(b"file:".len() + slashes.saturating_sub(1)))
+}
+
+fn climbs(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').any(|part| part == b"..")
+}
+
+/// Whether the host would find or could make something at `path`.
+fn reaches(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir),
+    }
+}
+
+/// Whether two host paths lead to one file, or to one place where there is none yet.
+fn same(a: &Path, b: &Path) -> bool {
+    let place = |path: &Path| match path.canonicalize() {
+        Ok(path) => Some(path),
+        // A link that leads nowhere is not a place where there is nothing.
+        Err(_) if path.symlink_metadata().is_ok() => None,
+        Err(_) => Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)),
+    };
+    place(a).is_some_and(|a| place(b) == Some(a))
 }
 
 /// The host's own node for a device the guest has at `path`, or `Some(None)`

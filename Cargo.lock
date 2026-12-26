@@ -1575,6 +1575,7 @@ dependencies = [
  "fs-generic",
  "fs-mount",
  "fs-mounttable",
+ "fs-pipecalls",
  "iul",
  "kernel-boot",
  "kernel-creds",

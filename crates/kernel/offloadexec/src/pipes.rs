@@ -2,6 +2,8 @@
 
 use super::*;
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
@@ -38,11 +40,16 @@ pub(super) fn host_thread(work: Work) -> std::io::Result<()> {
 /// process, where that is ignored, an `EPIPE`. Every error was passed over until
 /// 2026-12-26, so `yes | head -1` with `yes` offloaded did not end.
 ///
+/// Or until `left` says that nobody waits for the rest: a program that was killed
+/// with a reader that never reads left this thread in its write until 2026-12-26,
+/// one more each time, out of as many as the host lets this process have.
+///
 /// Consumes `pipe_rd` however it ends, and lets go of `running` last.
-fn forward(pipe_rd: OwnedFd, sink: Sink, running: Sender<Infallible>) -> Work {
+fn forward(pipe_rd: OwnedFd, sink: Sink, running: Sender<Infallible>, left: Arc<AtomicBool>) -> Work {
     Box::new(move || {
         let _running = running;
         let sink = sink;
+        let room = Room::of(&sink);
         let mut pipe = std::fs::File::from(pipe_rd);
         let mut buf = [0u8; 4096];
         loop {
@@ -56,7 +63,7 @@ fn forward(pipe_rd: OwnedFd, sink: Sink, running: Sender<Infallible>) -> Work {
                     buf[i] = b'\n';
                 }
             }
-            if !write_all(&sink, &buf[..n]) {
+            if !write_all(&sink, room, &buf[..n], &left) {
                 break;
             }
         }
@@ -65,27 +72,82 @@ fn forward(pipe_rd: OwnedFd, sink: Sink, running: Sender<Infallible>) -> Work {
     })
 }
 
+/// How to write to a guest descriptor without waiting in it, where nothing could end
+/// the wait.
+#[derive(Clone, Copy)]
+enum Room {
+    /// A pipe of the guest's, which is told not to wait.
+    Pipe,
+    /// A FIFO or a socket of the host's, which is asked first.
+    Host,
+    /// A file, or a terminal, whose reader is the application.
+    Ample,
+}
+
+/// What a pipe of Darwin's has room for when `poll` says that it has: `PIPE_BUF`.
+const HOST_ROOM: usize = 512;
+
+impl Room {
+    fn of(sink: &Sink) -> Room {
+        let Sink::Guest(fd) = sink;
+        if pipecalls::capacity(fd).is_some() {
+            return Room::Pipe;
+        }
+        let kind = fd.host().and_then(|h| rustix::fs::fstat(h).ok()).map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode));
+        match kind {
+            Some(rustix::fs::FileType::Fifo | rustix::fs::FileType::Socket) => Room::Host,
+            _ => Room::Ample,
+        }
+    }
+
+    /// As the descriptor's own `write`, and `EAGAIN` where that would wait.
+    fn write(self, fd: &ffi::fd, ops: &dyn ffi::FdOps, bytes: &[u8]) -> isize {
+        use guest_errno::isize_::EAGAIN;
+        match self {
+            Room::Pipe => pipecalls::vmsplice_write(fd, bytes, true).unwrap_or(EAGAIN),
+            Room::Host => {
+                use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                let Some(host) = fd.host() else { return EAGAIN };
+                let mut asked = [PollFd::new(&host, PollFlags::OUT)];
+                match poll(&mut asked, Some(&Timespec::default())) {
+                    Ok(1..) => ops.write(fd, &bytes[..bytes.len().min(HOST_ROOM)]),
+                    _ => EAGAIN,
+                }
+            }
+            Room::Ample => ops.write(fd, bytes),
+        }
+    }
+}
+
 /// Whether all of it was taken.
-fn write_all(sink: &Sink, mut bytes: &[u8]) -> bool {
+fn write_all(sink: &Sink, room: Room, mut bytes: &[u8], left: &AtomicBool) -> bool {
     use guest_errno::isize_::{EAGAIN, EINTR};
     let Sink::Guest(fd) = sink;
     let Some(ops) = fd.ops.filter(|ops| ops.caps().write) else {
         return false;
     };
-    let mut most = usize::MAX;
+    const SHORTEST: Duration = Duration::from_millis(1);
+    const LONGEST: Duration = Duration::from_millis(50);
+    let (mut most, mut pause) = (usize::MAX, SHORTEST);
     while !bytes.is_empty() {
         let n = most.min(bytes.len());
-        match ops.write(fd, &bytes[..n]) {
+        match room.write(fd, ops, &bytes[..n]) {
             w if w > 0 => {
                 bytes = &bytes[w as usize..];
-                most = usize::MAX;
+                (most, pause) = (usize::MAX, SHORTEST);
             }
-            // The guest made its stdout non-blocking, which the program here has
-            // no way to know: its own is not. A pipe with a little room answers
-            // this to a write that needs more, so less is offered before there
-            // is nothing for it but to wait.
+            // No room, or the guest made its stdout non-blocking, which the program
+            // here has no way to know: its own is not. A pipe with a little room
+            // answers this to a write that needs more, so less is offered before
+            // there is nothing for it but to wait.
             EAGAIN if n > 1 => most = n / 2,
-            EAGAIN => std::thread::sleep(Duration::from_millis(5)),
+            EAGAIN if left.load(Ordering::Relaxed) => return false,
+            // A reader that is only slow is not kept waiting, and one that has
+            // stopped reading costs twenty looks a second.
+            EAGAIN => {
+                std::thread::sleep(pause);
+                (most, pause) = (usize::MAX, (pause * 2).min(LONGEST));
+            }
             EINTR => {}
             _ => return false,
         }
@@ -93,8 +155,8 @@ fn write_all(sink: &Sink, mut bytes: &[u8]) -> bool {
     true
 }
 
-/// The end of a forwarding thread.
-pub(super) struct Ended(Receiver<Infallible>);
+/// The end of a forwarding thread, and the word that nobody waits for it.
+pub(super) struct Ended(Receiver<Infallible>, Arc<AtomicBool>);
 
 impl Ended {
     /// Wait until everything the program wrote is where the guest's output goes,
@@ -113,6 +175,7 @@ impl Ended {
                 _ => return,
             }
         }
+        self.1.store(true, Ordering::Relaxed);
     }
 }
 
@@ -132,8 +195,9 @@ pub(super) fn outputs(
         let Some(to) = to else { return Ok(None) };
         let (rd, wr) = make_pipe().ok_or(guest_errno::c_int_::EMFILE)?;
         let (running, ended) = channel();
-        thread(forward(rd, Sink::Guest(to.clone()), running)).map_err(|_| guest_errno::c_int_::EAGAIN)?;
-        Ok(Some((wr, Ended(ended))))
+        let left = Arc::new(AtomicBool::new(false));
+        thread(forward(rd, Sink::Guest(to.clone()), running, left.clone())).map_err(|_| guest_errno::c_int_::EAGAIN)?;
+        Ok(Some((wr, Ended(ended, left))))
     };
     Ok((output(&stdio.stdout)?, output(&stdio.stderr)?))
 }

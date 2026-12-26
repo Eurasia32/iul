@@ -42,7 +42,7 @@ use guest_errno::c_int_::{EINTR, ENOEXEC};
 
 use logline::printk;
 mod registration;
-use registration::{contains, register_new_files};
+use registration::register_new_files;
 mod cwd;
 mod paths;
 mod pipes;
@@ -174,7 +174,22 @@ fn begin_new_exec(guest_file: &[u8]) -> Result<(), c_int> {
 /// that is published, either they find it or this finds them.
 fn killed() -> Option<c_int> {
     let _pids = kernel_pids::PidsGuard::take();
-    taskview::current_must_leave().map(|status| status as c_int)
+    dying()
+}
+
+/// The status this process has been given, or will have as soon as this thread
+/// looks at its signals, which it does not in a native program: a SIGQUIT is left
+/// for the thread that dumps the core. Until 2026-12-26 one that came before the
+/// program was running was not seen at all, and it ran to its end.
+fn dying() -> Option<c_int> {
+    let given = taskview::current_must_leave().map(|status| status as c_int);
+    given.or_else(|| {
+        // Whose tracer has it first.
+        if taskview::with_current_ptrace(|p| p.is_traced()) == Some(true) {
+            return None;
+        }
+        taskview::with_current_queue(|queue| queue.fatal()).flatten()
+    })
 }
 
 /// The parts of `execve` that still apply when the program runs natively.

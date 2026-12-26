@@ -418,6 +418,29 @@ fn a_fatal_signal_starts_the_exit_when_it_is_sent() {
 }
 
 #[test]
+fn a_waiting_signal_that_will_end_the_process_is_found_before_it_is_taken() {
+    let sh = SigHand::new();
+    let mut q = Signals::default();
+    let fatal = |q: &mut Signals| qu(&sh, &raw mut *q).fatal();
+    assert_eq!(fatal(&mut q), None);
+    // One it catches, one that stops it, and one it has blocked.
+    assert_eq!(sh.get_set(12, None, Some(&handler(0x400abc))), 0);
+    q.set_blocked(kernel_sigqueue::mask_of(6));
+    for sig in [12, 20, 6] {
+        assert!(!qu(&sh, &raw mut q).send(sig, info_for(sig), true, Recipient::default(), never).ends_group);
+    }
+    assert_eq!(fatal(&mut q), None);
+    // It dumps core, so the sender left it.
+    assert!(!qu(&sh, &raw mut q).send(3, info_for(3), true, Recipient::default(), never).ends_group);
+    assert_eq!(fatal(&mut q), Some(3));
+    q.set_blocked(kernel_sigqueue::mask_of(6) | kernel_sigqueue::mask_of(3));
+    assert_eq!(fatal(&mut q), None);
+    // And the handler is gone after an `execve`.
+    qu(&sh, &raw mut q).on_exec();
+    assert_eq!(fatal(&mut q), Some(12));
+}
+
+#[test]
 fn what_is_not_fatal_at_send_time() {
     let sh = SigHand::new();
     let mut q = Signals::default();

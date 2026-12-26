@@ -37,6 +37,8 @@ kernel-creds = { path = "../../kernel/creds" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C
 # declaration; nothing here goes through it.
 fs-fdobj = { path = "../../fs/fdobj" }
+# A write to a guest pipe that does not wait.
+fs-pipecalls = { path = "../../fs/pipecalls" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 libc.workspace = true

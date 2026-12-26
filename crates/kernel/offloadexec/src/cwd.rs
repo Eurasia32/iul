@@ -75,7 +75,7 @@ impl Cwd {
                 }
                 Some(_) => {}
             }
-            if taskview::current_must_leave().is_some() {
+            if super::dying().is_some() {
                 return Ok(None);
             }
             // Not for ever: what kills this process does not know to look here.

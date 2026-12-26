@@ -308,6 +308,20 @@ impl Queue<'_> {
         guard.queue().deliverable(guard.shared())
     }
 
+    /// A waiting signal that ends the process when this thread takes it, with a core or
+    /// without: for a thread that is about to run what takes none.
+    ///
+    /// Whoever sent one without a core has ended the process already ([`Queue::send`]). One
+    /// with a core was left for this thread, and so is one that had a handler until an
+    /// `execve` took it away.
+    pub fn fatal(&self) -> Option<c_int> {
+        let guard = self.lock();
+        let waiting = (guard.queue().pending() | guard.shared().mask()) & !guard.queue().blocked();
+        (1..=64).find(|&sig| {
+            waiting & kernel_sigqueue::mask_of(sig) != 0 && guard.table().action(sig) == kernel_sigdisp::Action::Terminate
+        })
+    }
+
     /// Swap the blocked mask and remember the old one, for `pselect` and `ppoll`.
     ///
     /// For a call returning `EINTR` the restore is not a matching call: the

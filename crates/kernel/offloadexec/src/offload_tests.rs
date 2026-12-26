@@ -6,10 +6,10 @@ use super::*;
 fn a_url_is_not_a_path() {
     // ffmpeg is routinely handed an http:// source, and translating it as a
     // guest path would hand the host a filename that does not exist.
-    assert!(contains(b"https://example.com/a.mp4", b"://"));
-    assert!(!contains(b"/tmp/a.mp4", b"://"));
-    assert!(!contains(b"/", b"://"), "shorter than the needle");
-    assert!(!contains(b"", b"://"));
+    assert!(registration::contains(b"https://example.com/a.mp4", b"://"));
+    assert!(!registration::contains(b"/tmp/a.mp4", b"://"));
+    assert!(!registration::contains(b"/", b"://"), "shorter than the needle");
+    assert!(!registration::contains(b"", b"://"));
 }
 
 /// The guest's own settings cross, except what would mean something else on this
@@ -172,7 +172,8 @@ fn output_waits_for_room_and_stops_when_nobody_reads() {
 }
 
 /// A process that has been killed does not wait for a reader that never reads;
-/// one that has not been, does.
+/// one that has not been, does. Nor does the thread that carries its output stay
+/// behind in the write.
 #[test]
 fn only_a_killed_process_leaves_its_output_behind() {
     let fd = Some(fs_fdobj::NewFd::new(None).into_owned());
@@ -200,4 +201,22 @@ fn only_a_killed_process_leaves_its_output_behind() {
     let began = std::time::Instant::now();
     out.unwrap().1.wait(|| false);
     assert!(began.elapsed() >= std::time::Duration::from_millis(300));
+
+    let (reads, writes) = pipecalls::pair(0);
+    let stdio = Stdio { stdin: None, stdout: Some(writes), stderr: None };
+    let writer = stdio.stdout.as_ref().unwrap().downgrade();
+    let (out, _) = pipes::outputs(&stdio, pipes::host_thread).unwrap();
+    drop(stdio);
+    let (pipe, ended) = out.unwrap();
+    // More than the guest's pipe holds, and no more than it and the host's do.
+    let room = pipecalls::capacity(&reads).unwrap();
+    rustix::io::write(&pipe, &vec![0; room + 4096]).unwrap();
+    ended.wait(|| true);
+    for _ in 0..500 {
+        if writer.strong_count() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(writer.strong_count(), 0, "with the write end, which the reader waits for");
 }
