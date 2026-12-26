@@ -102,7 +102,11 @@ fn open_inner(
             if err < 0 {
                 return Err(Errno::from_negative_or_eio(err));
             }
-            if buf[0] != b'/' || fd.unnamed.is_some() {
+            let nameless = buf[0] != b'/'
+                || fd.unnamed.is_some()
+                || (fd.ops.is_some_and(|ops| ops.reopens_nameless())
+                    && !path_leads_to(fd, &buf));
+            if nameless {
                 return reopen(fd, flags);
             }
         }
@@ -228,12 +232,41 @@ fn open_inner(
     // The mount's failure is its reference's to release, which `?` does by
     // dropping `mount` here; on the success path it is handed to the fd below.
     let nofollow = if own_link { ffi::O_NOFOLLOW_ as c_int } else { 0 };
-    let fd = mount.fs().open(
-        mount.get(),
-        path.as_cstr(),
-        (flags | nofollow) & !(ffi::O_TRUNC_ as c_int),
-        mode,
-    )?;
+    let open_flags = (flags | nofollow) & !(ffi::O_TRUNC_ as c_int);
+    // When `O_CREAT | O_TRUNC` is asked on a name that did not exist during the
+    // walk, probe with `O_EXCL` first so we know atomically whether *this* open
+    // created the file (matching Linux's `FMODE_CREATED`). If another process
+    // raced and created it first, `EEXIST` drops us onto the existing-file path
+    // so `O_TRUNC` still runs on the existing file.
+    let (fd, creating) = if creating && truncating && flags & ffi::O_EXCL_ as c_int == 0 {
+        match mount.fs().open(mount.get(), path.as_cstr(), open_flags | ffi::O_EXCL_ as c_int, mode) {
+            Ok(fd) => (fd, true),
+            Err(Errno::EEXIST) => {
+                let for_the_truncation = flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
+                    && mount.stat(&path).map_or(create, |st| is(st.mode, S_IFREG));
+                let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
+                let fd = mount.fs().open(mount.get(), path.as_cstr(), open_flags | access, mode)?;
+                (fd, false)
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        // A file is emptied through its descriptor, which has to be one that can: a
+        // read-only open is that for the guest alone, whose flags are stored below. By
+        // name until 2026-12-26, and the name may have been given to another file since
+        // the caller was found to have write permission for this one. Only a file: a FIFO
+        // opened for both does not wait for its writer.
+        let for_the_truncation = truncating
+            && !creating
+            && flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
+            // If `O_CREAT` was requested and the file was just unlinked, the open
+            // will create a regular file; without `O_CREAT`, a missing path must
+            // stay `O_RDONLY` so read-only bind mounts report `ENOENT`, not `EROFS`.
+            && mount.stat(&path).map_or(create, |st| is(st.mode, S_IFREG));
+        let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
+        let fd = mount.fs().open(mount.get(), path.as_cstr(), open_flags | access, mode)?;
+        (fd, creating)
+    };
     // Unpublished until every refusal below has been asked, so a refusal drops
     // it -- the host descriptor with it -- and nothing outside this function
     // ever saw it. It was published first and filled in through `unsafe {
@@ -277,6 +310,17 @@ fn open_inner(
         return Err(Errno::EROFS);
     }
 
+    // What it is, before whether the caller may open it, as Linux's `do_open`
+    // and `may_open` have it: a directory cannot be written or emptied, nor a
+    // name that is one be created, and only one is opened with `O_DIRECTORY`.
+    let wants_file = (ffi::O_RDWR_ | ffi::O_WRONLY_ | ffi::O_CREAT_ | ffi::O_TRUNC_) as c_int;
+    if is(ty, S_IFDIR) && flags & wants_file != 0 && !path_only {
+        return Err(Errno::from_negative_or_eio(errno::EISDIR));
+    }
+    if !is(ty, S_IFDIR) && !is(ty, S_IFLNK) && flags & ffi::O_DIRECTORY_ as c_int != 0 {
+        return Err(Errno::from_negative_or_eio(errno::ENOTDIR));
+    }
+
     // Not for a file this call created. Linux does not permission-check one it
     // has just made -- you named the mode, you get the descriptor -- and
     // checking it means `open(path, O_CREAT|O_WRONLY, 0400)` fails after the
@@ -294,6 +338,8 @@ fn open_inner(
         } else {
             AC_R
         };
+        // Emptying it is writing to it, whatever it is then opened for.
+        let accmode = if truncating { accmode | AC_W } else { accmode };
         if let Err(e) = path::access(full.as_cstr().to_bytes(), &stat, accmode) {
             return Err(Errno::from_negative_or_eio(e));
         }
@@ -314,22 +360,14 @@ fn open_inner(
         return Err(Errno::from_negative_or_eio(errno::ELOOP));
     }
     // The type refusals, **before** a device's open rather than after it, as
-    // Linux's are: `O_DIRECTORY` is the path walk's question and `EISDIR` and
-    // `ENXIO` are `may_open`'s, so a device opened with `O_DIRECTORY` is
-    // refused without its driver hearing of it. They followed `dev_open` until
-    // 2026-10-01, which ran a terminal's open -- and its controlling-tty claim
-    // -- for a descriptor about to be refused.
+    // Linux's are, so a device that is refused is refused without its driver
+    // hearing of it. They followed `dev_open` until 2026-10-01, which ran a
+    // terminal's open -- and its controlling-tty claim -- for a descriptor
+    // about to be refused.
     if is(ty, S_IFSOCK) && !path_only {
         return Err(Errno::from_negative_or_eio(errno::ENXIO));
     }
-    // `O_CREAT` of a name that is a directory is EISDIR whatever the access
-    // mode, as Linux's `do_open` answers before `may_open`; a read-only one
-    // opened the directory here.
-    let wants_file = (ffi::O_RDWR_ | ffi::O_WRONLY_ | ffi::O_CREAT_) as c_int;
-    if is(ty, S_IFDIR) && flags & wants_file != 0 && !path_only {
-        return Err(Errno::from_negative_or_eio(errno::EISDIR));
-    }
-    if !is(ty, S_IFDIR) && flags & ffi::O_DIRECTORY_ as c_int != 0 {
+    if is(ty, S_IFLNK) && flags & ffi::O_DIRECTORY_ as c_int != 0 {
         return Err(Errno::from_negative_or_eio(errno::ENOTDIR));
     }
 
@@ -341,12 +379,17 @@ fn open_inner(
     // exec can hold -- so it cannot meet the device branch below. The
     // descriptor remembers that it took one so that close gives it back.
     let writing = flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int != 0 && !path_only;
-    if writing && is(ty, S_IFREG) {
+    // Linux ignores O_TRUNC on anything but a regular file, and on one this
+    // call made.
+    let truncating = truncating && is(ty, S_IFREG) && !creating;
+    if (writing || truncating) && is(ty, S_IFREG) {
         let err = fd.inode().map_or(0, fs_inode::inode_get_write_access);
         if err < 0 {
             return Err(Errno::from_negative_or_eio(err));
         }
-        fd.holds_write_access = true;
+        // A read-only one has it for the truncation alone, and gives it back
+        // there: the file can be run while it is open.
+        fd.holds_write_access = writing;
     }
 
     if (is(ty, S_IFBLK) || is(ty, S_IFCHR)) && !path_only {
@@ -375,22 +418,26 @@ fn open_inner(
     }
     // The driver has had its look; see the note where the flags are stored.
     fd.set_flags(fd.flags() & !ffi::O_NOCTTY_);
+    if !path_only {
+        fd_touched(&fd, inotify::IN_OPEN);
+    }
     // Published here, after every refusal; from now on a failure closes
     // through `fd_finalize`, which gives back the write access above.
     let fd = fd.into_owned();
 
     // And only now the truncation the caller asked for, through the same
-    // attribute an `ftruncate` sets. Linux ignores O_TRUNC on anything but a
-    // regular file, and on a read-only open.
-    if truncating && writing && is(ty, S_IFREG) {
-        let size = ffi::Attr::Size(0);
+    // attribute an `ftruncate` sets.
+    if truncating {
         let err = match fd.mount().and_then(|m| m.fs) {
             Some(fs) => match super::killpriv::remove_privs(&fd) {
-                0 => fs.fsetattr(&fd, size),
+                0 => fs.fsetattr(&fd, ffi::Attr::Size(0)),
                 e => e,
             },
             None => errno::EPERM,
         };
+        if !writing && let Some(inode) = fd.inode() {
+            fs_inode::inode_put_write_access(inode);
+        }
         if err < 0 {
             return Err(Errno::from_negative_or_eio(err));
         }
@@ -496,20 +543,82 @@ pub unsafe extern "C" fn generic_open(
 /// pipe, which is `/dev/stdin` -- opens that file again, as Linux's
 /// `proc_fd_link` does: a new description, with the access this call asks
 /// for. A pipe can be; a socket or an anonymous inode is ENXIO, the driver's
-/// default. Checked against the file's own mode, as any open is.
+/// default. So can a file that has lost its name, where the driver keeps it in
+/// a way that gives it a second position (`FdOps::reopens_nameless`). Checked
+/// against the file's own mode, as any open is.
+/// Whether the path in `buf` currently resolves to the same `(dev, inode)` as `fd`.
+fn path_leads_to(fd: &ffi::fd, buf: &[u8]) -> bool {
+    let Ok(path) = CStr::from_bytes_until_nul(buf) else {
+        return false;
+    };
+    let mut there = ffi::statbuf::default();
+    crate::generic_statat(ffi::At::Pwd, path, &mut there, false) == 0
+        && fs_fdobj::fd_fstat(fd).is_ok_and(|own| (own.dev, own.inode) == (there.dev, there.inode))
+}
+
 fn reopen(file: &ffi::fd, flags: c_int) -> Result<fs_fdobj::Owned, Errno> {
-    if flags & ffi::O_DIRECTORY_ as c_int != 0 {
+    let path_only = flags & ffi::O_PATH_ as c_int != 0;
+    let st = fs_fdobj::fd_fstat(file).map_err(Errno::from_negative_or_eio)?;
+    let is_dir = is(st.mode, S_IFDIR);
+    if flags & ffi::O_DIRECTORY_ as c_int != 0 && !is_dir {
         return Err(Errno::ENOTDIR);
     }
-    let st = fs_fdobj::fd_fstat(file).map_err(Errno::from_negative_or_eio)?;
-    let accmode = match flags as u32 & ffi::O_ACCMODE_ {
-        a if a == ffi::O_WRONLY_ => 2,
-        a if a == ffi::O_RDWR_ => 6,
-        _ => 4,
-    };
-    fs_perm::access_check(&st, accmode).map_err(Errno::from_negative_or_eio)?;
+    let writing = !path_only && (flags as u32 & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0);
+    let truncating = !path_only && (flags & ffi::O_TRUNC_ as c_int != 0);
+    if is_dir && (writing || truncating) {
+        return Err(Errno::EISDIR);
+    }
+    if (writing || truncating) && is(st.mode, S_IFREG) && file.mount().is_some_and(|m| m.read_only()) {
+        return Err(Errno::EROFS);
+    }
+    if !path_only {
+        let accmode = match flags as u32 & ffi::O_ACCMODE_ {
+            a if a == ffi::O_WRONLY_ => 2,
+            a if a == ffi::O_RDWR_ => 6,
+            _ => 4,
+        };
+        // Emptying it is writing to it, whatever it is then opened for.
+        let accmode = if truncating { accmode | 2 } else { accmode };
+        fs_perm::access_check(&st, accmode).map_err(Errno::from_negative_or_eio)?;
+    }
     let ops = file.ops.ok_or(Errno::ENXIO)?;
     let new = ops.reopen(file, flags).map_err(Errno::from_negative_or_eio)?;
     new.set_flags(fs_fdobj::status::at_open(flags as u32));
+    // A file and not a pipe: `O_TRUNC` says nothing about one of those.
+    // Acquire write access for `O_RDONLY | O_TRUNC` so a running executable
+    // cannot be truncated via `/proc/self/fd/<n>` bypassing `ETXTBSY`.
+    if truncating && is(st.mode, S_IFREG) {
+        let temp_write = !writing;
+        if temp_write
+            && let Some(inode) = new.inode()
+        {
+            let err = fs_inode::inode_get_write_access(inode);
+            if err < 0 {
+                return Err(Errno::from_negative_or_eio(err));
+            }
+        }
+        let fs = new.mount().and_then(|m| m.fs);
+        let err = match fs {
+            Some(fs) => match super::killpriv::remove_privs(&new) {
+                0 => fs.fsetattr(&new, ffi::Attr::Size(0)),
+                e => e,
+            },
+            None => guest_errno::c_int_::EPERM,
+        };
+        if temp_write
+            && let Some(inode) = new.inode()
+        {
+            fs_inode::inode_put_write_access(inode);
+        }
+        if err < 0 {
+            return Err(Errno::from_negative_or_eio(err));
+        }
+        fd_touched(&new, inotify::IN_OPEN);
+        fd_touched(&new, inotify::IN_MODIFY);
+        return Ok(new);
+    }
+    if !path_only {
+        fd_touched(&new, inotify::IN_OPEN);
+    }
     Ok(new)
 }

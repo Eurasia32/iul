@@ -48,7 +48,7 @@
  * chains it to the one in `last_code`.
  */
 unchained:
-    and x8, _pc, #0x0000ffffffffffff
+    and x8, _pc, #0x00ffffffffffffff
     str x8, [_cpu, #CPU_pc]
     b fiber_ret
 

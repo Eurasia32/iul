@@ -115,9 +115,27 @@ pub fn to_host(guest: i32) -> Option<i32> {
     })
 }
 
+/// The guest signal that is the host's `host`: what a host process that was
+/// killed by one was killed by, as the guest's `wait` reads it. `None` for the
+/// two Darwin has and Linux does not, `SIGEMT` and `SIGINFO`.
+pub fn to_guest(host: i32) -> Option<i32> {
+    (1..=31).find(|&guest| to_host(guest) == Some(host))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Back by name too. A host process killed by its SIGUSR1 was reported as
+    /// killed by 30, which is Linux's SIGPWR.
+    #[test]
+    fn what_a_host_process_died_of_is_the_guests_signal() {
+        for (host, guest) in [(libc::SIGUSR1, 10), (libc::SIGBUS, 7), (libc::SIGSYS, 31), (libc::SIGKILL, 9)] {
+            assert_eq!(to_guest(host), Some(guest));
+        }
+        assert_eq!((1..=31).filter_map(to_guest).count(), 29);
+        assert_eq!((to_guest(libc::SIGEMT), to_guest(libc::SIGINFO), to_guest(0)), (None, None, None));
+    }
 
     /// The eight the C got wrong, named on both sides.
     ///

@@ -16,9 +16,13 @@
 //! faults answers false rather than trapping.
 //!
 //! A registration names a binary basename and a symbol. `addr_hint` is a fixed
-//! guest entry address for the no-ASLR case; zero means "resolve by name
-//! later", which the loader does through `native_offload_bind_symbol` when a
-//! matching binary maps a matching symbol. Binding is idempotent.
+//! guest entry address for the no-ASLR case; zero means "not known yet", and
+//! matches nothing until `native_offload_bind_symbol` gives it one. **That is the
+//! embedder's to call**: nothing here reads a symbol table. Binding is
+//! idempotent.
+//!
+//! An address is matched whatever process is running, which is right for code
+//! that is at one address in every program that has it, and wrong for the rest.
 //!
 //! The dispatch hook is called from the dispatch loop with the current guest
 //! pc and answers whether a handler fired — cheap on the common miss, which is
@@ -88,12 +92,10 @@ pub type Handler = unsafe extern "C" fn(*mut ffi::nsym_ctx, *mut c_void) -> c_in
 /// symbol's address depends on where its binary maps, so a registration made
 /// before the load is bound afterwards by [`native_offload_bind_symbol`].
 struct Target {
-    /// `""` for none. `&'static` because the C contract says the strings
-    /// outlive the process; read once, at registration, where that contract
-    /// is the caller's -- it was a `usize` re-read through `CStr::from_ptr` in
-    /// an `unsafe` block at every comparison and report until 2026-10-01.
-    binary: &'static str,
-    symbol: &'static str,
+    /// `""` for none. Owned by the table entry (never leaked if `TABLE.push`
+    /// rejects an entry when full).
+    binary: Box<str>,
+    symbol: Box<str>,
     handler: Handler,
     user: usize,
     addr: AtomicU64,
@@ -105,15 +107,15 @@ struct Target {
 /// and a registration `Mutex` written out here by hand.
 static TABLE: AppendOnly<Target, MAX> = AppendOnly::new();
 
-/// A registered symbol's C string as a `&str`, or `""`.
+/// A C string as a `&str`, returning `None` if null or not valid UTF-8.
 ///
 /// # Safety
 /// `p` is null or a NUL-terminated string that outlives the call.
-unsafe fn name<'a>(p: *const c_char) -> &'a str {
+unsafe fn opt_name<'a>(p: *const c_char) -> Result<Option<&'a str>, ()> {
     if p.is_null() {
-        return "";
+        return Ok(None);
     }
-    unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
+    unsafe { CStr::from_ptr(p) }.to_str().map(Some).map_err(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +161,22 @@ pub unsafe extern "C" fn nsym_read(
     buf: *mut c_void,
     len: usize,
 ) -> bool {
-    unsafe { chunked(ctx, gaddr, buf.cast::<u8>(), len, true) }
+    // SAFETY: the caller's contract: `ctx` is the running guest's, `buf` is `len` writable bytes.
+    let tlb = unsafe { emu_tlb::access::Tlb::new((*ctx).tlb) };
+    let buf = buf.cast::<u8>();
+    let mut done = 0usize;
+    while done < len {
+        let chunk = (len - done).min(4096);
+        let Some(at) = guest_address_at(gaddr, done) else {
+            return false;
+        };
+        let here = unsafe { std::slice::from_raw_parts_mut(buf.add(done), chunk) };
+        if !tlb.read(at, here) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
 }
 
 /// `buf` into guest memory. False on a fault.
@@ -173,43 +190,27 @@ pub unsafe extern "C" fn nsym_write(
     buf: *const c_void,
     len: usize,
 ) -> bool {
-    unsafe { chunked(ctx, gaddr, buf as *mut u8, len, false) }
-}
-
-/// Add a byte offset to a guest address without wrapping into a different page.
-fn guest_address_at(base: u64, offset: usize) -> Option<u64> {
-    base.checked_add(offset as u64)
-}
-
-/// One page at a time, because that is the largest the TLB will answer for in
-/// one go.
-///
-/// # Safety
-/// As the two above.
-unsafe fn chunked(
-    ctx: *mut ffi::nsym_ctx,
-    gaddr: u64,
-    buf: *mut u8,
-    len: usize,
-    read: bool,
-) -> bool {
-    // SAFETY: the caller's contract: `ctx` is the running guest's.
+    // SAFETY: the caller's contract: `ctx` is the running guest's, `buf` is `len` readable bytes.
     let tlb = unsafe { emu_tlb::access::Tlb::new((*ctx).tlb) };
+    let buf = buf.cast::<u8>();
     let mut done = 0usize;
     while done < len {
         let chunk = (len - done).min(4096);
         let Some(at) = guest_address_at(gaddr, done) else {
             return false;
         };
-        // SAFETY: `buf` is `len` bytes, the caller's contract.
-        let here = unsafe { std::slice::from_raw_parts_mut(buf.add(done), chunk) };
-        let ok = if read { tlb.read(at, here) } else { tlb.write(at, here) };
-        if !ok {
+        let here = unsafe { std::slice::from_raw_parts(buf.add(done), chunk) };
+        if !tlb.write(at, here) {
             return false;
         }
         done += chunk;
     }
     true
+}
+
+/// Add a byte offset to a guest address without wrapping into a different page.
+fn guest_address_at(base: u64, offset: usize) -> Option<u64> {
+    base.checked_add(offset as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -218,12 +219,10 @@ unsafe fn chunked(
 
 /// Register `(binary, symbol) -> handler`. The id, or -1 if the table is full.
 ///
-/// The strings are **not copied**: they belong to the caller and must outlive
-/// the process, which is what the header says and what an embedder registering
-/// literals does.
+/// The strings are copied.
 ///
 /// # Safety
-/// `binary` and `symbol` are NUL-terminated and static.
+/// `binary` and `symbol` are each null or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_add_symbol(
     binary: *const c_char,
@@ -231,8 +230,14 @@ pub unsafe extern "C" fn native_offload_add_symbol(
     handler: Option<Handler>,
     user: *mut c_void,
 ) -> c_int {
-    // SAFETY: the caller's contract -- NUL-terminated and static.
-    add(unsafe { name(binary) }, unsafe { name(symbol) }, 0, handler, user)
+    // SAFETY: the caller's contract.
+    let (Ok(binary), Ok(Some(symbol))) = (unsafe { opt_name(binary) }, unsafe { opt_name(symbol) }) else {
+        return -1;
+    };
+    if symbol.is_empty() {
+        return -1;
+    }
+    add(binary.unwrap_or(""), symbol, 0, handler, user)
 }
 
 /// The same, with the entry address already known — which it is when the guest
@@ -249,12 +254,19 @@ pub unsafe extern "C" fn native_offload_add_symbol_hinted(
     user: *mut c_void,
 ) -> c_int {
     // SAFETY: as above.
-    add(unsafe { name(binary) }, unsafe { name(symbol) }, addr_hint, handler, user)
+    let (Ok(binary), Ok(symbol)) = (unsafe { opt_name(binary) }, unsafe { opt_name(symbol) }) else {
+        return -1;
+    };
+    let symbol = symbol.unwrap_or("");
+    if addr_hint == 0 && symbol.is_empty() {
+        return -1;
+    }
+    add(binary.unwrap_or(""), symbol, addr_hint, handler, user)
 }
 
 fn add(
-    binary: &'static str,
-    symbol: &'static str,
+    binary: &str,
+    symbol: &str,
     addr: u64,
     handler: Option<Handler>,
     user: *mut c_void,
@@ -263,8 +275,8 @@ fn add(
         return -1;
     };
     let target = Target {
-        binary,
-        symbol,
+        binary: Box::<str>::from(binary),
+        symbol: Box::<str>::from(symbol),
         handler,
         user: user as usize,
         addr: AtomicU64::new(addr),
@@ -273,37 +285,47 @@ fn add(
     TABLE.push(target).map_or(-1, |id| id as c_int)
 }
 
-/// Bind every unbound registration of `symbol` to the address the loader found
-/// it at. Idempotent: an entry that already has an address is left alone.
+/// Bind every unbound registration of `symbol` to `addr`, and answer how many
+/// there were. Idempotent: an entry that already has an address is left alone,
+/// and is not counted.
 ///
 /// A null `binary` matches any, which is how a caller that knows only the
 /// symbol name binds it.
 ///
+/// It answered nothing until 2026-12-25, where `iul.h` declares an `int`, so an
+/// embedder that looked read whatever was in the register.
+///
 /// # Safety
-/// `symbol` is NUL-terminated.
+/// `binary` is null or NUL-terminated, and `symbol` is null or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_bind_symbol(
     binary: *const c_char,
     symbol: *const c_char,
     addr: u64,
-) {
-    let want = unsafe { name(symbol) };
-    let want_binary = unsafe { name(binary) };
-    for t in TABLE.iter() {
-        if t.addr.load(Ordering::Relaxed) != 0 {
-            continue;
-        }
-        if !want_binary.is_empty()
-            && !t.binary.is_empty()
-            && t.binary != want_binary
-        {
-            continue;
-        }
-        if t.symbol != want {
-            continue;
-        }
-        t.addr.store(addr, Ordering::Release);
+) -> c_int {
+    // 0 is a registration with no address yet.
+    if addr == 0 {
+        return 0;
     }
+    // SAFETY: the caller's contract.
+    let (Ok(want_binary), Ok(Some(want))) = (unsafe { opt_name(binary) }, unsafe { opt_name(symbol) }) else {
+        return 0;
+    };
+    if want.is_empty() {
+        return 0;
+    }
+    let want_binary = want_binary.unwrap_or("");
+    let either = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
+    let mut bound = 0;
+    for t in TABLE.iter() {
+        if &*t.symbol == want
+            && either(&t.binary, want_binary)
+            && t.addr.compare_exchange(0, addr, Ordering::Release, Ordering::Relaxed).is_ok()
+        {
+            bound += 1;
+        }
+    }
+    bound
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +363,11 @@ pub unsafe fn native_offload_sym_dispatch(
     cpu: *mut ffi::cpu_state,
     tlb: *mut ffi::tlb,
 ) -> bool {
+    // What a registration waiting for its address has for one. A guest that
+    // calls a null pointer is to fault, and ran the first such handler instead.
+    if pc == 0 {
+        return false;
+    }
     for t in TABLE.iter() {
         if t.addr.load(Ordering::Acquire) != pc {
             continue;
@@ -359,7 +386,7 @@ pub unsafe fn native_offload_sym_dispatch(
         if t.hits.fetch_add(1, Ordering::Relaxed) == 0 && util_iulenv::env().offload_stats {
             eprintln!(
                 "[offload:sym] first hit: {}:{} @ {pc:x}",
-                match t.binary {
+                match &*t.binary {
                     "" => "?",
                     b => b,
                 },
@@ -382,13 +409,65 @@ pub unsafe fn native_offload_sym_dispatch(
 mod tests {
     use super::*;
 
+    unsafe extern "C" fn answers_42(ctx: *mut ffi::nsym_ctx, _: *mut c_void) -> c_int {
+        // SAFETY: the dispatch's context.
+        unsafe { nsym_set_ret(ctx, 42) };
+        result::HANDLED
+    }
+
+    /// `x0` and the pc after the dispatch, if a handler ran at `pc`.
+    fn dispatch(pc: u64) -> Option<(u64, u64)> {
+        let mut cpu = ffi::cpu_state { pc, ..Default::default() };
+        cpu.regs[30] = 0x9000;
+        // SAFETY: a register file of this test's, and a handler that asks the
+        // TLB for nothing.
+        let ran = unsafe { native_offload_sym_dispatch(pc, &raw mut cpu, std::ptr::null_mut()) };
+        ran.then_some((cpu.regs[0], cpu.pc))
+    }
+
+    /// The whole life of a registration, in one test because the table is the
+    /// process's and only grows.
     #[test]
-    fn nothing_is_registered_by_default() {
+    fn a_registration_runs_at_its_address_once_it_has_one() {
         // The gate is "registered", with no environment variable and no build
         // flag, because there is no case where being on is worse than being
         // off: an unmatched pc runs the guest's code and so does a handler
         // that declines.
         assert!(TABLE.is_empty());
+
+        let (mut binary, mut symbol) = (*b"libc.so\0", *b"memcpy\0");
+        let ptr = |s: &[u8]| s.as_ptr().cast::<c_char>();
+        // SAFETY: NUL-terminated, here and below.
+        let id = unsafe {
+            native_offload_add_symbol(ptr(&binary), ptr(&symbol), Some(answers_42), std::ptr::null_mut())
+        };
+        assert_eq!(id, 0);
+        // The names were this caller's, and it has other uses for them.
+        binary[..7].fill(b'x');
+        symbol[..6].fill(b'x');
+
+        assert_eq!(dispatch(0), None, "a call through a null pointer is not a call of it");
+        let bind = |b: Option<&CStr>, s: &CStr, addr| unsafe {
+            native_offload_bind_symbol(b.map_or(std::ptr::null(), CStr::as_ptr), s.as_ptr(), addr)
+        };
+        assert_eq!(bind(Some(c"libm.so"), c"memcpy", 0x4000), 0, "another binary's");
+        assert_eq!(bind(None, c"memset", 0x4000), 0, "another symbol");
+        assert_eq!(dispatch(0x4000), None);
+        assert_eq!(bind(Some(c"libc.so"), c"memcpy", 0x4000), 1);
+        assert_eq!(bind(None, c"memcpy", 0x5000), 0, "it has an address");
+
+        assert_eq!(dispatch(0x4000), Some((42, 0x9000)), "and goes back to the link register");
+        assert_eq!(dispatch(0x5000), None);
+
+        // Null or empty symbol names are refused rather than collapsing to "".
+        assert_eq!(
+            unsafe { native_offload_add_symbol(std::ptr::null(), std::ptr::null(), Some(answers_42), std::ptr::null_mut()) },
+            -1
+        );
+        assert_eq!(
+            unsafe { native_offload_bind_symbol(std::ptr::null(), std::ptr::null(), 0x6000) },
+            0
+        );
     }
 
     #[test]

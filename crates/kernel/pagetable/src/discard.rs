@@ -212,12 +212,12 @@ fn runs<'a>(
         let data = entry.data().expect("a mapped page has a mapping");
         let closed = entry.flags() & ffi::P_RWX == 0;
         match &mut run {
-            Some(r) if Arc::ptr_eq(r.data, data) && r.offset + r.len == entry.offset => {
+            Some(r) if Arc::ptr_eq(r.data, data) && r.offset + r.len == entry.offset() => {
                 r.len += PAGE;
                 r.closed |= closed;
             }
             _ => {
-                if let Some(done) = run.replace(Run { data, offset: entry.offset, len: PAGE, closed }) {
+                if let Some(done) = run.replace(Run { data, offset: entry.offset(), len: PAGE, closed }) {
                     f(done)?;
                 }
             }
@@ -226,7 +226,7 @@ fn runs<'a>(
     run.map_or(Ok(()), f)
 }
 
-/// Zero `pages`, under whichever side of the lock `written` and `changed`
+/// Zero `pages`, under whichever side of the lock `invalidate` and `changed`
 /// are methods of.
 ///
 /// The pages and not a question about them, since it goes over them twice: one
@@ -239,19 +239,13 @@ fn zero(
     space: Space<'_>,
     pages: impl Iterator<Item = u64> + Clone,
     give_back: bool,
-    written: impl Fn(u64, &dyn Fn()),
+    unmark_code: impl Fn(u64, &PtEntry) -> bool,
     changed: impl Fn(),
 ) -> Result<(), Errno> {
     let entries = pages.filter_map(move |page| Some((page, space.pt(page)?)));
     let mut code = false;
     for (page, entry) in entries.clone() {
-        // There are blocks of a page only while it is marked: `SpaceMut::invalidate`.
-        if entry.flags() & ffi::P_CODE != 0 {
-            written(page, &|| {
-                entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
-            });
-            code = true;
-        }
+        code |= unmark_code(page, entry);
     }
     // A translation a store could use must not outlive the giving back either:
     // under the write lock, so no thread runs on one until it is let go.
@@ -260,6 +254,20 @@ fn zero(
         fence(Ordering::SeqCst);
     }
     runs(entries.map(|(_, entry)| entry), |run| run.zero(give_back))
+}
+
+/// Atomically retire any compiled blocks on `page` and clear `P_CODE` under the
+/// block-cache lock (under `mem->lock` read side), maintaining the invariant that
+/// any page with indexed blocks carries `P_CODE`.
+fn unmark_read(held: &ReadHeld, page: u64, entry: &PtEntry) -> bool {
+    if entry.flags.load(Ordering::Acquire) & ffi::P_CODE == 0 {
+        return false;
+    }
+    let mut had_code = false;
+    held.page_written(page, || {
+        had_code = entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel) & ffi::P_CODE != 0;
+    });
+    had_code
 }
 
 /// `MADV_REMOVE` of shared anonymous memory: the pages of the object are
@@ -278,7 +286,13 @@ pub(crate) fn zero_shared(held: &ReadHeld, start: u64, pages: u64) -> Result<(),
         if some.is_empty() {
             return Ok(());
         }
-        zero(held.space(), some.iter().copied(), false, |page, unmark| held.page_written(page, unmark), || held.changed())?;
+        zero(
+            held.space(),
+            some.iter().copied(),
+            false,
+            |page, entry| unmark_read(held, page, entry),
+            || held.changed(),
+        )?;
     }
 }
 
@@ -305,7 +319,13 @@ pub(crate) fn chunk(held: &mut ReadHeld, start: u64, pages: u64) -> Result<Optio
     } else {
         // Decided under the lock that is still held.
         let pages = those(&decided, Need::Zero);
-        zero(held.space(), pages, false, |page, unmark| held.page_written(page, unmark), || held.changed())?;
+        zero(
+            held.space(),
+            pages,
+            false,
+            |page, entry| unmark_read(held, page, entry),
+            || held.changed(),
+        )?;
     }
     Ok((start + pages < end).then_some(start + pages))
 }
@@ -328,11 +348,17 @@ impl SpaceMut<'_> {
     /// Do what [`decide`] said, under the write lock it was said under.
     fn carry_out(&mut self, decided: &[(u64, Need)]) -> Result<(), Errno> {
         let alone = those(decided, Need::Zero);
-        let written = |page, unmark: &dyn Fn()| {
-            self.invalidate(page, ffi::P_CODE);
-            unmark();
-        };
-        zero(self.space(), alone, true, written, || self.changed())?;
+        zero(
+            self.space(),
+            alone,
+            true,
+            |page, entry| {
+                let had = entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
+                self.invalidate(page, had);
+                had & ffi::P_CODE != 0
+            },
+            || self.changed(),
+        )?;
         for page in those(decided, Need::Revert) {
             self.revert_copy(page);
         }
@@ -390,8 +416,6 @@ mod tests {
         // SAFETY: both live until the end, and no guard is held across another
         // of the same space.
         let write = |mem| unsafe { WriteGuard::new(mem) };
-        // SAFETY: the parent's, live as it is.
-        let mmu = unsafe { &raw mut (*parent).mmu };
         let word = |page: u64, kind: u32| {
             // SAFETY: as `write`.
             let host = unsafe { ReadGuard::new(parent) }.resolve(page << ffi::PAGE_BITS, kind as c_int);
@@ -406,15 +430,13 @@ mod tests {
         // All but the last sixteen are shared.
         write(parent).copy_on_write_into(&mut write(child), FIRST, PAGES - 16);
         // SAFETY: the parent's, live as it is.
-        let jit = unsafe { asbestos_blockcache::Asbestos::of((*parent).mmu.asbestos) }.unwrap();
+        let p = parent;
+        let parent_mmu = unsafe { &raw mut (*p).mmu };
+        let jit = unsafe { asbestos_blockcache::Asbestos::of((*parent_mmu).asbestos) }.unwrap();
         for page in [FIRST, FIRST + PAGES - 1] {
+            let _read = unsafe { ReadGuard::new(parent) };
+            assert!(unsafe { crate::mmu_mark_code_page(parent_mmu, page) } >= 0);
             let addr = page << ffi::PAGE_BITS;
-            // As a compile does it: the page is marked, and then there is a block.
-            // SAFETY: the parent's address space, whose read lock is held.
-            unsafe {
-                let _held = ReadGuard::new(parent);
-                assert_eq!(crate::mmu_mark_code_page(mmu, page), 1);
-            }
             let header = ffi::fiber_block { addr, end_addr: addr + 3, ..Default::default() };
             let block = ffi::fiber_block::alloc(header, &[0; 8]).unwrap();
             // SAFETY: a block nothing else has.

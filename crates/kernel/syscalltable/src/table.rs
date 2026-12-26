@@ -345,7 +345,7 @@ const fn build() -> Table {
     at_res!(t, 92, sys_personality, 1);
     at_val!(t, 93, sys_exit, 1);
     at_val!(t, 94, sys_exit_group, 1);
-    at_res!(t, 95, sys_waitid, 4);
+    at_res!(t, 95, sys_waitid, 5);
     at_val!(t, 96, sys_set_tid_address, 1);
     at_res!(t, 97, sys_unshare, 1);
     at_res!(t, 98, sys_futex, 6);
@@ -496,7 +496,7 @@ const fn build() -> Table {
     at_res!(t, 228, sys_mlock, 2);
     at_res!(t, 229, sys_munlock, 2);
     at_res!(t, 230, sys_mlockall, 1);
-    at_val!(t, 231, sys_munlockall, 0);
+    at_res!(t, 231, sys_munlockall, 0);
     at_res!(t, 232, sys_mincore, 3); // mincore
     at_res!(t, 233, sys_madvise, 3);
     at_res!(t, 234, sys_remap_file_pages, 5);

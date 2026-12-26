@@ -4,11 +4,12 @@ use std::sync::OnceLock;
 
 use taskview::ffi;
 
-/// Called when the last page of a shared mapping disappears.
+/// Called when the last page of a shared mapping disappears, with whether it could be
+/// written ([`crate::Sharing::Shared`]).
 ///
 /// A safe `fn` since 2026-10-01: it was `unsafe fn(&fd)`, whose only
 /// implementation takes the same reference safely.
-pub type SharedMappingGoneFn = fn(fd: &ffi::fd);
+pub type SharedMappingGoneFn = fn(fd: &ffi::fd, may_write: bool);
 
 /// Installed by `kernel-memfdcalls`, which owns the descriptors that count
 /// shared mappings. Keeping the callback here avoids a dependency cycle from
@@ -23,8 +24,8 @@ pub fn set_shared_mapping_gone_hook(f: SharedMappingGoneFn) {
 
 /// The caller must not be holding a lock the descriptor's own operations take:
 /// a deadlock, which is why it is said here rather than as a `# Safety`.
-pub(crate) fn shared_mapping_gone(fd: &ffi::fd) {
+pub(crate) fn shared_mapping_gone(fd: &ffi::fd, may_write: bool) {
     if let Some(tell) = SHARED_MAPPING_GONE.get() {
-        tell(fd);
+        tell(fd, may_write);
     }
 }

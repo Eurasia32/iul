@@ -271,6 +271,31 @@ impl<'a> GeneralGuard<'a> {
     }
 }
 
+/// An address space named without being kept: what a descriptor open on
+/// `/proc/<pid>/mem` holds for as long as it is open.
+///
+/// Weak, as Linux's is (`mem_open` keeps `mm_count` and gives `mm_users`
+/// back): a process that has exited, or run another program, gives its memory
+/// back whoever still has such a descriptor.
+#[derive(Clone, Debug)]
+pub struct MmWeak(std::sync::Weak<ffi::mm>);
+
+impl MmWeak {
+    /// The space, unless its last user has let it go.
+    pub fn get(&self) -> Option<MmRef> {
+        self.0.upgrade().map(MmRef)
+    }
+}
+
+impl GeneralGuard<'_> {
+    /// [`GeneralGuard::mm`], without keeping it. The reference taken on the
+    /// way is not the last: the task's slot holds one for as long as this lock
+    /// is held, so nothing is torn down here.
+    pub fn mm_weak(&self) -> Option<MmWeak> {
+        self.mm().map(|mm| MmWeak(Arc::downgrade(&mm.0)))
+    }
+}
+
 /// Where a new image's stack put its strings and auxiliary vector, as
 /// [`record_stack_ranges`] stores them.
 #[derive(Clone, Copy, Debug)]
@@ -387,7 +412,15 @@ pub(crate) fn map_file_pages(
     // rather than one here and one in the page table's unmap. `shared` is
     // recorded so the page table can say when the mapping is gone; see
     // `crates/kernel/memfdcalls`' `shared_mapping_gone`.
-    guard.set_file_backing(page, fd.clone(), offset as usize, flags & ffi::MMAP_SHARED != 0);
+    // Asked after `memfd_mmap` has counted it, or not. A seal that comes in between leaves
+    // it counted for good, which refuses another seal; asked before, one that was not
+    // counted would take another's place.
+    let sharing = if flags & ffi::MMAP_SHARED != 0 {
+        pagetable::Sharing::Shared { may_write: shared_may_write(fd) }
+    } else {
+        pagetable::Sharing::Private
+    };
+    guard.set_file_backing(page, fd.clone(), offset as usize, sharing);
     0
 }
 
@@ -403,7 +436,14 @@ pub(crate) fn map_file_pages(
 /// hole, and no uniformity check at all otherwise.
 ///
 pub(crate) fn uniform_flags(held: &impl Held, start: u64, pages: u64) -> Option<u32> {
-    remap::uniform((start..start + pages).map(|page| held.pt(page).map(|entry| entry.flags())))
+    let mut expect = start;
+    let flags = held.extents(start, pages).map(|x| (std::mem::replace(&mut expect, x.end()) == x.start).then_some(x.flags));
+    remap::uniform(flags).filter(|_| expect == start + pages)
+}
+
+/// Whether a mapping with these flags is memory of this address space's own.
+fn private_memory(flags: u32) -> bool {
+    flags & (ffi::P_ANONYMOUS | ffi::P_SHARED) == ffi::P_ANONYMOUS
 }
 
 /// What a growth of a range is made of: the decision from
@@ -414,6 +454,9 @@ pub(crate) struct Extension {
     /// 2026-10-17: it borrowed the mapping's, which made "the mapping is still
     /// mapped" part of [`extend`]'s contract.
     fd: Option<fs_fdobj::Owned>,
+    /// The range is `MAP_NORESERVE`, and not counted until it is touched. So is what it
+    /// grows by.
+    noreserve: bool,
 }
 
 /// Read what backs the range that ends at `last`.
@@ -423,19 +466,25 @@ pub(crate) struct Extension {
 /// anonymous pages — so this is the case that says so rather than the one
 /// that hands out zeroes.
 ///
-/// `last` is a mapped page of a uniform range with `flags`.
+/// `last` is a page of a uniform range with `flags`, mapped or reserved.
 pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Extension> {
+    // The page may be reserved and not made. Or something else may have been mapped over a
+    // part of what is reserved.
+    if private_memory(flags) {
+        let noreserve = held.find_reservation(last).is_some_and(|r| r.flags & ffi::P_NORESERVE != 0);
+        return Some(Extension { backing: remap::Backing::Anonymous, fd: None, noreserve });
+    }
     let entry = held.pt(last).expect("`last` is a mapped page");
     // A private copy grows the file mapping it was copied from.
     let (data, offset_in_data) = entry
         .file_page()
-        .unwrap_or_else(|| (entry.data().expect("a mapped page has a mapping"), entry.offset));
+        .unwrap_or_else(|| (entry.data().expect("a mapped page has a mapping"), entry.offset()));
     let (file_offset, offset_in_data, fd) = (data.file_offset() as u64, offset_in_data as u64, data.fd().cloned());
     let backing = remap::backing(flags, file_offset, offset_in_data);
     if matches!(backing, remap::Backing::File { .. }) && fd.is_none() {
         return None;
     }
-    Some(Extension { backing, fd })
+    Some(Extension { backing, fd, noreserve: false })
 }
 
 /// Map `pages` fresh pages at `at` as the continuation of the range `ext` was
@@ -445,6 +494,22 @@ pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Ex
 /// correctness rule rather than a safety one -- mapping over occupied pages
 /// replaces them, which is wrong and not unsound -- so this is not `unsafe`
 /// since 2026-10-17, when the descriptor half of its contract went.
+/// Whether extending a range by `pages` with `flags` and `ext` fits in the
+/// anonymous-page budget (checked before moving/unmapping existing pages).
+pub(crate) fn extension_would_fit(pages: u64, flags: u32, ext: &Extension) -> bool {
+    match ext.backing {
+        remap::Backing::Anonymous if ext.noreserve => true,
+        remap::Backing::Anonymous => {
+            if !private_memory(flags) || flags & ffi::P_NOACCESS == 0 {
+                pagetable::anonbudget::anon_pages_would_fit(pages)
+            } else {
+                true
+            }
+        }
+        remap::Backing::File { .. } => true,
+    }
+}
+
 pub(crate) fn extend(
     guard: &mut WriteGuard,
     at: u64,
@@ -453,15 +518,15 @@ pub(crate) fn extend(
     ext: &Extension,
 ) -> Result<(), guest_errno::Errno> {
     match ext.backing {
+        remap::Backing::Anonymous if ext.noreserve => guard.map_lazy(at, pages, flags),
         remap::Backing::Anonymous => {
             // Asked first, as `mmap` asks: the budget is what stands between a
-            // guest and the host running out. Only for pages it counts --
-            // `PROT_NONE` anonymous memory is address space and nothing else.
-            // The charge itself is `pt_map_nothing`'s.
-            if flags & ffi::P_NOACCESS == 0 && !pagetable::anonbudget::anon_pages_would_fit(pages) {
+            // guest and the host running out. Shared anonymous mappings are
+            // always backed eagerly (even PROT_NONE) so they count too.
+            if !extension_would_fit(pages, flags, ext) {
                 return Err(guest_errno::Errno::ENOMEM);
             }
-            guard.map_nothing(at, pages, flags)
+            if private_memory(flags) { guard.map_private(at, pages, flags) } else { guard.map_nothing(at, pages, flags) }
         }
         remap::Backing::File { offset } => {
             let fd = ext.fd.as_ref().expect("`extension_of` refuses a file range with no descriptor");
@@ -487,7 +552,7 @@ pub(crate) enum MsyncPage {
     /// Mapped, and a shared file mapping: flush the host page at this address.
     Flush(*mut u8),
     /// Mapped with nothing to flush -- a private or anonymous mapping has no
-    /// file behind it, exactly as on Linux.
+    /// file behind it, exactly as on Linux. Nor has what is reserved.
     Nothing,
 }
 
@@ -496,22 +561,13 @@ pub(crate) enum MsyncPage {
 ///
 pub(crate) fn mmap_msync_page(held: &impl Held, page: u64) -> MsyncPage {
     let Some(entry) = held.pt(page) else {
-        return MsyncPage::Unmapped;
+        return if held.find_reservation(page).is_some() { MsyncPage::Nothing } else { MsyncPage::Unmapped };
     };
     let flushable = entry.flags() & ffi::P_SHARED != 0 && entry.data().is_some_and(|d| d.fd().is_some());
     match entry.host() {
         Some(host) if flushable => MsyncPage::Flush(host),
         _ => MsyncPage::Nothing,
     }
-}
-
-/// Is this page part of a mapping at all? A lazy reservation counts: natively it
-/// would be a `PROT_NONE` VMA.
-///
-/// This is what `madvise` and the `mlock` family ask, and answering it wrongly
-/// is load-bearing.
-pub(crate) fn mmap_page_mapped(held: &impl Held, page: u64) -> bool {
-    held.pt(page).is_some() || held.find_reservation(page).is_some()
 }
 
 // ------------------------------------------------------------ diagnostics

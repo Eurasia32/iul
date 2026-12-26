@@ -206,7 +206,7 @@ struct Stop {
 /// Per extent, in Linux's order: a hole before it (`ENOMEM`, the loop's
 /// `vm_start != tmp`), then the protection its file allows (`EACCES`), then a
 /// seal (`EPERM`, which 7.x asks in `mprotect_fixup`, after the loop's
-/// checks). A reserved page is a `PROT_NONE` VMA and no hole.
+/// checks). What is reserved is a VMA like any other, and no hole.
 fn survey(held: &impl Held, first: u64, pages: u64, prot: c_int) -> Stop {
     let space = held.space();
     let end = first + pages;
@@ -214,10 +214,7 @@ fn survey(held: &impl Held, first: u64, pages: u64, prot: c_int) -> Stop {
     let mut expect = first;
     for x in space.extents(first, pages) {
         if x.start != expect {
-            let hole = space.reserved_until(expect, x.start);
-            if hole != x.start {
-                return Stop { at: hole, refused: Some(Errno::ENOMEM) };
-            }
+            return Stop { at: expect, refused: Some(Errno::ENOMEM) };
         }
         // Under MDWE, an executable result is refused if it is also writable,
         // or if any page of the range was not executable before -- Linux's
@@ -228,20 +225,21 @@ fn survey(held: &impl Held, first: u64, pages: u64, prot: c_int) -> Stop {
         // memfd under F_SEAL_WRITE, and mprotect answers EACCES for a VMA
         // without it. Without this the host's own refusal answered, after the
         // guest's flags had already been changed.
+        //
+        // Nor may a file of a `noexec` mount be mapped first and made
+        // executable after: VM_MAYEXEC, the same way.
+        let fd = x.data().and_then(|d| d.fd());
         let eacces = (prot & P_EXEC != 0
             && (mmflags::deny_write_exec(mm_flags, x.flags, prot as u32)
-                || x.data.fd().is_some_and(|fd| fd.mount().is_some_and(ffi::mount::noexec))))
-            || (prot & P_WRITE != 0
-                && x.data.shared()
-                && x.data.fd().is_some_and(|fd| !mm::shared_may_write(fd)));
+                || fd.is_some_and(|fd| fd.mount().is_some_and(ffi::mount::noexec))))
+            || (prot & P_WRITE != 0 && x.data().is_some_and(|d| !d.may_write()));
         if eacces {
             return Stop { at: x.start, refused: Some(Errno::EACCES) };
         }
         if x.flags & ffi::P_SEALED != 0 {
             return Stop { at: x.start, refused: Some(Errno::EPERM) };
         }
-        expect = x.start + x.pages;
+        expect = x.end();
     }
-    let hole = space.reserved_until(expect, end);
-    Stop { at: hole, refused: (hole != end).then_some(Errno::ENOMEM) }
+    Stop { at: expect, refused: (expect != end).then_some(Errno::ENOMEM) }
 }

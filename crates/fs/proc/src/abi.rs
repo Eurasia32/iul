@@ -41,6 +41,7 @@ use taskview::ffi::{mode_t_, off_t, pid_t_, sdword_t};
 
 type ProcRead = fn(entry: &mut proc_entry, buf: &mut [u8], off: off_t) -> isize;
 type ProcWrite = fn(entry: &mut proc_entry, buf: &[u8], off: off_t) -> isize;
+type ProcLookup = fn(entry: &proc_entry, name: &[u8]) -> Option<proc_entry>;
 type ProcMagic = fn(entry: &mut proc_entry) -> Result<Option<crate::ffi::FdOwned>, std::ffi::c_int>;
 
 /// One open thing in `/proc`: which entry it is, and which pid or descriptor it
@@ -84,6 +85,14 @@ pub struct proc_entry {
     pub name: Option<std::ffi::CString>,
     pub pid: pid_t_,
     pub fd: sdword_t,
+    /// Which task `pid` was when this was opened, for a descriptor: the number
+    /// outlives the task and is handed to another, whose files these are not.
+    /// Linux's inode holds the `struct pid`. `None` for an entry of a walk,
+    /// which is about whoever has the number now.
+    pub task: Option<kernel_pids::TaskRef>,
+    /// The address space an open of `mem`, `maps` or one of their neighbours
+    /// was granted; see [`proc_dir_entry::open`].
+    pub space: Option<crate::pidmem::Pinned>,
 }
 
 impl proc_entry {
@@ -160,6 +169,11 @@ pub struct proc_dir_entry {
     /// so nothing is copied that was not being written anyway.
     pub readdir:
         Option<fn(entry: &mut proc_entry, index: &mut std::ffi::c_ulong) -> Option<proc_entry>>,
+    /// The entry by this name in such a directory, for one that can be asked.
+    /// Without it a name is looked for by listing: an open of
+    /// `/proc/self/fd/1000` listed a thousand descriptors first, and copied
+    /// the whole table for each of them.
+    pub lookup: Option<ProcLookup>,
     pub inode: std::ffi::c_int,
     /// Who may use this entry beyond what its mode says: `0` or a negative
     /// guest errno. Asked on every lookup in a directory and on opening it,
@@ -167,6 +181,11 @@ pub struct proc_dir_entry {
     /// entry itself is not asked, as Linux's `stat` of `/proc/<pid>/maps`
     /// is not.
     pub guard: Option<fn(entry: &proc_entry) -> std::ffi::c_int>,
+    /// What an `open` of this file does before there is a descriptor, `guard`
+    /// included when it has one to ask: `0` or a negative guest errno. For the
+    /// files that are about a process's memory, which are about the memory it
+    /// had when they were opened.
+    pub open: Option<fn(entry: &mut proc_entry) -> std::ffi::c_int>,
     /// The other direction: the task's own thread group may search and list
     /// this directory whoever owns it. Linux's `proc_fd_permission`, for
     /// `fd`, which is root's once the process is not dumpable -- and which a

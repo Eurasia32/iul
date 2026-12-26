@@ -246,6 +246,50 @@ fn t_waitid(h: &mut Harness) {
         unsafe { info.si_status() }
     );
 
+    // The fifth argument, which the man page leaves out: the child's rusage,
+    // as wait4 answers it. Hold the child on a pipe until the WNOHANG sentinel
+    // check completes, then burn at least 40 ms of actual thread CPU time.
+    let mut gate = [0i32; 2];
+    check!(h, unsafe { libc::pipe(gate.as_mut_ptr()) } == 0, "rusage gate pipe");
+    let gate_r = gate[0];
+    let gate_w = gate[1];
+    let pid = spawn(move || {
+        unsafe { libc::close(gate_w) };
+        let mut b = [0u8; 1];
+        let _ = unsafe { libc::read(gate_r, b.as_mut_ptr().cast(), 1) };
+        unsafe { libc::close(gate_r) };
+        let thread_cpu_ns = || -> u64 {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+        };
+        let start = thread_cpu_ns();
+        let mut n = 0u64;
+        while thread_cpu_ns().saturating_sub(start) < 40_000_000 {
+            n = std::hint::black_box(n.wrapping_add(1));
+        }
+        0
+    });
+    unsafe { libc::close(gate_r) };
+    let waitid = |options: i32, ru: *mut libc::rusage| unsafe {
+        let nowhere = std::ptr::null_mut::<libc::siginfo_t>();
+        libc::syscall(libc::SYS_waitid, libc::P_PID, pid, nowhere, options, ru)
+    };
+    let spent = |ru: &libc::rusage| {
+        (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1_000_000 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as i64
+    };
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    ru.ru_utime.tv_sec = 77;
+    let r = waitid(libc::WEXITED | libc::WNOHANG, &mut ru);
+    check!(h, r == 0 && ru.ru_utime.tv_sec == 77, "no child, no rusage: r={r} {}", ru.ru_utime.tv_sec);
+    unsafe { libc::close(gate_w) };
+    let r = waitid(libc::WEXITED | libc::WNOWAIT, &mut ru);
+    check!(h, r == 0 && (20_000..10_000_000).contains(&spent(&ru)), "its CPU time: r={r} {} us", spent(&ru));
+    let r = waitid(libc::WEXITED | libc::WNOWAIT, 8 as *mut libc::rusage);
+    check!(h, r == -1 && sys::errno() == libc::EFAULT, "nowhere to put it: r={r} errno {}", sys::errno());
+    let r = waitid(libc::WEXITED, std::ptr::null_mut());
+    check!(h, r == 0, "and none asked for: r={r} errno {}", sys::errno());
+
     // WNOWAIT leaves the child reapable.
     let pid = spawn(|| 31);
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };

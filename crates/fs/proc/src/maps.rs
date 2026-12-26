@@ -109,7 +109,9 @@ pub(crate) fn write_region(out: &mut String, r: &crate::pidmem::Region) {
         for _ in width..NAME_COLUMN {
             out.push(' ');
         }
-        out.push_str(path);
+        // A newline is `\012`, as `seq_path` writes it: whoever names a file
+        // that somebody maps would otherwise write lines of this one.
+        out.push_str(&path.replace('\n', "\\012"));
     }
     out.push('\n');
 }

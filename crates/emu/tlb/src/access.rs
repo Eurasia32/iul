@@ -233,6 +233,44 @@ impl Tlb<'_> {
         true
     }
 
+    /// A host pointer to read `addr` through without resolving a fault or
+    /// upgrading `mem->lock`.
+    fn read_ptr_nofault(self, addr: u64) -> Option<*mut u8> {
+        if let Some(p) = self.cached(addr, false) {
+            return Some(p);
+        }
+        // SAFETY: `new`'s contract; `translate_read_nofault` only reads the
+        // page table under the caller's already-held read lock.
+        let p = unsafe { (crate::translator().translate_read_nofault)((*self.raw()).mmu, addr) };
+        (!p.is_null()).then(|| p.cast())
+    }
+
+    /// `N` bytes of guest memory without resolving faults or upgrading
+    /// `mem->lock`. Used by the block compiler while holding `asbestos.cache()`.
+    #[inline]
+    pub fn read_array_nofault<const N: usize>(self, addr: u64) -> Option<[u8; N]> {
+        assert!(N <= PAGE_SIZE as usize, "an access of more than a page");
+        if first_part(addr) >= N {
+            let p = self.read_ptr_nofault(addr)?;
+            // SAFETY: a translated host address with `N` bytes left in its page.
+            return Some(unsafe { p.cast::<[u8; N]>().read_unaligned() });
+        }
+        let mut out = [0u8; N];
+        let (head, tail) = out.split_at_mut(first_part(addr).min(N));
+        let a = self.read_ptr_nofault(addr)?;
+        let b = if tail.is_empty() {
+            a
+        } else {
+            self.read_ptr_nofault(page_base(addr) + PAGE_SIZE)?
+        };
+        // SAFETY: translated host addresses with `head` / `tail` bytes in each page.
+        unsafe {
+            head.copy_from_slice(std::slice::from_raw_parts(a, head.len()));
+            tail.copy_from_slice(std::slice::from_raw_parts(b, tail.len()));
+        }
+        Some(out)
+    }
+
     /// `N` bytes of guest memory, or `None` on a fault.
     ///
     /// [`Tlb::read`] with the size a constant: one unaligned load when the
@@ -448,9 +486,9 @@ impl Tlb<'_> {
     /// lock-free algorithm built on `LDXP`/`STXP` — libpas's versioned fields
     /// reach it through `__atomic_compare_exchange_16`'s out-of-line fallback.
     ///
-    /// `size` 2 is a 32-bit pair, which is **one 64-bit compare-exchange** and
-    /// needs no 128-bit primitive and no alignment rule beyond the hardware's
-    /// own; 3 is a 64-bit pair, which needs both.
+    /// `size` 2 is a 32-bit pair (a 64-bit compare-exchange, falling back to
+    /// `unaligned_granule_cas` when unaligned inside a 16-byte granule); 3 is a
+    /// 64-bit pair, which always requires 16-byte alignment and a 128-bit CAS.
     fn stxp_cas(self, addr: u64, exp: [u64; 2], new: [u64; 2], size: u32) -> Option<bool> {
         match size {
             2 => {
@@ -500,7 +538,7 @@ const ATOMIC_GRANULE: u64 = 16;
 
 /// May an atomic of `size` bytes at `addr` be done as one operation?
 fn atomic_aligned(addr: u64, size: usize) -> bool {
-    addr / ATOMIC_GRANULE == (addr + size as u64 - 1) / ATOMIC_GRANULE
+    size > 0 && (addr & (ATOMIC_GRANULE - 1)) + size as u64 <= ATOMIC_GRANULE
 }
 
 /// Compute the new value for an RMW operation at width `1 << size`.
