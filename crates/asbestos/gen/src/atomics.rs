@@ -85,6 +85,10 @@ pub(super) fn casp(g: &mut Gen, insn: u32, wide: bool) -> c_int {
     let rs = (insn >> 16) & 0x1f;
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
+    // A pair begins at an even register.
+    if (rs | rt) & 1 != 0 {
+        return g.undefined();
+    }
 
     g.address(rn);
     if release != 0 {
@@ -169,6 +173,10 @@ pub(super) fn exclusive(g: &mut Gen, insn: u32) -> c_int {
     }
 
     if o2 == 1 {
+        // `CAS`'s place, without what makes it one: unallocated.
+        if o1 == 1 {
+            return g.undefined();
+        }
         // `LDAR`/`STLR`: ordered but not exclusive, so no `Rs` and no result.
         if l != 0 {
             plain(g, size, 1, rn, rt, 0);
