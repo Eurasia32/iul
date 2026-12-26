@@ -202,8 +202,18 @@ pub fn realfs_xattr(mount: &ffi::mount,
     follow_links: bool,
 ) -> isize {
     {
-        let is_set = matches!(call, ffi::XattrCall::Set { .. });
-        if !is_set && root(mount).is_ok_and(|root| has_none(root, at_path(path), follow_links)) {
+        // `user.*` get/remove require file read/write permission, so keep those
+        // on the `openat` path; `listxattr` and non-`user.*` lookups (notably
+        // `security.capability` on every `chown`/`killpriv`) can shortcut on
+        // `EF_NO_XATTRS` without opening the file.
+        let skip_open = match call {
+            ffi::XattrCall::List { .. } => true,
+            ffi::XattrCall::Get { name, .. } | ffi::XattrCall::Remove { name } => {
+                !name.to_bytes().starts_with(b"user.")
+            }
+            ffi::XattrCall::Set { .. } => false,
+        };
+        if skip_open && root(mount).is_ok_and(|root| has_none(root, at_path(path), follow_links)) {
             return if matches!(call, ffi::XattrCall::List { .. }) { 0 } else { xattrabi::ENODATA as isize };
         }
         // O_RDONLY: none of the four writes the file's contents, and asking for

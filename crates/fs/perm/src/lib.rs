@@ -92,11 +92,10 @@ pub fn mode_after_write(stat: &ffi::statbuf) -> Option<u32> {
 }
 
 /// The mode a change of owner by this caller leaves `stat` with, or `None` if it has no
-/// set-id bit to lose: `kernel_creds::mode_after_chown`, evaluated against the resulting
-/// group (`to.gid.unwrap_or(stat.gid)`).
+/// set-id bit to lose: `kernel_creds::Creds::mode_after_chown_to`, using the original
+/// `stat.gid` for the initial drop decision and `to.gid` for the resulting-group check.
 pub fn mode_after_chown(stat: &ffi::statbuf, to: ffi::Owner) -> Option<u32> {
-    let gid = to.gid.unwrap_or(stat.gid);
-    with_current_creds(|c| c.mode_after_chown(gid, stat.mode))
+    with_current_creds(|c| c.mode_after_chown_to(stat.gid, to.gid, stat.mode))
         .unwrap_or_else(|| kernel_creds::mode_after_chown(stat.mode, true, true))
 }
 

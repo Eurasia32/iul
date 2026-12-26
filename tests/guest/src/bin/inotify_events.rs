@@ -462,16 +462,21 @@ fn t_who_hears_what(h: &mut Harness, dir: &str) {
 
     let attrib: &[Heard] = &[(".", IN_ATTRIB, "f"), ("f", IN_ATTRIB, "")];
     case("chmod", &[".", "f"], &|| { sys::chmod(&p("f"), 0o600); }, attrib);
-    let chown = |uid: u32, gid: u32| { unsafe { libc::chown(c("f").as_ptr(), uid, gid) }; };
-    case("chown", &[".", "f"], &|| chown(0, u32::MAX), attrib);
+    let chown = |uid: u32, gid: u32| -> i32 { unsafe { libc::chown(c("f").as_ptr(), uid, gid) } };
+    let chown_rc = std::cell::RefCell::new(Vec::new());
+    case("chown", &[".", "f"], &|| { chown_rc.borrow_mut().push(("chown", chown(0, u32::MAX))); }, attrib);
     // Of nobody it changes the change time alone, which nobody hears of. Unless the mode
     // loses its set-id bits.
-    case("chown(-1, -1)", &[".", "f"], &|| chown(u32::MAX, u32::MAX), &[]);
+    case("chown(-1, -1)", &[".", "f"], &|| {
+        chown_rc.borrow_mut().push(("chown(-1, -1)", chown(u32::MAX, u32::MAX)));
+    }, &[]);
     case("fchown(-1, -1)", &[".", "f"], &|| with_fd("f", libc::O_RDONLY, &|fd| {
-        unsafe { libc::fchown(fd, u32::MAX, u32::MAX) };
+        chown_rc.borrow_mut().push(("fchown(-1, -1)", unsafe { libc::fchown(fd, u32::MAX, u32::MAX) }));
     }), &[]);
-    case("chmod(04755), chown(-1, -1)", &[".", "f"], &|| { sys::chmod(&p("f"), 0o4755); chown(u32::MAX, u32::MAX); },
-         &[(".", IN_ATTRIB, "f"), ("f", IN_ATTRIB, ""), (".", IN_ATTRIB, "f"), ("f", IN_ATTRIB, "")]);
+    case("chmod(04755), chown(-1, -1)", &[".", "f"], &|| {
+        sys::chmod(&p("f"), 0o4755);
+        chown_rc.borrow_mut().push(("chmod(04755) + chown(-1, -1)", chown(u32::MAX, u32::MAX)));
+    }, &[(".", IN_ATTRIB, "f"), ("f", IN_ATTRIB, ""), (".", IN_ATTRIB, "f"), ("f", IN_ATTRIB, "")]);
     case("chmod of a directory", &[".", "d"], &|| { sys::chmod(&p("d"), 0o700); },
          &[(".", IN_ATTRIB | DIR, "d"), ("d", IN_ATTRIB | DIR, "")]);
     case("utimensat", &[".", "f"], &|| { unsafe { libc::utimensat(libc::AT_FDCWD, c("f").as_ptr(), std::ptr::null(), 0) }; }, attrib);
@@ -543,6 +548,9 @@ fn t_who_hears_what(h: &mut Harness, dir: &str) {
     }, &[("f", IN_ATTRIB, ""), ("f", IN_DELETE_SELF, ""), ("f", IN_IGNORED, "")]);
     let other = other.into_inner();
     check!(h, other.len() == 1 && other[0].mask == IN_IGNORED, "the one that asked for writes only: {other:?}");
+    for (name, r) in chown_rc.into_inner() {
+        check!(h, r == 0, "{name} succeeded: {r}");
+    }
     let _ = std::fs::remove_dir_all(&top);
 
     // The root directory is a directory. Its watch was kept under one spelling

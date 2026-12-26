@@ -30,6 +30,7 @@ const S_IXGRP: u32 = 0o0010;
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
 
 /// May this caller make this change to this node?
 ///
@@ -84,12 +85,12 @@ fn without_set_id(mode: u32, may_set_gid: bool) -> Option<u32> {
 }
 
 /// The mode a node must be reduced to after its ownership changes, or `None`
-/// if nothing has to change: `chown_common`, of anything but a directory.
+/// if nothing has to change: `chown_common`, of anything but a directory or symlink.
 ///
 /// `in_group` is of the group the file had. Until 2026-12-26 it was not asked, and the
 /// owner of an `02644` file of a group they are not in kept the bit through a `chown`.
 pub fn mode_after_chown(mode: u32, fsetid: bool, in_group: bool) -> Option<u32> {
-    if mode & S_IFMT == S_IFDIR {
+    if matches!(mode & S_IFMT, S_IFDIR | S_IFLNK) {
         return None;
     }
     without_set_id(mode, fsetid || in_group)

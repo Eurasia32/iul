@@ -471,7 +471,7 @@ pub fn realfs_setattr(mount: &ffi::mount,
         ffi::Attr::Owner(to) => {
             if let Some(mode) = to.mode {
                 let err = status(chmod_result(mode.into(), |m| {
-                    rx(fs::chmodat(root, at_path(path), m, AtFlags::empty()))
+                    rx(fs::chmodat(root, at_path(path), m, NOFOLLOW))
                 }));
                 if err < 0 {
                     return err;
