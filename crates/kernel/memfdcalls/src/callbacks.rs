@@ -59,11 +59,10 @@ pub(super) fn memfd_write(fd: &ffi::fd, buf: &[u8]) -> isize {
         return isize_::EBADF;
     };
     let _turn = open.turn();
-    // At the end under O_APPEND, serialized across all descriptions of this
-    // memfd so concurrent appenders never overwrite each other.
-    let appending = fd.flags() & ffi::O_APPEND_ != 0;
-    let _append = appending.then(|| open.file.append_lock.lock().unwrap_or_else(|e| e.into_inner()));
-    let at = if appending {
+    // Serialize writes against O_APPEND so EOF lookup and write are atomic
+    // across all descriptions of this memfd.
+    let _append = open.file.append_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let at = if fd.flags() & ffi::O_APPEND_ != 0 {
         match size_of(fd) {
             Ok(size) => size,
             Err(_) => return isize_::EIO,
@@ -71,7 +70,7 @@ pub(super) fn memfd_write(fd: &ffi::fd, buf: &[u8]) -> isize {
     } else {
         fd.offset()
     };
-    let n = memfd_pwrite(fd, buf, at);
+    let n = pwrite_locked(fd, buf, at);
     if n > 0 {
         fd.set_offset(at + n as i64);
     }
@@ -79,6 +78,19 @@ pub(super) fn memfd_write(fd: &ffi::fd, buf: &[u8]) -> isize {
 }
 
 pub(super) fn memfd_pwrite(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
+    let _append = state(fd).map(|m| m.append_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let at = if fd.flags() & ffi::O_APPEND_ != 0 {
+        match size_of(fd) {
+            Ok(size) => size,
+            Err(_) => return isize_::EIO,
+        }
+    } else {
+        off
+    };
+    pwrite_locked(fd, buf, at)
+}
+
+fn pwrite_locked(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
     if !allows(fd, true) {
         return isize_::EBADF;
     }

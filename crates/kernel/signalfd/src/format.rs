@@ -63,6 +63,7 @@ pub(crate) const SIGBUS: i32 = 7;
 pub(crate) const SIGFPE: i32 = 8;
 pub(crate) const SIGSEGV: i32 = 11;
 pub(crate) const SIGCHLD: i32 = 17;
+pub(crate) const SI_SIGIO: i32 = -5;
 pub(crate) const SI_TIMER: i32 = -2;
 /// The codes above 0 and below this describe an event. This one is the
 /// kernel's word for "sent by nobody", and has a sender's layout.
@@ -145,6 +146,9 @@ pub fn describe(info: &[u8]) -> Record {
             int_: i32_at(info, TIMER_VALUE),
             ..head
         },
+        // `SI_SIGIO` uses Linux's `_sigpoll` layout (`si_band`, `si_fd`), not
+        // `_rt` (`si_pid`, `si_uid`, `si_value`), so do not read sigval from it.
+        (_, SI_SIGIO) => head,
         (_, ..=-1) => Record { ptr: u64_at(info, RT_VALUE), int_: i32_at(info, RT_VALUE), ..sent },
         _ => sent,
     }

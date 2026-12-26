@@ -82,8 +82,25 @@ fn across_an_exec(h: &mut Harness, prog: &str, set_id: bool) {
     let (go, ready, done) = (pipe(), pipe(), pipe());
     let pid = unsafe { libc::fork() };
     if pid == 0 {
+        unsafe {
+            libc::close(go[1]);
+            libc::close(ready[0]);
+            libc::close(done[1]);
+        }
         wait_byte(go[0]);
         exec(prog, ready[1], done[0]);
+    }
+    unsafe {
+        libc::close(go[0]);
+        libc::close(ready[1]);
+        libc::close(done[0]);
+    }
+    check!(h, pid > 0, "forked child: {pid}");
+    if pid <= 0 {
+        for fd in [go[1], ready[0], done[1]] {
+            unsafe { libc::close(fd) };
+        }
+        return;
     }
     let mem = open(&format!("/proc/{pid}/mem"), libc::O_RDWR);
     // Not `auxv`, which Linux keeps a copy of beside the space and goes on
@@ -98,7 +115,27 @@ fn across_an_exec(h: &mut Harness, prog: &str, set_id: bool) {
 
     send_byte(go[1]);
     let mut at = [0u8; 8];
-    unsafe { libc::read(ready[0], at.as_mut_ptr().cast(), 8) };
+    let mut got = 0usize;
+    while got < 8 {
+        let n = unsafe { libc::read(ready[0], at[got..].as_mut_ptr().cast(), 8 - got) };
+        if n > 0 {
+            got += n as usize;
+        } else if n < 0 && errno() == libc::EINTR {
+            continue;
+        } else {
+            break;
+        }
+    }
+    check!(h, got == 8, "child sent ready address: {got}/8 bytes");
+    if got != 8 {
+        send_byte(done[1]);
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+        for fd in [mem, go[1], ready[0], done[1]].into_iter().chain(others.into_iter().map(|(_, fd)| fd)) {
+            unsafe { libc::close(fd) };
+        }
+        return;
+    }
     let at = u64::from_le_bytes(at);
     let after = peek(mem, at).0;
     check!(h, after == 0, "a read of the new image through the old descriptor: {after}");
@@ -126,7 +163,7 @@ fn across_an_exec(h: &mut Harness, prog: &str, set_id: bool) {
     let n = unsafe { libc::read(stat, b.as_mut_ptr().cast(), b.len()) };
     check!(h, n == -1 && errno() == libc::ESRCH, "stat of a process that has gone since the open: {n}");
 
-    for fd in [mem, again, stat].into_iter().chain(others.into_iter().map(|(_, fd)| fd)).chain([go, ready, done].concat()) {
+    for fd in [mem, again, stat, go[1], ready[0], done[1]].into_iter().chain(others.into_iter().map(|(_, fd)| fd)) {
         unsafe { libc::close(fd) };
     }
 }
@@ -139,13 +176,45 @@ fn during_an_exec(h: &mut Harness, prog: &str, rounds: u32) {
         let (ready, done) = (pipe(), pipe());
         let pid = unsafe { libc::fork() };
         if pid == 0 {
+            unsafe {
+                libc::close(ready[0]);
+                libc::close(done[1]);
+            }
             exec(prog, ready[1], done[0]);
+        }
+        unsafe {
+            libc::close(ready[1]);
+            libc::close(done[0]);
+        }
+        check!(h, pid > 0, "forked exec racer: {pid}");
+        if pid <= 0 {
+            for fd in [ready[0], done[1]] {
+                unsafe { libc::close(fd) };
+            }
+            continue;
         }
         let path = cpath(&format!("/proc/{pid}/mem"));
         unsafe { libc::fcntl(ready[0], libc::F_SETFL, libc::O_NONBLOCK) };
         let mut at = [0u8; 8];
+        let mut got = 0usize;
         let mut held = Vec::new();
-        while unsafe { libc::read(ready[0], at.as_mut_ptr().cast(), 8) } != 8 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut eof = false;
+        while got < 8 && std::time::Instant::now() < deadline {
+            let n = unsafe { libc::read(ready[0], at[got..].as_mut_ptr().cast(), 8 - got) };
+            if n > 0 {
+                got += n as usize;
+                continue;
+            }
+            if n == 0 {
+                eof = true;
+                break;
+            }
+            let e = errno();
+            if e != libc::EAGAIN && e != libc::EINTR {
+                eof = true;
+                break;
+            }
             let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
             if fd >= 0 {
                 opened += 1;
@@ -155,13 +224,20 @@ fn during_an_exec(h: &mut Harness, prog: &str, rounds: u32) {
                 }
             }
         }
+        check!(h, got == 8 && !eof, "exec racer received ready address: {got}/8");
         for fd in held {
-            seen += u32::from(peek(fd, u64::from_le_bytes(at)).0 > 0);
+            if got == 8 {
+                seen += u32::from(peek(fd, u64::from_le_bytes(at)).0 > 0);
+            }
             unsafe { libc::close(fd) };
         }
-        send_byte(done[1]);
+        if got != 8 {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        } else {
+            send_byte(done[1]);
+        }
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-        for fd in [ready, done].concat() {
+        for fd in [ready[0], done[1]] {
             unsafe { libc::close(fd) };
         }
     }

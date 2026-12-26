@@ -405,15 +405,25 @@ fn t_flock_waiters_sleep(h: &mut Harness, dir: &str) {
             pid
         })
         .collect();
+    check!(h, waiters.iter().all(|&p| p > 0), "forked waiters: {waiters:?}");
     std::thread::sleep(std::time::Duration::from_millis(600));
     check!(h, unsafe { libc::flock(fd, libc::LOCK_UN) } == 0, "giving it up");
     for pid in waiters {
+        if pid <= 0 {
+            continue;
+        }
         let (mut st, mut ru) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
-        unsafe { libc::wait4(pid, &mut st, 0, &mut ru) };
+        let w = loop {
+            let r = unsafe { libc::wait4(pid, &mut st, 0, &mut ru) };
+            if r < 0 && guest_tests::sys::errno() == libc::EINTR {
+                continue;
+            }
+            break r;
+        };
         let ms = |t: libc::timeval| t.tv_sec as i64 * 1000 + t.tv_usec as i64 / 1000;
         let cpu = ms(ru.ru_utime) + ms(ru.ru_stime);
-        check!(h, st == 0, "each waiter gets it in turn: status {st:#x}");
-        check!(h, cpu < 100, "and used {cpu} ms of processor over 600 ms of waiting");
+        check!(h, w == pid && st == 0, "each waiter gets it in turn: wait4={w} status={st:#x}");
+        check!(h, w == pid && cpu < 100, "and used {cpu} ms of processor over 600 ms of waiting");
     }
     sys::close(fd);
     unsafe { libc::unlink(cstr(&path).as_ptr()) };

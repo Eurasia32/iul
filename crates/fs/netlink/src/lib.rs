@@ -286,7 +286,11 @@ pub fn link_get(ifaces: &[Iface], req: &Request) -> Result<Vec<u8>, i32> {
         ifaces.iter().find(|i| i.index == index as u32)
     } else {
         let attrs = attrs(&req.body, IFINFOMSG_LEN);
-        let (_, name) = attrs.iter().find(|(k, _)| matches!(*k, IFLA_IFNAME | IFLA_ALT_IFNAME)).ok_or(22)?;
+        let (_, name) = attrs
+            .iter()
+            .find(|(k, _)| *k == IFLA_IFNAME)
+            .or_else(|| attrs.iter().find(|(k, _)| *k == IFLA_ALT_IFNAME))
+            .ok_or(22)?;
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         ifaces.iter().find(|i| i.name.as_bytes() == &name[..end])
     };

@@ -139,8 +139,15 @@ count={count} n={n} errno={e}");
         let r = libc::process_vm_readv(me, &ours, 1, &theirs, 1, 0);
         check!(h, r == 2 * 4096 - 100, "readv from it: {r}");
         check!(h, whole[7..7 + 2 * 4096 - 100].iter().all(|&b| b == 0x11), "with what was there");
+        whole.fill(0x33);
         let r = libc::process_vm_readv(me, &theirs, 1, &ours, 1, 0);
         check!(h, r == 2 * 4096 - 100, "readv into it: {r}");
+        check!(
+            h,
+            std::slice::from_raw_parts(hole.add(100), 2 * 4096 - 100).iter().all(|&b| b == 0x33)
+                && *hole.add(99) == 0x11,
+            "with the reverse bytes copied"
+        );
         whole.fill(0x22);
         let r = libc::process_vm_writev(me, &ours, 1, &theirs, 1, 0);
         check!(h, r == 2 * 4096 - 100, "writev into it: {r}");

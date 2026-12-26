@@ -315,7 +315,8 @@ fn main() {
         let w = pair[1];
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            unsafe { libc::write(w, b"x".as_ptr().cast(), 1) };
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+            unsafe { libc::write(w, tid.to_le_bytes().as_ptr().cast(), 4) };
             std::thread::sleep(std::time::Duration::from_secs(20));
             unsafe { libc::_exit(3) };
         });
@@ -323,15 +324,16 @@ fn main() {
         unsafe { libc::syscall(libc::SYS_exit, 0) };
     }
     unsafe { libc::close(pair[1]) };
-    let mut b = [0u8; 1];
-    let n = unsafe { libc::read(pair[0], b.as_mut_ptr().cast(), 1) };
+    let mut b = [0u8; 4];
+    let n = unsafe { libc::read(pair[0], b.as_mut_ptr().cast(), 4) };
     unsafe { libc::close(pair[0]) };
-    check!(h, n == 1, "its second thread is running: {n}");
+    let worker_tid = i32::from_le_bytes(b);
+    check!(h, n == 4 && worker_tid > 0, "its second thread is running: n={n} tid={worker_tid}");
     let r = unsafe { libc::kill(headless, libc::SIGTERM) };
     let e = errno();
     check!(h, r == 0, "kill(SIGTERM): r={r} errno={e}");
-    if r != 0 {
-        unsafe { libc::syscall(libc::SYS_tkill, headless + 1, libc::SIGKILL) };
+    if r != 0 && n == 4 && worker_tid > 0 {
+        unsafe { libc::syscall(libc::SYS_tgkill, headless, worker_tid, libc::SIGKILL) };
     }
     let mut st = 0;
     unsafe { libc::waitpid(headless, &mut st, 0) };

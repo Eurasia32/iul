@@ -223,16 +223,20 @@ fn main() {
     let fifo = c"/tmp/signal_interrupt_fifo";
     unsafe { libc::unlink(fifo.as_ptr()) };
     check!(h, unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } == 0, "a fifo: errno {}", errno());
-    // The other end, from another thread. It finds nobody waiting if the open
-    // under test has ended by then, and gives up a second later.
-    let other_end = |signal: Option<i32>| {
+    // The other end, from another thread. Wait until the reader is about to
+    // call `open`, then keep retrying until the reader finishes (bounded by a
+    // generous deadline) so a slow reader can never outlive the writer and hang.
+    let other_end = |signal: Option<i32>, done: std::sync::Arc<std::sync::atomic::AtomicBool>| {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
             if let Some(sig) = signal {
                 unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, sig) };
                 std::thread::sleep(Duration::from_millis(200));
             }
-            for _ in 0..50 {
+            for _ in 0..250 {
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
                 let fd = unsafe { libc::open(fifo.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
                 if fd >= 0 {
                     std::thread::sleep(Duration::from_millis(50));
@@ -240,6 +244,14 @@ fn main() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));
+            }
+            // If the reader is still blocked despite retries, wake it with a
+            // blocking open would still pair, or fail visibly via SIGKILL/alarm.
+            if !done.load(Ordering::Acquire) {
+                let fd = unsafe { libc::open(fifo.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
             }
         })
     };
@@ -251,20 +263,26 @@ fn main() {
     };
     install(libc::SIGUSR1, false);
     RAN.store(0, Ordering::SeqCst);
-    let t = other_end(Some(libc::SIGUSR1));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = other_end(Some(libc::SIGUSR1), done.clone());
     let (fd, e) = open();
+    done.store(true, Ordering::Release);
     t.join().ok();
     check!(h, fd == -1 && e == libc::EINTR && RAN.load(Ordering::SeqCst) == 1,
         "a caught signal ends it: fd={fd} errno={e}");
     install(libc::SIGUSR1, true);
     RAN.store(0, Ordering::SeqCst);
-    let t = other_end(Some(libc::SIGUSR1));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = other_end(Some(libc::SIGUSR1), done.clone());
     let (fd, e) = open();
+    done.store(true, Ordering::Release);
     t.join().ok();
     check!(h, fd >= 0 && RAN.load(Ordering::SeqCst) == 1,
         "with SA_RESTART it goes on: fd={fd} errno={e} handler {}", RAN.load(Ordering::SeqCst));
-    let t = other_end(Some(libc::SIGUSR2));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = other_end(Some(libc::SIGUSR2), done.clone());
     let (fd, e) = open();
+    done.store(true, Ordering::Release);
     t.join().ok();
     check!(h, fd >= 0, "an ignored one does nothing: fd={fd} errno={e}");
     // A stop runs no handler.
@@ -281,7 +299,8 @@ fn main() {
         libc::kill(child, libc::SIGCONT);
         libc::usleep(80_000);
     }
-    other_end(None).join().ok();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    other_end(None, done).join().ok();
     unsafe { libc::waitpid(child, &mut st, 0) };
     check!(h, libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "nor does a stop: status={st:#x}");
     unsafe { libc::unlink(fifo.as_ptr()) };

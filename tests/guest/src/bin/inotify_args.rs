@@ -73,8 +73,22 @@ fn main() -> std::process::ExitCode {
         }
     }
     let mut st = 0;
-    unsafe { libc::waitpid(pid, &mut st, 0) };
-    check!(h, st == 0, "a watch on a directory of mode 0311, as somebody else, is EACCES: {st:#x}");
+    let w = if pid > 0 {
+        loop {
+            let r = unsafe { libc::waitpid(pid, &mut st, 0) };
+            if r < 0 && guest_tests::sys::errno() == libc::EINTR {
+                continue;
+            }
+            break r;
+        }
+    } else {
+        -1
+    };
+    check!(
+        h,
+        pid > 0 && w == pid && libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+        "a watch on a directory of mode 0311, as somebody else, is EACCES: pid={pid} wait={w} st={st:#x}"
+    );
     unsafe { libc::rmdir(unreadable.as_ptr()) };
 
     // Not an inotify descriptor at all.

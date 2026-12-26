@@ -247,9 +247,17 @@ fn t_waitid(h: &mut Harness) {
     );
 
     // The fifth argument, which the man page leaves out: the child's rusage,
-    // as wait4 answers it. Burn at least 40 ms of actual thread CPU time so a
-    // busy host cannot preempt the child below the assertion floor.
-    let pid = spawn(|| {
+    // as wait4 answers it. Hold the child on a pipe until the WNOHANG sentinel
+    // check completes, then burn at least 40 ms of actual thread CPU time.
+    let mut gate = [0i32; 2];
+    check!(h, unsafe { libc::pipe(gate.as_mut_ptr()) } == 0, "rusage gate pipe");
+    let gate_r = gate[0];
+    let gate_w = gate[1];
+    let pid = spawn(move || {
+        unsafe { libc::close(gate_w) };
+        let mut b = [0u8; 1];
+        let _ = unsafe { libc::read(gate_r, b.as_mut_ptr().cast(), 1) };
+        unsafe { libc::close(gate_r) };
         let thread_cpu_ns = || -> u64 {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
@@ -262,6 +270,7 @@ fn t_waitid(h: &mut Harness) {
         }
         0
     });
+    unsafe { libc::close(gate_r) };
     let waitid = |options: i32, ru: *mut libc::rusage| unsafe {
         let nowhere = std::ptr::null_mut::<libc::siginfo_t>();
         libc::syscall(libc::SYS_waitid, libc::P_PID, pid, nowhere, options, ru)
@@ -273,6 +282,7 @@ fn t_waitid(h: &mut Harness) {
     ru.ru_utime.tv_sec = 77;
     let r = waitid(libc::WEXITED | libc::WNOHANG, &mut ru);
     check!(h, r == 0 && ru.ru_utime.tv_sec == 77, "no child, no rusage: r={r} {}", ru.ru_utime.tv_sec);
+    unsafe { libc::close(gate_w) };
     let r = waitid(libc::WEXITED | libc::WNOWAIT, &mut ru);
     check!(h, r == 0 && (20_000..10_000_000).contains(&spent(&ru)), "its CPU time: r={r} {} us", spent(&ru));
     let r = waitid(libc::WEXITED | libc::WNOWAIT, 8 as *mut libc::rusage);

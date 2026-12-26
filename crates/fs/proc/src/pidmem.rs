@@ -242,13 +242,29 @@ fn proctitle(space: &Space, argv: (u64, u64), env: (u64, u64)) -> Option<Vec<u8>
     if end <= start || mmapcalls::usermem::read_held(&mut space.read(), end - 1, &mut last) != 0 || last[0] == 0 {
         return None;
     }
+    let page = u64::from(ffi::PAGE_SIZE);
     let limit = if env.0 == end { env.1.max(end) } else { end };
-    let mut title = vec![0u8; (limit - start).min(u64::from(ffi::PAGE_SIZE)) as usize];
-    if mmapcalls::usermem::read_held(&mut space.read(), start, &mut title) != 0 {
-        return None;
+    let max_len = (limit - start).min(page) as usize;
+    let mut title = Vec::new();
+    let mut at = start;
+    while title.len() < max_len {
+        let left = max_len - title.len();
+        let in_page = (page - (at & (page - 1))) as usize;
+        let step = left.min(in_page);
+        let prev = title.len();
+        title.resize(prev + step, 0);
+        if mmapcalls::usermem::read_held(&mut space.read(), at, &mut title[prev..]) != 0 {
+            title.truncate(prev);
+            break;
+        }
+        let chunk_len = title_len(&title[prev..]);
+        if chunk_len < step || title[prev + chunk_len - 1] == 0 {
+            title.truncate(prev + chunk_len);
+            return Some(title);
+        }
+        at += step as u64;
     }
-    title.truncate(title_len(&title));
-    Some(title)
+    if title.is_empty() { None } else { Some(title) }
 }
 
 /// A string and its terminator, or all of what has none.

@@ -244,6 +244,7 @@ pub(crate) fn if_inet6_line(name: &str, index: u32, prefix: u8, addr: &[u8]) -> 
     let scope = match netlink::scope_of(libc::AF_INET6 as u8, addr) {
         netlink::RT_SCOPE_HOST => 0x10,
         netlink::RT_SCOPE_LINK => 0x20,
+        _ if addr.len() >= 2 && addr[0] == 0xfe && (addr[1] & 0xc0) == 0xc0 => 0x40,
         _ => 0x00,
     };
     let hex: String = addr.iter().map(|b| format!("{b:02x}")).collect();

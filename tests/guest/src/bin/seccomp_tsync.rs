@@ -45,13 +45,24 @@ fn main() {
     // Each in a process of its own: neither a filter nor the bit comes off.
     let in_child = |f: &dyn Fn() -> bool| {
         let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return -1;
+        }
         if pid == 0 {
             let ok = f();
             unsafe { libc::_exit(i32::from(!ok)) };
         }
         let mut st = 0;
-        unsafe { libc::waitpid(pid, &mut st, 0) };
-        st
+        loop {
+            let r = unsafe { libc::waitpid(pid, &mut st, 0) };
+            if r == pid {
+                return if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { -1 };
+            }
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return -1;
+        }
     };
     let st = in_child(&|| {
         let got = after_tsync(true);

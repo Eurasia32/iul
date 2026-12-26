@@ -151,11 +151,6 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
 
         let mut nwritten = 0i64;
         if nread > 0 {
-            // Once for the copy, as it is one read of the file. Said of each
-            // piece it would come between the writes', and neither be merged.
-            if !std::mem::replace(&mut told, true) {
-                was_read(in_fd, nread);
-            }
             let n = nread as usize;
             nwritten = match c.write_at() {
                 Some(to) => pwrite_at(out_fd, &buf[..n], to),
@@ -176,6 +171,11 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
                     }
                 }
             };
+            // Once for the copy, and only once bytes actually moved: a failing
+            // first write (e.g. EAGAIN on a full pipe) transfers nothing.
+            if nwritten > 0 && !std::mem::replace(&mut told, true) {
+                was_read(in_fd, nwritten);
+            }
         }
 
         // Only an input reading from its own position has anything to give

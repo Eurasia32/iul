@@ -350,12 +350,17 @@ impl std::ops::DerefMut for NewFd {
 
 impl Drop for NewFd {
     fn drop(&mut self) {
-        if let Some(fd) = self.0.take()
-            && !fd.mount.is_null()
-        {
-            // SAFETY: `set_mount` stored a `MountRef::into_raw`, and nothing
-            // else has seen this description.
-            drop(unsafe { fs_mounttable::MountRef::from_raw(fd.mount) });
+        if let Some(fd) = self.0.take() {
+            if fd.holds_write_access
+                && let Some(inode) = fd.inode()
+            {
+                fs_inode::inode_put_write_access(inode);
+            }
+            if !fd.mount.is_null() {
+                // SAFETY: `set_mount` stored a `MountRef::into_raw`, and nothing
+                // else has seen this description.
+                drop(unsafe { fs_mounttable::MountRef::from_raw(fd.mount) });
+            }
         }
     }
 }

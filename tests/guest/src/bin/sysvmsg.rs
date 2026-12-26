@@ -148,18 +148,19 @@ fn main() {
 
     h.group("a receive that cannot store what it took");
     // The message is gone and its room is there, so a sender waiting for that
-    // room goes on. `msgp` is no address.
-    let r = msgsnd(id, 1, b"012345678", 0);
-    check!(h, r.0 == 0 && counts(id) == (10, 2), "the queue is full: {r:?} {:?}", counts(id));
+    // room goes on. `msgp` is no address. Drain the prior 1-byte message first
+    // and fill the queue with one 10-byte message so the EFAULT receive is the
+    // only wakeup source for the blocked sender.
+    let (r, _, _, text) = msgrcv(id, 32, 0, 0);
+    check!(h, r == 1 && text == b"x", "drained previous byte: {r} {text:?}");
+    let r = msgsnd(id, 1, b"0123456789", 0);
+    check!(h, r.0 == 0 && counts(id) == (10, 1), "the queue is full: {r:?} {:?}", counts(id));
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         let (r, _) = msgsnd(id, 5, b"waited", 0);
         unsafe { libc::_exit(if r == 0 { 0 } else { 1 }) };
     }
     unsafe { libc::usleep(200_000) };
-    // The nine bytes, by their place: the first message is the one byte.
-    let (r, _, _, text) = msgrcv(id, 32, 0, 0);
-    check!(h, r == 1 && text == b"x", "one byte of room: {r} {text:?}");
     let r = unsafe { libc::syscall(libc::SYS_msgrcv, id, 8usize, 32usize, 0usize, 0) };
     check!(h, r == -1 && guest_tests::sys::errno() == libc::EFAULT, "EFAULT: {r}");
     let mut st = 0;
