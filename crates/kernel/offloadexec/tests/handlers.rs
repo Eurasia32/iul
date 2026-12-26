@@ -185,6 +185,41 @@ fn a_signal_ends_a_process_whose_output_nobody_reads() {
     assert_eq!(process.status(), Some(SIGQUIT));
 }
 
+/// Nor does the thread that carries the output stay behind in a terminal whose other end
+/// has stopped reading: one was lost with each such process until 2026-12-26.
+#[test]
+fn the_output_thread_lets_go_of_a_terminal_nobody_reads() {
+    let _serial = serial();
+    handlers();
+    FLOOD.store(16384, Ordering::SeqCst);
+    let (send, opened) = std::sync::mpsc::channel();
+    let process = exec(&["floods"], move || {
+        let master = fs_tty::pty::open_master().unwrap();
+        let slave = master.tty().other().unwrap();
+        slave.lock().locked = false;
+        let device = &fs_ttydev::TTY_DEV;
+        let mut fd = fs_fdobj::NewFd::new(device.fd);
+        fd.set_flags(ffi::O_RDWR_ | ffi::O_NOCTTY_);
+        assert_eq!((device.open.unwrap())(fs_tty::tty::PTY_SLAVE_MAJOR, slave.num, &mut fd), 0);
+        let fd = fd.into_owned();
+        (0..3).for_each(|_| install(&fd));
+        send.send((fd.downgrade(), master)).unwrap();
+    });
+    // The other end stays open for as long as this test has it.
+    let (open, _master) = opened.recv().unwrap();
+    wait_until_held();
+    assert_eq!(process.status_within(Duration::from_millis(300)), None, "it waits for the reader");
+    process.kill(SIGKILL);
+    assert_eq!(process.status(), Some(SIGKILL));
+    for _ in 0..500 {
+        if open.strong_count() == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(open.strong_count(), 0);
+}
+
 #[test]
 fn a_handler_that_runs_on_does_not_stop_the_others() {
     let _serial = serial();
