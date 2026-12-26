@@ -592,6 +592,8 @@ dependencies = [
  "fs-inode",
  "fs-mounttable",
  "fs-netlink",
+ "fs-poll",
+ "fs-pollset",
  "fs-sockaddr",
  "fs-sockrestart",
  "fs-unixname",
@@ -612,6 +614,7 @@ dependencies = [
  "rwabi",
  "sockabi",
  "util-errno",
+ "util-hostsig",
  "util-logchan",
  "util-strace",
  "util-timeabi",
@@ -2131,6 +2134,7 @@ dependencies = [
  "kernel-usercopy",
  "util-guestlock",
  "util-strace",
+ "util-timeabi",
 ]
 
 [[package]]
@@ -2251,8 +2255,8 @@ dependencies = [
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
- "rustix",
  "util-errno",
+ "util-hostsig",
  "util-strace",
  "util-timeabi",
  "util-timer",

@@ -19,6 +19,14 @@
 //!   [`free`] waits for a callback in flight, which is what makes closing safe
 //!   rather than usually safe.
 //!
+//! - **An expiry at a time.** A periodic timer's deadline moved on by one
+//!   interval per pass, and each pass was a callback. An interval shorter than
+//!   that never caught up -- 100 ns was a whole processor and a fifth of the
+//!   expirations it owed -- and one that had been left behind, by a suspended
+//!   app or a loaded machine, was replayed: an hour at 10 ms was 360,000
+//!   callbacks. What went by is counted once now, and [`Expire::expired`] is
+//!   told how many. Fixed 2026-12-25.
+//!
 //! # What a caller must still know
 //!
 //! [`Expire::expired`] runs on the service thread, not on the guest thread that
@@ -87,6 +95,13 @@ impl Timespec {
         }
         Timespec { sec, nsec }
     }
+    fn nanos(self) -> i128 {
+        i128::from(self.sec) * 1_000_000_000 + i128::from(self.nsec)
+    }
+    fn of_nanos(ns: i128) -> Timespec {
+        let sec = ns.div_euclid(1_000_000_000).clamp(i64::MIN.into(), i64::MAX.into());
+        Timespec { sec: sec as i64, nsec: ns.rem_euclid(1_000_000_000) as i64 }
+    }
     fn as_duration(self) -> std::time::Duration {
         if !self.is_positive() {
             return std::time::Duration::ZERO;
@@ -111,10 +126,44 @@ pub struct Spec {
 /// the type system declining to ask. Here it is asked once.
 pub trait Expire: Send + Sync {
     /// Runs on the service thread with no lock of this module held.
-    fn expired(&self);
+    ///
+    /// `count` expirations, at least one. More than one is a periodic timer
+    /// whose interval went by several times since it was last served.
+    fn expired(&self, count: u64);
 }
 
-type DueTimer = (u64, Arc<dyn Expire>);
+/// A timer that has expired: its id, the arming that did, and how often.
+struct DueTimer {
+    id: u64,
+    armed: u64,
+    count: u64,
+    target: Arc<dyn Expire>,
+}
+
+/// The least time between two servings of one periodic timer.
+///
+/// Every expiration is counted however long its serving waits, so this costs a
+/// timer with a shorter interval nothing but the *moment* it hears of each --
+/// and without it that timer would be due again before its callback had
+/// returned. Linux gets the same from not re-arming a timer until its signal
+/// is taken or its descriptor read.
+const MIN_GAP: i128 = 100_000;
+
+/// A deadline `late_ns` in the past, on a timer with this interval: how many
+/// expirations that already is, and how long until the next one -- 0 for a
+/// timer with no interval, which then has nothing left to do.
+///
+/// Linux's answer, from `hrtimer_forward`: the deadline itself is one, every
+/// whole interval since is another, and the next fire is the next interval
+/// boundary after now -- a whole interval away when now is on one.
+pub fn overdue(late_ns: u128, interval_ns: u128) -> (u64, u128) {
+    if interval_ns == 0 {
+        return (1, 0);
+    }
+    let whole = late_ns / interval_ns;
+    let count = u64::try_from(whole.saturating_add(1)).unwrap_or(u64::MAX);
+    (count, interval_ns - late_ns % interval_ns)
+}
 
 /// The clock, now. `pub` because crates/kernel/posixtimers turns an absolute
 /// deadline into a relative one and has to do it against the same clock.
@@ -130,6 +179,65 @@ struct Timer {
     /// Absolute, on `clockid`.
     end: Timespec,
     interval: Timespec,
+    /// Not served before this, whatever `end` says: [`MIN_GAP`].
+    rested: Timespec,
+    /// Which `timer_set` this is, so that an expiry found under one is not
+    /// delivered under the next.
+    armed: u64,
+}
+
+impl Timer {
+    /// How long until it is to be served; nothing or less when it is due.
+    fn wait(&self) -> Timespec {
+        self.end.max(self.rested).sub(now(self.clockid))
+    }
+
+    /// The expirations so far, if it is due, with the deadline moved past them.
+    ///
+    /// From the deadline and not from now: a periodic timer that is served late
+    /// must not drift.
+    fn expire(&mut self) -> Option<u64> {
+        if !self.active || self.wait().is_positive() {
+            return None;
+        }
+        let at = now(self.clockid);
+        let (count, next) = overdue(self.late(at), self.interval.nanos().max(0) as u128);
+        if next == 0 {
+            self.active = false;
+        } else {
+            self.end = Timespec::of_nanos(at.nanos() + next as i128);
+            self.rested = Timespec::of_nanos(at.nanos() + MIN_GAP);
+        }
+        Some(count)
+    }
+
+    fn late(&self, at: Timespec) -> u128 {
+        (at.nanos() - self.end.nanos()).max(0) as u128
+    }
+
+    /// What is left, as `gettime` reports it: nothing for a timer that is not
+    /// armed, and never nothing for one that is.
+    ///
+    /// Not armed is not "however long ago `end` was": a fresh timer's is the
+    /// epoch, and disarming one that was never armed reported about minus
+    /// eleven days.
+    ///
+    /// A deadline that has passed and not been served is one the caller must
+    /// not see: Linux's `gettime` forwards the timer first, so a periodic one
+    /// reports the time to its next expiry, and a single shot the least there
+    /// is. This answered the time since, as a negative number.
+    fn left(&self) -> Timespec {
+        if !self.active {
+            return Timespec::default();
+        }
+        let at = now(self.clockid);
+        let left = self.end.sub(at);
+        if left.is_positive() {
+            return left;
+        }
+        let (_, next) = overdue(self.late(at), self.interval.nanos().max(0) as u128);
+        Timespec::of_nanos((next as i128).max(1))
+    }
 }
 
 #[derive(Default)]
@@ -155,7 +263,7 @@ fn earliest(svc: &Service) -> Option<std::time::Duration> {
     svc.timers
         .values()
         .filter(|t| t.active)
-        .map(|t| t.end.sub(now(t.clockid)).as_duration())
+        .map(|t| t.wait().as_duration())
         .min()
 }
 
@@ -177,15 +285,8 @@ fn service_thread() {
         // use-after-free.
         let mut due: Vec<DueTimer> = Vec::new();
         for (&id, t) in svc.timers.iter_mut() {
-            if t.active && !t.end.sub(now(t.clockid)).is_positive() {
-                due.push((id, Arc::clone(&t.target)));
-                if t.interval.is_positive() {
-                    // Advance from the deadline, not from now: a periodic timer
-                    // that is delivered late must not drift.
-                    t.end = t.end.add(t.interval);
-                } else {
-                    t.active = false;
-                }
+            if let Some(count) = t.expire() {
+                due.push(DueTimer { id, armed: t.armed, count, target: Arc::clone(&t.target) });
             }
         }
 
@@ -217,12 +318,18 @@ fn service_thread() {
             continue;
         }
 
-        for (id, target) in due {
-            g.get_or_insert_with(Service::default).running = Some(id);
+        for DueTimer { id, armed, count, target } in due {
+            // Set again, or freed, while the ones before it ran: what expired
+            // is a deadline that has been replaced.
+            let svc = g.get_or_insert_with(Service::default);
+            if svc.timers.get(&id).is_none_or(|t| t.armed != armed) {
+                continue;
+            }
+            svc.running = Some(id);
             drop(g);
             // The target runs with nothing of ours held, so it may take
             // whatever locks it likes and may call back in here.
-            target.expired();
+            target.expired(count);
             // **Dropped before the lock is retaken**, because this clone can be
             // the last reference: `free` removes the map's entry, and for
             // `crates/kernel/posixtimers` the retiring slot keeps none of its
@@ -279,6 +386,8 @@ pub fn timer_new(clockid: i32, target: Arc<dyn Expire>) -> u64 {
                 // deadline and no interval, and `gettime` reports both.
                 end: Timespec::default(),
                 interval: Timespec::default(),
+                rested: Timespec { sec: i64::MIN, nsec: 0 },
+                armed: 0,
             },
         );
         id
@@ -313,18 +422,13 @@ pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
         ensure_started(svc);
         let t = svc.timers.get_mut(&id)?;
         let n = now(t.clockid);
-        // What was there. An inactive timer has *no* time remaining rather than
-        // a negative one -- this reported `end - now` unconditionally, and a
-        // fresh timer's `end` is the epoch, so disarming one that was never
-        // armed reported about minus eleven days.
+        // What was there; see `Timer::left` for a timer that is not armed.
         let was = Spec {
-            value: if t.active {
-                t.end.sub(n)
-            } else {
-                Timespec::default()
-            },
+            value: t.left(),
             interval: t.interval,
         };
+        t.armed += 1;
+        t.rested = Timespec { sec: i64::MIN, nsec: 0 };
         t.end = n.add(spec.value);
         t.interval = spec.interval;
         t.active = !spec.value.is_zero();
@@ -342,11 +446,7 @@ pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
 pub fn timer_get(id: u64, out: &mut Spec) -> i32 {
     let spec = with(|svc| {
         svc.timers.get(&id).map(|t| Spec {
-            value: if t.active {
-                t.end.sub(now(t.clockid))
-            } else {
-                Timespec::default()
-            },
+            value: t.left(),
             interval: t.interval,
         })
     });

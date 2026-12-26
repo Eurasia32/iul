@@ -362,6 +362,12 @@ fn do_clone(
     // before it runs, and stops at the event once the new task is running.
     let event = auto_attach(task.as_ptr(), flags);
 
+    // Last, because nothing after it can fail: a list the child holds is given
+    // up by the child's exit.
+    if flags & clone::SYSVSEM != 0 {
+        sysvsem::share_undo_list(&task);
+    }
+
     task.start();
 
     if let Some(event) = event {

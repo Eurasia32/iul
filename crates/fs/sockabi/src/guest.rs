@@ -46,6 +46,8 @@ pub const MSG_DONTWAIT: c_int = 0x40;
 pub const MSG_EOR: c_int = 0x80;
 pub const MSG_WAITALL: c_int = 0x100;
 pub const MSG_NOSIGNAL: c_int = 0x4000;
+/// `recvmmsg` alone: wait for the first message and not for the others.
+pub const MSG_WAITFORONE: c_int = 0x1_0000;
 pub const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 
 // Option levels.

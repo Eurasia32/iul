@@ -378,6 +378,14 @@ pub trait FdOps: AsAny + Send + Sync + 'static {
         revents
     }
 
+    /// Whether [`FdOps::host_revents`] may hold back the host's "writable". Such
+    /// a driver tells the descriptor's watchers when it stops, and what waits on
+    /// the host for writing is to hear it once rather than for as long as it
+    /// goes on saying so.
+    fn holds_back_writable(&self, _fd: &fd) -> bool {
+        false
+    }
+
     /// Whether this driver is ready in both directions for ever, so that a
     /// poll set need not watch it.
     ///

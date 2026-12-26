@@ -1,94 +1,156 @@
-//! `SEM_UNDO` state and thread-group exit handling.
+//! `SEM_UNDO`: what is given back when its holder is gone.
+//!
+//! The adjustments belong to a **list**, Linux's `sem_undo_list`, and a task
+//! has one from its first `SEM_UNDO` operation or its first `CLONE_SYSVSEM`.
+//! That flag is what makes two tasks hold the same one -- every thread library
+//! passes it -- and a `fork` without it starts the child with none. A list is
+//! applied when the last task holding it leaves it: by exiting, or by
+//! `unshare` or `setns`.
+//!
+//! The lists were keyed by thread group until 2026-12-25, which is the same
+//! thing for a process whose threads are all it shares with, and not for one
+//! that passes `CLONE_SYSVSEM` to a child: that child's adjustments were
+//! applied at its own exit although its parent still held the list.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use taskview::ffi::task;
 
 use plan::Op;
 
-use super::{CHANGED, plan, table};
+use super::{CHANGED, SemSet, plan};
 
-/// The adjustments one thread group would have to reverse if it died now.
+/// What would have to be added to each semaphore, by set id and number.
 ///
-/// Keyed by set id and semaphore, and a zero adjustment is removed rather than
-/// kept -- so a process that acquires and releases in the ordinary way leaves
-/// nothing behind, which is what stops this growing without bound in a loop.
-type Undo = HashMap<(i32, usize), i32>;
+/// A zero adjustment is removed rather than kept -- so a process that acquires
+/// and releases in the ordinary way leaves nothing behind, which is what stops
+/// this growing without bound in a loop.
+type Adjustments = HashMap<(i32, usize), i32>;
 
-/// Per thread group, in one IPC namespace: the set ids are that namespace's.
 #[derive(Default)]
-struct Undos(Mutex<HashMap<i32, Undo>>);
+struct UndoList(Mutex<Adjustments>);
 
-/// The calling task's IPC namespace's adjustments. A group's list is applied
-/// when it leaves the namespace (`unshare`, `setns`), so it never holds
-/// adjustments to two namespaces' sets.
+impl UndoList {
+    fn lock(&self) -> MutexGuard<'_, Adjustments> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Which list each task holds, in one IPC namespace -- the set ids in a list
+/// are that namespace's, and a task leaves its list before it leaves the
+/// namespace.
+///
+/// By the task's address, which is only ever compared. A task is in here from
+/// its first use to [`leave_undo_list`], which every way out of a task goes
+/// through, so an address is never found belonging to a task before it. Not by
+/// its number: `execve` in a thread that is not the leader changes that.
+#[derive(Default)]
+struct Undos(Mutex<HashMap<usize, Arc<UndoList>>>);
+
+impl Undos {
+    fn of(t: &task) -> Arc<Undos> {
+        t.nsproxy().ipc.part()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<usize, Arc<UndoList>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The list `t` holds, made if it had none: Linux's `get_undo_list`.
+    fn list(&self, t: &task) -> Arc<UndoList> {
+        Arc::clone(self.lock().entry(key(t)).or_default())
+    }
+
+    /// Every adjustment to set `id`, of one semaphore or of all, is forgotten.
+    fn forget(&self, id: i32, sem: Option<usize>) {
+        // Shared lists are visited once per holder, which is harmless.
+        for list in self.lock().values() {
+            list.lock().retain(|&(set, num), _| set != id || sem.is_some_and(|s| s != num));
+        }
+    }
+}
+
+fn key(t: &task) -> usize {
+    std::ptr::from_ref(t).addr()
+}
+
+/// The calling task's namespace's lists.
 fn undos() -> Arc<Undos> {
     taskview::current_ipc().part()
 }
 
-fn undos_in(ipc: &taskview::nsproxy::Ipc) -> Arc<Undos> {
-    ipc.part()
-}
-
-/// Record what this thread group would have to reverse.
+/// Record what the calling task's list would have to reverse.
 pub(super) fn record_undo(id: i32, ops: &[Op]) {
-    if !ops
-        .iter()
-        .any(|o| o.flags & plan::SEM_UNDO != 0 && o.op != 0)
-    {
+    let undone = || ops.iter().filter(|o| o.flags & plan::SEM_UNDO != 0 && o.op != 0);
+    if undone().next().is_none() {
         return;
     }
-    let tgid = taskview::current_tgid();
-    let undos = undos();
-    let mut u = undos.0.lock().unwrap_or_else(|e| e.into_inner());
-    let list = u.entry(tgid).or_default();
-    for o in ops {
-        if o.flags & plan::SEM_UNDO == 0 || o.op == 0 {
-            continue;
-        }
+    // A task the group exit gave up on has left its list and is not to make
+    // another: nobody would take it off that one.
+    let list = taskview::with_current_task(|t| (!t.exiting.get()).then(|| undos().list(t))).flatten();
+    let Some(list) = list else {
+        return;
+    };
+    let mut list = list.lock();
+    for o in undone() {
         let slot = list.entry((id, o.num as usize)).or_insert(0);
         *slot -= o.op as i32;
         if *slot == 0 {
             list.remove(&(id, o.num as usize));
         }
     }
-    if list.is_empty() {
-        u.remove(&tgid);
-    }
 }
 
-/// Drop adjustments belonging to a removed set.
-pub(super) fn forget_undos_for(id: i32) {
-    let undos = undos();
-    let mut u = undos.0.lock().unwrap_or_else(|e| e.into_inner());
-    u.retain(|_, list| {
-        list.retain(|(set_id, _), _| *set_id != id);
-        !list.is_empty()
+/// Forget everybody's adjustments to one semaphore of a set, or with `None` to
+/// all of it.
+///
+/// For a set that is removed, and for `SETVAL` and `SETALL`: the value is what
+/// the caller says from then on, whoever had taken from it before. Linux's
+/// `semctl` zeroes `semadj` on every list there; this did not, and a process
+/// that had taken one, seen the value set and exited gave one back on top.
+pub(super) fn forget_undos_of(id: i32, sem: Option<usize>) {
+    undos().forget(id, sem);
+}
+
+/// `CLONE_SYSVSEM`: `child` holds the calling task's list, Linux's
+/// `copy_semundo`. The child has been made and has not started.
+pub fn share_undo_list(child: &task) {
+    taskview::with_current_task(|me| {
+        let undos = Undos::of(me);
+        let list = undos.list(me);
+        undos.lock().insert(key(child), list);
     });
 }
 
-/// Whether this thread group holds `SEM_UNDO` adjustments: the list
-/// `kcmp(KCMP_SYSVSEM)` compares. A group with none has no list, which is
-/// Linux's NULL `undo_list` until the first `SEM_UNDO` operation; Linux keeps
-/// an emptied list where this drops it.
-///
-/// Asked of the namespace the group's task is in.
-pub fn has_undo(ipc: &taskview::nsproxy::Ipc, tgid: i32) -> bool {
-    undos_in(ipc).0.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&tgid)
+/// Which list `t` holds, for `kcmp(KCMP_SYSVSEM)`: 0 for none, which is Linux's
+/// NULL, and otherwise a number two tasks have in common exactly when they
+/// share it.
+pub fn undo_list_id(t: &task) -> usize {
+    Undos::of(t).lock().get(&key(t)).map_or(0, |list| Arc::as_ptr(list).addr())
 }
 
-/// Reverse the adjustments: the last thread of a group is exiting, or the
-/// group is leaving its IPC namespace. The calling task's namespace's.
-pub fn group_exiting(tgid: i32) {
-    let Some(list) = undos()
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&tgid)
-    else {
+/// `t` lets go of its list -- it is exiting, or calling `unshare` or `setns` --
+/// and if nobody else holds it the adjustments are applied: Linux's
+/// `exit_sem`.
+///
+/// While `t` is still in the namespace the list is of, since that is where it
+/// is looked for: after, there is nothing to find and the semaphores stay held.
+///
+/// Not only on `t`'s own thread: a thread the group exit gave up on is taken
+/// off its list by the thread that did.
+pub fn leave_undo_list(t: &task) {
+    let ipc = t.nsproxy();
+    let undos: Arc<Undos> = ipc.ipc.part();
+    let held = undos.lock().remove(&key(t));
+    // The last of them to get here, however many are leaving at once: exactly
+    // one `into_inner` answers.
+    let Some(list) = held.and_then(Arc::into_inner) else {
         return;
     };
-    for ((id, num), adj) in list {
-        let table = table();
+    let table: Arc<Mutex<sysvipc::Registry<SemSet>>> = ipc.ipc.part();
+    let pid = t.tgid.load(std::sync::atomic::Ordering::Relaxed);
+    for ((id, num), adj) in list.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
         let Some(set) = table.lock().unwrap_or_else(|e| e.into_inner()).get(id) else {
             continue;
         };
@@ -96,12 +158,8 @@ pub fn group_exiting(tgid: i32) {
         if s.removed || num >= s.sems.len() {
             continue;
         }
-        let want = s.sems[num].value as i32 + adj;
-        if !(0..=plan::SEMVMX).contains(&want) {
-            continue;
-        }
-        s.sems[num].value = want as u16;
-        s.sems[num].pid = tgid;
+        s.sems[num].value = plan::undone(s.sems[num].value, adj);
+        s.sems[num].pid = pid;
         drop(s);
         set.state.notify(CHANGED);
     }

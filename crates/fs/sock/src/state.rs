@@ -130,6 +130,13 @@ pub(super) struct SocketState {
     /// are shut. See `host_revents`.
     pub(super) write_shut: AtomicBool,
 
+    /// A unix datagram socket's last send found its receiver full, and the
+    /// receiver has not read since. The host says such a socket is writable --
+    /// its own buffer is, and is not where a datagram waits -- so a program told
+    /// `EAGAIN` that then waited for `POLLOUT` was told to try again at once,
+    /// for ever. See `crate::send`.
+    pub(super) refused: std::sync::Arc<AtomicBool>,
+
     /// On an IPv6 socket, which pktinfo the guest asked for: `IP_PKTINFO`
     /// (Linux applies it to the IPv4 datagrams a dual-stack socket receives;
     /// Darwin refuses it) and `IPV6_RECVPKTINFO`. The host is asked for the
@@ -217,8 +224,9 @@ pub(super) fn state_of(fd: &ffi::fd) -> Option<&SocketState> {
     fd.driver_state()
 }
 
-/// The host's poll bits for this socket, with its own `SHUT_WR` read as Linux
-/// reads it.
+/// The host's poll bits for this socket, less a `POLLOUT` that is not so
+/// ([`SocketState::refused`]), and with its own `SHUT_WR` read as Linux reads
+/// it.
 ///
 /// Darwin reports a socket that has shut its own writing side as `POLLHUP`
 /// and not writable. Linux keeps it writable -- the write is EPIPE -- and
@@ -232,7 +240,11 @@ pub(super) fn host_revents(fd: &ffi::fd, revents: c_int) -> c_int {
     let Some(state) = state_of(fd) else {
         return revents;
     };
-    if revents & hup == 0 || !state.write_shut.load(Ordering::Relaxed) {
+    if revents & hup == 0 {
+        let refused = state.refused.load(Ordering::Acquire);
+        return if refused { revents & !c_int::from(libc::POLLOUT) } else { revents };
+    }
+    if !state.write_shut.load(Ordering::Relaxed) {
         return revents;
     }
     let out = revents | libc::POLLOUT as c_int;

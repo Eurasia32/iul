@@ -30,7 +30,7 @@
 use std::ffi::c_int;
 
 use kernel_pids::{PidsGuard, TaskRef};
-use kernel_posixtimers::{Notification, Timers};
+use kernel_posixtimers::{Notification, Notify, Timers};
 
 use crate::ffi;
 
@@ -91,7 +91,9 @@ struct Alarm {
 }
 
 impl util_timer::Expire for Alarm {
-    fn expired(&self) {
+    /// One `SIGALRM` however many intervals went by: a second would be merged
+    /// with it, and an interval timer has no overrun to report.
+    fn expired(&self, _count: u64) {
         let pids = PidsGuard::take();
         let Some(leader) = pids.find_by_ref(self.target) else {
             // The process is gone, so there is nobody to signal. Linux's timer
@@ -159,7 +161,10 @@ pub fn itimer_set_for_rs(
         // The leader, not the caller: see [`Alarm`].
         let target = leader_ref()?;
         let made = util_timer::timer_new(
-            libc::CLOCK_REALTIME as c_int,
+            // Linux's `real_timer`: an interval is not a time of day, and on
+            // the wall clock `alarm(5)` was late by however far that was set
+            // back meanwhile.
+            libc::CLOCK_MONOTONIC as c_int,
             std::sync::Arc::new(Alarm { target }),
         );
         let id = timer.install(made);
@@ -265,7 +270,7 @@ pub(crate) fn thread_ref(pid: c_int) -> Option<TaskRef> {
 /// `SIGEV_THREAD_ID` timer's signal waits on its thread, any other's in the
 /// process's shared set (`sigshared_probe`), as Linux's `send_sigqueue`
 /// takes a `PIDTYPE_PID` or a `PIDTYPE_TGID`.
-pub(crate) fn notify_thread(n: &Notification) {
+fn notify_thread(n: &Notification) {
     let pids = PidsGuard::take();
     if let Some(thread) = pids.find_by_ref(n.target) {
         signaldeliver::send_signal(signaldeliver::Target::Task(thread), n.signal, notification_info(n));
@@ -273,11 +278,63 @@ pub(crate) fn notify_thread(n: &Notification) {
 }
 
 /// [`notify_thread`]'s other half: the target is the process's leader.
-pub(crate) fn notify_process(n: &Notification) {
+fn notify_process(n: &Notification) {
     let pids = PidsGuard::take();
     if let Some(leader) = pids.find_by_ref(n.target) {
         signaldeliver::send_process_signal(leader, n.signal, notification_info(n));
     }
+}
+
+/// How the two kinds send, for the table. `amend` is the half that makes
+/// `timer_getoverrun` mean anything; see `Overrun` there.
+pub(crate) const TO_THREAD: Notify = Notify { send: notify_thread, amend: |n| amend(n, Whose::Thread) };
+pub(crate) const TO_PROCESS: Notify = Notify { send: notify_process, amend: |n| amend(n, Whose::Process) };
+
+/// Which pending set a timer's signal waits in.
+#[derive(Clone, Copy)]
+enum Whose {
+    Thread,
+    Process,
+}
+
+/// If this timer's last signal is still pending, give it this overrun.
+///
+/// Taken out and put back rather than written in place, which is what a
+/// pending set offers, under the one lock a taker needs. That moves it behind
+/// others of its own number -- a real-time signal some other sender queued
+/// since -- which is where Linux's order puts nothing in particular.
+fn amend(n: &Notification, whose: Whose) -> bool {
+    let pids = PidsGuard::take();
+    let Some(queue) = pids.find_by_ref(n.target).and_then(|task| task.signal_queue()) else {
+        return false;
+    };
+    let found = std::cell::Cell::new(false);
+    let others = |info: &ffi::siginfo_| {
+        let mine = info.sig == n.signal && info.code == ffi::SI_TIMER_ && timer_id(info) == n.timer_id;
+        found.set(found.get() || mine);
+        !mine
+    };
+    let mut guard = queue.lock();
+    let (own, shared) = guard.both_mut();
+    match whose {
+        Whose::Thread => own.retain(others),
+        Whose::Process => shared.retain(others),
+    }
+    if found.get() {
+        let info = notification_info(n);
+        match whose {
+            // The thread was woken, or not, when it was first sent.
+            Whose::Thread => drop(own.arrive(n.signal, info, true)),
+            Whose::Process => drop(shared.push(n.signal, info)),
+        }
+    }
+    found.get()
+}
+
+fn timer_id(info: &ffi::siginfo_) -> c_int {
+    // SAFETY: every member of the union is plain integers, all of them
+    // initialised in any `siginfo_`; the caller has checked the code.
+    unsafe { info.__bindgen_anon_1.timer.timer }
 }
 
 fn notification_info(n: &Notification) -> ffi::siginfo_ {
