@@ -345,7 +345,9 @@ fn room(h: &mut Harness) {
     check!(h, refused == 0, "{refused} of 1000 mappings of 128 MB were refused: {}", sys::errno());
 
     // A move of what is not there leaves the destination as it was.
-    let (gone, to) = (free_range(MB), map(0, MB, RW, ANON));
+    // In this order, or the destination is where the other was.
+    let to = map(0, MB, RW, ANON);
+    let gone = free_range(MB);
     store(to, 0x5a);
     let r = unsafe { libc::mremap(gone as *mut libc::c_void, MB, MB, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, to) };
     check!(h, r == libc::MAP_FAILED && sys::errno() == libc::EFAULT, "mremap of nothing: {r:?} {}", sys::errno());
