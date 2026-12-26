@@ -437,6 +437,12 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
         if dest < start + old_pages && start < dest + new_pages {
             return Err(Errno::EINVAL);
         }
+        // Before the destination goes. A move that changes no length may take holes with
+        // it, behind the first page, and one that does is of one mapping. Nothing was
+        // asked until 2026-12-26: the destination was unmapped and its address answered.
+        if !guard.covered(start, 1) || new_pages != old_pages && uniform_flags(&guard, start, old_pages).is_none() {
+            return Err(Errno::EFAULT);
+        }
         let moved = old_pages.min(new_pages);
         // Shrinking: the tail goes before the move, so what is moved is
         // exactly the new length.

@@ -445,8 +445,10 @@ impl SpaceMut<'_> {
     pub fn change_meta(&mut self, start: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
         debug_assert_eq!((set | clear) & !P_META, 0, "change_meta of a protection bit");
         // There is nothing in a reservation to copy or to have compiled.
-        let (own, off) = (set & !(ffi::P_COW | ffi::P_CODE), clear);
-        self.change_reserved(start, pages, |r| r.flags = (r.flags | own) & !off)?;
+        let (own, off) = (set & !(ffi::P_COW | ffi::P_CODE), clear & !(ffi::P_COW | ffi::P_CODE));
+        if own | off != 0 {
+            self.change_reserved(start, pages, |r| r.flags = (r.flags | own) & !off)?;
+        }
         // `mapped` skips a whole absent subtree, which is what makes
         // `mlockall`'s sweep of the entire address space cheap.
         for (_, entry) in self.space().mapped(start, pages) {
@@ -498,7 +500,7 @@ impl SpaceMut<'_> {
         let there = ffi::ending_after(self.reservations, src).iter().map_while(|r| r.within(src, src + pages));
         reserved.try_reserve(there.clone().count()).map_err(|_| Errno::ENOMEM)?;
         reserved.extend(there.map(|r| ffi::Reservation { start: r.start - src + dst, ..r }));
-        self.reservations.add(reserved.into_iter()).map_err(|_| Errno::ENOMEM)?;
+        self.reservations.add(reserved.iter().copied()).map_err(|_| Errno::ENOMEM)?;
         for i in 0..pages {
             let Some(from) = self.space().pt(src + i) else {
                 continue; // a hole inside the range stays a hole

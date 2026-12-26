@@ -223,6 +223,43 @@ pub(crate) fn find_hole_below(root: Option<&L0>, start: u64, size: u64, floor: u
     None
 }
 
+/// The last mapped page of `[from, to)`, an empty subtree or leaf at a time.
+pub(crate) fn last_mapped(root: Option<&L0>, from: u64, to: u64) -> Option<u64> {
+    let l0 = root?;
+    let mut end = to;
+    while end > from {
+        let page = end - 1;
+        end = match leaf_at(l0, page) {
+            Err(level) => (page >> below(level)) << below(level),
+            Ok((leaf, _)) => {
+                let base = page - index(page, LEAF) as u64;
+                if let Some(at) = leaf[..=index(page, LEAF)].iter().rposition(|entry| entry.data().is_some()) {
+                    return Some(base + at as u64).filter(|&page| page >= from);
+                }
+                base
+            }
+        };
+    }
+    None
+}
+
+/// The first page from `page` on that is not mapped, a full leaf at a time.
+pub(crate) fn first_free(root: Option<&L0>, mut page: u64) -> u64 {
+    while page < ffi::MEM_PAGES {
+        let Some(Ok((leaf, mapped))) = root.map(|l0| leaf_at(l0, page)) else {
+            break;
+        };
+        let rest = &leaf[index(page, LEAF)..];
+        if mapped != LEAF_PAGES
+            && let Some(at) = rest.iter().position(|entry| entry.data().is_none())
+        {
+            return page + at as u64;
+        }
+        page += rest.len() as u64;
+    }
+    page
+}
+
 /// Step to the next page that could hold a mapping, skipping whole unallocated
 /// subtrees.
 pub(crate) fn next_page(root: Option<&L0>, page: &mut u64) {
