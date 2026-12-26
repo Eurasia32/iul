@@ -233,7 +233,8 @@ fn open_inner(
     // opened for both does not wait for its writer.
     let for_the_truncation = truncating
         && flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
-        && mount.stat(&path).is_ok_and(|st| is(st.mode, S_IFREG));
+        // One that is not there any more is a file once `O_CREAT` has made it again.
+        && mount.stat(&path).map_or(true, |st| is(st.mode, S_IFREG));
     let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
     let fd = mount.fs().open(
         mount.get(),
