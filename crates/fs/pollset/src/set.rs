@@ -156,6 +156,11 @@ impl<M: Members> PollSet<M> {
             self.sockets += 1;
         }
         let urgent = M::host_wanted(types) & libc::POLLPRI != 0 && M::carries_urgent(&fd);
+        if urgent {
+            // Rebuild the kqueue watcher before the next block so the new
+            // socket is registered.
+            self.urgent = None;
+        }
         self.members.push(Member {
             fd,
             watchers,

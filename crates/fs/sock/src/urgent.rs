@@ -17,7 +17,7 @@
 //! taken to be looked at.
 
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use rustix::io::Errno as HostErrno;
@@ -49,6 +49,10 @@ pub(crate) struct Urgent {
     /// Whether `state` is anything but its default, so that an ordinary receive
     /// on a socket that has never had an urgent byte takes no lock.
     used: AtomicBool,
+    /// Bumped each time a byte is placed into `Byte::Held`, so a concurrent
+    /// ordinary receive that finished before a peek does not discard the
+    /// newly held byte.
+    held_gen: AtomicU64,
 }
 
 impl Urgent {
@@ -71,6 +75,12 @@ impl Urgent {
     fn sync_used(&self, state: &State) {
         let used = state.at_mark || !matches!(state.byte, Byte::Hosts);
         self.used.store(used, Ordering::Release);
+    }
+
+    /// Snapshot the `Held` generation before an ordinary receive so `read_on`
+    /// never discards a byte that a concurrent peek cached after `collect`.
+    pub(crate) fn held_gen(&self) -> u64 {
+        self.held_gen.load(Ordering::Acquire)
     }
 
     /// Whether there is a byte nobody has taken: Linux's `POLLPRI`.
@@ -98,6 +108,7 @@ impl Urgent {
             Byte::Taken => match self.out(&mut state, real) {
                 Ok(byte) => {
                     state.byte = Byte::Held(byte);
+                    self.held_gen.fetch_add(1, Ordering::Release);
                     true
                 }
                 Err(HostErrno::INVAL) if host::oobinline(real) => {
@@ -129,41 +140,63 @@ impl Urgent {
             }
             Err(e) => return Err(e),
         };
-        state.byte = if peek { Byte::Held(byte) } else { Byte::Taken };
+        state.byte = if peek {
+            self.held_gen.fetch_add(1, Ordering::Release);
+            Byte::Held(byte)
+        } else {
+            Byte::Taken
+        };
         self.used.store(true, Ordering::Release);
         Ok(byte)
     }
 
     /// Input has been received. Past the mark there is no urgent byte any more.
-    pub(crate) fn read_on(&self, real: BorrowedFd<'_>) {
+    /// `before_gen` is [`Self::held_gen`] sampled before the receive started.
+    pub(crate) fn read_on(&self, real: BorrowedFd<'_>, before_gen: u64) {
         if !self.used.load(Ordering::Acquire) {
             return;
         }
         let mut state = self.state();
         state.at_mark = false;
-        if !matches!(state.byte, Byte::Hosts) && !host::has_mark(real) {
+        let same_held = self.held_gen.load(Ordering::Acquire) == before_gen;
+        let clear_byte = match state.byte {
+            Byte::Hosts => false,
+            Byte::Taken => !host::has_mark(real),
+            Byte::Held(_) => same_held && !host::has_mark(real),
+        };
+        if clear_byte {
             state.byte = Byte::Hosts;
         }
         self.sync_used(&state);
     }
 
-    /// `SO_OOBINLINE` was enabled: future urgent bytes stay in the ordinary
-    /// stream and cannot be probed out-of-band.
-    pub(crate) fn on_oobinline(&self) {
+    /// `SO_OOBINLINE` was enabled: re-verify under the lock so a concurrent
+    /// disable cannot lose a newer cached urgent byte.
+    pub(crate) fn on_oobinline(&self, real: BorrowedFd<'_>) {
         if !self.used.load(Ordering::Acquire) {
             return;
         }
         let mut state = self.state();
-        state.byte = Byte::Hosts;
-        self.sync_used(&state);
+        if host::oobinline(real) {
+            state.byte = Byte::Hosts;
+            self.sync_used(&state);
+        }
     }
 
-    /// The receive side was shut down: discard any cached urgent byte and mark.
-    pub(crate) fn reset(&self) {
+    /// The receive side was shut down: clear stale mark/`Taken` state while
+    /// preserving any already-pulled `Held` urgent byte (matching Linux, where
+    /// `tcp_recv_urg` returns an already-valid urgent byte before checking
+    /// `RCV_SHUTDOWN`).
+    pub(crate) fn shutdown_read(&self) {
+        if !self.used.load(Ordering::Acquire) {
+            return;
+        }
         let mut state = self.state();
-        state.byte = Byte::Hosts;
         state.at_mark = false;
-        self.used.store(false, Ordering::Release);
+        if matches!(state.byte, Byte::Taken) {
+            state.byte = Byte::Hosts;
+        }
+        self.sync_used(&state);
     }
 
     /// `SIOCATMARK`: whether the next byte of input is the one after the mark.
@@ -224,9 +257,10 @@ mod tests {
         }
 
         fn read(&mut self, n: usize) -> Vec<u8> {
+            let gen_before = self.urgent.held_gen();
             let mut buf = vec![0; n];
             let n = self.rx.read(&mut buf).unwrap();
-            self.urgent.read_on(self.rx.as_fd());
+            self.urgent.read_on(self.rx.as_fd(), gen_before);
             buf.truncate(n);
             buf
         }
@@ -352,7 +386,7 @@ mod tests {
         host::setsockopt_int(p.rx.as_fd(), libc::SOL_SOCKET, libc::SO_OOBINLINE, 1).unwrap();
         // Even without calling `on_oobinline`, `take` must honor SO_OOBINLINE.
         assert_eq!(p.take(), Err(Errno::INVAL));
-        p.urgent.reset();
+        p.urgent.shutdown_read();
         assert!(!p.urgent.used.load(Ordering::Acquire));
     }
 }

@@ -363,7 +363,7 @@ pub fn sys_shutdown(sock_fd: c_int, how: c_uint) -> Result<(), Errno> {
     }
     if reading && (shut.is_ok() || shut == Err(rustix::io::Errno::NOTCONN)) {
         sock.state().read_shut.store(true, Ordering::Release);
-        sock.state().urgent.reset();
+        sock.state().urgent.shutdown_read();
         sockrestart::sockrestart_wake_accepting(&sock);
     }
     // A thread waiting for a hangup may have been waiting for this half of it,

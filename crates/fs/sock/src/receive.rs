@@ -58,6 +58,7 @@ pub(crate) fn receive(
     }
     let ask = Ask { control: ask.control || sock.is_unix(), ..ask };
     let stream = sock.ty() == guest::SOCK_STREAM;
+    let urgent_gen = if sock.is_tcp() { sock.state().urgent.held_gen() } else { 0 };
     let got = collect(sock.real()?, stream, sock.nonblocking(), bufs, ask)?;
     if sock.is_unix() && !stream && ask.flags & libc::MSG_PEEK == 0 {
         // There is room for a sender that found none.
@@ -66,7 +67,7 @@ pub(crate) fn receive(
         }
     }
     if sock.is_tcp() && got.bytes > 0 && ask.flags & libc::MSG_PEEK == 0 {
-        sock.state().urgent.read_on(sock.real()?);
+        sock.state().urgent.read_on(sock.real()?, urgent_gen);
     }
     let id = got.rights.as_ref().and_then(rights::redeem);
     let fds = match id {

@@ -204,8 +204,8 @@ fn t_behind_input(h: &mut Harness) {
     }
 }
 
-fn wait_fionread(fd: i32, want: i32) {
-    let end = Instant::now() + Duration::from_millis(WAIT_MS as u64);
+fn wait_fionread(fd: i32, want: i32, max_ms: u64) {
+    let end = Instant::now() + Duration::from_millis(max_ms);
     loop {
         let mut n: i32 = 0;
         if unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut n) } == 0 && n >= want {
@@ -228,7 +228,8 @@ fn t_read_past(h: &mut Harness) {
         let got = w.wait(WAIT_MS);
         check!(h, got == PRI, "{ask:?}: {got:#x}");
         send(tx, b"cd", 0);
-        wait_fionread(rx, 4);
+        // Bounded to 50ms: on real Linux, FIONREAD stops at the urgent mark.
+        wait_fionread(rx, 4, 50);
         let input = recv(rx, 0);
         check!(h, input.as_deref() == Ok("ab"), "{ask:?}: a read stops at the mark: {input:?}");
         let fresh = Waiter::new(ask, rx, PRI);
@@ -368,7 +369,7 @@ fn t_mark(h: &mut Harness) {
     check!(h, byte.as_deref() == Ok("!"), "the byte: {byte:?}");
     check!(h, at_mark(rx) == (0, 1), "taken, at the mark: {:?}", at_mark(rx));
     send(tx, b"cd", 0);
-    wait_fionread(rx, 2);
+    let _ = Waiter::new(Ask::Poll, rx, IN).wait(WAIT_MS);
     check!(h, at_mark(rx) == (0, 1), "and with input past it: {:?}", at_mark(rx));
     recv(rx, 0).ok();
     check!(h, at_mark(rx) == (0, 0), "past it: {:?}", at_mark(rx));
