@@ -236,7 +236,7 @@ pub struct asbestos {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct fiber_block {
     pub addr: addr_t,
     pub end_addr: addr_t,
@@ -252,6 +252,21 @@ pub struct fiber_block {
     /// write: undefined behaviour however harmless the hint it reads.
     pub is_jetsam: std::sync::atomic::AtomicBool,
     pub code: [std::ffi::c_ulong; 0],
+}
+
+impl Default for fiber_block {
+    fn default() -> Self {
+        Self {
+            addr: 0,
+            end_addr: 0,
+            used: 0,
+            jump_ip: [std::ptr::null_mut(); 2],
+            old_jump_ip: [0; 2],
+            node: u32::MAX,
+            is_jetsam: std::sync::atomic::AtomicBool::new(false),
+            code: [],
+        }
+    }
 }
 const _: () = {
     assert!(

@@ -89,6 +89,10 @@ fn in_child(handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void)
     // SAFETY: fork in a single-threaded test program; the child ends in `_exit`.
     unsafe {
         let pid = libc::fork();
+        if pid < 0 {
+            eprintln!("fork failed: {}", std::io::Error::last_os_error());
+            return 102;
+        }
         if pid == 0 {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handler as *const () as usize;
@@ -99,7 +103,17 @@ fn in_child(handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void)
             libc::_exit(f(p as usize));
         }
         let mut status = 0;
-        libc::waitpid(pid, &mut status, 0);
+        loop {
+            let r = libc::waitpid(pid, &mut status, 0);
+            if r == pid {
+                break;
+            }
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            eprintln!("waitpid({pid}) returned {r}: {}", std::io::Error::last_os_error());
+            return 103;
+        }
         if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { -libc::WTERMSIG(status) }
     }
 }

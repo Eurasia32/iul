@@ -253,6 +253,7 @@ impl Tlb<'_> {
     /// `mem->lock`. Used by the block compiler while holding `asbestos.cache()`.
     #[inline]
     pub fn read_array_nofault<const N: usize>(self, addr: u64) -> Option<[u8; N]> {
+        assert!(N <= PAGE_SIZE as usize, "an access of more than a page");
         if first_part(addr) >= N {
             let p = self.read_ptr_nofault(addr)?;
             // SAFETY: a translated host address with `N` bytes left in its page.
