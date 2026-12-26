@@ -320,6 +320,7 @@ impl<'a> Run<'a> {
         unsafe {
             (*self.frame).cpu.segfault_addr = 0;
             (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = false;
         }
     }
 
@@ -387,6 +388,20 @@ impl<'a> Run<'a> {
         unsafe {
             (*self.frame).cpu.segfault_addr = addr;
             (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = false;
+            (*self.frame).cpu.pc = pc;
+        }
+        self.leave(INT_GPF)
+    }
+
+    /// Leave with `INT_GPF` marked as an alignment fault (`SIGBUS` /
+    /// `BUS_ADRALN`) for an AArch64 `pc` not on a 4-byte instruction boundary.
+    fn leave_on_misaligned_pc(self, pc: u64) -> c_int {
+        // SAFETY: `new`'s contract.
+        unsafe {
+            (*self.frame).cpu.segfault_addr = pc;
+            (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = true;
             (*self.frame).cpu.pc = pc;
         }
         self.leave(INT_GPF)
@@ -575,6 +590,13 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
         // the callee has now returned.
         if ip == ffi::PREBUILT_SENTINEL {
             return run.leave(INT_PREBUILT_RET);
+        }
+
+        // AArch64 instructions are 4-byte aligned; executing at `pc & 3 != 0`
+        // (e.g. via `rt_sigreturn`, `br`, or `ret`) raises a PC alignment fault
+        // (`SIGBUS` / `BUS_ADRALN` at `ip`).
+        if ip & 3 != 0 {
+            return run.leave_on_misaligned_pc(ip);
         }
 
         // Symbol-level offload, if an embedder registered anything. Lossless:

@@ -126,6 +126,7 @@ pub fn generic_unlinkat(at: ffi::At<'_>, name: &CStr) -> c_int {
     let err = mount.fs().unlink(
 mount.get(), path.as_cstr());
     if err >= 0 {
+        inotify::names_moved();
         notify_removed(&mount, &path, watched);
     }
     err

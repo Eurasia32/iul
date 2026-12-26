@@ -8,6 +8,3 @@ publish.workspace = true
 [lib]
 name = "dirent"
 crate-type = ["rlib"]
-
-[dependencies]
-libc.workspace = true
