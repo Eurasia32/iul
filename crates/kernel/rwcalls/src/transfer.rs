@@ -7,8 +7,8 @@ use usercopy::GuestMem;
 
 use guest_errno::Errno;
 
-use crate::descriptor::{opened_for, pread_untold, remove_privs, was_read, wrote};
-use crate::{Fd, ffi, pwrite_at};
+use crate::descriptor::{opened_for, pread_untold, pwrite_untold, remove_privs, was_read, wrote};
+use crate::{Fd, ffi};
 use kernel_copyloop as copyloop;
 
 // ---------------------------------------------------------------------------
@@ -153,13 +153,13 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
         if nread > 0 {
             let n = nread as usize;
             nwritten = match c.write_at() {
-                Some(to) => pwrite_at(out_fd, &buf[..n], to),
+                Some(to) => pwrite_untold(out_fd, &buf[..n], to),
                 None => {
                     let ops = out_fd.driver();
                     if let Err(e) = remove_privs(out_fd, &buf[..n]) {
                         e
                     } else if out_fd.caps().write {
-                        wrote(out_fd, ops.write(out_fd, &buf[..n]) as i64)
+                        ops.write(out_fd, &buf[..n]) as i64
                     } else {
                         debug_assert!(out_fd.caps().write_at, "checked by copy_ends");
                         let off = out_fd.offset();
@@ -167,14 +167,18 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
                         if w > 0 {
                             out_fd.set_offset(off + w);
                         }
-                        wrote(out_fd, w)
+                        w
                     }
                 }
             };
-            // Once for the copy, and only once bytes actually moved: a failing
-            // first write (e.g. EAGAIN on a full pipe) transfers nothing.
-            if nwritten > 0 && !std::mem::replace(&mut told, true) {
-                was_read(in_fd, nwritten);
+            // Once bytes actually move, emit IN_ACCESS before IN_MODIFY so
+            // multi-chunk copies coalesce IN_MODIFY cleanly and failed first
+            // writes (e.g. EAGAIN on a full pipe) emit neither.
+            if nwritten > 0 {
+                if !std::mem::replace(&mut told, true) {
+                    was_read(in_fd, nwritten);
+                }
+                wrote(out_fd, nwritten);
             }
         }
 
