@@ -375,10 +375,13 @@ fn main() {
             libc::write(to_child[1], b"g".as_ptr().cast(), 1);
             libc::alarm(5);
         }
-        line("parent: F_SETLKW write B, waits for the child", setlk(fd, libc::F_SETLKW, libc::F_WRLCK, 50, 10));
+        let got = setlk(fd, libc::F_SETLKW, libc::F_WRLCK, 50, 10);
         unsafe { libc::alarm(0) };
         let mut st = 0;
         unsafe { libc::waitpid(pid, &mut st, 0) };
+        // After the child's line about the unlock that this waited for, which it may not
+        // have written yet when the lock is had.
+        line("parent: F_SETLKW write B, waits for the child", got);
         unsafe {
             libc::close(fd);
             for p in [to_child, to_parent] {
