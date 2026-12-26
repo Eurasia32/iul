@@ -480,11 +480,11 @@ pub(super) fn pair(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     }
 
-    // Which `opc` values exist for an integer pair. `01` is `LDPSW` and
-    // `STGP`, neither of which has a non-temporal form, and `11` is nothing at
-    // all -- ten encodings that were decoded as their neighbours. The SIMD
-    // side already refuses `11` in its own match.
-    if v == 0 && (opc == 3 || (opc == 1 && mode == 0)) {
+    // Which `opc` values exist for an integer pair. `11` is nothing at all, and
+    // `01` is two different instructions: `LDPSW` as a load, which has no
+    // non-temporal form, and `STGP` as a store, which is MTE and not advertised.
+    // The SIMD side already refuses `11` in its own match.
+    if v == 0 && (opc == 3 || (opc == 1 && (mode == 0 || l == 0))) {
         return g.undefined();
     }
 
@@ -523,6 +523,11 @@ pub(super) fn pair(g: &mut Gen, insn: u32) -> c_int {
     }
 
     let is64 = opc == 2;
+    // `LDPSW` moves words like the 32-bit `LDP` and widens them like `LDRSW`.
+    // It ran as the first, so a pair of negative words loaded as positive
+    // doublewords. No fast gadget covers it, so what must not happen below is a
+    // choice made on `is64` alone.
+    let signed = opc == 1;
     let offset = imm7 * if is64 { 8 } else { 4 };
 
     if is_offset {
@@ -532,6 +537,7 @@ pub(super) fn pair(g: &mut Gen, insn: u32) -> c_int {
             | (((offset as i16) as u16 as u64) << 24);
         let fast = rn != 31 && rt != 31 && rt2 != 31;
         let gadget = match (l != 0, fast, is64) {
+            _ if signed => gadget_ldpsw_imm,
             (true, true, true) => gadget_ldp64_imm_fast,
             (true, true, false) => gadget_ldp32_imm_fast,
             (true, false, true) => gadget_ldp64_imm,
@@ -589,6 +595,7 @@ pub(super) fn pair(g: &mut Gen, insn: u32) -> c_int {
         g.addr_imm(rn, offset);
     }
     g.gadget(match (l != 0, is64) {
+        _ if signed => gadget_ldpsw,
         (true, true) => gadget_ldp64,
         (true, false) => gadget_ldp32,
         (false, true) => gadget_stp64,

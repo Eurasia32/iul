@@ -76,8 +76,6 @@ const P_READ: c_int = ffi::P_READ as c_int;
 const P_WRITE: c_int = ffi::P_WRITE as c_int;
 const P_EXEC: c_int = ffi::P_EXEC as c_int;
 
-const MEM_WRITE: c_int = ffi::MEM_WRITE as c_int;
-
 fn page_of(addr: u64) -> u64 {
     addr >> PAGE_BITS
 }

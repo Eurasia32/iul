@@ -84,15 +84,15 @@ fiber_ret_chain:
     ldr x8, [_cpu, #CPU_poked_ptr]
     ldrb w8, [x8]
     cbnz w8, poke
-    // Check if page table changed (mem_changes mismatch).
-    // On macOS, munmap+mmap reuses host virtual addresses, so stale TLB entries
-    // silently read/write wrong data (no SIGSEGV). Must return to main loop
-    // for TLB flush when the page table has changed.
+    // Check if page table changed (mem_changes mismatch): the main loop records
+    // the new generation. No TLB entry depends on it -- on macOS, munmap+mmap
+    // reuses host virtual addresses, so a stale one would silently read or write
+    // wrong data, and each is refused by the generation it was filled at.
     ldr x8, [_tlb, #(-TLB_entries+TLB_mem_changes)]
     ldr x9, [_tlb, #(-TLB_entries+TLB_mmu)]
     ldr x9, [x9, #MMU_changes]
     cmp w8, w9                              // compare as 32-bit (mem_changes is unsigned)
-    b.ne poke                               // if changed, return to main loop for flush
+    b.ne poke
     // Record last_block for block chaining in main loop
     sub x8, _pc, #FIBER_BLOCK_code
     str x8, [_cpu, #LOCAL_last_block]
@@ -404,7 +404,8 @@ segfault_write_cp:
  *
  * The crash_handler has already:
  *   1. Written segfault_addr and segfault_was_write to cpu_state via _cpu (x1)
- *   2. Restored cpu->pc to the block start PC (from jit_saved_pc TLS)
+ *   2. Left cpu->pc, which is the start of the block that faulted: every way
+ *      into a block stores it
  *   3. Restored SP from frame->jit_exit_sp so fiber_exit can pop correctly
  *   4. Set x0 to a crash marker value
  *
