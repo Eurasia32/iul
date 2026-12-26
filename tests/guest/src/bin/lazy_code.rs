@@ -20,6 +20,7 @@
 //!   compiled from it ran on.
 //! - `discarded`: `MADV_DONTNEED` of a page that another thread is running. When it is over
 //!   there are zeroes, whatever the other thread was compiling meanwhile.
+//! - `removed`: the same of `MADV_REMOVE`, and memory that is shared.
 //! - `raced`: four threads branch to the page at once. Each gets the signal with the page's
 //!   address, whichever of them has mapped it by then.
 //!
@@ -31,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use guest_tests::{Harness, check};
-use libc::{MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
+use libc::{MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
 
 const PAGE: usize = 4096;
 const NOP: u32 = 0xd503_201f;
@@ -199,7 +200,6 @@ fn publish(at: usize, code: &[u32]) {
 }
 
 fn reserved(_: usize) -> i32 {
-    const RWX: i32 = PROT_READ | PROT_WRITE | PROT_EXEC;
     static OVER: AtomicBool = AtomicBool::new(false);
     // Large enough for nothing of it to be mapped before it is touched.
     // SAFETY: a mapping of its own.
@@ -230,25 +230,62 @@ fn reserved(_: usize) -> i32 {
     answer(&[(wrong, 0), (others.into_iter().map(|t| t.join().unwrap() as i32).sum(), 3)])
 }
 
-fn discarded(at: usize) -> i32 {
-    map(at, PROT_READ | PROT_WRITE | PROT_EXEC);
+/// The code on the last page of a range that `advice` makes zeroes of, over and over,
+/// while another thread calls it. How often it was there still when the call was over.
+///
+/// The last of many pages: what is compiled while the ones before it are being zeroed is
+/// what may be of the old bytes.
+fn emptied(from: usize, pages: usize, advice: i32) -> i32 {
+    let at = from + (pages - 1) * PAGE;
     AT.store(at, SeqCst);
-    static OVER: AtomicBool = AtomicBool::new(false);
-    let other = std::thread::spawn(move || {
-        while !OVER.load(SeqCst) {
-            call(at);
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(SeqCst) {
+                call(at);
+            }
+        });
+        let mut old = 0;
+        for _ in 0..2_000 {
+            publish(at, &returns(5));
+            // SAFETY: the pages are this test's.
+            unsafe { libc::madvise(from as *mut _, pages * PAGE, advice) };
+            old += (call(at) == 5) as i32;
         }
-    });
-    let mut old = 0;
-    for _ in 0..20_000 {
-        publish(at, &returns(5));
-        // SAFETY: the page is this test's.
-        unsafe { libc::madvise(at as *mut _, PAGE, libc::MADV_DONTNEED) };
-        old += (call(at) == 5) as i32;
+        over.store(true, SeqCst);
+        old
+    })
+}
+
+const RWX: i32 = PROT_READ | PROT_WRITE | PROT_EXEC;
+
+/// With a page in four of shared memory, which this does nothing to: the host's pages are
+/// of four, and one that is discarded whole is given back to it with every thread of the
+/// process stopped.
+fn discarded(_: usize) -> i32 {
+    const PAGES: usize = 256;
+    // SAFETY: a mapping of its own.
+    let from = unsafe { libc::mmap(std::ptr::null_mut(), PAGES * PAGE, RWX, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+    assert_ne!(from, libc::MAP_FAILED);
+    for page in 0..PAGES {
+        let at = from.wrapping_byte_add(page * PAGE);
+        // SAFETY: a page of that. One nothing has been written to has nothing to discard.
+        unsafe {
+            if page % 4 == 0 {
+                assert_eq!(libc::mmap(at, PAGE, RWX, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0), at);
+            }
+            at.cast::<u8>().write_volatile(1);
+        }
     }
-    OVER.store(true, SeqCst);
-    other.join().unwrap();
-    answer(&[(old, 0)])
+    answer(&[(emptied(from as usize, PAGES, libc::MADV_DONTNEED), 0)])
+}
+
+fn removed(_: usize) -> i32 {
+    const PAGES: usize = 64;
+    // SAFETY: a mapping of its own.
+    let from = unsafe { libc::mmap(std::ptr::null_mut(), PAGES * PAGE, RWX, MAP_SHARED | MAP_ANONYMOUS, -1, 0) };
+    assert_ne!(from, libc::MAP_FAILED);
+    answer(&[(emptied(from as usize, PAGES, libc::MADV_REMOVE), 0)])
 }
 
 /// The page is there once the first thread that asks has made it.
@@ -308,13 +345,14 @@ fn raced(_: usize) -> i32 {
 
 fn main() {
     let mut t = Harness::new();
-    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 7] = [
+    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 8] = [
         ("unmapped", map_it, unmapped),
         ("prot-none", let_it_be_read, prot_none),
         ("runs-on", map_it, runs_on),
         ("taken-back", let_it_be_read, taken_back),
         ("reserved", return_from_it, reserved),
         ("discarded", return_from_it, discarded),
+        ("removed", return_from_it, removed),
         ("raced", map_it_once, raced),
     ];
     for (name, handler, case) in cases {
