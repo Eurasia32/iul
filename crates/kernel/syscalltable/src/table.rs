@@ -496,7 +496,7 @@ const fn build() -> Table {
     at_res!(t, 228, sys_mlock, 2);
     at_res!(t, 229, sys_munlock, 2);
     at_res!(t, 230, sys_mlockall, 1);
-    at_val!(t, 231, sys_munlockall, 0);
+    at_res!(t, 231, sys_munlockall, 0);
     at_res!(t, 232, sys_mincore, 3); // mincore
     at_res!(t, 233, sys_madvise, 3);
     at_res!(t, 234, sys_remap_file_pages, 5);
