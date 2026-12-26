@@ -14,6 +14,8 @@ crate-type = ["rlib"]
 # crate does not name a `kernel` one for it.
 util-currentpid = { path = "../../util/currentpid" }
 asbestos-jitstate = { path = "../jitstate" }
+# `cpu_state`, whose registers the store watchpoint keeps.
+emu-abi = { path = "../../emu/abi" }
 # The shared Rust types are re-exported by kernel-taskview.
 # The types, and `current` -- both the foundation's. This crate names no
 # field accessor, so it does not depend on `taskview`, a layer above it.

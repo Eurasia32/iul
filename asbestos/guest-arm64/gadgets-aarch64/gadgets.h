@@ -5,7 +5,8 @@
 // Uncomment to disable specific JIT optimizations for debugging:
 // #define DISABLE_RET_CACHE       1    // RET always returns to main loop
 // #define DISABLE_BLOCK_CHAINING  1    // All branches return to main loop
-// #define ENABLE_WRITE_WATCHPOINT  1    // Check every store against watched pages (arm via IUL_WATCH_PAGE/IUL_WATCH_PAGE2; ~4 insns per store when compiled in)
+// Enable via TMPFS_RS_CLANG_ARGS='-DENABLE_WRITE_WATCHPOINT=1' (so both the
+// gadgets and asbestos-diag's build.rs see it; arm via IUL_WATCH_PAGE/IUL_WATCH_PAGE2)
 // =================================
 
 // The interrupt numbers, from the one header that defines them. They were
@@ -99,7 +100,7 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
 .irp type, read,write
 
 .macro \type\()_prep size, id
-#ifdef ENABLE_WRITE_WATCHPOINT
+#if defined(ENABLE_WRITE_WATCHPOINT) && ENABLE_WRITE_WATCHPOINT
     .ifc \type,write
     // Write watchpoint: compare guest page against watched page
     // x7 = guest address at this point (before TLB translation)
@@ -232,7 +233,7 @@ crosspage_store_\id :
     bl NAME(crosspage_store)
     b back_write_done_\id
 .endif
-#ifdef ENABLE_WRITE_WATCHPOINT
+#if defined(ENABLE_WRITE_WATCHPOINT) && ENABLE_WRITE_WATCHPOINT
 .ifc \type,write
 watch_hit_\id :
     // Write watchpoint hit: guest addr in x7 matches watched page

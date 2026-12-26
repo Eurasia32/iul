@@ -17,7 +17,6 @@ util-errno = { path = "../../util/errno" }
 util-synctypes = { path = "../synctypes" }
 util-locks = { path = "../../util/locks" }
 libc.workspace = true
-util-timeabi = { path = "../timeabi" }
 # `struct task` and the lock primitives, so that they are one Rust type across
 # the tree rather than one per crate. See crates/kernel/taskview.
 # The types, and `current` -- both the foundation's. This crate names no

@@ -108,7 +108,7 @@ pub unsafe fn set(task: *mut ffi::task, set: &RegSet) {
                     reg.d = value;
                 }
                 (*cpu).fpsr = v.fpsr;
-                (*cpu).fpcr = v.fpcr;
+                taskview::cpu::set_fpcr(cpu, v.fpcr);
             }
             RegSet::SystemCall(n) => {
                 if let Some(p) = (*task).ptrace.as_deref() {
