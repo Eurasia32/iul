@@ -114,7 +114,7 @@ fn a_clone_with_no_host_thread_is_eagain_and_leaves_nothing() {
 
     // An embedder's session, which `task_start` cannot answer an error for:
     // the process ends as if killed, and the exit hook and its parent hear it.
-    exitcalls::set_exit_hook(exited);
+    exitcalls::set_exit_hook(Some(exited));
     let init = taskview::current();
     assert_eq!(kernel_boot::become_new_init_child(), 0);
     let pid = taskview::current_pid();

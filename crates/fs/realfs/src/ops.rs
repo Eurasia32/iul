@@ -398,7 +398,7 @@ pub(crate) fn realfs_truncate(mount: &ffi::mount,
         // O_WRONLY, not O_RDWR: truncate(2) needs write permission and nothing
         // more, and asking for read as well made it fail with EACCES on a
         // write-only file that Linux truncates without complaint.
-        let fd = rx(fs::openat(root(mount)?, at_path(path), OFlags::WRONLY, Mode::empty()))?;
+        let fd = rx(fs::openat(root(mount)?, at_path(path), OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty()))?;
         // Negative is `EINVAL`, which is what the host answered when it was
         // handed one; `rustix` takes a `u64`, so the refusal is here now.
         let size = u64::try_from(size).map_err(|_| errno::EINVAL)?;

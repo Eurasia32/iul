@@ -12,6 +12,7 @@ crate-type = ["rlib"]
 [dependencies]
 util-locks = { path = "../../util/locks" }
 util-errno = { path = "../../util/errno" }
+util-logline = { path = "../../util/logline" }
 util-hostsig = { path = "../../util/hostsig" }
 # `realfs_fdops`, which this used to reach through a bindgen-generated
 # `extern "C" { static realfs_fdops }` -- a dependency edge cargo could not

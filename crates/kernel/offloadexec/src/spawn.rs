@@ -25,6 +25,11 @@ pub(super) fn exec_posix_spawn(
     use std::os::unix::process::ExitStatusExt;
 
     let program = Path::new(OsStr::from_bytes(native_path.to_bytes()));
+    let path = |pwd: fs_fdobj::Owned| rustix::fs::getpath(pwd.host()?).ok();
+    let Some(cwd) = paths::host_pwd().and_then(path) else {
+        printk("native_offload: the working directory is no directory of the host's");
+        return ENOEXEC;
+    };
     let mut command = std::process::Command::new(program);
     // `argv[0]` is the **host** path, which `Command` sets from the program:
     // the program is being told what it is on this side.
@@ -43,9 +48,10 @@ pub(super) fn exec_posix_spawn(
     ));
 
     let stdio = Stdio::take();
-    // A dup of the host descriptor behind the guest's stdin, or none -- a
-    // guest pipe or a pty -- which is `/dev/null` to the child.
-    let stdin = stdio.stdin.as_ref().and_then(|fd| fd.host()).and_then(|h| h.try_clone_to_owned().ok());
+    // A dup of the readable host descriptor behind the guest's stdin, or none --
+    // a guest pipe, pty, O_PATH, or write-only descriptor -- which is `/dev/null`
+    // to the child.
+    let stdin = stdio.stdin_host().and_then(|h| h.try_clone_to_owned().ok());
     command.stdin(stdin.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
 
     // Output goes through a pipe and is written through the guest's own
@@ -55,21 +61,38 @@ pub(super) fn exec_posix_spawn(
     // with no host descriptor had a `real_fd` of **0** -- `calloc`'s -- so
     // `echo hello | cat | wc -c` with `cat` offloaded printed 0, the output
     // having gone to the emulator's own stdin.
-    let (out_rd, out_wr) = stdio.stdout.as_ref().and_then(|_| make_pipe()).unzip();
-    let (err_rd, err_wr) = stdio.stderr.as_ref().and_then(|_| make_pipe()).unzip();
-    command.stdout(out_wr.map_or_else(std::process::Stdio::inherit, std::process::Stdio::from));
-    command.stderr(err_wr.map_or_else(std::process::Stdio::inherit, std::process::Stdio::from));
+    //
+    // The threads that carry it are started first: the host may have none for
+    // them, and a program that is running by then could not be taken back. A
+    // stream the guest has closed is `/dev/null`; it was the emulator's own
+    // until 2026-12-25.
+    let (out, err) = match outputs(&stdio, host_thread) {
+        Ok(both) => both,
+        Err(e) => return e,
+    };
+    drop(stdio);
+    let (out_wr, out_ended) = out.unzip();
+    let (err_wr, err_ended) = err.unzip();
+    command.stdout(out_wr.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
+    command.stderr(err_wr.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
 
     // The child gets its own working directory and the parent's is never
-    // touched, which is why the spawn path needs none of CWD_LOCK.
-    if let Some(cwd) = host_cwd() {
-        command.current_dir(cwd);
+    // touched, which is why the spawn path needs none of `cwd.rs`.
+    command.current_dir(OsStr::from_bytes(cwd.to_bytes()));
+
+    // Do not spawn a host process if the guest task is already dying.
+    if dying().is_some() {
+        return EINTR;
     }
 
     // The write ends belong to the child once it is spawned, and `Command`
-    // closes this side's copies when it drops; on a failed spawn the read
-    // ends go too, as they drop on the return below.
-    let mut child = match command.spawn() {
+    // closes this side's copies when it drops -- on a failed spawn too, which
+    // is what ends the two threads then.
+    let spawned = {
+        let _all_marked = pipes::nothing_inherits();
+        command.spawn()
+    };
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             printk(&format!("native_offload: posix_spawn failed: {e}"));
@@ -79,22 +102,40 @@ pub(super) fn exec_posix_spawn(
     drop(command);
     let native_pid = child.id() as libc::pid_t;
 
-    let forward = |rd: Option<OwnedFd>, fd: &Option<fs_fdobj::Owned>| {
-        rd.zip(fd.clone()).map(|(rd, fd)| start_pipe_forward(rd, Sink::Guest(fd)))
-    };
-    let out_thread = forward(out_rd, &stdio.stdout);
-    let err_thread = forward(err_rd, &stdio.stderr);
-    drop(stdio);
-
     printk(&format!(
         "native_offload: spawned host pid {native_pid} for guest pid {}",
         taskview::current_pid()
     ));
 
-    // One store, where it was a pid and then a flag in a deliberate order
-    // that plain writes did not deliver. See `task::native_pid`.
-    taskview::set_current_native_proxy_pid(Some(native_pid));
-    apply_exec_semantics(guest_file);
+    // The program is running, so what this process was ends now, and not before:
+    // a program that could not be started leaves it as it is.
+    let mut ran = false;
+    let killed = match begin_new_exec(guest_file) {
+        Err(status) => Some(status),
+        Ok(()) => {
+            ran = true;
+            // One store, where it was a pid and then a flag in a deliberate order
+            // that plain writes did not deliver. See `task::native_pid`.
+            taskview::set_current_native_proxy_pid(Some(native_pid));
+            killed()
+        }
+    };
+    if killed.is_some() {
+        let _ = child.kill();
+    }
+
+    // Until it has ended and is still there: its number is given to another
+    // process once it has been waited for, and a signal sent to this task would
+    // go to that one. Senders hold the lock.
+    let pid = rustix::process::Pid::from_child(&child);
+    let _ = rustix::io::retry_on_intr(|| {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT)
+    });
+    {
+        let _pids = kernel_pids::PidsGuard::take();
+        taskview::set_current_native_proxy_pid(None);
+    }
 
     // `wait` retries `EINTR` itself; a failure is the 1 a lost child always
     // answered here.
@@ -106,8 +147,8 @@ pub(super) fn exec_posix_spawn(
         }
     };
 
-    for t in [out_thread, err_thread].into_iter().flatten() {
-        let _ = t.join();
+    for ended in [out_ended, err_ended].into_iter().flatten() {
+        ended.wait(|| libc::WIFSIGNALED(status) || dying().is_some());
     }
 
     let exit_code = if libc::WIFEXITED(status) {
@@ -124,12 +165,14 @@ pub(super) fn exec_posix_spawn(
         printk(&format!(
             "native_offload: host pid {native_pid} killed by signal {sig}"
         ));
-        sig
+        // The guest's number for it, by name: Darwin's 30 is Linux's 10.
+        hostsignal::to_guest(sig).unwrap_or(sig)
     } else {
         1 << 8
     };
 
-    register_new_files(argv);
-    taskview::set_current_native_proxy_pid(None);
-    exit_with(exit_code)
+    if ran {
+        register_new_files(argv);
+    }
+    exit_with(killed.or_else(dying).unwrap_or(exit_code))
 }
