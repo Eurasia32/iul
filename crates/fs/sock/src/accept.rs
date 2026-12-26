@@ -2,15 +2,19 @@
 
 use std::ffi::c_int;
 use std::os::fd::BorrowedFd;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno as HostErrno;
+use rustix::net::sockopt::Timeout;
 use sockabi::guest;
 use strace::strace;
+use util_hostsig::For;
 
+use crate::wait::Wait;
 use crate::{
-    Errno, Sock, caller_cred, fd_new, get_u32, host, interrupted_accept, put_u32, rx_err, state_of,
-    write_host_addr,
+    Errno, Sock, caller_cred, fd_new, get_u32, host, put_u32, rx_err, state_of, write_host_addr,
 };
 
 // ---------------------------------------------------------------------------
@@ -184,48 +188,50 @@ fn accept_common(
     let sock = Sock::get(sock_fd)?;
     let buffer_len = if addr != 0 { get_u32(len_addr)? } else { 0 };
 
-    let client;
-    loop {
-        sockrestart::sockrestart_begin_listen_wait(&sock);
-        // After the registration, so that a `shutdown` which comes later finds
-        // this thread to wake. Only a blocking accept: a non-blocking one on
-        // a shut-down listener answers `EAGAIN` on Linux, as the host does.
-        if sock.state().read_shut.load(std::sync::atomic::Ordering::Relaxed) && !sock.host_nonblocking() {
-            sockrestart::sockrestart_end_listen_wait(&sock);
+    let blocking = !sock.nonblocking();
+    let shut = || sock.state().read_shut.load(Ordering::Acquire);
+    let mut wait = Wait::new(sock.real()?, Timeout::Recv);
+    // The socket said a connection was there, and there was none to take.
+    let mut missed = false;
+    let (client, peer) = loop {
+        // Only a blocking accept: a non-blocking one on a shut-down listener
+        // answers `EAGAIN` on Linux, as the host does.
+        if blocking && shut() {
             return Err(Errno::EINVAL);
         }
-        let res = sock.real().map(|h| host::accept(h).map_err(|e| (e, h)));
-        sockrestart::sockrestart_end_listen_wait(&sock);
-        let (accepted, peer) = match res? {
-            Ok(accepted) => accepted,
-            Err((HostErrno::INTR, real)) => {
-                if sockrestart::sockrestart_should_restart_listen_wait() {
-                    continue;
-                }
-                // Only a guest signal ends the wait: the host EINTR may be
-                // the emulator's own SIGUSR1 delivering one, or nothing at
-                // all, and a caller told EINTR with no signal to handle has
-                // been told a lie. `sock_io` has the same rule. A real
-                // interruption says whether the call may be restarted, which
-                // is the socket's to know -- see `wait::interrupted_accept`.
-                if !taskview::current_signal_pending() {
-                    continue;
-                }
-                return Err(Errno::from_negative_or_eio(interrupted_accept(real)));
+        match host::accept(sock.real()?) {
+            Ok(accepted) => break accepted,
+            Err(HostErrno::INTR) => {}
+            // Another thread took it, or the client did not stay. Or iOS has
+            // taken the listener away while the app was suspended: it says it is
+            // ready and has nothing, until the resume replaces it, and waiting
+            // for that is not worth a processor.
+            Err(HostErrno::AGAIN | HostErrno::CONNABORTED) if blocking && missed => {
+                missed = false;
+                wait.pause(Duration::from_millis(1))?;
             }
-            Err((e, _)) => return Err(rx_err(e)),
-        };
-        if addr != 0 {
-            // Reporting the address must not cost the caller the connection: on
-            // failure the accepted host socket is closed and the error returned.
-            // Returning the descriptor handed a *host* number back as the result
-            // of a guest syscall, and leaked it besides.
-            let reported = write_host_addr(addr, peer.as_slice(), buffer_len)
-                .and_then(|report| put_u32(len_addr, report));
-            reported?;
+            Err(HostErrno::AGAIN | HostErrno::CONNABORTED) if blocking => {
+                // Registered for as long as it waits, so that a shutdown and a
+                // resume each find this thread to wake: the first makes `shut`
+                // hold, and the second has put a new socket behind the
+                // descriptor, which waiting again finds.
+                sockrestart::sockrestart_begin_listen_wait(&sock);
+                let ready = wait.until_or(For::Reading, shut);
+                sockrestart::sockrestart_end_listen_wait(&sock);
+                sockrestart::sockrestart_should_restart_listen_wait();
+                ready?;
+                missed = true;
+            }
+            Err(e) => return Err(rx_err(e)),
         }
-        client = accepted;
-        break;
+    };
+    if addr != 0 {
+        // Reporting the address must not cost the caller the connection: on
+        // failure the accepted host socket is closed and the error returned.
+        // Returning the descriptor handed a *host* number back as the result
+        // of a guest syscall, and leaked it besides.
+        let report = write_host_addr(addr, peer.as_slice(), buffer_len)?;
+        put_u32(len_addr, report)?;
     }
 
     let client_fd = match fd_new(client, sock.domain(), sock.ty(), sock.protocol()) {

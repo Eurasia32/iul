@@ -364,14 +364,23 @@ fn do_clone(
     // before it runs, and stops at the event once the new task is running.
     let event = auto_attach(task.as_ptr(), flags);
 
+    // Last, because nothing after it can fail except thread creation below,
+    // which undoes it: a list the child holds is given up by the child's exit.
+    if flags & clone::SYSVSEM != 0 {
+        sysvsem::share_undo_list(&task);
+    }
+
     if let Err(task) = task.start() {
         // The host has no thread for it. Every step above goes back: the
-        // descriptor here, what `copy_task` and `publish` did with `given`,
-        // and with the task its pid, its place in the tree, its tracer and its
-        // count among the group's host threads. Nobody waits on the `vfork`
-        // handoff; both its handles go. The numbers already stored where
-        // CLONE_PIDFD and CLONE_PARENT_SETTID asked stay there, as a failure
-        // that late leaves them on Linux.
+        // descriptor here, any shared SysV undo list, what `copy_task` and
+        // `publish` did with `given`, and with the task its pid, its place in
+        // the tree, its tracer and its count among the group's host threads.
+        // Nobody waits on the `vfork` handoff; both its handles go. The numbers
+        // already stored where CLONE_PIDFD and CLONE_PARENT_SETTID asked stay
+        // there, as a failure that late leaves them on Linux.
+        if flags & clone::SYSVSEM != 0 {
+            sysvsem::leave_undo_list(&task);
+        }
         if let Some(fd) = installed {
             let _ = fs_fdobj::f_close(fd);
         }

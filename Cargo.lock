@@ -345,6 +345,7 @@ version = "0.1.2"
 dependencies = [
  "dirent",
  "fs-fdobj",
+ "inotify",
  "kernel-taskview",
  "kernel-usercopy",
  "util-errno",
@@ -592,6 +593,8 @@ dependencies = [
  "fs-inode",
  "fs-mounttable",
  "fs-netlink",
+ "fs-poll",
+ "fs-pollset",
  "fs-sockaddr",
  "fs-sockrestart",
  "fs-unixname",
@@ -612,6 +615,7 @@ dependencies = [
  "rwabi",
  "sockabi",
  "util-errno",
+ "util-hostsig",
  "util-logchan",
  "util-strace",
  "util-timeabi",
@@ -1450,6 +1454,7 @@ dependencies = [
  "fs-adhoc",
  "fs-fdobj",
  "fs-generic",
+ "fs-perm",
  "fs-poll",
  "inotify",
  "kernel-mmapcalls",
@@ -2139,6 +2144,7 @@ dependencies = [
  "kernel-usercopy",
  "util-guestlock",
  "util-strace",
+ "util-timeabi",
 ]
 
 [[package]]
@@ -2258,8 +2264,8 @@ dependencies = [
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
- "rustix",
  "util-errno",
+ "util-hostsig",
  "util-strace",
  "util-timeabi",
  "util-timer",
@@ -2467,6 +2473,7 @@ dependencies = [
  "kernel-epoll",
  "kernel-eventfd",
  "kernel-fsinfo",
+ "kernel-grouprusage",
  "kernel-groupstop",
  "kernel-hoststats",
  "kernel-mmapcalls",

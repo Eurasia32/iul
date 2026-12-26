@@ -29,19 +29,27 @@ fn member_host_events(fd: &ffi::fd) -> c_short {
     }
 }
 
+/// `POLLRDHUP` asks for nothing of its own. It is a hangup to the host, and a
+/// wait listens for those whatever it wants. It was asked for as input until
+/// 2026-12-25, so a `poll` for it alone, on a connection with input nobody had
+/// read, was answered at once, by the input, for as long as it waited.
+fn host_wanted(types: c_int) -> c_short {
+    let any = |of: c_int, host: c_short| if types & of != 0 { host } else { 0 };
+    any(bits::READ | bits::RDNORM, libc::POLLIN)
+        | any(bits::WRITE | bits::WRNORM, libc::POLLOUT)
+        | any(bits::PRI, libc::POLLPRI)
+}
+
 fn member_host_fixup(fd: &ffi::fd, revents: c_short) -> c_int {
     if is_realfs(fd) {
         return poll_add_aliases(realfs::map::realfs_poll_fixup(fd, revents as c_int));
     }
-    // An epoll set. The backend answers for host transitions, but a ready queue
-    // filled by a member with no host descriptor -- an eventfd, a timerfd, a
-    // tty -- produces none, so a quiet backend is not an answer. -1 asks the
-    // description itself, which is a mutex and a queue check.
-    if revents & libc::POLLIN != 0 {
-        bits::READ
-    } else {
-        -1
-    }
+    // An epoll set, and the host's word is not an answer either way. A quiet
+    // backend: a ready queue filled by a member with no host descriptor -- an
+    // eventfd, a timerfd, a tty -- moves nothing on the host. A readable one:
+    // what moved may be nothing the set was asked about, and a program told
+    // that the set is ready asks it, is told nothing is, and comes back.
+    epoll_member_poll(fd)
 }
 
 fn member_is_socket(fd: &ffi::fd) -> bool {
@@ -90,6 +98,9 @@ impl pollset::Members for Fd {
     }
     fn host_events(fd: &Member) -> c_short {
         member_host_events(fd.get())
+    }
+    fn host_wanted(types: c_int) -> c_short {
+        host_wanted(types)
     }
     fn host_fixup(fd: &Member, revents: c_short) -> c_int {
         member_host_fixup(fd.get(), revents)
@@ -217,6 +228,9 @@ impl kernel_epoll::Members for EpollMember {
     fn is_socket(fd: &ffi::fd) -> bool {
         member_is_socket(fd)
     }
+    fn holds_back_writable(fd: &ffi::fd) -> bool {
+        fd.ops.is_some_and(|ops| ops.holds_back_writable(fd))
+    }
 }
 
 /// The four `epoll_watch_*` functions below are Rust-only since 2026-09-06.
@@ -277,4 +291,27 @@ pub fn epoll_copy_ready(
 /// watcher may ask for that while delivering.
 pub fn poll_wakeup(fd: &ffi::fd, events: c_int) {
     pollset::poll_watchers_notify(&fd.poll_watchers, events as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a wait asks the host for is what would answer it. Input does not
+    /// answer a wait for the end of it.
+    #[test]
+    fn a_wait_asks_the_host_only_for_what_would_end_it() {
+        for (types, host) in [
+            (bits::READ, libc::POLLIN),
+            (bits::RDNORM | bits::RDHUP, libc::POLLIN),
+            (bits::WRITE, libc::POLLOUT),
+            (bits::WRNORM, libc::POLLOUT),
+            (bits::PRI, libc::POLLPRI),
+            (bits::RDHUP, 0),
+            (bits::RDHUP | bits::WRITE, libc::POLLOUT),
+            (bits::ERR | bits::HUP, 0),
+        ] {
+            assert_eq!(host_wanted(types), host, "waiting for {types:#x}");
+        }
+    }
 }

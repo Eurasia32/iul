@@ -31,7 +31,7 @@ use crate::{errno, ffi, record};
 /// So the question after an EINTR is whether *this task* has something pending.
 /// If it does, the guest gets `EINTR` and the syscall layer delivers the signal
 /// — restarting the call afterwards if the handler asked for `SA_RESTART`.
-fn retrying<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> Result<T> {
+pub fn retrying<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> Result<T> {
     loop {
         match call() {
             Err(rustix::io::Errno::INTR) if !taskview::current_signal_pending() => {}

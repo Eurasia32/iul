@@ -307,7 +307,7 @@ pub fn collect(entry: &mut ffi::proc_entry) -> Vec<Region> {
 
 /// Every region a file is mapped into, with the file: what
 /// `/proc/<pid>/map_files` lists. Empty for a task with no address space.
-pub(crate) fn file_regions(entry: &mut ffi::proc_entry) -> Vec<(u64, u64, fs_fdobj::Owned)> {
+pub(crate) fn file_regions(entry: &ffi::proc_entry) -> Vec<(u64, u64, fs_fdobj::Owned)> {
     let Ok(space) = Space::take(entry) else {
         return Vec::new();
     };

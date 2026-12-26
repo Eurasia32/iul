@@ -152,6 +152,11 @@ impl ffi::FdOps for MqueueOps {
         0
     }
 
+    /// A queue's name is in no directory the path walk knows.
+    fn reopens_nameless(&self) -> bool {
+        true
+    }
+
     /// `open("/proc/<pid>/fd/<n>")`: Linux follows the link to the queue and
     /// opens it again, checking the mode as `mq_open` would.
     fn reopen(&self, fd: &ffi::fd, flags: c_int) -> Result<ffi::FdOwned, c_int> {

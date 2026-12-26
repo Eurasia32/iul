@@ -176,5 +176,31 @@ fn main() {
     let r = unsafe { libc::sem_unlink(sname.as_ptr()) };
     check!(h, r == 0, "sem_unlink removes it: {}", sys::errno());
 
+    h.group("detaching what is left of a segment");
+    // The guest may map over part of it, and that part is the segment's no
+    // longer.
+    unsafe {
+        let id = libc::shmget(libc::IPC_PRIVATE, 4 * 4096, 0o600 | libc::IPC_CREAT);
+        let p = libc::shmat(id, std::ptr::null(), 0).cast::<u8>();
+        check!(h, id >= 0 && p as isize != -1, "a segment of four pages: {}", sys::errno());
+        let over = libc::mmap(p.add(4096).cast(), 4096, libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0).cast::<u8>();
+        check!(h, over == p.add(4096), "something else over the second");
+        over.write(0x5a);
+        check!(h, libc::shmdt(p.cast()) == 0, "shmdt: {}", sys::errno());
+        // `mincore` answers `ENOMEM` for a page that is not mapped.
+        let there = |i: usize| {
+            let mut state = 0u8;
+            libc::mincore(p.add(i * 4096).cast(), 4096, (&raw mut state).cast()) == 0
+        };
+        let left: Vec<bool> = (0..4).map(there).collect();
+        check!(h, left == [false, true, false, false], "only that one is left: {left:?}");
+        if left[1] {
+            check!(h, over.read() == 0x5a, "with what was in it: {:#x}", over.read());
+        }
+        libc::munmap(over.cast(), 4096);
+        libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut());
+    }
+
     std::process::exit(h.finish());
 }
