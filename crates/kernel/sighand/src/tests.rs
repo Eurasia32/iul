@@ -620,7 +620,7 @@ fn the_flag_is_what_the_queue_says_once_the_lock_is_free() {
         assert!(!set(), "a wait lets go of the lock too");
     }
 
-    let to = Recipient { traced: false, unkillable: false, stopped: false };
+    let to = Recipient { traced: false, unkillable: false, stopped: false, native: false };
     sh.lock().table_mut().set(10, handler(0x1000));
     assert!(queue.send_shared(10, kernel_sigqueue::SigInfo::default(), true, to));
     assert!(!set(), "the process's, and nobody has been chosen");

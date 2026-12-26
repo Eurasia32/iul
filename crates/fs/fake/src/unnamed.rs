@@ -113,6 +113,7 @@ pub fn fakefs_close_unnamed(fd: &ffi::fd) {
         realfs::stat::unhide_link(st.st_dev as u64, st.st_ino);
     }
     let _ = rustix::fs::unlinkat(root, name.as_c_str(), rustix::fs::AtFlags::empty());
+    fs_fdobj::watch::names_moved();
 }
 
 /// What a crash left in `unnamed/`: no description can be open on any of it
