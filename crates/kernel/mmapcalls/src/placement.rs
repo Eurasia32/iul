@@ -331,7 +331,7 @@ pub mod share {
                 entry.data().is_some_and(|data| {
                     data.shared()
                         && data.fd().is_some_and(|of| std::ptr::eq(of.as_ptr(), fd.as_ptr()))
-                        && data.file_offset() as u64 + entry.offset as u64 == i << PAGE_BITS
+                        && data.file_offset() as u64 + entry.offset() as u64 == i << PAGE_BITS
                 })
             })
         };
