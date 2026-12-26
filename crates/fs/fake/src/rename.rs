@@ -119,18 +119,29 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
 
     let db = mount_db(mount);
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     let via_bind = src_info.host_path.is_some();
     // Two names of one file: the host's rename does nothing and answers 0, and
     // moving the row all the same left the source a host file with no row --
     // not there to the guest, and in the way of making it again.
     // `RENAME_NOREPLACE` still fails with `EEXIST` when `dst` exists.
     let inode = tx.path_inode(src_c.to_bytes());
-    if !via_bind && inode == 0 {
-        let sound = tx.sound();
+    if !tx.sound() {
         tx.rollback();
-        return if sound { ENOENT } else { EIO };
+        return EIO;
+    }
+    if !via_bind && inode == 0 {
+        tx.rollback();
+        return ENOENT;
     }
     let over = tx.path_inode(dst_c.to_bytes());
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     if inode != 0 && inode == over {
         tx.rollback();
         if flags & ffi::RENAME_NOREPLACE_ != 0 {

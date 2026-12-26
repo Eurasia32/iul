@@ -100,7 +100,7 @@ fn a_path_round_trips() {
     assert!(tx.commit());
     assert_ne!(inode, 0);
 
-    let tx = db.read();
+    let mut tx = db.read();
     let (back, back_inode) = tx.path_stat(b"/hello").expect("found");
     assert!(tx.commit());
     assert_eq!(back, stat(0o100644));
@@ -515,7 +515,7 @@ fn a_missing_path_is_not_found_rather_than_an_error() {
     let _serial = serial();
     let t = TempDb::new("missing");
     let db = t.open();
-    let tx = db.read();
+    let mut tx = db.read();
     assert_eq!(tx.path_inode(b"/nothing"), 0);
     assert!(tx.path_stat(b"/nothing").is_none());
     assert!(tx.commit());
@@ -530,7 +530,7 @@ fn a_rollback_leaves_nothing() {
     tx.path_create(b"/gone", &stat(0o100644));
     tx.rollback();
 
-    let tx = db.read();
+    let mut tx = db.read();
     assert_eq!(tx.path_inode(b"/gone"), 0);
     assert!(tx.commit());
 }
@@ -552,7 +552,7 @@ fn a_dropped_transaction_rolls_back_and_leaves_the_connection_usable() {
     }
 
     // Nothing was written...
-    let tx = db.read();
+    let mut tx = db.read();
     assert_eq!(
         tx.path_inode(b"/half"),
         0,
@@ -565,7 +565,7 @@ fn a_dropped_transaction_rolls_back_and_leaves_the_connection_usable() {
     let mut tx = db.write();
     tx.path_create(b"/after", &stat(0o100644));
     assert!(tx.commit(), "a later transaction still commits");
-    let tx = db.read();
+    let mut tx = db.read();
     assert_ne!(tx.path_inode(b"/after"), 0);
     assert!(tx.commit());
 }
@@ -581,7 +581,7 @@ fn a_committed_transaction_is_not_rolled_back_by_its_own_drop() {
     let mut tx = db.write();
     tx.path_create(b"/kept", &stat(0o100644));
     assert!(tx.commit());
-    let tx = db.read();
+    let mut tx = db.read();
     assert_ne!(tx.path_inode(b"/kept"), 0, "the commit stood");
     assert!(tx.commit());
 }
@@ -610,7 +610,7 @@ fn a_subtree_rename_moves_the_children_and_not_the_neighbours() {
     assert!(tx.rename(b"/dir", b"/moved"));
     assert!(tx.commit());
 
-    let tx = db.read();
+    let mut tx = db.read();
     for gone in [&b"/dir"[..], b"/dir/a", b"/dir/b/c"] {
         assert_eq!(
             tx.path_inode(gone),
@@ -651,7 +651,7 @@ fn deleting_a_tree_takes_the_children_and_not_the_neighbours() {
     assert!(tx.delete_tree(b"/dir"));
     assert!(tx.commit());
 
-    let tx = db.read();
+    let mut tx = db.read();
     assert_eq!(tx.path_inode(b"/dir"), 0);
     assert_eq!(tx.path_inode(b"/dir/a"), 0);
     assert_eq!(tx.path_inode(b"/dir/b/c"), 0);
@@ -669,7 +669,7 @@ fn a_link_shares_the_inode_and_an_unlink_reports_it() {
     assert!(tx.link(b"/one", b"/two"));
     assert!(tx.commit());
 
-    let tx = db.read();
+    let mut tx = db.read();
     assert_eq!(tx.path_inode(b"/two"), inode);
     assert!(tx.commit());
 
@@ -689,7 +689,7 @@ fn linking_from_a_path_with_no_row_is_refused_rather_than_fatal() {
     let mut tx = db.write();
     assert!(!tx.link(b"/not-there", b"/dst"));
     assert!(tx.commit());
-    let tx = db.read();
+    let mut tx = db.read();
     assert_eq!(tx.path_inode(b"/dst"), 0);
     assert!(tx.commit());
 }
@@ -730,7 +730,7 @@ fn an_orphaned_stat_is_collected_and_a_referenced_one_is_not() {
     db.inode_orphaned(lonely);
     db.inode_orphaned(shared);
 
-    let tx = db.read();
+    let mut tx = db.read();
     assert!(tx.inode_stat(lonely).is_none(), "no path names it");
     assert!(tx.inode_stat(shared).is_some(), "/shared2 still does");
     assert!(tx.commit());
@@ -749,7 +749,7 @@ fn a_stat_blob_that_is_not_one_is_not_found() {
     assert!(tx.run(sql::WRITE_STAT, params![&b"short"[..], inode as i64]));
     assert!(tx.commit());
 
-    let tx = db.read();
+    let mut tx = db.read();
     assert!(tx.path_stat(b"/f").is_none());
     assert!(tx.inode_stat(inode).is_none());
     assert!(tx.commit());
@@ -760,7 +760,7 @@ fn a_stat_blob_that_is_not_one_is_not_found() {
         params![inode as i64]
     ));
     assert!(tx.commit());
-    let tx = db.read();
+    let mut tx = db.read();
     assert!(tx.path_stat(b"/f").is_none());
     assert!(tx.commit());
 }
@@ -919,7 +919,7 @@ fn open_then_close_is_clean() {
     };
     assert_ne!(inode, 0);
 
-    let tx = db.read();
+    let mut tx = db.read();
     let (back, back_inode) = tx.path_stat(b"/hello").expect("the row just written");
     assert!(tx.commit());
     assert_eq!(back.mode, s.mode);
@@ -1148,4 +1148,77 @@ fn under_is_on_a_component_boundary() {
     assert!(!crate::is_under(b"/a", b"/ab"));
     assert!(crate::is_under(b"", b"/anything"));
     assert!(!crate::is_under(b"/a/b", b"/a"));
+}
+
+#[test]
+fn an_unlink_by_another_connection_still_reclaims_the_orphan_row() {
+    let _serial = serial();
+    let t = TempDb::new("otherorphan");
+    let (db, other) = (t.open(), t.open());
+    let mut tx = db.write();
+    let kept = tx.path_create(b"/kept", &stat(0o100644));
+    let gone = tx.path_create(b"/gone", &stat(0o100644));
+    assert!(tx.commit());
+
+    // Another connection unlinks /gone while `db` still considers its inode open.
+    let mut tx = other.write();
+    assert_eq!(tx.unlink(b"/gone"), gone);
+    assert!(tx.commit());
+
+    // Once `db` sees the external change, closing `gone` must reclaim its stats row,
+    // while closing `kept` must still take no write lock.
+    assert_eq!(db.path_stat_now(b"/gone"), None);
+    let blocker = Connection::open(t.dir.join("meta.db")).expect("blocker");
+    blocker.execute_batch("begin immediate").unwrap();
+    let before = std::time::Instant::now();
+    db.inode_orphaned(kept);
+    assert!(before.elapsed().as_secs() < 3, "named close waited for write lock");
+    blocker.execute_batch("rollback").unwrap();
+
+    db.inode_orphaned(gone);
+    assert_eq!(db.lookup_stat(gone), None, "orphan row reclaimed");
+    assert!(db.lookup_stat(kept).is_some(), "named row kept");
+}
+
+#[test]
+fn a_failed_read_inside_a_transaction_prevents_commit() {
+    let _serial = serial();
+    let t = TempDb::new("txreadfail");
+    let db = t.open();
+    let mut tx = db.write();
+    let inode = tx.path_create(b"/f", &stat(0o100644));
+    assert!(tx.commit());
+
+    let mut tx = db.write();
+    tx.conn
+        .execute_batch("alter table paths rename to paths_gone")
+        .unwrap();
+    assert_eq!(tx.path_inode(b"/f"), 0);
+    assert!(!tx.sound(), "read failure must poison the transaction");
+    assert_eq!(tx.path_stat(b"/f"), None);
+    assert!(!tx.commit(), "poisoned transaction must roll back");
+
+    assert_eq!(db.lookup_path(b"/f"), Some((stat(0o100644), inode)));
+}
+
+#[test]
+fn unnamed_tracking_is_bounded_and_falls_back_cleanly() {
+    let _serial = serial();
+    let t = TempDb::new("unnamedbound");
+    let db = t.open();
+    let mut tx = db.write();
+    let kept = tx.path_create(b"/kept", &stat(0o100644));
+    let mut last_unnamed = 0;
+    for _ in 0..=CACHE_MAX {
+        last_unnamed = tx.inode_create(&stat(0o100644));
+    }
+    assert!(tx.commit());
+
+    // Overflowed into Unknown: named close still skips the write lock, and
+    // unnamed close still reclaims its stats row.
+    assert!(db.known().may_be_unnamed(last_unnamed).is_none());
+    db.inode_orphaned(kept);
+    assert!(db.lookup_stat(kept).is_some());
+    db.inode_orphaned(last_unnamed);
+    assert_eq!(db.lookup_stat(last_unnamed), None);
 }

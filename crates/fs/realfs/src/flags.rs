@@ -25,8 +25,9 @@ use crate::ffi;
 /// * `O_PATH_`, `O_DIRECT_`, `O_LARGEFILE_`, `O_NOATIME_` — no Darwin
 ///   equivalent; they stay guest-side.
 /// * `O_CLOEXEC_` — the guest's own descriptor table carries the close-on-exec
-///   bit and applies it at `execve`, so forwarding it would be redundant for
-///   the guest and wrong for the host descriptor, which outlives the guest's.
+///   bit and applies it at `execve`. The host's is always set, below, whatever
+///   the guest's says: the one program this process starts is a host one that a
+///   guest name runs as, and it is given its three streams and nothing else.
 const SHARED: &[(u32, c_int)] = &[
     (ffi::O_CREAT_, libc::O_CREAT),
     (ffi::O_EXCL_, libc::O_EXCL),
@@ -47,8 +48,10 @@ fn accmode_to_host(flags: u32) -> c_int {
     }
 }
 
+/// Until 2026-12-26 without `O_CLOEXEC`, so a host program had every file of
+/// every guest process open for as long as it ran.
 pub fn to_host(flags: u32) -> c_int {
-    SHARED.iter().fold(accmode_to_host(flags), |acc, &(g, h)| {
+    SHARED.iter().fold(accmode_to_host(flags) | libc::O_CLOEXEC, |acc, &(g, h)| {
         if flags & g != 0 { acc | h } else { acc }
     })
 }
@@ -93,14 +96,14 @@ mod tests {
         for &(guest, host) in SHARED {
             assert_eq!(
                 to_host(guest) & !libc::O_ACCMODE,
-                host,
+                host | libc::O_CLOEXEC,
                 "guest flag {guest:#x}"
             );
         }
         let guest = ffi::O_CREAT_ | ffi::O_EXCL_ | ffi::O_APPEND_ | ffi::O_NONBLOCK_ | ffi::O_RDWR_;
         assert_eq!(
             to_host(guest),
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_APPEND | libc::O_NONBLOCK
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_APPEND | libc::O_NONBLOCK | libc::O_CLOEXEC
         );
     }
 
@@ -118,7 +121,7 @@ mod tests {
         ] {
             assert_eq!(
                 to_host(flag),
-                libc::O_RDONLY,
+                libc::O_RDONLY | libc::O_CLOEXEC,
                 "guest-only flag {flag:#x} reached the host"
             );
         }

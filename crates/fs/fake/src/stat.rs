@@ -135,14 +135,16 @@ pub fn fakefs_rs_stat(mount: &ffi::mount, path: &CStr) -> Result<ffi::statbuf, c
 ///
 /// The host is not asked whether it has the file too. A row without one is a damaged
 /// fakefs, and whatever is then done with the file finds out.
-pub(crate) fn known_attributes(mount: &ffi::mount, path: &CStr) -> Option<ffi::statbuf> {
+pub(crate) fn known_attributes(mount: &ffi::mount, path: &CStr) -> Option<Result<ffi::statbuf, c_int>> {
     if translate(mount, path).is_some() {
         return None;
     }
-    let (row, inode) = mount_db(mount).lookup_path(path.to_bytes())?;
+    let Some((row, inode)) = mount_db(mount).lookup_path(path.to_bytes()) else {
+        return if is_under_bind_mount(mount, path) { None } else { Some(Err(ENOENT)) };
+    };
     let mut stat = ffi::statbuf::default();
     db_fields(&mut stat, inode, &row);
-    Some(stat)
+    Some(Ok(stat))
 }
 
 /// The path a directory was opened by, if that names this directory still and not what a

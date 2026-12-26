@@ -231,11 +231,15 @@ fn release(me: &mut ffi::inode_data) {
     // of. Its row went from under it until 2026-12-26 if it had been unlinked in
     // between, and its `fstat` answered `ENOENT`.
     with(|t| {
-        match t.0.get(&k) {
-            Some(w) if std::ptr::eq(w.as_ptr(), address) => drop(t.0.remove(&k)),
-            Some(w) if w.strong_count() != 0 => return,
-            _ => {}
+        // Only the entry still pointing at this allocation owns the key and its
+        // orphan cleanup. A replacement that has already come and gone leaves no
+        // entry (or another dying one), and calling `inode_orphaned` from the
+        // older allocation could delete a newly created `O_TMPFILE` that reused
+        // the same rowid before `generic_attach_inode` registered it.
+        if !t.0.get(&k).is_some_and(|w| std::ptr::eq(w.as_ptr(), address)) {
+            return;
         }
+        t.0.remove(&k);
         if let Some(fs) = sb.fs {
             fs.inode_orphaned(&sb, me.number);
         }
@@ -595,6 +599,17 @@ mod tests {
         assert_eq!(HEARD.load(Ordering::Relaxed), 0);
         drop(second);
         assert_eq!(HEARD.load(Ordering::Relaxed), 1);
+
+        // Even when the replacement has already dropped (removing the table entry)
+        // before the older allocation finishes releasing, the older allocation must
+        // not fire `inode_orphaned` a second time (e.g. racing a reused rowid).
+        let third = with(|t| get_locked(t, mount, ino));
+        let fourth = make(mount, ino);
+        with(|t| t.0.insert(key(mount, ino), Arc::downgrade(&fourth)));
+        drop(fourth);
+        assert_eq!(HEARD.load(Ordering::Relaxed), 2);
+        drop(third);
+        assert_eq!(HEARD.load(Ordering::Relaxed), 2);
         drop(owned);
     }
 

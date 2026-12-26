@@ -79,7 +79,7 @@ fn file_readlink(mount: &ffi::mount,
     use std::io::{ErrorKind, Read};
 
     let mut read = || -> Result<usize, c_int> {
-        let fd = openat(root(mount)?, fix_path(path), OFlags::RDONLY, Mode::empty())
+        let fd = openat(root(mount)?, fix_path(path), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
             .map_err(rx_err)?;
         let mut file = std::fs::File::from(fd);
         // The same loop as the write in symlink, for the same reason: a short

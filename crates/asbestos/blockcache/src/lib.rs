@@ -29,16 +29,20 @@
 //! # What the guest is owed when it rewrites its code
 //!
 //! A store invalidates the blocks of the page it lands on, on its way through
-//! `mem_ptr`; [`Asbestos::invalidate_page`] is that path. It misses two stores:
+//! `mem_ptr`; [`Asbestos::page_written`] is that path. **A page with a block in the
+//! index is a marked one** (`P_CODE`), which is how the store, and an `munmap`, know
+//! that there is something to ask for here. The mark comes off under the cache lock,
+//! which a compile holds from before it marks the page to after the block is in the
+//! index, so there is no block that the store does not find. Until 2026-12-26 it did
+//! not wait for one: the block went in behind it, on a page without a mark, and
+//! stayed when the page was unmapped and something else was mapped there.
+//!
+//! It misses two stores:
 //!
 //! - one through **another mapping** of the memory, whose guest page is not the
 //!   one the blocks were compiled from;
-//! - one that lands while another thread's compile is between verifying its
-//!   block and indexing it. The store finds no block, clears the page's mark, and
-//!   the block goes in behind it. From then on the page has blocks and no mark,
-//!   so the storing thread's translation stays good and no later store misses
-//!   either: a page patched by one thread and run by another got there within
-//!   fifty rounds, and then ran the old code in every round.
+//! - one that has been let by and has not landed when another thread marks the page
+//!   and compiles from it.
 //!
 //! The architecture has an instruction for exactly this, so [`slow_ic_ivau`] is
 //! what makes both good: it invalidates the page it names, and waits for a compile
@@ -195,7 +199,10 @@ impl Asbestos {
     /// Throw away every block touching a page in `start .. end`. The caller
     /// does not hold the cache lock.
     pub fn invalidate_range(&self, start: u64, end: u64) {
-        let mut cache = self.cache();
+        self.retire_range(&mut self.cache(), start, end);
+    }
+
+    fn retire_range(&self, cache: &mut Cache, start: u64, end: u64) {
         let doomed = cache.blocks_in(start, end);
         for &block in &doomed {
             cache.retire(block);
@@ -205,15 +212,23 @@ impl Asbestos {
         }
     }
 
-    /// One page. **The hot one**: `mem_ptr`'s write path calls this for every
-    /// store to a mapped page, so the empty case is an index and a load, with
-    /// no lock.
+    /// One page that is going, or going to be another. Its caller holds the lock on
+    /// the address space for writing, so nothing is being compiled, and the empty case
+    /// is an index and a load, with no lock.
     pub fn invalidate_page(&self, page: u64) {
         if self.page_has_blocks(page) {
             self.invalidate_range(page, page + 1);
         }
     }
 
+    /// A page that is marked is about to be stored to: throw its blocks away, and take
+    /// the mark off with `unmark`. Both under the lock, which waits for a compile that
+    /// has read the page or is reading it. See the module comment.
+    pub fn page_written(&self, page: u64, unmark: impl FnOnce()) {
+        let mut cache = self.cache();
+        self.retire_range(&mut cache, page, page + 1);
+        unmark();
+    }
     /// Say that a block starting on `page` is about to be compiled. Held until
     /// the block is in the index, or is given up; `_cache` is the proof that the
     /// lock is held for as long.
@@ -456,15 +471,15 @@ mod tests {
             c.try_chain(a, b);
             assert_eq!(*slot, (*b).code.as_ptr() as u64, "patched to b's code");
             c.try_chain(a, b);
-            assert_eq!(c.preds.get(&(b as usize)).map(cache::Preds::len), Some(1), "once, however often asked");
+            assert_eq!(c.chained_into(hb), 1, "once, however often asked");
 
             c.disconnect(hb);
             assert_eq!(*slot, FAKE | 0x2000, "b going restores a's exit");
-            assert!(c.preds.is_empty());
+            assert_eq!(c.chained(), 0);
 
             c.try_chain(a, b);
             c.disconnect(ha);
-            assert!(c.preds.is_empty(), "a going leaves nothing in b's list");
+            assert_eq!(c.chained_into(hb), 0, "a going leaves nothing in b's list");
             c.retire(ha);
             c.retire(hb);
             c.free_jetsam();
@@ -501,7 +516,7 @@ mod tests {
                 }
                 assert_eq!(*slots, FAKE | 0x1020, "a retired first: {a_first}");
                 assert_eq!(*slots.add(1), FAKE | 0x1000, "the loop, a retired first: {a_first}");
-                assert!(c.preds.is_empty());
+                assert_eq!(c.chained(), 0);
                 c.free_jetsam();
             }
         }

@@ -382,7 +382,12 @@ impl Gen<'_> {
 /// `tlb` is this thread's.
 #[cfg(not(test))]
 unsafe fn fetch(tlb: *mut ffi::tlb, addr: u64) -> Option<u32> {
-    unsafe { emu_tlb::access::Tlb::new(tlb) }.read_array(addr).map(u32::from_le_bytes)
+    // Non-faulting read: `compile` runs while holding `asbestos.cache()`, so
+    // fetching into an unmaterialized next page (lazy reservation, growsdown
+    // stack, or zapped private copy) must never upgrade `mem->lock`.
+    unsafe { emu_tlb::access::Tlb::new(tlb) }
+        .read_array_nofault(addr)
+        .map(u32::from_le_bytes)
 }
 
 /// The stand-in a test binary links instead, in the shape `gadgets!` already

@@ -61,7 +61,7 @@
 
 use std::os::fd::BorrowedFd;
 use std::os::raw::c_int;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
@@ -100,6 +100,10 @@ pub struct Db {
     /// whether another connection has written. See [`Db::known`].
     opened: Instant,
     asked: AtomicU64,
+    /// `pragma data_version`, as it was when the cache was last known to be right.
+    /// Read and written only while holding `inner`, avoiding a `cache.write()` lock
+    /// when another connection has not written.
+    version: AtomicI64,
 }
 
 /// An open transaction, and the only thing the statements can be reached
@@ -245,11 +249,17 @@ impl Db {
 
         prewarm(&conn)?;
 
+        let version = conn
+            .prepare_cached(sql::DATA_VERSION)
+            .and_then(|mut s| s.query_row([], |r| r.get(0)))
+            .unwrap_or(0);
+
         Ok(Db {
             inner: Mutex::new(conn),
             cache: RwLock::default(),
             opened: Instant::now(),
             asked: AtomicU64::new(0),
+            version: AtomicI64::new(version),
         })
     }
 
@@ -278,17 +288,34 @@ impl Db {
     /// has: `data_version` moves for the commits of the others and not for this one's.
     pub fn write(&self) -> Tx<'_> {
         let tx = self.begin("begin immediate");
-        self.notice_others(&tx.conn);
+        if tx.sound() {
+            self.notice_others(&tx.conn);
+        }
         tx
     }
 
     /// Forget what is known if another connection has written since the last time.
     fn notice_others(&self, conn: &Connection) {
-        let version = conn.prepare_cached(sql::DATA_VERSION).and_then(|mut s| s.query_row([], |r| r.get(0)));
-        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let version: rusqlite::Result<i64> = conn
+            .prepare_cached(sql::DATA_VERSION)
+            .and_then(|mut s| s.query_row([], |r| r.get(0)));
         match version {
-            Ok(version) => cache.at_version(version),
-            Err(_) => cache.clear(),
+            Ok(version) => {
+                if self.version.load(Relaxed) != version {
+                    self.cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .external_change();
+                    self.version.store(version, Relaxed);
+                }
+            }
+            Err(_) => {
+                self.cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .external_change();
+                self.version.store(0, Relaxed);
+            }
         }
         self.asked.store(self.opened.elapsed().as_millis() as u64, Relaxed);
     }
@@ -412,8 +439,28 @@ impl Db {
     /// left by then, [`Db::open`] has removed. Until 2026-12-26 each of those closes was a
     /// write transaction.
     pub fn inode_orphaned(&self, inode: InodeT) {
-        if !self.known().may_be_unnamed(inode) {
-            return;
+        {
+            // Check `PRAGMA data_version` under `inner` before trusting `Some(false)`
+            // so an external connection's unlink within the last 100 ms cannot be
+            // missed, while keeping lock order strictly `inner -> cache`.
+            let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.notice_others(&conn);
+            let state = self
+                .cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .may_be_unnamed(inode);
+            match state {
+                Some(false) => return,
+                Some(true) => {}
+                None => {
+                    // Another connection wrote or the exact set overflowed: check read-only
+                    // first so closing a still-named file takes no SQLite write lock.
+                    if read_inode_has_path(&conn, inode) == Ok(true) {
+                        return;
+                    }
+                }
+            }
         }
         let mut tx = self.write();
         if tx.run(sql::ORPHANED, params![inode as i64]) && tx.conn.changes() != 0 {
@@ -422,6 +469,11 @@ impl Db {
         tx.changes.push(Change::Settled(inode));
         tx.commit();
     }
+}
+
+fn read_inode_has_path(conn: &Connection, inode: InodeT) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare_cached(sql::HAS_PATH)?;
+    Ok(stmt.query_row(params![inode as i64], |_| Ok(())).optional()?.is_some())
 }
 
 /// The three read statements, shared by [`Tx`] and [`Db::lookup`] so there is
@@ -516,18 +568,32 @@ impl Tx<'_> {
     /// known of what the database says now.
     fn go_back(&self) {
         if self.conn.execute_batch("rollback").is_err() {
-            self.cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+            self.cache.write().unwrap_or_else(|e| e.into_inner()).external_change();
         }
     }
 
     /// The inode `path` names, or 0.
-    pub fn path_inode(&self, path: &[u8]) -> InodeT {
-        read_path_inode(&self.conn, path).unwrap_or_default().unwrap_or(0)
+    pub fn path_inode(&mut self, path: &[u8]) -> InodeT {
+        match read_path_inode(&self.conn, path) {
+            Ok(inode) => inode.unwrap_or(0),
+            Err(e) => {
+                log(&format!("fakefs db: reading path inode: {e}"));
+                self.failed = true;
+                0
+            }
+        }
     }
 
     /// The stat and the inode `path` names.
-    pub fn path_stat(&self, path: &[u8]) -> Option<(IulStat, InodeT)> {
-        read_path_stat(&self.conn, path).unwrap_or_default()
+    pub fn path_stat(&mut self, path: &[u8]) -> Option<(IulStat, InodeT)> {
+        match read_path_stat(&self.conn, path) {
+            Ok(row) => row,
+            Err(e) => {
+                log(&format!("fakefs db: reading path stat: {e}"));
+                self.failed = true;
+                None
+            }
+        }
     }
 
     /// Create `path` with `stat`. The new inode, or 0.
@@ -589,8 +655,15 @@ impl Tx<'_> {
     }
 
     /// The stat for `inode`.
-    pub fn inode_stat(&self, inode: InodeT) -> Option<IulStat> {
-        read_inode_stat(&self.conn, inode).unwrap_or_default()
+    pub fn inode_stat(&mut self, inode: InodeT) -> Option<IulStat> {
+        match read_inode_stat(&self.conn, inode) {
+            Ok(row) => row,
+            Err(e) => {
+                log(&format!("fakefs db: reading inode stat: {e}"));
+                self.failed = true;
+                None
+            }
+        }
     }
 
     pub fn inode_write_stat(&mut self, inode: InodeT, stat: &IulStat) -> bool {
@@ -621,9 +694,12 @@ impl Tx<'_> {
 
     /// Remove `path`'s row. The inode it named, or 0 if it had none.
     pub fn unlink(&mut self, path: &[u8]) -> InodeT {
+        if self.failed {
+            return 0;
+        }
         let inode = self.path_inode(path);
-        if inode == 0 {
-            return 0; // already gone, or never tracked
+        if self.failed || inode == 0 {
+            return 0; // failed, already gone, or never tracked
         }
         self.changes.extend([Change::Name(path.to_vec(), None), Change::Unnamed(inode)]);
         self.run(sql::UNLINK, params![path]);
@@ -710,6 +786,7 @@ mod sql {
                               where (path >= ? and path < ?) or path = ?";
     pub const DATA_VERSION: &str = "pragma data_version";
     pub const PATHS_FOR_INODE: &str = "select path from paths where inode = ?";
+    pub const HAS_PATH: &str = "select 1 from paths where inode = ? limit 1";
     pub const ORPHANED: &str = "delete from stats where inode = ? and not exists \
                                 (select 1 from paths where inode = stats.inode)";
 }
@@ -727,6 +804,7 @@ const STATEMENTS: &[&str] = &[
     sql::RENAME,
     sql::DATA_VERSION,
     sql::PATHS_FOR_INODE,
+    sql::HAS_PATH,
     sql::ORPHANED,
 ];
 

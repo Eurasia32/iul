@@ -55,7 +55,15 @@ pub fn realfs_tmpfile(mount: &ffi::mount, dir: &CStr, flags: c_int, mode: c_int)
                 // it is named, and once the name is gone nothing can open
                 // the file again: a reader is taken now.
                 let source = (flags as u32 & ffi::O_ACCMODE_ == ffi::O_WRONLY_)
-                    .then(|| rustix::fs::openat(root, name.as_c_str(), rustix::fs::OFlags::RDONLY, rustix::fs::Mode::empty()).ok())
+                    .then(|| {
+                        rustix::fs::openat(
+                            root,
+                            name.as_c_str(),
+                            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+                            rustix::fs::Mode::empty(),
+                        )
+                        .ok()
+                    })
                     .flatten();
                 let _ = rustix::fs::unlinkat(root, name.as_c_str(), rustix::fs::AtFlags::empty());
                 let mut fd = Box::new(ffi::fd::default());
@@ -100,7 +108,12 @@ pub fn realfs_link_unnamed(fd: &ffi::fd, mount: &ffi::mount, dst: &CStr) -> c_in
         Err(e) => return rx_err(e),
     };
     let reopen = status & (libc::O_ACCMODE | libc::O_APPEND | libc::O_NONBLOCK);
-    let named = match rustix::fs::openat(root, dst, rustix::fs::OFlags::from_bits_retain(reopen as _), rustix::fs::Mode::empty()) {
+    let named = match rustix::fs::openat(
+        root,
+        dst,
+        rustix::fs::OFlags::from_bits_retain(reopen as _) | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
         Ok(f) => f,
         Err(e) => return rx_err(e),
     };
@@ -108,10 +121,11 @@ pub fn realfs_link_unnamed(fd: &ffi::fd, mount: &ffi::mount, dst: &CStr) -> c_in
     let _ = rustix::fs::seek(&named, rustix::fs::SeekFrom::Start(at));
     // SAFETY: both descriptors are open; `dup2` replaces what the
     // description's number refers to in one step, and `named` is closed by
-    // its drop.
+    // its drop. `dup2` clears FD_CLOEXEC on `host`, so restore it immediately.
     if unsafe { libc::dup2(named.as_raw_fd(), host.as_raw_fd()) } < 0 {
         return kernel_errno::errno_map();
     }
+    let _ = rustix::io::fcntl_setfd(host, rustix::io::FdFlags::CLOEXEC);
     0
 }
 
@@ -129,7 +143,7 @@ fn clone_or_copy(src: std::os::fd::BorrowedFd<'_>, root: std::os::fd::BorrowedFd
     let out = rustix::fs::openat(
         root,
         dst,
-        rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL | rustix::fs::OFlags::WRONLY,
+        rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL | rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::from_raw_mode(mode),
     )
     .map_err(rx_err)?;

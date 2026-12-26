@@ -32,7 +32,7 @@
 #![allow(clippy::unnecessary_cast)]
 
 use std::ffi::{c_int, c_void};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use fs_tty::tty::Tty;
@@ -214,22 +214,37 @@ fn reader() -> std::sync::MutexGuard<'static, Option<Reader>> {
     READER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// One byte at a time from the host's stdin into the terminal, until the
-/// terminal is gone.
-extern "C" fn read_thread(_: *mut c_void) -> *mut c_void {
+/// The next byte of `input`, or `None` when there are no more: a pipe or a file
+/// that has been read to its end, or a terminal that has gone.
+///
+/// Either was read again, for ever, until 2026-12-26: a thread that used a whole
+/// processor and put a line in the log each time round.
+fn next_byte(input: BorrowedFd<'_>) -> Option<u8> {
+    let mut ch = 0u8;
     loop {
-        let mut ch = 0u8;
-        match rustix::io::read(std::io::stdin().as_fd(), std::slice::from_mut(&mut ch)) {
-            Ok(1) => {}
-            Ok(n) => {
-                printk(&format!("tty read returned {n}"));
-                continue;
+        match rustix::io::read(input, std::slice::from_mut(&mut ch)) {
+            Ok(1) => return Some(ch),
+            Err(rustix::io::Errno::INTR) => {}
+            // Whoever started the emulator has it non-blocking.
+            Err(rustix::io::Errno::AGAIN) => {
+                let mut ready = libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: one `pollfd`, which is live for the call. What it
+                // answers does not matter: the read is what says.
+                unsafe { libc::poll(&mut ready, 1, -1) };
             }
-            Err(e) => {
-                printk(&format!("tty read returned -1 ({e})"));
-                continue;
+            end => {
+                printk(&format!("the console's input has ended ({end:?})"));
+                return None;
             }
         }
+    }
+}
+
+/// One byte at a time from the host's stdin into the terminal, until there are
+/// no more or the terminal is gone.
+extern "C" fn read_thread(_: *mut c_void) -> *mut c_void {
+    let stdin = std::io::stdin();
+    while let Some(ch) = next_byte(stdin.as_fd()) {
         if ch == 0x1c {
             // ^\ -- so that ^C still works as an emulated SIGINT. This is the
             // way out of a wedged emulator, so it puts the host terminal back
@@ -239,10 +254,19 @@ extern "C" fn read_thread(_: *mut c_void) -> *mut c_void {
             unsafe { libc::raise(libc::SIGINT) };
         }
         let Some(tty) = reader().as_ref().and_then(|r| r.tty.upgrade()) else {
-            return std::ptr::null_mut();
+            break;
         };
         fs_tty::tty::input(&tty, std::slice::from_ref(&ch), false);
     }
+    // Nobody is to cancel this thread from here on, its handle being another's
+    // once it has ended. `real_tty_cleanup` cancels with the slot locked.
+    // SAFETY: `pthread_self` has no contract.
+    let me = unsafe { libc::pthread_self() };
+    let mut slot = reader();
+    if slot.as_ref().is_some_and(|r| r.thread == me) {
+        *slot = None;
+    }
+    std::ptr::null_mut()
 }
 
 /// Connect the console to the host terminal.
@@ -350,14 +374,34 @@ pub fn real_tty_cleanup(num: c_int) {
         return;
     }
     real_tty_reset_term();
-    if let Some(r) = reader().take() {
-        // SAFETY: a live detached thread, which only ever exits through this.
+    let mut slot = reader();
+    if let Some(r) = slot.take() {
+        // SAFETY: a live detached thread: one that ends by itself takes itself
+        // out of the slot first, which is locked.
         unsafe { libc::pthread_cancel(r.thread) };
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// The end of the host's stdin is one, for a pipe that is closed and for a
+    /// descriptor nobody can read; and a non-blocking one is waited for.
+    #[test]
+    fn the_consoles_input_ends() {
+        let (rd, wr) = rustix::pipe::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&rd, true).unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            rustix::io::write(&wr, b"a").unwrap();
+        });
+        assert_eq!(next_byte(rd.as_fd()), Some(b'a'));
+        late.join().unwrap();
+        assert_eq!(next_byte(rd.as_fd()), None, "closed");
+
+        let (_rd, wr) = rustix::pipe::pipe().unwrap();
+        assert_eq!(next_byte(wr.as_fd()), None, "EBADF");
+    }
+
     use super::*;
 
     /// A failed write to the host terminal answers the guest's errno.

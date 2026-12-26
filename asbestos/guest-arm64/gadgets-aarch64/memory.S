@@ -2974,19 +2974,25 @@ ld4r_store_64:
  * Expects _addr = guest address (from calc_addr_imm).
  *
  * One gadget per width, because the width decides two things besides the load:
- * how near the end of a page the access may start, and whether it is naturally
- * aligned. ARMv8-A requires natural alignment for load-exclusive instructions
- * even when FEAT_LSE2 is present; an unaligned access raises an alignment fault
- * (`SIGBUS`), which also rules out any page crossing so `read_prep`'s
- * cross-page arm is never taken here.
+ * how near the end of a page the access may start, and whether it is aligned
+ * enough to be one access. There was a single gadget until 2026-12-25, which
+ * asked the first question as if every width were four bytes: a byte at the end
+ * of a page faulted when the next page was not there, and a doubleword four
+ * bytes from the end was read past the page it had translated.
+ *
+ * An access that crosses a sixteen-byte granule is an alignment fault, as it is
+ * in `emu_tlb::access`'s `atomic_aligned`, which has the measurement; one that
+ * is unaligned inside a granule is not. That also covers a page crossing, so
+ * `read_prep`'s cross-page arm is never taken here.
  */
 .macro make_ldxr name, bits, load, width
 .gadget \name
     ldr x22, [_pc]              // rt
     add _pc, _pc, #8
 .if \bits > 8
-    tst _addr, #(\bits / 8 - 1)
-    b.ne ldxr_misaligned
+    and x8, _addr, #15
+    cmp x8, #(16 - \bits / 8)
+    b.hi ldxr_misaligned
 .endif
     mov x24, _addr
     read_prep \bits, \name\()_1

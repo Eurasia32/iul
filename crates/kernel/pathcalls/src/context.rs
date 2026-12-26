@@ -61,15 +61,54 @@ pub fn sys_getcwd(buf_addr: u64, size: u64) -> Result<i64, Errno> {
 /// Refused unless it *is* a directory: `chdir` to a regular file is `ENOTDIR`,
 /// and the open below would otherwise succeed and leave the task resolving
 /// relative paths against a file.
+///
+/// And unless the caller may **search** it. Reading it is another matter, so
+/// this opens it `O_PATH`, which asks nothing: opened for reading, a home
+/// directory of mode 0711 could not be entered and one of 0444 could.
 fn open_dir(path: &Path) -> Result<fs_fdobj::Owned, Errno> {
-    let mut st = ffi::statbuf::default();
-    done(fs_generic::generic_statat(ffi::At::Pwd, path.as_cstr(), &mut st, true))?;
-    if st.mode & ffi::S_IFDIR == 0 {
-        return Err(Errno::ENOTDIR);
+    // Open once with `O_PATH | O_DIRECTORY` so symlink resolution, `ENOENT`,
+    // and full `S_IFMT == S_IFDIR` (`ENOTDIR`) checks happen atomically on the
+    // exact descriptor we then verify search permission on (avoiding TOCTOU).
+    let dir = fs_generic::generic_openat(
+        ffi::At::Pwd,
+        path.as_cstr(),
+        (ffi::O_PATH_ | ffi::O_DIRECTORY_) as c_int,
+        0,
+    )?;
+    may_search(&dir)?;
+    Ok(dir)
+}
+
+/// Whether the caller may search the directory `dir` is open on, as it is now:
+/// what the descriptor was opened for says nothing about that.
+///
+/// By the descriptor, since a directory that was removed can still be entered.
+/// Only filesystems that override `FsOps::permits_despite_mode` (such as
+/// procfs) may grant search access when the mode bits refuse it.
+fn may_search(dir: &ffi::fd) -> Result<(), Errno> {
+    let Some(mount) = dir.mount() else {
+        return Ok(());
+    };
+    let Some(fs) = mount.fs else {
+        return Ok(());
+    };
+    let Some(st_res) = fs.fstat(dir) else {
+        return Ok(());
+    };
+    let st = st_res.map_err(Errno::from_negative_or_eio)?;
+    match fs_perm::access_check(&st, ffi::AC_X as c_int) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let mut buf = [0u8; ffi::MAX_PATH as usize + 1];
+            if fs.getpath(dir, &mut buf) >= 0
+                && let Ok(path) = std::ffi::CStr::from_bytes_until_nul(&buf)
+                && fs.permits_despite_mode(mount, path, ffi::AC_X as c_int)
+            {
+                return Ok(());
+            }
+            Err(Errno::from_negative_or_eio(e))
+        }
     }
-    // `generic_openat`, not the `iul.h` entry point beside it: this is a Rust
-    // caller and the layer below answers a `Result`.
-    fs_generic::generic_openat(ffi::At::Pwd, path.as_cstr(), ffi::O_RDONLY_ as c_int, 0)
 }
 
 pub fn sys_chdir(path_addr: u64) -> Result<(), Errno> {
@@ -92,6 +131,7 @@ pub fn sys_fchdir(f: c_int) -> Result<(), Errno> {
     if dir.type_ as u32 & ffi::S_IFMT != ffi::S_IFDIR {
         return Err(Errno::ENOTDIR);
     }
+    may_search(&dir)?;
     // f_get's reference belongs to the syscall and is released when it returns,
     // so the context needs one of its own.
     with_context(|fs| fs.chdir(dir.retain()));
@@ -104,12 +144,15 @@ pub fn sys_chroot(path_addr: u64) -> Result<(), Errno> {
     // chroot -- make a subdirectory, chroot into it, and `..` walks past the
     // old root. A confinement this kernel can be asked to apply could be undone
     // by the process it was applied to.
-    if !taskview::capable(taskview::caps::CAP_SYS_CHROOT) {
-        return Err(Errno::EPERM);
-    }
+    //
+    // After the path, as `ksys_chroot` has it: a name that is not there is
+    // ENOENT for everybody.
     let path = Path::read(path_addr)?;
     strace!("chroot({:?})", path.as_str());
     let dir = open_dir(&path)?;
+    if !taskview::capable(taskview::caps::CAP_SYS_CHROOT) {
+        return Err(Errno::EPERM);
+    }
     with_context(|fs| fs.chroot(dir));
     Ok(())
 }
