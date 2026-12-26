@@ -153,6 +153,9 @@ fn main() {
         let f = stat_of(path).map(|(f, _)| f).unwrap_or_default();
         (field(&f, 14) + field(&f, 15), field(&f, 16) + field(&f, 17))
     };
+    let of_main = || cpu(&format!("/proc/self/task/{}/stat", unsafe { libc::getpid() })).0;
+    // What this thread has used until here is its own, and on a slow machine as much.
+    let before = of_main();
     std::thread::scope(|s| {
         let worker = s.spawn(move || {
             burn(300);
@@ -164,9 +167,9 @@ fn main() {
         check!(h, (28..100).contains(&thread), "the thread that worked 300 ms says so: {thread} ticks");
         check!(h, process >= thread, "and its process as much: {process}");
     });
-    let main = cpu(&format!("/proc/self/task/{}/stat", unsafe { libc::getpid() })).0;
+    let main = of_main() - before;
     let whole = cpu("/proc/self/stat").0;
-    check!(h, main < 28 && whole >= 28, "the main thread did not, and the worker's stays with the process: {main} and {whole}");
+    check!(h, main < 15 && whole >= before + 28, "the main thread did not, and the worker's stays with the process: {before}, {main} more, and {whole}");
     check!(h, cpu("/proc/self/stat").1 < 20, "no child has used anything yet: {}", cpu("/proc/self/stat").1);
     let pid = unsafe { libc::fork() };
     if pid == 0 {
