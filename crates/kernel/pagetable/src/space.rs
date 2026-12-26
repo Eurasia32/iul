@@ -16,11 +16,12 @@
 //! reach `mmu.changes` only through its atomic view.
 
 use std::ffi::c_int;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use taskview::ffi;
 
-use crate::PtEntry;
+use crate::{Data, PtEntry};
 use crate::tree::{self, Extents, L0, Mapped};
 
 /// The tree and the reservations, for a thread holding `mem->lock` on either
@@ -92,6 +93,33 @@ impl<'a> Space<'a> {
     /// Is every page of `[start, end)` inside some reservation?
     pub fn reserved(self, start: u64, end: u64) -> bool {
         self.reserved_until(start, end) == end
+    }
+
+    /// The first reservation overlapping `[start, start + pages)` that `check`
+    /// rejects, in address order, returning `(first_overlapping_page, err)`.
+    pub fn first_reservation_refusal<T>(
+        self,
+        start: u64,
+        pages: u64,
+        mut check: impl FnMut(u32) -> Option<T>,
+    ) -> Option<(u64, T)> {
+        if pages == 0 {
+            return None;
+        }
+        let mut best: Option<(u64, T)> = None;
+        for r in self.reservations {
+            if !r.overlaps(start, pages) {
+                continue;
+            }
+            let at = r.start.max(start);
+            if best.as_ref().is_some_and(|(cur, _)| at >= *cur) {
+                continue;
+            }
+            if let Some(err) = check(r.flags) {
+                best = Some((at, err));
+            }
+        }
+        best
     }
 
     /// The first page of `[start, end)` that no reservation covers, or `end`.
@@ -313,9 +341,11 @@ impl<'a> SpaceMut<'a> {
         }
     }
 
-    /// The entry for `page`, creating the levels above it.
-    pub(crate) fn entry_new(&mut self, page: u64) -> &mut PtEntry {
-        tree::entry_new(self.root, self.pgdir_used, page)
+    /// Point `page` at `data`, answering what it pointed at; see
+    /// [`tree::put`].
+    #[must_use = "what was mapped there; dropping it is the unmap"]
+    pub(crate) fn put(&mut self, page: u64, data: Arc<Data>, offset: usize, flags: u32) -> Option<Arc<Data>> {
+        tree::put(self.root, self.pgdir_used, page, data, offset, flags)
     }
 }
 
@@ -371,6 +401,16 @@ impl ReadHeld {
         match unsafe { asbestos_blockcache::Asbestos::of((*self.0).mmu.asbestos) } {
             Some(asbestos) => asbestos.page_written(page, unmark),
             None => unmark(),
+        }
+    }
+
+    /// The bytes of `page` have been changed since [`ReadHeld::page_written`]: what has
+    /// been compiled from it meanwhile goes. For a change with no `IC IVAU` of the guest's
+    /// after it.
+    pub(crate) fn code_changed(&self, page: u64) {
+        // SAFETY: as `page_written`.
+        if let Some(asbestos) = unsafe { asbestos_blockcache::Asbestos::of((*self.0).mmu.asbestos) } {
+            asbestos.code_changed(page);
         }
     }
 }

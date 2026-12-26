@@ -150,6 +150,18 @@ pub unsafe fn handle_int_undefined() {
     let task = current();
     let cpu = unsafe { (*task).cpu.get() };
     let pc = unsafe { (*cpu).pc };
+    // `mut`: a union member is written below, and a bindgen union
+    // field cannot be named in a struct literal.
+    let mut info = ffi::siginfo_ {
+        code: ILL_ILLOPC,
+        ..Default::default()
+    };
+    info.__bindgen_anon_1.fault.addr = pc;
+    if !signaldeliver::force_deliver_signal(ffi::SIGILL_ as c_int, info) {
+        // The guest has a handler, and this is how some programs ask what the CPU has.
+        // Each such question was thirty lines on the application's stderr until 2026-12-26.
+        return;
+    }
     let insn = insn_at(pc).unwrap_or(0);
     let pid = taskview::current_pid();
     eprintln!("{pid} illegal instruction at {pc:#x}: insn={insn:#010x}");
@@ -160,15 +172,4 @@ pub unsafe fn handle_int_undefined() {
     eprintln!("  decode it with: tools/decode-insn.sh {insn:#010x}");
     eprintln!();
     dump_stack(8);
-
-    // `mut`: a union member is written below, and a bindgen union
-
-    // field cannot be named in a struct literal.
-
-    let mut info = ffi::siginfo_ {
-        code: ILL_ILLOPC,
-        ..Default::default()
-    };
-    info.__bindgen_anon_1.fault.addr = pc;
-    signaldeliver::force_deliver_signal(ffi::SIGILL_ as c_int, info);
 }
