@@ -165,7 +165,9 @@ fn main() {
         });
         let (thread, process) = worker.join().unwrap();
         check!(h, (28..100).contains(&thread), "the thread that worked 300 ms says so: {thread} ticks");
-        check!(h, process >= thread, "and its process as much: {process}");
+        // User and system time are each cut to a tick, so the sum of the two may be one less.
+        // On a real kernel it was, twice in nine runs.
+        check!(h, process + 1 >= thread, "and its process as much: {process}");
     });
     let main = of_main() - before;
     let whole = cpu("/proc/self/stat").0;
