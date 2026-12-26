@@ -67,12 +67,17 @@ impl Reservations {
     /// has none. All of them or, when there is no memory for the list, none.
     pub fn add(&mut self, new: impl Iterator<Item = Reservation> + Clone) -> Result<(), TryReserveError> {
         let non_empty = new.filter(|r| r.pages > 0);
-        self.0.try_reserve(non_empty.clone().count())?;
-        let Some(first) = non_empty.clone().next() else {
+        let count = non_empty.clone().count();
+        if count == 0 {
             return Ok(());
-        };
+        }
+        self.0.try_reserve(count)?;
+        let first = non_empty.clone().next().unwrap();
         let at = self.0.partition_point(|r| r.start < first.start);
-        self.0.splice(at..at, non_empty);
+        let old_len = self.0.len();
+        self.0.extend(non_empty);
+        let added = self.0.len() - old_len;
+        self.0[at..].rotate_right(added);
         self.join();
         debug_assert!(self.0.windows(2).all(|two| two[0].end() <= two[1].start), "one over another");
         Ok(())

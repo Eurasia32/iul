@@ -49,6 +49,13 @@ impl Space<'_> {
         }
         self.extents(start, pages).filter(|x| x.entry.is_none() && counts(x.flags)).map(|x| x.pages).sum()
     }
+
+    /// How many pages in `[start, start + pages)` currently count against the
+    /// anonymous-page budget (both mapped pages and promised reservations).
+    pub(crate) fn charged_pages(self, start: u64, pages: u64) -> u64 {
+        let mapped = self.mapped(start, pages).filter(|(_, e)| charged(e.flags())).count() as u64;
+        mapped + self.promised(start, pages)
+    }
 }
 
 /// No TLB has a translation of a page that is only reserved, so none of this moves the
@@ -74,7 +81,7 @@ impl SpaceMut<'_> {
     /// is more than [`MADE_AT_ONCE`]. It counts from now on either way, as Linux commits
     /// to it: what stops a guest that maps more than there is, is the `mmap`.
     pub fn map_private(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
-        if pages <= MADE_AT_ONCE {
+        if pages <= MADE_AT_ONCE || flags & ffi::P_GROWSDOWN != 0 {
             return self.map_nothing(start, pages, flags);
         }
         self.promise(start, pages, flags)
@@ -160,7 +167,9 @@ impl SpaceMut<'_> {
         };
         let mut at = at;
         while let Some(r) = self.space().find_reservation(at).and_then(|r| r.within(at, last)) {
-            let _ = self.map_nothing_in_reservation(at, r.pages, r.flags & !ffi::P_NORESERVE);
+            if self.map_nothing_in_reservation(at, r.pages, r.flags & !ffi::P_NORESERVE).is_err() {
+                break;
+            }
             at = r.end();
         }
         self.space().pt(start).is_some()

@@ -478,7 +478,8 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
             let Some(ext) = extension_of(&guard, start + old_pages - 1, mapping) else {
                 return Err(Errno::ENOMEM);
             };
-            if !mm::extension_would_fit(new_pages - old_pages, mapping, &ext) {
+            let reclaimed = guard.charged_pages(dest, new_pages);
+            if !mm::extension_would_fit((new_pages - old_pages).saturating_sub(reclaimed), mapping, &ext) {
                 return Err(Errno::ENOMEM);
             }
             Some((mapping, ext))
@@ -592,10 +593,11 @@ fn dont_unmap(guard: &mut WriteGuard, start: u64, dest: u64, pages: u64) -> Resu
     let private_anon = mapping & ffi::P_ANONYMOUS != 0 && mapping & ffi::P_SHARED == 0;
     let noreserve = private_anon
         && guard.find_reservation(start).is_some_and(|r| r.flags & ffi::P_NORESERVE != 0);
+    let reclaimed = guard.charged_pages(dest, pages);
     if private_anon
         && !noreserve
         && mapping & ffi::P_NOACCESS == 0
-        && !pagetable::anonbudget::anon_pages_would_fit(pages)
+        && !pagetable::anonbudget::anon_pages_would_fit(pages.saturating_sub(reclaimed))
     {
         return Err(Errno::ENOMEM);
     }

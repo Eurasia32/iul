@@ -268,7 +268,12 @@ fn untouched(h: &mut Harness) {
         let p = pages();
         let mut there = [0xffu8; 2];
         let r = unsafe { libc::mincore(p as *mut libc::c_void, 2 * PAGE, there.as_mut_ptr().cast()) };
-        check!(h, r == 0 && there[0] & 1 == 0, "{name}: mincore: {r} {there:?} {}", sys::errno());
+        check!(
+            h,
+            r == 0 && there[0] & 1 == 0 && there[1] & 1 == 0,
+            "{name}: mincore: {r} {there:?} {}",
+            sys::errno()
+        );
 
         let p = pages();
         let r = unsafe { libc::syscall(libc::SYS_futex, p, libc::FUTEX_WAKE, 1) };
@@ -300,9 +305,14 @@ fn untouched(h: &mut Harness) {
         // PR_SET_MDWE, Linux 6.3, which is for good.
         let p = pages();
         let sig = ends(|| {
-            let set = unsafe { libc::prctl(65, 1, 0, 0, 0) } == 0;
-            let refused = protect(p, PAGE, RW | libc::PROT_EXEC) == -1 && sys::errno() == libc::EACCES;
-            if set && !refused {
+            let set = unsafe { libc::prctl(65, 1, 0, 0, 0) };
+            let set_err = sys::errno();
+            if set == 0 {
+                let refused = protect(p, PAGE, RW | libc::PROT_EXEC) == -1 && sys::errno() == libc::EACCES;
+                if !refused {
+                    unsafe { libc::abort() }
+                }
+            } else if set_err != libc::EINVAL {
                 unsafe { libc::abort() }
             }
         });
