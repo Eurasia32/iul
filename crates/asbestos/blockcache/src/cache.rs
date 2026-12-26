@@ -3,7 +3,7 @@
 use super::*;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The page a guest address is in. Blocks are indexed by page so that
 /// invalidating a mapping does not walk every block there is.
@@ -370,6 +370,7 @@ impl Cache {
             self.nodes[node] = new;
             node
         };
+        assert!(node < (NONE / 2) as usize, "block cache node index overflow");
         // SAFETY: the caller's contract; nothing else has the block yet.
         unsafe { (*block.as_ptr()).node = node as u32 };
         let (first, second) = self.buckets(block);
@@ -500,11 +501,19 @@ impl Cache {
                 return;
             }
             for i in 0..2 {
-                let slot = (*from).jump_ip[i];
-                if slot.is_null() || *slot & chain::FAKE_IP_PC_MASK != (*to).addr {
+                if self.nodes[f as usize].exits[i].to != NONE {
                     continue;
                 }
-                *slot = (*to).code.as_ptr() as usize as u64;
+                let slot = (*from).jump_ip[i];
+                if slot.is_null() {
+                    continue;
+                }
+                let atomic_slot = AtomicU64::from_ptr(slot);
+                let cur = atomic_slot.load(Ordering::Relaxed);
+                if cur != (*from).old_jump_ip[i] || (cur & chain::FAKE_IP_PC_MASK) != (*to).addr {
+                    continue;
+                }
+                atomic_slot.store((*to).code.as_ptr() as usize as u64, Ordering::Release);
                 self.push_pred(f as usize, i, t as usize);
             }
         }
@@ -538,7 +547,10 @@ impl Cache {
         let block = self.block(node).as_ptr();
         // SAFETY: `Held`'s invariant; the slot points into the block's own code,
         // as the compiler made it, and an exit that is chained has one.
-        unsafe { *(*block).jump_ip[exit] = (*block).old_jump_ip[exit] };
+        unsafe {
+            AtomicU64::from_ptr((*block).jump_ip[exit])
+                .store((*block).old_jump_ip[exit], Ordering::Release);
+        }
         self.unlink_pred(node, exit);
     }
 
@@ -685,5 +697,34 @@ mod table_tests {
         c.disconnect(to);
         assert_eq!((c.chained_into(to), c.chained()), (0, 0));
         assert!(from.iter().all(|&b| word(b) == FAKE | 0x9000));
+    }
+
+    /// An exit that is already chained must not be overwritten even if a later
+    /// target's guest address happens to match the chained host code pointer.
+    #[test]
+    fn try_chain_never_overwrites_an_already_chained_exit() {
+        const FAKE: u64 = 1 << 63;
+        let mut c = Cache::new();
+        let a = block(0x1000, 0x1003);
+        let b = block(0x2000, 0x2003);
+        let b_code = unsafe { (*b).code.as_ptr() as usize as u64 };
+        // Collide c_blk's guest addr with b's host code address.
+        let c_blk = block(b_code & chain::FAKE_IP_PC_MASK, (b_code & chain::FAKE_IP_PC_MASK) + 3);
+        unsafe {
+            let slot = (&raw mut (*a).code).cast::<u64>();
+            *slot = FAKE | 0x2000;
+            (*a).jump_ip[0] = slot;
+            (*a).old_jump_ip[0] = FAKE | 0x2000;
+            let (ha, hb, hc) = (c.insert(a), c.insert(b), c.insert(c_blk));
+            c.try_chain(a, b);
+            assert_eq!(c.chained_into(hb), 1);
+            c.try_chain(a, c_blk);
+            assert_eq!(c.chained_into(hb), 1);
+            assert_eq!(c.chained_into(hc), 0);
+            c.retire(hb);
+            c.retire(ha);
+            c.retire(hc);
+            c.free_jetsam();
+        }
     }
 }

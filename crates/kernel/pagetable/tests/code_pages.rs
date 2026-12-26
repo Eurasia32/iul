@@ -53,5 +53,8 @@ fn a_store_waits_for_the_block_that_is_being_compiled() {
     assert!(!unsafe { let _held = reading(); pagetable::mmu_code_page_intact(mmu, PAGE) });
 
     writing().unmap_always(PAGE, 1);
-    unsafe { pagetable::mem_destroy(mem) };
+    unsafe {
+        pagetable::mem_destroy(mem);
+        drop(Box::from_raw(mem));
+    }
 }

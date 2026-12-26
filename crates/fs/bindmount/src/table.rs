@@ -28,6 +28,21 @@ pub struct Mount {
     pub host_case_insensitive: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PathInfo {
+    /// Whether a bind mount is registered at this exact path.
+    pub is_point: bool,
+    /// Whether a bind mount is at this path or anywhere below it.
+    pub holds_point: bool,
+    /// Whether a strictly enclosing ancestor bind mount is read-only.
+    /// Always `false` for the root `"/"` (which has no parent).
+    pub parent_read_only: bool,
+    /// Whether the longest bind mount containing this path is read-only.
+    pub read_only: bool,
+    /// Translated host path bytes when this path is at or under a bind mount.
+    pub host_path: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 pub struct Table {
     mounts: Vec<Mount>,
@@ -155,6 +170,64 @@ impl Table {
         self.is_under_any_for(0, path.as_bytes())
     }
 
+    /// Whether a mount on `owner` is at `path` itself.
+    pub fn is_point_for(&self, owner: usize, path: &[u8]) -> bool {
+        self.mounts.iter().any(|mount| {
+            Self::owner_matches(mount.owner, owner)
+                && bindpath::suffix_under_bytes(mount.path.as_bytes(), path, mount.guest_case_insensitive)
+                    .is_some_and(|rest| rest.is_empty())
+        })
+    }
+
+    /// Whether a mount is at `path` itself.
+    pub fn is_point(&self, path: &str) -> bool {
+        self.is_point_for(0, path.as_bytes())
+    }
+
+    /// Whether a mount on `owner` is at `path` or anywhere below it.
+    pub fn holds_point_for(&self, owner: usize, path: &[u8]) -> bool {
+        self.mounts.iter().any(|mount| {
+            Self::owner_matches(mount.owner, owner)
+                && bindpath::is_under_bytes(path, mount.path.as_bytes(), mount.guest_case_insensitive)
+        })
+    }
+
+    /// Whether a mount is at `path` or anywhere below it.
+    pub fn holds_point(&self, path: &str) -> bool {
+        self.holds_point_for(0, path.as_bytes())
+    }
+
+    /// Single-lock snapshot of mount-point status, read-only status, and host
+    /// translation for a normalised byte path on `owner`.
+    pub fn inspect_for(&self, owner: usize, path: &[u8]) -> PathInfo {
+        let is_point = self.is_point_for(owner, path);
+        let holds_point = is_point || self.holds_point_for(owner, path);
+        let parent_read_only = if path == b"/" {
+            false
+        } else {
+            let parent = match path.iter().rposition(|&b| b == b'/') {
+                Some(0) | None => &b"/"[..],
+                Some(at) => &path[..at],
+            };
+            self.is_read_only_for(owner, parent)
+        };
+        let (read_only, host_path) = match self.find_for(owner, path) {
+            Some(mount) => {
+                let rest = bindpath::suffix_under_bytes(mount.path.as_bytes(), path, mount.guest_case_insensitive)
+                    .expect("find_for matched");
+                (mount.read_only, Some(join_bytes(mount.host_path.as_bytes(), rest)))
+            }
+            None => (false, None),
+        };
+        PathInfo {
+            is_point,
+            holds_point,
+            parent_read_only,
+            read_only,
+            host_path,
+        }
+    }
+
     /// A host path back to the guest path it is reachable at.
     ///
     /// Longest match here too: taking the first matching host prefix returned
@@ -188,50 +261,28 @@ impl Table {
             .is_some_and(|rootfs| bindpath::is_under_bytes(host_path.as_bytes(), rootfs.as_bytes(), case_insensitive))
     }
 
-    /// Add a mount owned by `owner`, replacing any registration at the same
-    /// `(owner, rel_path)` (or matching case-insensitively on a case-insensitive
-    /// volume).
-    pub fn insert_for(
-        &mut self,
-        owner: usize,
-        path: String,
-        guest_path: String,
-        host_path: String,
-        read_only: bool,
-        guest_case_insensitive: bool,
-        host_case_insensitive: bool,
-    ) -> Result<bool, c_int> {
+    /// Add a mount owned by `mount.owner`, replacing any registration at the
+    /// same `(owner, path)` (or matching case-insensitively on a
+    /// case-insensitive volume).
+    pub fn insert_for(&mut self, mount: Mount) -> Result<bool, c_int> {
         let same = |m: &Mount| {
-            m.owner == owner
-                && (m.path == path
-                    || ((m.guest_case_insensitive || guest_case_insensitive)
-                        && bindpath::suffix_under_bytes(m.path.as_bytes(), path.as_bytes(), true)
+            m.owner == mount.owner
+                && (m.path == mount.path
+                    || ((m.guest_case_insensitive || mount.guest_case_insensitive)
+                        && bindpath::suffix_under_bytes(m.path.as_bytes(), mount.path.as_bytes(), true)
                             .is_some_and(|r| r.is_empty())))
         };
         let changed = match self.mounts.iter_mut().find(|m| same(m)) {
             Some(existing) => {
-                let changed = existing.host_path != host_path;
-                existing.path = path;
-                existing.guest_path = guest_path;
-                existing.host_path = host_path;
-                existing.read_only = read_only;
-                existing.guest_case_insensitive = guest_case_insensitive;
-                existing.host_case_insensitive = host_case_insensitive;
+                let changed = existing.host_path != mount.host_path;
+                *existing = mount;
                 changed
             }
             None => {
                 // Rust aborts on allocation failure and the C returned ENOMEM,
                 // so the growth is asked for rather than assumed.
                 self.mounts.try_reserve(1).map_err(|_| ENOMEM)?;
-                self.mounts.push(Mount {
-                    owner,
-                    path,
-                    guest_path,
-                    host_path,
-                    read_only,
-                    guest_case_insensitive,
-                    host_case_insensitive,
-                });
+                self.mounts.push(mount);
                 true
             }
         };
@@ -249,8 +300,16 @@ impl Table {
         host_path: String,
         read_only: bool,
     ) -> Result<bool, c_int> {
-        let guest = path.clone();
-        self.insert_for(0, path, guest, host_path, read_only, false, false)
+        let guest_path = path.clone();
+        self.insert_for(Mount {
+            owner: 0,
+            path,
+            guest_path,
+            host_path,
+            read_only,
+            guest_case_insensitive: false,
+            host_case_insensitive: false,
+        })
     }
 
     /// Remove the mount registered on `owner` at `path`.
@@ -541,5 +600,77 @@ mod tests {
         assert!(!table.is_read_only("/mnt/f"));
         assert_eq!(table.translate("/mnt/f"), None);
         assert_eq!(table.resolve("/host/f"), None);
+    }
+
+    /// Which names a removal and a rename may not take: the point itself, and
+    /// for a rename anything it would carry the point away with.
+    #[test]
+    fn a_point_is_known_from_its_own_path_and_from_above() {
+        let table = table_of(&[("/a/b", "/host", false), ("/a/b/c/d", "/other", true)]);
+        for (path, point, holds) in [
+            ("/a/b", true, true),
+            ("/a/b/c/d", true, true),
+            ("/a", false, true),
+            ("/", false, true),
+            ("/a/b/c", false, true),
+            ("/a/b/x", false, false),
+            ("/a/bb", false, false),
+            ("/a/b/c/d/e", false, false),
+        ] {
+            assert_eq!((table.is_point(path), table.holds_point(path)), (point, holds), "{path}");
+        }
+    }
+
+    #[test]
+    fn root_read_only_mount_has_no_read_only_parent_and_respects_owner_and_case() {
+        let mut table = Table::default();
+        table
+            .insert_for(Mount {
+                owner: 1,
+                path: "/".into(),
+                guest_path: "/".into(),
+                host_path: "/host-root".into(),
+                read_only: true,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
+            .unwrap();
+        let root_info = table.inspect_for(1, b"/");
+        assert!(root_info.is_point);
+        assert!(root_info.holds_point);
+        assert!(!root_info.parent_read_only, "root has no parent mount");
+        assert!(root_info.read_only);
+
+        let mut scoped = Table::default();
+        scoped
+            .insert_for(Mount {
+                owner: 1,
+                path: "/mnt/ro".into(),
+                guest_path: "/mnt/ro".into(),
+                host_path: "/host-ro".into(),
+                read_only: true,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
+            .unwrap();
+        scoped
+            .insert_for(Mount {
+                owner: 1,
+                path: "/mnt/ro/in".into(),
+                guest_path: "/mnt/ro/in".into(),
+                host_path: "/host-in".into(),
+                read_only: false,
+                guest_case_insensitive: true,
+                host_case_insensitive: true,
+            })
+            .unwrap();
+        // Case-insensitive match on owner 1.
+        let inner = scoped.inspect_for(1, b"/MNT/RO/IN");
+        assert!(inner.is_point);
+        assert!(inner.parent_read_only);
+        assert!(!inner.read_only);
+        // Owner 2 (e.g. /dev/shm) sees nothing.
+        let other = scoped.inspect_for(2, b"/mnt/ro");
+        assert!(!other.is_point && !other.holds_point && !other.read_only && other.host_path.is_none());
     }
 }

@@ -348,7 +348,7 @@ fn patch_through_an_alias(h: &mut Harness) {
 /// other functions, which every patch throws away: the page is being compiled
 /// from whenever it is written.
 fn patch_beside_a_running_neighbour(h: &mut Harness, rounds: u32) {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
     h.group("neighbours");
     const NEIGHBOURS: usize = 32;
     let page = rwx(1);
@@ -356,20 +356,27 @@ fn patch_beside_a_running_neighbour(h: &mut Harness, rounds: u32) {
         // SAFETY: a line each, after the first.
         unsafe { emit(page.add((i + 1) * 16), &[movz(100 + i as u32), RET]) };
     }
+    let started = AtomicBool::new(false);
     let done = AtomicBool::new(false);
+    let sweeps = AtomicU64::new(0);
     let at = page as usize;
     let (wrong, strays) = std::thread::scope(|s| {
         let neighbour = s.spawn(|| {
+            started.store(true, Ordering::Release);
             let mut strays = 0;
-            while !done.load(Ordering::Relaxed) {
+            while !done.load(Ordering::Acquire) {
                 for i in 0..NEIGHBOURS {
                     // SAFETY: a function emitted above, which nothing rewrites.
                     let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(at + (i + 1) * 64) };
                     strays += u32::from(f() != 100 + i as u32);
                 }
+                sweeps.fetch_add(1, Ordering::Release);
             }
             strays
         });
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
         let mut wrong = 0;
         for k in 0..rounds {
             let want = k & 0x7fff;
@@ -379,9 +386,13 @@ fn patch_beside_a_running_neighbour(h: &mut Harness, rounds: u32) {
             let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(page) };
             wrong += u32::from(f() != want);
         }
-        done.store(true, Ordering::Relaxed);
+        while sweeps.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Release);
         (wrong, neighbour.join().unwrap())
     });
     check!(h, wrong == 0, "a function patched while its page is compiled from is the new one ({wrong} of {rounds} were not)");
     check!(h, strays == 0, "and its neighbours are themselves ({strays} calls were not)");
+    check!(h, sweeps.load(Ordering::Acquire) > 0, "neighbour executed at least one sweep during rewrites");
 }

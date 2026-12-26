@@ -324,7 +324,7 @@ impl fiber_block {
     /// the allocation fails.
     pub fn alloc(mut header: Self, code: &[std::ffi::c_ulong]) -> Option<std::ptr::NonNull<Self>> {
         header.used = code.len();
-        // SAFETY: the layout is never zero-sized: the header is 72 bytes.
+        // SAFETY: the layout is never zero-sized: the header is 64 bytes.
         let b = std::ptr::NonNull::new(unsafe { std::alloc::alloc(Self::layout(code.len())) }.cast::<Self>())?;
         // SAFETY: `b` is fresh, sized for the header and `code.len()` words.
         unsafe {
@@ -366,8 +366,8 @@ pub struct fiber_frame {
     pub zero: u64,
     /// The address space's count of invalidations, which the indirect branches
     /// compare with [`tlb::block_cache_gen`] before they take a block out of
-    /// [`tlb::block_cache`]. Or a count that never matches, which sends every one
-    /// of them through the dispatch loop. Set for each quantum, never null in one.
+    /// [`tlb::block_cache`], or null when every indirect branch must go through
+    /// the dispatch loop. Set for each quantum.
     pub invalidate_gen: *const std::sync::atomic::AtomicU32,
     pub ret_cache: [std::ffi::c_long; 4096usize],
 }

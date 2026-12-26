@@ -4,8 +4,6 @@ use kernel_sigframe::Regs;
 
 use crate::ffi;
 
-use taskview::cpu::fp_sync_to_host;
-
 /// Copy the subset of the CPU state that a signal frame carries.
 ///
 /// The condition flags are read from `nzcv` alone: the JIT maintains it
@@ -48,7 +46,7 @@ pub(super) unsafe fn restore_regs(cpu: *mut ffi::cpu_state, regs: &Regs, have_fp
             for (reg, v) in (*cpu).fp.iter_mut().zip(regs.vregs.iter()) {
                 reg.d = unpack_vreg(*v);
             }
-            fp_sync_to_host(&*cpu);
+            taskview::cpu::fp_sync_and_readback(cpu);
         }
     }
 }
@@ -64,7 +62,7 @@ fn unpack_vreg(v: u128) -> [u64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use taskview::cpu::set_nzcv;
+    use taskview::cpu::{fp_sync_to_host, set_nzcv};
 
     #[test]
     fn set_nzcv_writes_both_places_and_masks_the_rest() {
@@ -99,6 +97,7 @@ mod tests {
         );
         assert_eq!((back.fpsr, back.fpcr), (regs.fpsr, regs.fpcr));
         assert_eq!(back.vregs, regs.vregs);
+        fp_sync_to_host(&ffi::cpu_state::default());
     }
 
     /// DIT is bit 24 of the pstate a frame carries: a handler that changes it
@@ -124,10 +123,19 @@ mod tests {
     #[test]
     fn a_frame_sets_no_fpcr_bit_the_guest_does_not_have() {
         let mut cpu = ffi::cpu_state::default();
-        // Flush-to-zero, with FIZ and EBF.
-        let regs = Regs { fpcr: 0x0100_2001, ..Default::default() };
+        // Flush-to-zero + FZ16, with FIZ and EBF.
+        let regs = Regs { fpcr: 0x0108_2001, ..Default::default() };
         unsafe { restore_regs(&raw mut cpu, &regs, true) };
-        assert_eq!(cpu.fpcr, 0x0100_0000);
+        // FIZ/EBF are stripped; FZ and software-emulated FZ16 survive readback.
+        assert_eq!(cpu.fpcr & !0x0108_0000, 0);
+        assert_eq!(cpu.fpcr & 0x0108_0000, 0x0108_0000);
+        // Host-unsupported bits within FPCR_GUEST_BITS (e.g. trap enable IOE
+        // on Apple Silicon) are cleared on readback just like gadget_msr_fpcr.
+        let regs_trap = Regs { fpcr: 0x0108_0100, ..Default::default() };
+        unsafe { restore_regs(&raw mut cpu, &regs_trap, true) };
+        let host_fpcr: u64;
+        unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) host_fpcr, options(nomem, nostack)) };
+        assert_eq!(cpu.fpcr, ((host_fpcr as u32) & ffi::FPCR_GUEST_BITS) | 0x80000);
         // This thread's own arithmetic goes back to the default.
         fp_sync_to_host(&ffi::cpu_state::default());
     }

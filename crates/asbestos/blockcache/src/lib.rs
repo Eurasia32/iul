@@ -208,7 +208,7 @@ impl Asbestos {
             cache.retire(block);
         }
         if !doomed.is_empty() {
-            self.invalidate_gen.fetch_add(1, Ordering::Relaxed);
+            self.invalidate_gen.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -229,7 +229,6 @@ impl Asbestos {
         self.retire_range(&mut cache, page, page + 1);
         unmark();
     }
-
     /// Say that a block starting on `page` is about to be compiled. Held until
     /// the block is in the index, or is given up; `_cache` is the proof that the
     /// lock is held for as long.

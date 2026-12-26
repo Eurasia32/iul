@@ -20,7 +20,8 @@
 //! - **A reservation is committed.** A `MAP_NORESERVE` range — V8's heap cage,
 //!   JSC's gigacage — has no page-table entries until something touches it.
 //! - **A copy-on-write is broken.** The page is there and readable; the write
-//!   is what needs a private copy.
+//!   is what needs a private copy -- unless every other address space that had
+//!   the page has let it go, and then it needs nothing but the mark gone.
 //!
 //! # The lock is upgraded, and returning `NULL` instead is not an option
 //!
@@ -93,6 +94,11 @@ fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
         return std::ptr::null_mut();
     };
     if kind == ffi::MEM_WRITE as c_int && !writable(entry.flags()) {
+        return std::ptr::null_mut();
+    }
+    if kind == ffi::MEM_WRITE_PTRACE as c_int
+        && entry.flags() & (ffi::P_COW | ffi::P_GUARD | ffi::P_SHARED) != 0
+    {
         return std::ptr::null_mut();
     }
     entry
@@ -221,8 +227,25 @@ fn resolve_absent(held: &mut ReadHeld, page: u64) -> bool {
 /// still copy-on-write, which a concurrent `fork` can do while the lock is
 /// down. See the module comment.
 ///
-/// The read lock is held on entry and on return.
+/// The read lock is held on entry and on return. Out of line: `mem_ptr` is on
+/// every TLB miss, and this is on the first store to a page after a fork.
+#[inline(never)]
 fn break_cow(held: &mut ReadHeld, page: u64) -> bool {
+    // Nobody left to keep it from: a fork whose other side has exited or
+    // called `execve`, which is most of them. The page is this space's as it
+    // stands, and only the mark goes. Under the read lock, since the flags are
+    // atomic and the one thing that could share the page again, a fork of this
+    // space, takes the write side. Every translation of it another thread has
+    // cached is still right -- the page has not moved, and none of them allows
+    // a store.
+    if let Some(entry) = held.space().pt(page)
+        && entry.only_owner()
+    {
+        entry.take_back();
+        entry.flags.fetch_and(!ffi::P_COW, Ordering::AcqRel);
+        return false;
+    }
+
     // Allocated before the lock is dropped, so the window is as short as it
     // can be and the failure is reported before anything is changed. A
     // refusal is counted, so a copy-on-write fault the host refused is
@@ -299,6 +322,38 @@ unsafe fn past_eof_or_zapped(mut held: ReadHeld, mem: *mut ffi::mem, addr: u64, 
     unsafe { mem_ptr(mem, addr, kind) }
 }
 
+/// Whether a debugger's write to a `PROT_NONE` page has somewhere to go.
+///
+/// The host page behind one may be `PROT_NONE` as well -- `map_nothing` makes
+/// it so, and an `mprotect` that opens the page later is what raises it -- so
+/// it is raised here, and the guest's own protection is left alone. The pages
+/// beside it in the same host page are the same mapping's, and their flags are
+/// what the guest is held to.
+///
+/// Out of line and cold: one `PTRACE_POKEDATA` at a time.
+#[cold]
+#[inline(never)]
+fn forced_write_can_land(entry: &PtEntry) -> bool {
+    if entry.flags() & ffi::P_SHARED != 0 {
+        // Shared mappings refuse FOLL_FORCE writes below; do not open or mark
+        // their host pages writable before that refusal runs.
+        return false;
+    }
+    if entry.flags() & ffi::P_ANONYMOUS == 0 || entry.data().is_none_or(|d| d.in_shared_host_page()) {
+        // A file's page is read-only to the host and is copied first; a slot
+        // is always writable.
+        return true;
+    }
+    let (Some(host), Some(data)) = (entry.host(), entry.data()) else {
+        return false;
+    };
+    if crate::mapping::protect_host_run(host as usize, PAGE_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+        return false;
+    }
+    data.set_opened(true);
+    true
+}
+
 /// The host address a guest access should use, resolving the fault if there is
 /// one. Null if the guest may not have it.
 ///
@@ -350,16 +405,17 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // "no permission bits" rejected the stack and took the smoke suite
         // from 20 passed to 20 failed.
         //
-        // A ptrace write is exempt: a debugger may write a page the process
-        // itself cannot, which is what the branch below exists for.
-        if !ptrace && flags & ffi::P_NOACCESS != 0 {
-            return std::ptr::null_mut();
-        }
         // A guard page (`MADV_GUARD_INSTALL`) refuses every access, a
         // debugger's included: Linux's guard marker faults for
         // `access_remote_vm` too, which is why `process_vm_readv` of one is
-        // EFAULT there.
+        // EFAULT there. Checked before `P_NOACCESS` so a ptrace write never
+        // opens a host page behind a guarded `PROT_NONE` mapping.
         if flags & ffi::P_GUARD != 0 {
+            return std::ptr::null_mut();
+        }
+        // A ptrace write is exempt: a debugger may write a page the process
+        // itself cannot, which is what the branch below exists for.
+        if flags & ffi::P_NOACCESS != 0 && (!ptrace || !forced_write_can_land(entry)) {
             return std::ptr::null_mut();
         }
         // After the protection, which is Linux's order: a store to a
@@ -382,7 +438,11 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // happens for a page that is P_COW, which is what Linux's
         // `access_remote_vm` does for a private mapping: the tracee gets its
         // own page, at the protection it had.
-        if !ptrace && flags & ffi::P_WRITE == 0 {
+        //
+        // Not of a shared mapping, which has no copy to give the tracee:
+        // Linux's `check_vma_flags` answers `EFAULT` for `FOLL_FORCE` there,
+        // and the host mapping behind a read-only one is read-only too.
+        if flags & ffi::P_WRITE == 0 && (!ptrace || flags & ffi::P_SHARED != 0) {
             return std::ptr::null_mut();
         }
 
@@ -394,7 +454,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         //
         // The flag as it is now, and once for both: a page that was marked in
         // between would lose the mark and keep its blocks.
-        if entry.flags() & ffi::P_CODE != 0 {
+        if entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 {
             held.page_written(page, || {
                 entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
                 ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
@@ -407,6 +467,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         }
 
         if entry.flags() & ffi::P_COW == 0 {
+            entry.take_back();
             break;
         }
         cow_retries += 1;
@@ -429,18 +490,43 @@ unsafe fn translate(mmu: *mut ffi::mmu, addr: u64, kind: c_int) -> *mut c_void {
     unsafe { mem_ptr(mem_of(mmu), addr, kind).cast() }
 }
 
+/// A TLB read that never resolves a fault or upgrades `mem->lock`.
+/// Used by the block compiler while holding `asbestos.cache()` so lock order
+/// `mem->lock -> asbestos.cache()` is never inverted.
+unsafe fn translate_read_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
+    // SAFETY: as `translate`.
+    let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
+    let space = held.space();
+    let Some(entry) = space.pt(addr >> ffi::PAGE_BITS) else {
+        return std::ptr::null_mut();
+    };
+    let flags = entry.flags();
+    if flags & (ffi::P_GUARD | ffi::P_NOACCESS) != 0 {
+        return std::ptr::null_mut();
+    }
+    if flags & ffi::P_ANONYMOUS == 0 && entry.past_eof_or_zapped() {
+        return std::ptr::null_mut();
+    }
+    entry
+        .host()
+        .unwrap()
+        .wrapping_add((addr & PAGE_MASK) as usize)
+        .cast()
+}
+
 /// A TLB fill for a *store*, which must not fault and must not change anything.
 ///
 /// W^X: never stamp a writable entry for a page holding compiled code. Stores
 /// have to take the miss path above, which invalidates the page's blocks and
-/// clears `P_CODE` before the store is allowed to land.
+/// clears `P_CODE` before the store is allowed to land. The same goes for a
+/// page that was given back to the host, which has to be told of the store.
 unsafe fn translate_write_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
     // SAFETY: as `translate`.
     let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
     let space = held.space();
     if space
         .pt(addr >> ffi::PAGE_BITS)
-        .is_some_and(|entry| entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0)
+        .is_some_and(|entry| entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 || entry.is_given_back())
     {
         return std::ptr::null_mut();
     }
@@ -450,6 +536,7 @@ unsafe fn translate_write_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void 
 /// What `emu_tlb` dispatches a miss through, installed by `mem_init`.
 pub(crate) const TRANSLATOR: emu_tlb::Translator = emu_tlb::Translator {
     translate,
+    translate_read_nofault,
     translate_write_nofault,
 };
 
