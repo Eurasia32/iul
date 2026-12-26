@@ -55,19 +55,6 @@ kernel-groupstop = { path = "../groupstop" }
 # `inode_data.state`, the lock an inode's file locks and socket id sit under.
 util-guestlock = { path = "../../util/guestlock" }
 fs-pollset = { path = "../../fs/pollset" }
-# The four objects `struct task` and `struct tgroup` hold by value. Each is a
-# leaf crate with no dependencies of its own, which is what makes an edge out of
-# this one safe.
-kernel-creds = { path = "../creds" }
-kernel-procattr = { path = "../procattr" }
-kernel-syscallrestart = { path = "../syscallrestart" }
-kernel-groupexit = { path = "../groupexit" }
-# The two objects a task and a group hold **by pointer** whose owning crate has
-# no dependencies of its own, so naming the real type is not a cycle. See
-# `task_types.rs` on why the other three are still placeholders -- it is
-# layering, not FFI-safety.
-kernel-hostthreads = { path = "../hostthreads" }
-kernel-offloadreg = { path = "../offloadreg" }
 
 [build-dependencies]
 # `iul_lock_debug`, which decides whether the `lock_t_lock_debug` re-export

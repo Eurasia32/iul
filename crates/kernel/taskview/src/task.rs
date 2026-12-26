@@ -355,6 +355,10 @@ pub struct task {
     /// An `UnsafeCell`: written under `sighand`'s lock while other threads hold
     /// a `&task`.
     pub signals: std::cell::UnsafeCell<Signals>,
+    /// Lock-free mirror of `signals` (`attention` and `held = blocked & !waiting`)
+    /// kept outside `UnsafeCell<Signals>`, written only by `kernel_sighand::QueueGuard`
+    /// on release and on task construction before publication.
+    pub signal_mirror: kernel_sighand::SignalMirror,
     /// please don't signal this
     pub pause: cond_t,
     /// Set when this thread is in a blocking syscall (futex_wait, poll_wait,

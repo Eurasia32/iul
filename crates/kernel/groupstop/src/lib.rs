@@ -41,7 +41,10 @@
 //! with none of them held (the wait at the end of a syscall). It takes none of
 //! them, so there is no cycle in any of those orders.
 
-use util_guestlock::GuestLock;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use util_guestlock::{GuestGuard, GuestLock};
 
 /// The one condition variable: a group that has been continued.
 const CONT: u32 = 0;
@@ -87,6 +90,55 @@ pub struct StopWait {
 
 pub struct GroupStop {
     state: GuestLock<State>,
+    /// Whether a thread on its way to the guest has anything to do here: the
+    /// group is stopped, or a continue is still to be claimed. What the state
+    /// says, for [`GroupStop::engaged`] to read without the lock; [`Locked`]
+    /// writes it as it lets go of it.
+    engaged: AtomicBool,
+}
+
+/// The state, held.
+struct Locked<'a> {
+    state: GuestGuard<'a, State>,
+    engaged: &'a AtomicBool,
+}
+
+impl Deref for Locked<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Locked<'_> {
+    fn publish(&self) {
+        let now = self.stopped || self.continue_pending;
+        if self.engaged.load(Ordering::Relaxed) != now {
+            self.engaged.store(now, Ordering::Release);
+        }
+    }
+
+    /// Sleep until the group is continued, or [`GroupStop::kick`]ed.
+    fn sleep(&mut self) {
+        self.publish();
+        // A guest signal does not end this wait: being stopped is not
+        // something the stopped process gets to be interrupted out of. Only
+        // `SIGCONT` and `SIGKILL` end it, and both of them go through
+        // `resume`/`release`.
+        self.state.wait_ignoring_signals(CONT, None);
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        self.publish();
+    }
 }
 
 impl std::fmt::Debug for GroupStop {
@@ -105,12 +157,28 @@ impl GroupStop {
     pub fn new() -> GroupStop {
         GroupStop {
             state: GuestLock::new(State::default(), 1),
+            engaged: AtomicBool::new(false),
         }
+    }
+
+    fn lock(&self) -> Locked<'_> {
+        Locked { state: self.state.lock(), engaged: &self.engaged }
+    }
+
+    /// Whether [`GroupStop::wait_while_stopped`] could do anything but answer
+    /// that nothing happened. Takes no lock: every thread of a group asks at
+    /// every syscall.
+    ///
+    /// A stop another thread is only now taking may be missed, as it was by a
+    /// thread that took the lock just before that one did; it is seen the next
+    /// time.
+    pub fn engaged(&self) -> bool {
+        self.engaged.load(Ordering::Acquire)
     }
 
     /// A stop signal took effect: the group is stopped and reports `status`.
     pub fn stop(&self, status: u32) {
-        let mut s = self.state.lock();
+        let mut s = self.lock();
         if !s.stopped {
             s.generation += 1;
         }
@@ -123,7 +191,7 @@ impl GroupStop {
     /// The stop in effect, as its signal and its generation, or `None` for a
     /// group that is running.
     pub fn current(&self) -> Option<(u32, u64)> {
-        let s = self.state.lock();
+        let s = self.lock();
         s.stopped.then_some((s.stop_signal, s.generation))
     }
 
@@ -139,7 +207,7 @@ impl GroupStop {
     /// Not consumed by anything: `read_stop` is the report a `wait` takes,
     /// and the parent's `SIGCHLD` may be built after a waiter has taken it.
     pub fn stop_signal(&self) -> Option<u32> {
-        let s = self.state.lock();
+        let s = self.lock();
         s.stopped.then_some(s.stop_signal)
     }
 
@@ -150,7 +218,7 @@ impl GroupStop {
     /// waiter should see.
     pub fn resume(&self) -> bool {
         let was = {
-            let mut s = self.state.lock();
+            let mut s = self.lock();
             let was = s.stopped;
             if was {
                 s.continued = true;
@@ -170,7 +238,7 @@ impl GroupStop {
     /// hear otherwise.
     pub fn release(&self) {
         {
-            let mut s = self.state.lock();
+            let mut s = self.lock();
             s.stopped = false;
         }
         self.state.notify(CONT);
@@ -199,17 +267,13 @@ impl GroupStop {
     /// innermost, so `done` takes no lock: it reads atomics.
     pub fn wait_while_stopped_until(&self, mut note: impl FnMut(bool), mut done: impl FnMut(u64) -> bool) -> StopWait {
         let mut slept = false;
-        let mut s = self.state.lock();
+        let mut s = self.lock();
         while s.stopped && !done(s.generation) {
             if !slept {
                 note(true);
             }
             slept = true;
-            // A guest signal does not end this wait: being stopped is not
-            // something the stopped process gets to be interrupted out of.
-            // Only `SIGCONT` and `SIGKILL` end it, and both of them go through
-            // `resume`/`release` above.
-            s.wait_ignoring_signals(CONT, None);
+            s.sleep();
         }
         if slept {
             note(false);
@@ -236,7 +300,7 @@ impl GroupStop {
     /// test and a write through an unlocked field, so two waiters could both
     /// report one stop.
     pub fn read_stop(&self, nowait: bool) -> Option<u32> {
-        let mut s = self.state.lock();
+        let mut s = self.lock();
         if !s.stopped {
             return None;
         }
@@ -254,7 +318,7 @@ impl GroupStop {
     ///
     /// Consumed by the `wait` that reports it, as a stop is, unless `nowait`.
     pub fn take_continued(&self, nowait: bool) -> bool {
-        let mut s = self.state.lock();
+        let mut s = self.lock();
         let continued = s.continued;
         if continued && !nowait {
             s.continued = false;
@@ -265,7 +329,7 @@ impl GroupStop {
     /// For `/proc/<pid>/stat`'s state character, which is `T` for a stopped
     /// group.
     pub fn is_stopped(&self) -> bool {
-        self.state.lock().stopped
+        self.lock().stopped
     }
 }
 
@@ -291,6 +355,29 @@ mod tests {
         // running all along.
         assert!(!g.resume());
         assert!(!g.take_continued(false));
+    }
+
+    /// What a thread reads without the lock, at each point of a stop: on until
+    /// the continue has been claimed, since claiming it is the business of
+    /// whoever comes back to the guest first.
+    #[test]
+    fn a_group_is_engaged_from_the_stop_until_the_continue_is_claimed() {
+        let g = stop();
+        assert!(!g.engaged());
+        g.stop(0x137f);
+        assert!(g.engaged());
+        g.read_stop(false);
+        assert!(g.engaged(), "reported and still stopped");
+        g.resume();
+        assert!(g.engaged(), "nobody has told the parent");
+        assert!(g.take_continued(false));
+        assert!(g.engaged(), "a wait taking it is not that");
+        assert!(g.wait_while_stopped().report_continue);
+        assert!(!g.engaged());
+
+        g.stop(0x137f);
+        g.release();
+        assert!(!g.engaged(), "a release is not a continue");
     }
 
     /// The stop status is reported once and the group stays stopped.

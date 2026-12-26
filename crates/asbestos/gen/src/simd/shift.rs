@@ -25,22 +25,22 @@
 //! comment on each of the twenty; here it is one condition in one place.
 
 use crate::gadgets::*;
-use crate::{DECODED, Gadget, Gen};
-use asbestos_crypto::slow;
-use emu_tlb::access::SlowFn;
+use crate::{DECODED, Gadget, Gen, ffi};
 use std::ffi::c_int;
+use std::mem::offset_of;
 
 /// What runs a shift.
 #[derive(Clone, Copy)]
 enum Run {
-    Asm(Gadget),
-    /// Rust, through `slow_call`.
-    Rust(SlowFn),
-    /// The gadget for 8- and 16-bit elements, which it does inline with a
-    /// jump table over the amount, and Rust for the wider ones.
-    Split(Gadget, SlowFn),
+    /// One gadget for every width, which reads it and the amount at run time.
+    One(Gadget),
+    /// One gadget to an arrangement, handed the amount as `USHL` and `SSHL` take
+    /// it: see [`amounts`].
+    Lanes(&'static ByArrangement),
+    /// As `Lanes`, and the destination keeps the bits the shift does not define.
+    Insert(&'static ByArrangement),
 }
-use Run::{Asm, Rust, Split};
+use Run::{Insert, Lanes, One};
 
 /// How to read the shift amount out of `immh:immb`.
 #[derive(Clone, Copy, PartialEq)]
@@ -111,41 +111,41 @@ pub(crate) fn width_and_shift(immh: u32, immb: u32, how: Amount) -> Option<(u32,
 /// The mask is `0xbf80fc00` for all of them: bit 31, `U`, the six fixed bits,
 /// the five opcode bits and bit 10.
 static SHIFTS: &[(u32, Run, Amount)] = &[
-    (0x0f00_5400, Split(gadget_shl_imm_vec, slow::slow_shl), Amount::Left),
-    (0x2f00_5400, Rust(slow::slow_sli), Amount::Left),
-    (0x2f00_0400, Rust(slow::slow_ushr), Amount::Right),
-    (0x0f00_0400, Rust(slow::slow_sshr), Amount::Right),
-    (0x2f00_1400, Rust(slow::slow_usra), Amount::Right),
-    (0x0f00_1400, Rust(slow::slow_ssra), Amount::Right),
-    (0x0f00_2400, Asm(gadget_srshr_imm_vec), Amount::Right),
-    (0x2f00_2400, Asm(gadget_urshr_imm_vec), Amount::Right),
-    (0x0f00_3400, Asm(gadget_srsra_imm_vec), Amount::Right),
-    (0x2f00_3400, Asm(gadget_ursra_imm_vec), Amount::Right),
-    (0x2f00_4400, Rust(slow::slow_sri), Amount::Right),
+    (0x0f00_5400, Lanes(&USHL_IMM), Amount::Left),
+    (0x2f00_5400, Insert(&INS_SHL_IMM), Amount::Left),
+    (0x2f00_0400, Lanes(&USHL_IMM), Amount::Right),
+    (0x0f00_0400, Lanes(&SSHL_IMM), Amount::Right),
+    (0x2f00_1400, Lanes(&USRA_IMM), Amount::Right),
+    (0x0f00_1400, Lanes(&SSRA_IMM), Amount::Right),
+    (0x0f00_2400, One(gadget_srshr_imm_vec), Amount::Right),
+    (0x2f00_2400, One(gadget_urshr_imm_vec), Amount::Right),
+    (0x0f00_3400, One(gadget_srsra_imm_vec), Amount::Right),
+    (0x2f00_3400, One(gadget_ursra_imm_vec), Amount::Right),
+    (0x2f00_4400, Insert(&INS_SHL_IMM), Amount::Right),
     // The saturating left shifts, undecoded until 2026-09-03 and all three
     // baseline ASIMD. `SQSHLU` is the odd one: it shifts a *signed* value and
     // saturates into the *unsigned* range, which is why it has a `U` of 1 and
     // an opcode of its own rather than being `SQSHL`'s twin.
-    (0x0f00_7400, Asm(gadget_sqshl_imm_vec), Amount::Left),
-    (0x2f00_7400, Asm(gadget_uqshl_imm_vec), Amount::Left),
-    (0x2f00_6400, Asm(gadget_sqshlu_imm_vec), Amount::Left),
+    (0x0f00_7400, One(gadget_sqshl_imm_vec), Amount::Left),
+    (0x2f00_7400, One(gadget_uqshl_imm_vec), Amount::Left),
+    (0x2f00_6400, One(gadget_sqshlu_imm_vec), Amount::Left),
     // The fixed-point conversions, whose immediate is a *scale* rather than a
     // shift and which are read exactly like a right shift -- the count of
     // fraction bits and the distance from the top of the element are the same
     // number. Undecoded until 2026-09-03; the scalar forms were not.
-    (0x0f00_e400, Asm(gadget_scvtf_fixpt_vec), Amount::FixedPoint),
-    (0x2f00_e400, Asm(gadget_ucvtf_fixpt_vec), Amount::FixedPoint),
-    (0x0f00_fc00, Asm(gadget_fcvtzs_fixpt_vec), Amount::FixedPoint),
-    (0x2f00_fc00, Asm(gadget_fcvtzu_fixpt_vec), Amount::FixedPoint),
+    (0x0f00_e400, One(gadget_scvtf_fixpt_vec), Amount::FixedPoint),
+    (0x2f00_e400, One(gadget_ucvtf_fixpt_vec), Amount::FixedPoint),
+    (0x0f00_fc00, One(gadget_fcvtzs_fixpt_vec), Amount::FixedPoint),
+    (0x2f00_fc00, One(gadget_fcvtzu_fixpt_vec), Amount::FixedPoint),
     // The narrowing ones, whose source element is twice the destination's.
-    (0x0f00_8400, Asm(gadget_shrn_vec), Amount::Narrowing),
-    (0x0f00_8c00, Asm(gadget_rshrn_vec), Amount::Narrowing),
-    (0x2f00_9c00, Asm(gadget_uqrshrn_vec), Amount::Narrowing),
-    (0x0f00_9c00, Asm(gadget_sqrshrn_vec), Amount::Narrowing),
-    (0x2f00_9400, Asm(gadget_uqshrn_vec), Amount::Narrowing),
-    (0x0f00_9400, Asm(gadget_sqshrn_vec), Amount::Narrowing),
-    (0x2f00_8400, Asm(gadget_sqshrun_vec), Amount::Narrowing),
-    (0x2f00_8c00, Asm(gadget_sqrshrun_vec), Amount::Narrowing),
+    (0x0f00_8400, One(gadget_shrn_vec), Amount::Narrowing),
+    (0x0f00_8c00, One(gadget_rshrn_vec), Amount::Narrowing),
+    (0x2f00_9c00, One(gadget_uqrshrn_vec), Amount::Narrowing),
+    (0x0f00_9c00, One(gadget_sqrshrn_vec), Amount::Narrowing),
+    (0x2f00_9400, One(gadget_uqshrn_vec), Amount::Narrowing),
+    (0x0f00_9400, One(gadget_sqshrn_vec), Amount::Narrowing),
+    (0x2f00_8400, One(gadget_sqshrun_vec), Amount::Narrowing),
+    (0x2f00_8c00, One(gadget_sqrshrun_vec), Amount::Narrowing),
 ];
 
 /// Try the shift table. `None` means this is not one — including the
@@ -174,17 +174,46 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
     }
     let rd = insn & 0x1f;
     let rn = (insn >> 5) & 0x1f;
-    let arg = rd as u64 | ((rn as u64) << 8) | ((shift as u64) << 16) | ((esize as u64) << 24) | ((q as u64) << 28);
-    match run {
-        Asm(gadget) => g.gadget(gadget),
-        Split(gadget, _) if esize < 2 => g.gadget(gadget),
-        Rust(f) | Split(_, f) => {
-            g.slow_call(f, arg);
+    let (table, inserts) = match run {
+        One(gadget) => {
+            g.gadget(gadget);
+            g.emit(rd as u64 | ((rn as u64) << 8) | ((shift as u64) << 16) | ((esize as u64) << 24) | ((q as u64) << 28));
             return Some(DECODED);
         }
+        Lanes(table) => (table, false),
+        Insert(table) => (table, true),
+    };
+    // `.1D` is refused above, so the last arrangement is `.2D` alone.
+    g.gadget(table[(2 * esize + q).min(6) as usize]);
+    let at = |v: u32| (offset_of!(ffi::cpu_state, fp) + 16 * v as usize) as u64;
+    g.emit(at(rd) | at(rn) << 16);
+    g.emit(amounts(esize, shift, how));
+    if inserts {
+        g.emit(defined(esize, shift, how));
     }
-    g.emit(arg);
     Some(DECODED)
+}
+
+/// `lane` in every lane of a doubleword.
+fn splat(esize: u32, lane: u64) -> u64 {
+    let bits = 8 << esize;
+    (0..64 / bits).fold(0, |v, i| v | lane << (i * bits))
+}
+
+/// The shift amount as `USHL` and `SSHL` read it: a signed byte at the bottom of
+/// each lane, left if it is positive and right if it is negative.
+fn amounts(esize: u32, shift: u32, how: Amount) -> u64 {
+    let amount = if how == Amount::Left { shift as i8 } else { -(shift as i8) };
+    splat(esize, amount as u8 as u64)
+}
+
+/// The bits of each lane that an inserting shift defines: `SLI` leaves the
+/// `shift` low ones to the destination and `SRI` the `shift` high ones, which is
+/// all of them when it shifts by the whole width.
+fn defined(esize: u32, shift: u32, how: Amount) -> u64 {
+    let lane = u64::MAX >> (64 - (8 << esize));
+    let bits = if how == Amount::Left { lane << shift & lane } else { lane.checked_shr(shift).unwrap_or(0) };
+    splat(esize, bits)
 }
 
 /// `SSHLL`/`USHLL` and their upper-half forms: shift left into an element
@@ -324,6 +353,24 @@ mod tests {
         // The plain right rule reads the same field as a 64-bit element, which
         // is what makes this a rule and not a range check.
         assert_eq!(width_and_shift(0b1100, 0b011, Amount::Right), Some((3, 29)));
+    }
+
+    /// What the gadgets are handed: the amount as a signed byte to a lane, and the
+    /// bits an insert defines.
+    #[test]
+    fn an_amount_is_a_signed_byte_in_every_lane() {
+        assert_eq!(amounts(0, 3, Amount::Left), 0x0303_0303_0303_0303);
+        assert_eq!(amounts(1, 16, Amount::Right), 0x00f0_00f0_00f0_00f0, "by the whole width");
+        assert_eq!(amounts(2, 7, Amount::Right), 0x0000_00f9_0000_00f9);
+        assert_eq!(amounts(3, 64, Amount::Right), 0xc0);
+        assert_eq!(amounts(3, 63, Amount::Left), 63);
+
+        assert_eq!(defined(0, 3, Amount::Left), 0xf8f8_f8f8_f8f8_f8f8);
+        assert_eq!(defined(2, 25, Amount::Right), 0x0000_007f_0000_007f);
+        assert_eq!(defined(1, 0, Amount::Left), u64::MAX, "SLI #0 replaces the lane");
+        for esize in 0..4 {
+            assert_eq!(defined(esize, 8 << esize, Amount::Right), 0, "SRI by the width inserts nothing");
+        }
     }
 
     /// `immh == 0` is `MOVI`/`MVNI`, not a shift, and every arm has to fall

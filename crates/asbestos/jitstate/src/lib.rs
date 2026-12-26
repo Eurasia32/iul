@@ -39,26 +39,45 @@
 
 use std::sync::OnceLock;
 
-/// The per-thread facts, in the order the handler reads them.
+/// The per-thread facts.
 ///
 /// `#[repr(C)]` because a crash handler walks it with the machine in an
 /// unusual state and a stable layout is one less thing to reason about.
 #[repr(C)]
 pub struct JitState {
-    /// Non-zero while `fiber_enter` is on this thread's stack. A fault then is
-    /// the *guest's*, and the handler redirects to the trampoline rather than
-    /// the emulator `_setjmp`ing on every block entry.
-    pub in_jit: std::sync::atomic::AtomicI32,
-    /// The guest PC the current block starts at, which the handler restores
-    /// so the block is re-executed after the fault is turned into a guest
-    /// signal.
+    /// The two pointers `fiber_enter` was given, as the gadgets hold them:
+    /// `_cpu`, the frame, and `_tlb`, which is the TLB's `entries`. Zero while
+    /// `fiber_enter` is not on this thread's stack.
+    ///
+    /// A fault with both in their registers is a *gadget's*, so the guest's, and
+    /// the handler redirects to the trampoline rather than the emulator
+    /// `_setjmp`ing on every block entry. `fiber_enter` being on the stack does
+    /// not say as much: a gadget calls Rust, for a TLB miss and for every
+    /// `slow_call`, and a fault there is the emulator's.
+    pub cpu: std::sync::atomic::AtomicUsize,
+    pub tlb: std::sync::atomic::AtomicUsize,
+    /// The guest PC `fiber_enter` was last given, for a watchpoint's record. Not
+    /// where the thread is: a chained or an indirect branch enters another block
+    /// without the dispatch loop, and the gadgets keep `cpu->pc` for that.
     pub saved_pc: std::sync::atomic::AtomicU64,
 }
 
 impl JitState {
+    /// Whether a thread stopped with these in `x1` and `x2` was in a gadget.
+    /// Async-signal-safe.
+    ///
+    /// Both, because either could be in a Rust function's register: the frame is
+    /// an argument of most helpers. The TLB's *entries* beside it are not.
+    pub fn in_a_gadget(&self, x1: u64, x2: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cpu = self.cpu.load(Relaxed) as u64;
+        cpu != 0 && x1 == cpu && x2 == self.tlb.load(Relaxed) as u64
+    }
+
     const fn new() -> JitState {
         JitState {
-            in_jit: std::sync::atomic::AtomicI32::new(0),
+            cpu: std::sync::atomic::AtomicUsize::new(0),
+            tlb: std::sync::atomic::AtomicUsize::new(0),
             saved_pc: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -149,6 +168,22 @@ mod tests {
     fn a_thread_that_never_installed_has_no_state() {
         let seen = std::thread::spawn(|| current().is_null()).join().unwrap();
         assert!(seen, "an embedder's own thread must look like one");
+    }
+
+    /// What tells a guest's fault from the emulator's. Either pointer alone is
+    /// what a helper's arguments look like.
+    #[test]
+    fn a_gadget_is_both_pointers_in_their_registers() {
+        let jit = JitState::new();
+        assert!(!jit.in_a_gadget(0, 0), "nothing is running");
+        jit.tlb.store(0x2000, Ordering::Relaxed);
+        jit.cpu.store(0x1000, Ordering::Relaxed);
+        assert!(jit.in_a_gadget(0x1000, 0x2000));
+        for (x1, x2) in [(0x1000, 0), (0, 0x2000), (0x2000, 0x1000), (0, 0)] {
+            assert!(!jit.in_a_gadget(x1, x2), "{x1:#x} {x2:#x}");
+        }
+        jit.cpu.store(0, Ordering::Relaxed);
+        assert!(!jit.in_a_gadget(0, 0x2000), "and after it has left");
     }
 
     #[test]

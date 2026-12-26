@@ -19,8 +19,8 @@
 //!   when `asbestos->invalidate_gen` moves — a block may have been jetsam'd.
 //! - `frame->ret_cache`, which holds pointers *into* block code, thrown away
 //!   for the same reason.
-//! - The TLB itself, thrown away when `mmu->changes` moves — another thread
-//!   remapped a page and the host pointers are stale.
+//! - The TLB itself, which is not thrown away: `mmu->changes` moves when any
+//!   thread remaps a page, and every entry carries the value it was filled at.
 //!
 //! The first two are checked at the top of every iteration, not just on entry,
 //! because an invalidation can land between two `fiber_enter` calls.
@@ -29,7 +29,7 @@
 use asbestos_diag::stage_trace_on;
 use std::ffi::c_int;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub mod compile;
 mod prebuilt;
