@@ -172,6 +172,9 @@ fn leaf_of(l0: &L0, page: u64) -> Result<&Leaf, u64> {
 /// [`leaf_of`] with how many pages of it are mapped, or the level the empty subtree hangs
 /// from: 0 to 3.
 fn leaf_at(l0: &L0, page: u64) -> Result<(&Leaf, usize), usize> {
+    if page >= ffi::MEM_PAGES {
+        return Err(0);
+    }
     let l1 = l0.children[index(page, 0)].as_deref().ok_or(0usize)?;
     let l2 = l1.children[index(page, 1)].as_deref().ok_or(1usize)?;
     let l3 = l2.children[index(page, 2)].as_deref().ok_or(2usize)?;

@@ -15,7 +15,7 @@ pub struct Setpgid {
     /// The process named, after `0` has been resolved to the caller.
     pub id: Pid,
     pub pgid: Pid,
-    /// Is it the calling thread?
+    /// Is it the caller's own process, whichever of its threads called?
     pub is_caller: bool,
     pub is_leader: bool,
     /// Its session, and the caller's.

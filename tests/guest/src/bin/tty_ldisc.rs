@@ -6,6 +6,7 @@
 //! parallel `bool[]` and a memmove per read.
 
 use std::ffi::CStr;
+use std::time::{Duration, Instant};
 
 use guest_tests::{Harness, check, sys};
 use libc::{c_int, termios};
@@ -483,6 +484,214 @@ fn t_devpts_node(h: &mut Harness) {
     }
 }
 
+/// The input flags are not canonical mode's. `stty -icanon`, and curses'
+/// `cbreak()`, leave `ICRNL` on, and Enter then arrives as a newline: this
+/// translated only whole lines, so a program reading a key at a time saw a
+/// carriage return.
+fn t_input_flags_without_icanon(h: &mut Harness) {
+    h.group("input-flags");
+    for (name, iflag, fed, want) in [
+        ("ICRNL", libc::ICRNL, &b"a\rb"[..], &b"a\nb"[..]),
+        ("INLCR", libc::INLCR, b"a\nb", b"a\rb"),
+        ("IGNCR", libc::IGNCR, b"a\rb", b"ab"),
+        ("IGNCR and ICRNL", libc::IGNCR | libc::ICRNL, b"a\rb", b"ab"),
+        // The carriage return `INLCR` makes is not one `IGNCR` ignores.
+        ("INLCR and IGNCR", libc::INLCR | libc::IGNCR, b"a\n\rb", b"a\rb"),
+        ("none of them", 0, b"a\r\nb", b"a\r\nb"),
+    ] {
+        for canonical in [false, true] {
+            let Some(pty) = Pty::open(canonical) else {
+                check!(h, false, "opening a pty");
+                return;
+            };
+            let mut t: termios = unsafe { std::mem::zeroed() };
+            unsafe { libc::tcgetattr(pty.slave, &mut t) };
+            t.c_iflag &= !(libc::ICRNL | libc::INLCR | libc::IGNCR);
+            t.c_iflag |= iflag;
+            unsafe { libc::tcsetattr(pty.slave, libc::TCSANOW, &t) };
+            pty.feed(fed);
+            // An end-of-file character delivers a line that has no newline.
+            if canonical {
+                pty.feed(b"\x04");
+            }
+            let mut got = pty.take().unwrap_or_default();
+            if canonical && got.ends_with(b"\n") {
+                got.extend(pty.take().unwrap_or_default());
+            }
+            let mode = if canonical { "canonical" } else { "raw" };
+            check!(h, got == want, "{name}, {mode}: [{}], wanted [{}]", show(&got), show(want));
+        }
+    }
+}
+
+/// `VMIN` and `VTIME`, which are four different reads.
+fn t_vmin_and_vtime(h: &mut Harness) {
+    h.group("vmin-vtime");
+    fn with(min: u8, time: u8) -> Option<Pty> {
+        let pty = Pty::open(false)?;
+        let mut t: termios = unsafe { std::mem::zeroed() };
+        unsafe { libc::tcgetattr(pty.slave, &mut t) };
+        t.c_cc[libc::VMIN] = min;
+        t.c_cc[libc::VTIME] = time;
+        unsafe { libc::tcsetattr(pty.slave, libc::TCSANOW, &t) };
+        Some(pty)
+    }
+    let ms = |t: Instant| t.elapsed().as_millis();
+
+    // A timed read: the time is how long to wait for the first byte. This is
+    // how an editor polls for a key, and an answer of 0 at once is a spin.
+    if let Some(pty) = with(0, 3) {
+        let t = Instant::now();
+        let got = pty.take();
+        check!(h, got.as_deref() == Some(b""), "MIN=0 TIME=3 with nothing typed answers 0: {got:?}");
+        check!(h, (250..900).contains(&ms(t)), "after three tenths of a second: {} ms", ms(t));
+    }
+    if let Some(pty) = with(0, 20) {
+        let master = pty.master;
+        let typist = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            sys::write(master, b"k")
+        });
+        let t = Instant::now();
+        let got = pty.take();
+        check!(h, got.as_deref() == Some(b"k"), "a key ends the wait: {got:?}");
+        check!(h, (50..1500).contains(&ms(t)), "when it is typed: {} ms", ms(t));
+        typist.join().ok();
+        pty.feed(b"now");
+        let t = Instant::now();
+        let got = pty.take();
+        check!(h, got.as_deref() == Some(b"now") && ms(t) < 1000, "and what is there comes at once: {got:?} {} ms", ms(t));
+    }
+    if let Some(pty) = with(0, 0) {
+        let t = Instant::now();
+        let got = pty.take();
+        check!(h, got.as_deref() == Some(b"") && ms(t) < 1000, "MIN=0 TIME=0 never waits: {got:?} {} ms", ms(t));
+    }
+    // The time is between bytes when there is a minimum.
+    if let Some(pty) = with(3, 2) {
+        pty.feed(b"ab");
+        let t = Instant::now();
+        let got = pty.take();
+        check!(h, got.as_deref() == Some(b"ab"), "MIN=3 TIME=2 gives up on the third byte: {got:?}");
+        check!(h, (150..900).contains(&ms(t)), "two tenths after the last: {} ms", ms(t));
+    }
+    // A read of fewer than the minimum is not made to wait for bytes it has no
+    // room for.
+    if let Some(pty) = with(5, 0) {
+        pty.feed(b"xy");
+        let (flags, mut b) = (unsafe { libc::fcntl(pty.slave, libc::F_GETFL) }, [0u8; 1]);
+        unsafe { libc::fcntl(pty.slave, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        let n = sys::read(pty.slave, &mut b);
+        check!(h, n == 1 && b == *b"x", "MIN=5 and a read of one: {n} {b:?} errno {}", sys::errno());
+    }
+}
+
+/// A non-blocking write into a terminal whose other side is not reading.
+///
+/// It reported every byte as written whatever became of them, so a program
+/// that handles short writes correctly still lost what did not fit: a paste
+/// into a busy shell, or the end of a long listing.
+fn t_a_short_write_says_so(h: &mut Harness) {
+    h.group("short-write");
+    // Each byte is its place in the stream, so a gap shows where it is.
+    let stream: Vec<u8> = (0..60_000u32).map(|i| b'!' + (i % 89) as u8).collect();
+
+    /// Write all of `data` to `to` without blocking, reading `from` whenever
+    /// `to` takes no more. Answers what came out, and whether a write was
+    /// refused or cut short.
+    fn pump(to: c_int, from: c_int, data: &[u8]) -> (Vec<u8>, bool) {
+        let (mut sent, mut out, mut short) = (0, Vec::new(), false);
+        let mut buf = [0u8; 4096];
+        for _ in 0..100_000 {
+            if sent < data.len() {
+                let want = &data[sent..data.len().min(sent + 3000)];
+                let n = sys::write(to, want);
+                if n > 0 {
+                    sent += n as usize;
+                }
+                short |= n != want.len() as isize;
+                if n == want.len() as isize {
+                    continue;
+                }
+            }
+            let n = sys::read(from, &mut buf);
+            if n > 0 {
+                out.extend_from_slice(&buf[..n as usize]);
+            } else if sent == data.len() {
+                // Linux delivers from a worker, so nothing yet is not the end.
+                std::thread::sleep(Duration::from_millis(20));
+                let n = sys::read(from, &mut buf);
+                if n <= 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n as usize]);
+            }
+        }
+        (out, short)
+    }
+
+    let Some(pty) = Pty::open(false) else {
+        check!(h, false, "opening a pty");
+        return;
+    };
+    for fd in [pty.master, pty.slave] {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+    }
+    let (got, short) = pump(pty.master, pty.slave, &stream);
+    check!(h, short, "the terminal filled up, which is what this is about");
+    check!(h, got == stream, "every byte a write to the master counted arrives: {} of {}", got.len(), stream.len());
+    let (got, short) = pump(pty.slave, pty.master, &stream);
+    check!(h, short && got == stream, "and to the slave: {} of {}", got.len(), stream.len());
+
+    // With output processing a newline is two bytes on the other side, and a
+    // write is still counted in the program's.
+    let mut t: termios = unsafe { std::mem::zeroed() };
+    unsafe { libc::tcgetattr(pty.slave, &mut t) };
+    t.c_oflag |= libc::OPOST | libc::ONLCR;
+    unsafe { libc::tcsetattr(pty.slave, libc::TCSANOW, &t) };
+    let lines: Vec<u8> = (0..60_000u32).map(|i| if i % 3 == 2 { b'\n' } else { b'a' + (i % 23) as u8 }).collect();
+    let want: Vec<u8> = lines.iter().flat_map(|&b| if b == b'\n' { vec![b'\r', b'\n'] } else { vec![b] }).collect();
+    let (got, short) = pump(pty.slave, pty.master, &lines);
+    let differs = got.iter().zip(&want).position(|(a, b)| a != b);
+    check!(h, short && got == want, "and with ONLCR: {} of {}, first difference at {differs:?}", got.len(), want.len());
+}
+
+/// One write larger than a terminal's buffer, to a reader already waiting. The
+/// writer filled the buffer and waited for room without telling the reader
+/// there was anything to read.
+fn t_a_long_write_reaches_a_waiting_reader(h: &mut Harness) {
+    h.group("long-write");
+    const TOTAL: usize = 50_000;
+    let Some(pty) = Pty::open(false) else {
+        check!(h, false, "opening a pty");
+        return;
+    };
+    let (master, slave) = (pty.master, pty.slave);
+    let (say, hear) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut got, mut buf) = (0, [0u8; 4096]);
+        while got < TOTAL {
+            let n = sys::read(slave, &mut buf);
+            if n <= 0 {
+                break;
+            }
+            got += n as usize;
+        }
+        say.send(got).ok();
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let writer = std::thread::spawn(move || sys::write(master, &[b'x'; TOTAL]));
+    let got = hear.recv_timeout(Duration::from_secs(5));
+    check!(h, got == Ok(TOTAL), "every byte arrives: {got:?}");
+    if got.is_err() {
+        // Both threads are stuck in the terminal; leaving ends them.
+        std::mem::forget(pty);
+        return;
+    }
+    let n = writer.join().unwrap_or(-1);
+    check!(h, n == TOTAL as isize, "and the write is whole: {n}");
+}
+
 fn main() -> std::process::ExitCode {
     let mut h = Harness::new();
     t_new_pty_state_is_clean(&mut h);
@@ -495,5 +704,9 @@ fn main() -> std::process::ExitCode {
     t_eof(&mut h);
     t_raw_passthrough(&mut h);
     t_large_wrapping_transfer(&mut h);
+    t_input_flags_without_icanon(&mut h);
+    t_vmin_and_vtime(&mut h);
+    t_a_short_write_says_so(&mut h);
+    t_a_long_write_reaches_a_waiting_reader(&mut h);
     std::process::ExitCode::from(h.finish() as u8)
 }

@@ -170,27 +170,50 @@ const MAX_GROW: u64 = 256;
 /// have resolved the same fault.
 ///
 /// As [`growsdown_to`], on a guest thread.
-fn resolve_absent(held: &mut ReadHeld, page: u64) -> bool {
+pub(crate) fn reservation_allows(flags: u32, kind: c_int) -> bool {
+    let write = kind == ffi::MEM_WRITE as c_int || kind == ffi::MEM_WRITE_PTRACE as c_int;
+    let ptrace = kind == ffi::MEM_WRITE_PTRACE as c_int;
+    if flags & ffi::P_GUARD != 0 {
+        return false;
+    }
+    if flags & ffi::P_NOACCESS != 0 && !ptrace {
+        return false;
+    }
+    if write && !ptrace && flags & ffi::P_WRITE == 0 {
+        return false;
+    }
+    true
+}
+
+fn resolve_absent(held: &mut ReadHeld, page: u64, kind: c_int) -> bool {
     // Under the read lock: decide what kind of absence this is.
-    let reserved = held.space().find_reservation(page).is_some();
-    let grow_to = if reserved { None } else { growsdown_to(held.space(), page) };
-    if grow_to.is_none() && !reserved {
+    let reservation = held.space().find_reservation(page);
+    if let Some(r) = reservation {
+        if !reservation_allows(r.flags, kind) {
+            return false;
+        }
+    }
+    let grow_to = if reservation.is_some() { None } else { growsdown_to(held.space(), page) };
+    if grow_to.is_none() && reservation.is_none() {
         return false; // not the guest's page, and never was
     }
 
     held.upgraded(|space| {
         // Asked under this lock and not carried over: an `mprotect` may have come
         // between, and what it said is what holds.
-        let Some(above) = grow_to else {
-            return space.commit_reserved(page);
-        };
-        // Another thread may have mapped it while the lock was down. A
-        // host refusal leaves the page absent, which the caller's lookup
-        // then reports.
+        if space.space().find_reservation(page).is_some() {
+            return space.commit_reserved(page, kind);
+        }
+        if grow_to.is_none() {
+            return;
+        }
+        // Re-verify stack growth under the write lock in case the stack above
+        // was unmapped or replaced while the lock was dropped.
         let now = space.space();
         if now.pt(page).is_none() && now.find_reservation(page).is_none() {
-            // Up to what is there now, which may be more than there was.
-            let above = now.above(page).map_or(above, |(start, _)| start.min(above));
+            let Some(above) = growsdown_to(now, page) else {
+                return;
+            };
             let end = above.min(page + MAX_GROW);
             let count = end - page;
             // `P_READ` too, and the *same* flags the initial stack page
@@ -364,7 +387,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
     let write = kind == ffi::MEM_WRITE as c_int || kind == ffi::MEM_WRITE_PTRACE as c_int;
     let ptrace = kind == ffi::MEM_WRITE_PTRACE as c_int;
 
-    if held.space().pt(page).is_none() && !resolve_absent(&mut held, page) {
+    if held.space().pt(page).is_none() && !resolve_absent(&mut held, page, kind) {
         return std::ptr::null_mut();
     }
 
@@ -442,20 +465,20 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
             return std::ptr::null_mut();
         }
 
-        // Any compiled blocks for this page are about to be wrong.
-        held.invalidate(page);
-
-        // W^X: the page holds compiled guest code. Unprotect it and bump the
-        // change generation, so every thread's cached writable TLB entry for
-        // it goes stale -- stores keep coming back through here while blocks
-        // exist. The invalidate happened first, so a compile racing with this
-        // store either finished inserting (and its block was just
-        // invalidated) or is still reading bytes (and will see the bump, or
-        // the cleared flag, and discard its possibly-torn block).
-        if entry.flags() & ffi::P_CODE != 0 {
-            entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
-            ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
-            held.changed();
+        // W^X: the page holds compiled guest code, and its blocks are about to be
+        // wrong. Throw them away, unprotect it and bump the change generation, so
+        // every thread's cached writable TLB entry for it goes stale -- stores keep
+        // coming back through here while blocks exist. It waits for a compile that has
+        // started, whose block is then one of them.
+        //
+        // The flag as it is now, and once for both: a page that was marked in
+        // between would lose the mark and keep its blocks.
+        if entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 {
+            held.page_written(page, || {
+                entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
+                ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
+                held.changed();
+            });
             // Order the bump before the caller's store: a compiling thread that
             // observes the torn bytes must also observe the bump when it
             // verifies.
@@ -486,6 +509,30 @@ unsafe fn translate(mmu: *mut ffi::mmu, addr: u64, kind: c_int) -> *mut c_void {
     unsafe { mem_ptr(mem_of(mmu), addr, kind).cast() }
 }
 
+/// A TLB read that never resolves a fault or upgrades `mem->lock`.
+/// Used by the block compiler while holding `asbestos.cache()` so lock order
+/// `mem->lock -> asbestos.cache()` is never inverted.
+unsafe fn translate_read_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
+    // SAFETY: as `translate`.
+    let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
+    let space = held.space();
+    let Some(entry) = space.pt(addr >> ffi::PAGE_BITS) else {
+        return std::ptr::null_mut();
+    };
+    let flags = entry.flags();
+    if flags & (ffi::P_GUARD | ffi::P_NOACCESS) != 0 {
+        return std::ptr::null_mut();
+    }
+    if flags & ffi::P_ANONYMOUS == 0 && entry.past_eof_or_zapped() {
+        return std::ptr::null_mut();
+    }
+    entry
+        .host()
+        .unwrap()
+        .wrapping_add((addr & PAGE_MASK) as usize)
+        .cast()
+}
+
 /// A TLB fill for a *store*, which must not fault and must not change anything.
 ///
 /// W^X: never stamp a writable entry for a page holding compiled code. Stores
@@ -508,6 +555,7 @@ unsafe fn translate_write_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void 
 /// What `emu_tlb` dispatches a miss through, installed by `mem_init`.
 pub(crate) const TRANSLATOR: emu_tlb::Translator = emu_tlb::Translator {
     translate,
+    translate_read_nofault,
     translate_write_nofault,
 };
 

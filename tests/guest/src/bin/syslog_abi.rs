@@ -15,6 +15,8 @@
 //! past the returned count still holds it. That is the assertion the defect
 //! fails, and it does not depend on the heap containing anything recognisable.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use guest_tests::{Harness, check, check_fails, sys};
 
 const READ: i32 = 2;
@@ -66,6 +68,53 @@ fn read_into(action: i32, ask: i32, buf: &mut [u8]) -> (isize, usize) {
     let r = syslog(action, buf, ask);
     let touched = buf.iter().rposition(|b| *b != PATTERN).map_or(0, |i| i + 1);
     (r, touched)
+}
+
+static ALARMS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn on_alarm(_: libc::c_int) {
+    ALARMS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// `SYSLOG_ACTION_READ` with nothing to read sleeps until there is, or until a
+/// signal. It answered 0 at once until 2026-12-26, and `klogd`, which calls it in
+/// a loop, used a whole processor.
+///
+/// From Linux's `syslog_print` and not measured: this would empty the log of the
+/// machine it is run on.
+fn a_read_of_an_empty_log_waits(h: &mut Harness, buf: &mut [u8]) {
+    let ask = buf.len() as i32;
+    while syslog(SIZE_UNREAD, buf, 0) > 0 && syslog(READ, buf, ask) > 0 {}
+    // Twice, so that one just before the call does not leave it asleep.
+    let soon = libc::timeval { tv_sec: 0, tv_usec: 300_000 };
+    let timer = libc::itimerval { it_interval: libc::timeval { tv_sec: 5, tv_usec: 0 }, it_value: soon };
+    let off: libc::itimerval = unsafe { std::mem::zeroed() };
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = on_alarm as *const () as usize;
+    unsafe {
+        libc::sigaction(libc::SIGALRM, &act, std::ptr::null_mut());
+        libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut());
+    }
+    let r = syslog(READ, buf, ask);
+    let errno = sys::errno();
+    unsafe { libc::setitimer(libc::ITIMER_REAL, &off, std::ptr::null_mut()) };
+    check!(
+        h,
+        r == -1 && errno == libc::EINTR && ALARMS.load(Ordering::SeqCst) > 0,
+        "a read of an empty log waits for the signal: r={r} errno={errno}"
+    );
+    // And for a line, which somebody else has to cause.
+    let writer = std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        put_a_line_in_the_log(&mut [0; 1])
+    });
+    unsafe { libc::alarm(10) };
+    let r = syslog(READ, buf, ask);
+    let errno = sys::errno();
+    unsafe { libc::alarm(0) };
+    // Whether it saw its line before the read took it is not the question.
+    let _ = writer.join();
+    check!(h, r > 0, "or for a line: r={r} errno={errno}");
 }
 
 fn main() {
@@ -209,6 +258,8 @@ fn main() {
         libc::EINVAL,
         "a negative length"
     );
+
+    a_read_of_an_empty_log_waits(&mut h, &mut buf);
 
     // The log has to actually work, or every check above is about an empty
     // buffer and would pass against a fifo that never stores anything. There

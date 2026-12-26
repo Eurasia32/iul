@@ -19,6 +19,7 @@ kernel-taskview = { path = "../taskview" }
 kernel-usercopy = { path = "../usercopy" }
 util-guestlock = { path = "../../util/guestlock" }
 util-strace = { path = "../../util/strace" }
+util-timeabi = { path = "../../util/timeabi" }
 
 [dev-dependencies]
 # The real signal state, so a test runs the real `wait_for`. It ran

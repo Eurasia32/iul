@@ -238,6 +238,12 @@ mod tests {
              threaded through it. No C, assembly or guest reads one.",
         ),
         (
+            "Owner",
+            "What `Attr::Owner` carries from a `chown` to a filesystem, both \
+             of them Rust. The guest passes the two ids in registers, and no \
+             C or assembly names it.",
+        ),
+        (
             "Reservations",
             "The list of them, a `Vec` that is kept in order, in the part of \
              `mem` that `crates/kernel/pagetable` alone reads.",

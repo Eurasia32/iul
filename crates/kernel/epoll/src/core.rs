@@ -58,10 +58,13 @@ pub(crate) struct Delivery {
     pub(crate) refresh_backend: bool,
 }
 
+/// What the host is to say about a description. Nothing, by default.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HostInterest {
     pub events: u32,
     pub edge: bool,
+    /// Writability only when it changes: [`Members::holds_back_writable`].
+    pub write_once: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,7 +107,10 @@ struct Description {
     watchers: Arc<Watchers>,
     registrations: Option<RegistrationId>,
     is_socket: bool,
+    holds_back_writable: bool,
     graph_target: Option<GraphNode>,
+    /// What the backend was last told, which is what it has to change from.
+    watched: HostInterest,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,6 +168,7 @@ impl Core {
         events: u32,
         data: u64,
         is_socket: bool,
+        holds_back_writable: bool,
         graph_target: Option<GraphNode>,
     ) -> Result<AddResult, Error> {
         if self.registration_by_pair.contains_key(&(key, fd_number)) {
@@ -185,7 +192,9 @@ impl Core {
                     watchers: Arc::clone(watchers),
                     registrations: None,
                     is_socket,
+                    holds_back_writable,
                     graph_target,
+                    watched: HostInterest::default(),
                 });
                 self.description_by_key.insert(key, id);
                 if is_socket {
@@ -377,10 +386,7 @@ impl Core {
     pub fn host_interest(&self, description: DescriptionId) -> Option<HostInterest> {
         let description = self.descriptions.get(description)?;
         let mut next = description.registrations;
-        let mut interest = HostInterest {
-            events: 0,
-            edge: false,
-        };
+        let mut interest = HostInterest { write_once: description.holds_back_writable, ..HostInterest::default() };
         let mut any = false;
         while let Some(id) = next {
             let registration = self
@@ -405,6 +411,16 @@ impl Core {
         // can expose EOF or error transitions even for events=0.
         interest.events |= ERR | HUP;
         Some(interest)
+    }
+
+    /// Have the host watch `description` for what its registrations want now.
+    /// A host that refuses is left watching nothing.
+    pub(crate) fn watch(&mut self, backend: &Backend, host_fd: c_int, description: DescriptionId) -> c_int {
+        let want = self.host_interest(description).expect("a watched description must be live");
+        let entry = self.descriptions.get_mut(description).expect("just asked");
+        let error = backend.update(host_fd, entry.watched, want, description);
+        entry.watched = if error < 0 { HostInterest::default() } else { want };
+        error
     }
 
     pub fn queue_registration(&mut self, registration: RegistrationId) -> bool {
@@ -436,6 +452,12 @@ impl Core {
     }
 
     pub fn notify(&mut self, description: DescriptionId, events: u32) -> bool {
+        // The two names Linux's own poll methods always raise with these. Who
+        // wakes a set says only the first of each, so a registration for
+        // `EPOLLRDNORM` alone was never told.
+        let events = events
+            | if events & READ != 0 { RDNORM } else { 0 }
+            | if events & WRITE != 0 { WRNORM } else { 0 };
         let was_empty = self.ready_head.is_none();
         let Some(mut next) = self
             .descriptions

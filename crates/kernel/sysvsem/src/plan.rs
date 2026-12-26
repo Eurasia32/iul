@@ -110,6 +110,16 @@ pub(crate) fn decode_ops(buf: &[u8]) -> Vec<Op> {
         .collect()
 }
 
+/// What a semaphore holds once an adjustment has been applied to it.
+///
+/// As far as it goes: 2 with an adjustment of -5 ends at 0, and past the
+/// maximum it ends there. Linux's `exit_sem` clamps both ways -- "bind the
+/// result to 0..SEMVMX" -- because the process is gone and there is nobody to
+/// refuse.
+pub fn undone(value: u16, adjustment: i32) -> u16 {
+    i32::from(value).saturating_add(adjustment).clamp(0, SEMVMX) as u16
+}
+
 /// Whether a set of values satisfies a batch, and what it would become.
 ///
 /// `None` means the batch would block: some operation cannot be applied yet.
@@ -226,6 +236,17 @@ mod tests {
         assert_eq!(apply(&[0u16], &[op(0, 32767)]).unwrap(), Some(vec![32767]));
         // And a bad sem_num inside a batch is checked before anything is kept.
         assert_eq!(apply(&[0u16], &[op(0, 1), op(9, 1)]), Err(Errno::EFBIG));
+    }
+
+    #[test]
+    fn an_undo_goes_as_far_as_it_fits() {
+        assert_eq!(undone(1, -1), 0);
+        assert_eq!(undone(0, 3), 3);
+        // Measured: it was dropped whole here, leaving 2.
+        assert_eq!(undone(2, -5), 0);
+        assert_eq!(undone(SEMVMX as u16 - 2, 5), SEMVMX as u16);
+        assert_eq!(undone(0, i32::MAX), SEMVMX as u16);
+        assert_eq!(undone(SEMVMX as u16, i32::MIN), 0);
     }
 
     #[test]

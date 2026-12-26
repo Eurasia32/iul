@@ -271,6 +271,31 @@ impl<'a> GeneralGuard<'a> {
     }
 }
 
+/// An address space named without being kept: what a descriptor open on
+/// `/proc/<pid>/mem` holds for as long as it is open.
+///
+/// Weak, as Linux's is (`mem_open` keeps `mm_count` and gives `mm_users`
+/// back): a process that has exited, or run another program, gives its memory
+/// back whoever still has such a descriptor.
+#[derive(Clone, Debug)]
+pub struct MmWeak(std::sync::Weak<ffi::mm>);
+
+impl MmWeak {
+    /// The space, unless its last user has let it go.
+    pub fn get(&self) -> Option<MmRef> {
+        self.0.upgrade().map(MmRef)
+    }
+}
+
+impl GeneralGuard<'_> {
+    /// [`GeneralGuard::mm`], without keeping it. The reference taken on the
+    /// way is not the last: the task's slot holds one for as long as this lock
+    /// is held, so nothing is torn down here.
+    pub fn mm_weak(&self) -> Option<MmWeak> {
+        self.mm().map(|mm| MmWeak(Arc::downgrade(&mm.0)))
+    }
+}
+
 /// Where a new image's stack put its strings and auxiliary vector, as
 /// [`record_stack_ranges`] stores them.
 #[derive(Clone, Copy, Debug)]
@@ -387,7 +412,15 @@ pub(crate) fn map_file_pages(
     // rather than one here and one in the page table's unmap. `shared` is
     // recorded so the page table can say when the mapping is gone; see
     // `crates/kernel/memfdcalls`' `shared_mapping_gone`.
-    guard.set_file_backing(page, fd.clone(), offset as usize, flags & ffi::MMAP_SHARED != 0);
+    // Asked after `memfd_mmap` has counted it, or not. A seal that comes in between leaves
+    // it counted for good, which refuses another seal; asked before, one that was not
+    // counted would take another's place.
+    let sharing = if flags & ffi::MMAP_SHARED != 0 {
+        pagetable::Sharing::Shared { may_write: shared_may_write(fd) }
+    } else {
+        pagetable::Sharing::Private
+    };
+    guard.set_file_backing(page, fd.clone(), offset as usize, sharing);
     0
 }
 
@@ -461,6 +494,22 @@ pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Ex
 /// correctness rule rather than a safety one -- mapping over occupied pages
 /// replaces them, which is wrong and not unsound -- so this is not `unsafe`
 /// since 2026-10-17, when the descriptor half of its contract went.
+/// Whether extending a range by `pages` with `flags` and `ext` fits in the
+/// anonymous-page budget (checked before moving/unmapping existing pages).
+pub(crate) fn extension_would_fit(pages: u64, flags: u32, ext: &Extension) -> bool {
+    match ext.backing {
+        remap::Backing::Anonymous if ext.noreserve => true,
+        remap::Backing::Anonymous => {
+            if !private_memory(flags) || flags & ffi::P_NOACCESS == 0 {
+                pagetable::anonbudget::anon_pages_would_fit(pages)
+            } else {
+                true
+            }
+        }
+        remap::Backing::File { .. } => true,
+    }
+}
+
 pub(crate) fn extend(
     guard: &mut WriteGuard,
     at: u64,
@@ -472,10 +521,9 @@ pub(crate) fn extend(
         remap::Backing::Anonymous if ext.noreserve => guard.map_lazy(at, pages, flags),
         remap::Backing::Anonymous => {
             // Asked first, as `mmap` asks: the budget is what stands between a
-            // guest and the host running out. Only for pages it counts --
-            // `PROT_NONE` anonymous memory is address space and nothing else.
-            // The charge itself is `pt_map_nothing`'s.
-            if flags & ffi::P_NOACCESS == 0 && !pagetable::anonbudget::anon_pages_would_fit(pages) {
+            // guest and the host running out. Shared anonymous mappings are
+            // always backed eagerly (even PROT_NONE) so they count too.
+            if !extension_would_fit(pages, flags, ext) {
                 return Err(guest_errno::Errno::ENOMEM);
             }
             if private_memory(flags) { guard.map_private(at, pages, flags) } else { guard.map_nothing(at, pages, flags) }

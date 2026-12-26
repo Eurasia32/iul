@@ -58,7 +58,7 @@ pub(super) fn atomic_rmw(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     }
 
-    g.addr_imm(rn, 0);
+    g.address(rn);
     if release != 0 {
         g.barrier();
     }
@@ -85,8 +85,12 @@ pub(super) fn casp(g: &mut Gen, insn: u32, wide: bool) -> c_int {
     let rs = (insn >> 16) & 0x1f;
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
+    // A pair begins at an even register.
+    if (rs | rt) & 1 != 0 {
+        return g.undefined();
+    }
 
-    g.addr_imm(rn, 0);
+    g.address(rn);
     if release != 0 {
         g.barrier();
     }
@@ -109,7 +113,7 @@ pub(super) fn cas(g: &mut Gen, insn: u32) -> c_int {
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
 
-    g.addr_imm(rn, 0);
+    g.address(rn);
     if release != 0 {
         g.barrier();
     }
@@ -143,7 +147,7 @@ pub(super) fn exclusive(g: &mut Gen, insn: u32) -> c_int {
             return g.undefined();
         }
         if l != 0 {
-            g.addr_imm(rn, 0);
+            g.address(rn);
             g.slow_call(emu_tlb::access::slow_ldxp, rt as u64 | ((rt2 as u64) << 8) | ((size as u64) << 16));
             if o0 != 0 {
                 g.barrier();
@@ -156,7 +160,7 @@ pub(super) fn exclusive(g: &mut Gen, insn: u32) -> c_int {
             if o0 != 0 {
                 g.barrier();
             }
-            g.addr_imm(rn, 0);
+            g.address(rn);
             g.slow_call(
                 emu_tlb::access::slow_stxp,
                 rt as u64 | ((rt2 as u64) << 8) | ((rs as u64) << 16) | ((size as u64) << 24),
@@ -169,37 +173,25 @@ pub(super) fn exclusive(g: &mut Gen, insn: u32) -> c_int {
     }
 
     if o2 == 1 {
+        // `CAS`'s place, without what makes it one: unallocated.
+        if o1 == 1 {
+            return g.undefined();
+        }
         // `LDAR`/`STLR`: ordered but not exclusive, so no `Rs` and no result.
         if l != 0 {
-            g.addr_imm(rn, 0);
-            let Some(load) = load_gadget(size, false, false) else {
-                return g.undefined();
-            };
-            g.gadget(load);
+            plain(g, size, 1, rn, rt, 0);
             g.barrier();
-            g.store_reg(rt);
         } else {
-            g.load_reg(rt);
-            g.addr_imm(rn, 0);
             g.barrier();
-            let Some(store) = store_gadget(size) else {
-                return g.undefined();
-            };
-            g.gadget(store);
+            plain(g, size, 0, rn, rt, 0);
             g.barrier(); // STLR: a release, ordered before a later LDAR
         }
         return DECODED;
     }
 
     if l != 0 {
-        g.addr_imm(rn, 0);
-        g.gadget(match size {
-            0 => gadget_ldxrb,
-            1 => gadget_ldxrh,
-            2 => gadget_ldxr32,
-            _ => gadget_ldxr64,
-        });
-        g.emit(rt as u64);
+        let gadget = [gadget_ldxr8, gadget_ldxr16, gadget_ldxr32, gadget_ldxr64][size as usize];
+        g.op(gadget, slot::base(rn), 0, slot::dest(rt), 0);
         if o0 != 0 {
             g.barrier();
         }
@@ -207,9 +199,7 @@ pub(super) fn exclusive(g: &mut Gen, insn: u32) -> c_int {
         if o0 != 0 {
             g.barrier();
         }
-        g.addr_imm(rn, 0);
-        g.gadget(gadget_stxr);
-        g.emit(rt as u64 | ((rs as u64) << 8) | ((size as u64) << 16));
+        g.op(gadget_stxr, slot::base(rn), slot::source(rt), slot::dest(rs), size as u16);
         if o0 != 0 {
             g.barrier(); // STLXR: a release, ordered before a later LDAXR
         }

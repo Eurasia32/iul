@@ -38,6 +38,8 @@ pub mod sink;
 /// for; `sink` is where they live and is an implementation detail of where the
 /// bytes go.
 pub use sink::{die, printk};
+/// And one for the boot.
+pub use sink::claim_log_descriptor;
 
 /// How much of a line is kept. The C's number, and it is the size of one
 /// `execve`'s worth of arguments rather than of any line anybody writes.

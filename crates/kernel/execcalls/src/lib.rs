@@ -407,6 +407,7 @@ mod tests {
         let e = Args::empty();
         assert_eq!(e.count, 0);
         assert_eq!(execargs::size(e.bytes(), 0), Some(1));
+        assert_eq!(e.strings(), b"");
     }
 
     #[test]

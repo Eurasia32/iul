@@ -103,7 +103,8 @@ fn main() {
     let up = uptime_ticks();
     let start = field(&f, 22);
     check!(h, start > 0, "field 22 is not zero: {start}");
-    check!(h, start <= up, "and is in the past: {start} vs an uptime of {up}");
+    // Each is cut to a tick, and this may have begun in the one that is now.
+    check!(h, start <= up + 1, "and is in the past: {start} vs an uptime of {up}");
     // The age `ps -o etime` computes. This process is seconds old, not as old
     // as the machine -- which is what a zero here would have made it. Ten
     // minutes of slack so a container that has just started still passes.
@@ -134,6 +135,53 @@ fn main() {
     check!(h, n == 8, "the child answered: n={n}");
     check!(h, child_start as i128 > start,
         "and started after its parent: {child_start} vs {start}");
+
+    h.group("the-time-it-has-used");
+    // Fields 14 to 17, what `ps` prints as TIME and `top` takes %CPU from. They
+    // were four zeroes until 2026-12-25. A thread does the work, so that the
+    // process's file and the main thread's have different answers.
+    let burn = |ms: i64| {
+        let used = || {
+            let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
+        };
+        while used() < ms {
+            std::hint::spin_loop();
+        }
+    };
+    let cpu = |path: &str| {
+        let f = stat_of(path).map(|(f, _)| f).unwrap_or_default();
+        (field(&f, 14) + field(&f, 15), field(&f, 16) + field(&f, 17))
+    };
+    let of_main = || cpu(&format!("/proc/self/task/{}/stat", unsafe { libc::getpid() })).0;
+    // What this thread has used until here is its own, and on a slow machine as much.
+    let before = of_main();
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            burn(300);
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            // Taken here, by the thread they are about.
+            (cpu(&format!("/proc/self/task/{tid}/stat")).0, cpu("/proc/self/stat").0)
+        });
+        let (thread, process) = worker.join().unwrap();
+        check!(h, (28..100).contains(&thread), "the thread that worked 300 ms says so: {thread} ticks");
+        // User and system time are each cut to a tick, so the sum of the two may be one less.
+        // On a real kernel it was, twice in nine runs.
+        check!(h, process + 1 >= thread, "and its process as much: {process}");
+    });
+    let main = of_main() - before;
+    let whole = cpu("/proc/self/stat").0;
+    check!(h, main < 15 && whole >= before + 28, "the main thread did not, and the worker's stays with the process: {before}, {main} more, and {whole}");
+    check!(h, cpu("/proc/self/stat").1 < 20, "no child has used anything yet: {}", cpu("/proc/self/stat").1);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        burn(300);
+        unsafe { libc::_exit(0) };
+    }
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    let children = cpu("/proc/self/stat").1;
+    check!(h, (28..100).contains(&children), "a reaped child's 300 ms are the children's: {children} ticks");
 
     h.group("the-fields-past-thirty-nine");
     // The ones that were absent entirely. Their *values* are uninteresting --

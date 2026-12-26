@@ -74,7 +74,7 @@ unsafe fn compile_protected(
 ///
 /// With somebody waiting, the **short** bound runs and the writer is in within
 /// about a thousand blocks. It used to be neither: the check was
-/// `(++cpu.cycle & 0x3ff) == 0`, and the gadget's chained fast path returns
+/// `(++cpu.cycle & 0x3ff) == 0`, and the gadget's chained fast path returned
 /// here with the counter already at a multiple of 1024, so the `++` moved it
 /// off and the test never fired. A guest thread that stayed in the JIT
 /// therefore never let go at all, and one compute-bound thread starved every
@@ -220,9 +220,7 @@ impl<'a> Run<'a> {
     #[inline]
     fn mappings_moved(&self) -> bool {
         // SAFETY: `new`'s contract; the TLB's address space is live with it.
-        // Thirty-two bits of it, which is what the TLB records and the gadgets
-        // compare.
-        unsafe { (*self.tlb).mem_changes != (*(*self.tlb).mmu).changes.load(Ordering::Acquire) as u32 }
+        unsafe { (*self.tlb).mem_changes != (*(*self.tlb).mmu).changes.load(Ordering::Acquire) }
     }
 
     /// Note that the address space has moved on. **Nothing is thrown away**:
@@ -263,16 +261,30 @@ impl<'a> Run<'a> {
         unsafe { (*self.frame).cpu.pc }
     }
 
+    /// The block that ran last, which the gadgets keep up with; null before one.
     #[inline]
     fn last_block(&self) -> *mut Block {
         // SAFETY: `new`'s contract.
-        unsafe { (*self.frame).last_block }
+        Block::of_code(unsafe { (*self.frame).last_code })
     }
 
     #[inline]
     fn set_last_block(&self, block: *mut Block) {
+        let code = if block.is_null() { std::ptr::null_mut() } else { Block::code(block) };
         // SAFETY: `new`'s contract.
-        unsafe { (*self.frame).last_block = block };
+        unsafe { (*self.frame).last_code = code };
+    }
+
+    /// Put the guest's pc on the block that ran last, which between two blocks it
+    /// is not.
+    fn resume_at_last_block(&self) {
+        // SAFETY: `new`'s contract; the block is one this quantum ran, and nothing
+        // frees it before the quantum is over.
+        unsafe {
+            if let Some(block) = self.last_block().as_ref() {
+                (*self.frame).cpu.pc = block.addr;
+            }
+        }
     }
 
     /// Advance the block counter, answering the new count.
@@ -292,8 +304,8 @@ impl<'a> Run<'a> {
     }
 
     /// Take the poke flag if it is set: another thread sets it to make this
-    /// one leave the JIT at the next block boundary rather than at the next
-    /// quantum.
+    /// one leave the JIT rather than run out its quantum. The gadgets come here to
+    /// have it looked at every `BLOCKS_PER_ENTRY` blocks.
     #[inline]
     fn take_poke(&self) -> bool {
         // SAFETY: `new`'s contract; `poked_ptr` is null or a live flag.
@@ -314,11 +326,20 @@ impl<'a> Run<'a> {
         unsafe { quantum_over((*self.cpu).mmu, self.cycle(), since) }
     }
 
-    /// A fault with no address, recorded in the frame for `handle_interrupt`.
-    fn fault_at_nothing(&self) {
+    /// Whether there is an instruction to read at `ip`.
+    fn fetchable(&self, ip: u64) -> bool {
+        // SAFETY: this thread's TLB, and it is in the address space: `new`'s contract.
+        unsafe { emu_tlb::access::Tlb::new(self.tlb) }.read_array::<4>(ip).is_some()
+    }
+
+    /// The fault of a pc nothing can be compiled from, recorded in the frame for
+    /// `handle_interrupt`. With its address, which was 0 until 2026-12-26 and left for the
+    /// handler to put right if it found the pc unreadable too: another thread's `mmap` may
+    /// have come between, and the guest then got a fault at 0.
+    fn fault_at(&self, pc: u64) {
         // SAFETY: `new`'s contract.
         unsafe {
-            (*self.frame).cpu.segfault_addr = 0;
+            (*self.frame).cpu.segfault_addr = pc;
             (*self.frame).cpu.segfault_was_write = false;
             (*self.frame).cpu.segfault_was_align = false;
         }
@@ -416,7 +437,8 @@ impl<'a> Run<'a> {
 
 /// The block to run at `ip`, compiling one if there is none.
 ///
-/// Null means the compile failed, which the caller turns into `INT_GPF`.
+/// Null means that there is nothing to read there, or that the compile failed, and the
+/// caller turns both into `INT_GPF`.
 fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     let env = *util_iulenv::env();
 
@@ -426,34 +448,31 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     // invalidation takes them.
     let fresh =
         env.no_block_cache >= 2 || (env.no_jit_reuse && (0xc000_0000..0xe000_0000).contains(&ip));
-    if fresh {
-        let mut cache = run.asbestos.cache();
-        let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
-        // SAFETY: the TLB is this thread's (`Run::new`).
-        let block = unsafe { asbestos_gen::compile::compile_raw(ip, run.tlb) };
-        if !block.is_null() {
-            // SAFETY: just compiled, owned by nothing else.
-            unsafe { cache.insert(block) };
+    if !fresh {
+        let cached = run.cached(ip);
+        // SAFETY: a slot holds null or a block of this address space, and nothing
+        // frees one while this thread holds `jetsam_lock` for reading.
+        if !cached.is_null() && unsafe { (*cached).addr } == ip {
+            return cached;
         }
-        return block;
+        run.count(&ST_BLOCK_CACHE_MISS);
     }
 
-    let cached = run.cached(ip);
-    // SAFETY: a slot holds null or a block of this address space, and nothing
-    // frees one while this thread holds `jetsam_lock` for reading.
-    if !cached.is_null() && unsafe { (*cached).addr } == ip {
-        return cached;
+    // Before the lock, because a page that is only promised is mapped here: that
+    // takes the address space's lock for writing, which waits for every other thread
+    // in it, and one of those may be waiting for this one.
+    if !run.fetchable(ip) {
+        return std::ptr::null_mut();
     }
-    run.count(&ST_BLOCK_CACHE_MISS);
 
     // One release however many ways out: the compile failure below used to
     // write its own, four lines from the other.
     let mut cache = run.asbestos.cache();
-    let mut block = cache.lookup(ip);
+    let mut block = if fresh { std::ptr::null_mut() } else { cache.lookup(ip) };
     if block.is_null() {
         // Until the block is in the index, or there is not going to be one.
         let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
-        // SAFETY: as above.
+        // SAFETY: the TLB is this thread's (`Run::new`).
         block = unsafe { compile_protected(run.asbestos, &mut cache, ip, run.tlb) };
         if block.is_null() {
             return std::ptr::null_mut();
@@ -462,7 +481,9 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
         unsafe { cache.insert(block) };
         run.count(&ST_BLOCK_COMPILE);
     }
-    run.set_cached(ip, block);
+    if !fresh {
+        run.set_cached(ip, block);
+    }
     block
 }
 
@@ -627,7 +648,7 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
 
         let block = block_for(&run, ip);
         if block.is_null() {
-            run.fault_at_nothing();
+            run.fault_at(ip);
             interrupt = INT_GPF;
             break;
         }
@@ -654,9 +675,11 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
         interrupt = unsafe { run.enter(block) };
 
         // A host SIGSEGV inside gadget code: the handler redirected to a
-        // trampoline that returns this, having already set `segfault_addr` and
-        // the pc. Everything cached points at the old host pages.
+        // trampoline that returns this, having already set `segfault_addr`. Go
+        // on from the start of the block that faulted. Everything cached points
+        // at the old host pages.
         if interrupt == INT_JIT_CRASH {
+            run.resume_at_last_block();
             run.drop_everything();
             crash_retries += 1;
             if crash_retries >= 16 {
@@ -683,10 +706,8 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
             }
         }
 
-        // The gadget's chained fast path advances the cycle itself and returns
-        // here at every multiple of 1024; an unchained block never reaches that
-        // code, so it is counted here. Both have to end the quantum, which is
-        // what the delta in `quantum_over` is for.
+        // The blocks that ran one into the next count themselves, and `fiber_exit`
+        // adds them up; the one that was entered from here is counted here.
         run.tick();
         if interrupt == INT_NONE && run.quantum_over(quantum_start) {
             quantum_start = run.cycle();
@@ -727,7 +748,7 @@ mod tests {
     /// A quantum on an address space whose generation is `changes`, with nothing
     /// mapped in it and no gadget to run.
     fn with_run(changes: u64, f: impl FnOnce(&Run<'_>, &ffi::mmu)) {
-        let mut mmu = ffi::mmu { changes: AtomicU64::new(changes), ..Default::default() };
+        let mut mmu = ffi::mmu { changes: AtomicU64::new(changes), space: emu_tlb::next_generation(), ..Default::default() };
         let jit = Asbestos::create(&raw mut mmu);
         mmu.asbestos = jit;
         let tlb = emu_tlb::tlb_new();
@@ -751,7 +772,7 @@ mod tests {
     /// empties the block caches.
     #[test]
     fn a_remap_elsewhere_throws_no_cache_away() {
-        with_run(0, |run, mmu| {
+        with_run(emu_tlb::next_generation(), |run, mmu| {
             // Pointers, as everything on the frame and the TLB is reached.
             let (frame, tlb) = (run.frame, run.tlb);
             let block: *mut Block = std::ptr::dangling_mut();
@@ -762,7 +783,7 @@ mod tests {
                 (*tlb).entries[7].page = 0x7000;
             }
 
-            mmu.changes.fetch_add(1, Ordering::Release);
+            emu_tlb::space_changed(&mmu.changes);
             assert!(run.mappings_moved());
             run.note_mappings_moved();
             assert!(!run.mappings_moved(), "and is not asked about again");
@@ -783,8 +804,8 @@ mod tests {
         });
     }
 
-    /// The TLB keeps thirty-two bits of a counter that has sixty-four. Compared
-    /// whole, the two never agreed again once it passed the first.
+    /// The TLB kept thirty-two bits of a generation that has sixty-four.
+    /// Compared whole, the two never agreed again once it passed the first.
     #[test]
     fn a_generation_past_thirty_two_bits_can_still_be_current() {
         with_run((1 << 32) + 5, |run, _| assert!(!run.mappings_moved()));
@@ -795,7 +816,7 @@ mod tests {
     /// `indirect_branch` always misses into the dispatch loop.
     #[test]
     fn an_indirect_branch_asks_about_this_address_space() {
-        with_run(0, |run, _| {
+        with_run(emu_tlb::next_generation(), |run, _| {
             // SAFETY: the quantum's frame, with no gadget running.
             let asked = unsafe { (*run.frame).invalidate_gen };
             if branches_go_direct() {

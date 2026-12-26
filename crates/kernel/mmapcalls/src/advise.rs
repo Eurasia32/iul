@@ -232,29 +232,22 @@ fn meta(first: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
 fn populate(first: u64, pages: u64, write: bool) -> Result<(), Errno> {
     let mut held = mem_read();
     let kind = if write { ffi::MEM_WRITE } else { ffi::MEM_READ } as c_int;
-    let there: Vec<_> = held.extents(first, pages).map(|x| (x.start, x.end(), x.flags, x.entry.is_some())).collect();
-    let mut expect = first;
-    for (start, end, flags, made) in there {
-        if start != expect {
-            break;
-        }
+    for page in first..first + pages {
         // A reservation has the protection it was made with; it was taken to
         // be PROT_NONE until 2026-12-25.
+        let mapped = held.pt(page).map(|entry| entry.flags());
+        let flags = mapped.or_else(|| held.find_reservation(page).map(|r| r.flags)).ok_or(Errno::ENOMEM)?;
         if flags & ffi::P_NOACCESS != 0 || (write && flags & ffi::P_WRITE == 0) {
             return Err(Errno::EINVAL);
         }
         if flags & ffi::P_GUARD != 0 {
             return Err(Errno::EFAULT);
         }
-        // What is reserved is made, a touch at a time, which makes more than its page.
-        for page in (start..end).filter(|_| !made) {
-            if held.pt(page).is_none() && held.resolve(page << PAGE_BITS, kind).is_null() {
-                return Err(Errno::ENOMEM);
-            }
+        if mapped.is_none() && held.resolve(page << PAGE_BITS, kind).is_null() {
+            return Err(Errno::ENOMEM);
         }
-        expect = end;
     }
-    if expect == first + pages { Ok(()) } else { Err(Errno::ENOMEM) }
+    Ok(())
 }
 
 /// Drop the contents of a range, as `MADV_DONTNEED` does. What that is for
@@ -274,7 +267,6 @@ fn discard(first: u64, pages: u64) -> Result<(), Errno> {
     }
     Ok(())
 }
-
 /// `madvise` on **another** process's address space, for `process_madvise`:
 /// Linux allows only the advices that change no contents there (`COLD`,
 /// `PAGEOUT`, `WILLNEED`, `COLLAPSE`), and every one of those is a paging hint

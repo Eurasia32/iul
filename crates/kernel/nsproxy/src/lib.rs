@@ -281,10 +281,26 @@ static INITIAL: LazyLock<Arc<NsProxy>> = LazyLock::new(|| {
     })
 });
 
+/// The first process's again, and told from [`INITIAL`] by where it is.
+static LEFT: LazyLock<Arc<NsProxy>> = LazyLock::new(|| Arc::new(NsProxy::clone(&INITIAL)));
+
 impl NsProxy {
     /// The first process's.
     pub fn initial() -> Arc<NsProxy> {
         Arc::clone(&INITIAL)
+    }
+
+    /// What a task that exits is given for its own. They are the first process's, which
+    /// are always alive, for what it still does; and nobody else is to be led to those by
+    /// it ([`NsProxy::is_left`]).
+    pub fn left() -> Arc<NsProxy> {
+        Arc::clone(&LEFT)
+    }
+
+    /// Whether the task that has this is in no namespaces any more: Linux's null
+    /// `task->nsproxy`.
+    pub fn is_left(&self) -> bool {
+        std::ptr::eq(self, &raw const **LEFT)
     }
 
     pub fn get(&self, kind: Kind) -> Ns {
@@ -334,6 +350,12 @@ impl NsProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_task_leaves_with_is_not_what_the_first_one_has() {
+        assert!(NsProxy::left().is_left() && !NsProxy::initial().is_left());
+        assert_eq!(NsProxy::left().mnt.inum(), NsProxy::initial().mnt.inum());
+    }
 
     #[test]
     fn unsharing_copies_the_names_and_keeps_them_apart() {

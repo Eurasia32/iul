@@ -383,6 +383,12 @@ pub trait Held {
         self.space().is_hole(start, pages)
     }
 
+    /// Pages in `[start, start + pages)` currently charged against the
+    /// anonymous-page budget (both resident pages and promised reservations).
+    fn charged_pages(&self, start: u64, pages: u64) -> u64 {
+        self.space().charged_pages(start, pages)
+    }
+
     /// `mincore`'s answer for one page; -1 if it is not mapped.
     fn page_resident(&self, page: u64) -> c_int {
         self.space().page_resident(page)
@@ -539,12 +545,12 @@ impl WriteGuard<'_> {
         page: u64,
         fd: fs_fdobj::Owned,
         file_offset: usize,
-        shared: bool,
+        sharing: crate::Sharing,
     ) {
         let entry = self.pt(page).expect("the filesystem's mmap just mapped this page");
         let data = entry.data().expect("a mapped page has a mapping");
         debug_assert!(entry.offset() <= file_offset, "a mapping starts after the file offset it maps");
-        data.set_file_backing(fd, file_offset.saturating_sub(entry.offset()), shared);
+        data.set_file_backing(fd, file_offset.saturating_sub(entry.offset()), sharing);
     }
 
     /// Give `child` the same mappings as this address space, marked

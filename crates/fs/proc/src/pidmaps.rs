@@ -150,7 +150,6 @@ fn walk(held: &pagetable::memlock::ReadGuard<'_>) -> Vec<Raw> {
                 continue;
             }
         }
-
         // Report what was collected rather than nothing, if this cannot grow.
         if regions.try_reserve(1).is_err() {
             break;
@@ -299,7 +298,7 @@ pub fn collect(entry: &mut ffi::proc_entry) -> Vec<Region> {
 
 /// Every region a file is mapped into, with the file: what
 /// `/proc/<pid>/map_files` lists. Empty for a task with no address space.
-pub(crate) fn file_regions(entry: &mut ffi::proc_entry) -> Vec<(u64, u64, fs_fdobj::Owned)> {
+pub(crate) fn file_regions(entry: &ffi::proc_entry) -> Vec<(u64, u64, fs_fdobj::Owned)> {
     let Ok(space) = Space::take(entry) else {
         return Vec::new();
     };
@@ -376,7 +375,6 @@ mod tests {
         });
         assert_eq!(found, [(0x1f, 0x20, None), (0x20, 0x28, Some("[heap]")), (0x28, 0x29, None)]);
     }
-
     /// A region ran on over a hole that began where a leaf of the page table does, and
     /// what was reserved had no line.
     #[test]

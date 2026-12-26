@@ -62,15 +62,19 @@ pub const MAX_GROUPS: usize = 32;
 /// return forgets is a lock held for ever. A guard cannot be forgotten, and
 /// [`Found::task`] lends a handle whose borrow cannot outlive the guard.
 ///
-/// `None` when there is no such task or when it is mid-exit: between `exiting`
-/// and `zombie` a thread is giving up its address space, its descriptors and
-/// its signal state, and nothing here may look at them. **A zombie is
-/// answered**, since 2026-09-04. It has none of those things either, and every
-/// reader below says what it answers without them -- which is what Linux
+/// `None` when there is no such task. **A zombie is answered**, since
+/// 2026-09-04. It has no address space, no descriptors and no signal state, and
+/// every reader below says what it answers without them -- which is what Linux
 /// answers: a `Z` in `stat`, an empty `cmdline`, an `ESRCH` from `environ`. It
 /// was rejected before, so an unreaped child was not in `/proc` at all, `ps`
 /// could not show a `<defunct>` process, and the obvious test for the
 /// zombie-reaping bug passed against the bug.
+///
+/// So is a task that is `exiting` and no zombie, since 2026-12-26: it has given up
+/// the same things before it says so (`exitcalls::do_exit`), each under the lock
+/// it is read with here. A leader that has left a process that goes on is one for
+/// as long as that takes, and `/proc/self` names it, so a program whose `main` had
+/// called `pthread_exit` had no `/proc/self`.
 ///
 /// One definition, shared by every `/proc/<pid>` entry — which tasks this
 /// answers for is one rule.
@@ -97,19 +101,31 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    /// The task `/proc/<pid>` is about, or `None`.
-    pub(crate) fn get(entry: &mut ffi::proc_entry) -> Option<Found> {
-        Found::for_pid(entry.pid)
+    /// The task `/proc/<pid>` is about, or `None` -- also when the task the
+    /// entry was opened on has gone and another has its number.
+    pub(crate) fn get(entry: &ffi::proc_entry) -> Option<Found> {
+        let pids = PidsGuard::take();
+        if entry.task.is_some_and(|task| pids.find_by_ref(task).is_none()) {
+            return None;
+        }
+        Found::under(pids, entry.pid)
     }
 
     /// The same, for a caller that has a pid rather than an entry —
     /// `crates/fs/proc`'s `net` module walks the pid space and has no entry.
     pub(crate) fn for_pid(pid: ffi::pid_t_) -> Option<Found> {
-        let pids = PidsGuard::take();
+        Found::under(PidsGuard::take(), pid)
+    }
+
+    fn under(pids: PidsGuard, pid: ffi::pid_t_) -> Option<Found> {
         let task = pids.find(pid)?;
-        if (task.is_exiting() && !task.is_zombie()) || task.group().is_none() {
+        // A thread that the valve in `crates/kernel/exitcalls` gave up on keeps its number
+        // and is in its group no more, which may have been freed since. A leader that has
+        // left has its group for as long as it has a number.
+        if task.is_exiting() && !task.is_zombie() && task.pid() != task.tgid() {
             return None;
         }
+        task.group()?;
         Some(Found { pid, pids })
     }
 
@@ -137,13 +153,15 @@ impl Found {
 /// Linux exempts exactly that mode, because tools read a process's effective
 /// uid off the directory's owner. Measured by `dumpable_probe`.
 ///
-/// `None` when there is no such task.
-pub(crate) fn dump_owner(pid: ffi::pid_t_, mode: u32) -> Option<(u32, u32)> {
+/// Bound to `entry`'s task identity so PID reuse cannot expose a new process's
+/// credentials through an old `/proc/<pid>` descriptor. `None` when there is
+/// no such task.
+pub(crate) fn dump_owner_of(entry: &ffi::proc_entry, mode: u32) -> Option<(u32, u32)> {
     const PER_PROCESS_DIR: u32 = libc::S_IFDIR as u32 | 0o555;
     const SUID_DUMP_USER: c_int = 1;
-    let found = Found::for_pid(pid)?;
+    let found = Found::get(entry)?;
     let task = found.task();
-    let hidden = task.is_zombie() || found.group().tgroup().attr.dumpable() != SUID_DUMP_USER;
+    let hidden = task.has_left() || found.group().tgroup().attr.dumpable() != SUID_DUMP_USER;
     if mode != PER_PROCESS_DIR && hidden {
         return Some((0, 0));
     }
@@ -151,16 +169,22 @@ pub(crate) fn dump_owner(pid: ffi::pid_t_, mode: u32) -> Option<(u32, u32)> {
     Some((creds.euid(), creds.egid()))
 }
 
-/// How many threads `stat` and `status` report. A zombie has left its group's
-/// thread list and is still one thread, which is what Linux's `nr_threads`
-/// says for it until it is reaped.
+/// How many threads `stat` and `status` report. A leader that has left its group's
+/// thread list is still one of them, which is what Linux's `nr_threads` says for it
+/// until it is reaped.
 fn thread_count(group: Group<'_>) -> i64 {
-    i64::from(group.thread_count()).max(1)
+    i64::from(group.thread_count()) + i64::from(leader_left(group).is_some())
 }
 
-/// How many threads `pid`'s process has, for `task`'s link count.
-pub(crate) fn threads(pid: ffi::pid_t_) -> Option<i64> {
-    Found::for_pid(pid).map(|f| thread_count(f.group()))
+/// The leader, if it is no longer in its group's list: it is reaped after all of that.
+pub(crate) fn leader_left(group: Group<'_>) -> Option<Task<'_>> {
+    group.leader_task().filter(|leader| group.threads().all(|t| t.pid() != leader.pid()))
+}
+
+/// How many threads `entry`'s process has, bound to `entry.task` so PID reuse
+/// cannot leak a different process's thread count.
+pub(crate) fn threads_of(entry: &ffi::proc_entry) -> Option<i64> {
+    Found::get(entry).map(|f| thread_count(f.group()))
 }
 
 /// `task->general_lock`, held for a scope.
@@ -186,7 +210,7 @@ pub(crate) fn general_of(found: &Found) -> General<'_> {
 /// that is neither a zombie nor stopped reports `R`.
 fn state_of(found: &Found) -> u8 {
     let ptrace = found.task().ptrace();
-    if found.task().is_zombie() {
+    if found.task().has_left() {
         b'Z'
     } else if ptrace.is_some_and(|p| { let s = p.lock(); s.stopped || s.listening }) {
         // `t`, tracing stop: a ptrace stop, or a seized tracee listening in
@@ -272,6 +296,10 @@ pub struct PidStat {
     pub env_start: u64,
     pub env_end: u64,
     pub exit_code: c_int,
+    /// Fields 14 to 17: the time the process has used -- or the one thread,
+    /// under `task/<tid>` -- and its reaped children.
+    pub own: grouprusage::Times,
+    pub children: grouprusage::Times,
 }
 
 pub fn stat(entry: &mut ffi::proc_entry) -> Option<PidStat> {
@@ -280,6 +308,8 @@ pub fn stat(entry: &mut ffi::proc_entry) -> Option<PidStat> {
     {
         let found = Found::get(entry)?;
         let task = found.task();
+        // Before the lock below: it asks the host about every thread.
+        (out.own, out.children) = rescalls::task_times(task, entry.meta.is_some_and(|m| m.in_thread_dir));
         let general = general_of(&found);
         let masks = signal_masks(task);
         let group = found.group();

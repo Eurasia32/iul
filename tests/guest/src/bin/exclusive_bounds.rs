@@ -7,11 +7,14 @@
 //! and an eight-byte load four bytes from the end read past the page it had
 //! translated.
 //!
-//! Any unaligned exclusive (`addr % size != 0`, whether crossing a 16-byte
-//! granule or unaligned inside one) is `SIGBUS` at the address it named:
-//! ARMv8-A requires natural alignment for load/store-exclusive instructions
-//! even with `FEAT_LSE2`. So is a sixteen-byte `CASP` that is not sixteen-byte
-//! aligned, which was `SIGSEGV` at an address left over from some earlier fault.
+//! An exclusive that crosses a sixteen-byte granule is `SIGBUS`, at the address
+//! it named, as it is for the `LSE` atomics (`xpage_probe`) and for `LDXP`. One
+//! that is unaligned *inside* a granule is an ordinary access: that is what
+//! `FEAT_LSE2` adds, and a Neoverse with `uscat` answers every line here the
+//! same way (2026-12-26). A CPU without it gives `SIGBUS` for those as well.
+//!
+//! A sixteen-byte `CASP` that is not sixteen-byte aligned is `SIGBUS` too, and
+//! was `SIGSEGV` at an address left over from some earlier fault.
 
 use guest_tests::{Harness, check};
 use std::arch::asm;
@@ -91,6 +94,45 @@ const LOADS: [Load; 8] = [
     ("ldaxr x", 8, load!("ldaxr {v:x}, [{p}]")),
 ];
 
+/// `LDXP`: the pair's width, and both halves in one word that depends on their order.
+const PAIRS: [Load; 2] = [
+    ("ldxp w", 8, |p| {
+        let (a, b): (u64, u64);
+        // SAFETY: a load; a fault ends the child it runs in.
+        unsafe { asm!("ldxp {a:w}, {b:w}, [{p}]", p = in(reg) p, a = out(reg) a, b = out(reg) b) };
+        a ^ b.rotate_left(1)
+    }),
+    ("ldxp x", 16, |p| {
+        let (a, b): (u64, u64);
+        // SAFETY: a load; a fault ends the child it runs in.
+        unsafe { asm!("ldxp {a:x}, {b:x}, [{p}]", p = in(reg) p, a = out(reg) a, b = out(reg) b) };
+        a ^ b.rotate_left(1)
+    }),
+];
+
+macro_rules! store {
+    ($load:literal, $store:literal) => {
+        |p: u64, v: u64| {
+            // SAFETY: a mapped, writable address; a fault ends the child.
+            unsafe {
+                asm!("2:", $load, $store, "cbnz {s:w}, 2b", p = in(reg) p, v = in(reg) v, h = in(reg) v >> 32,
+                    o = out(reg) _, o2 = out(reg) _, s = out(reg) _);
+            }
+        }
+    };
+}
+
+/// A name, the width in bytes, and a load and store that retries until it stores.
+type Store = (&'static str, usize, fn(u64, u64));
+
+const STORES: [Store; 5] = [
+    ("stxrb", 1, store!("ldxrb {o:w}, [{p}]", "stxrb {s:w}, {v:w}, [{p}] // {o2} {h}")),
+    ("stxrh", 2, store!("ldxrh {o:w}, [{p}]", "stxrh {s:w}, {v:w}, [{p}] // {o2} {h}")),
+    ("stxr w", 4, store!("ldxr {o:w}, [{p}]", "stxr {s:w}, {v:w}, [{p}] // {o2} {h}")),
+    ("stxr x", 8, store!("ldxr {o:x}, [{p}]", "stxr {s:w}, {v:x}, [{p}] // {o2} {h}")),
+    ("stxp w", 8, store!("ldxp {o:w}, {o2:w}, [{p}]", "stxp {s:w}, {v:w}, {h:w}, [{p}]")),
+];
+
 fn main() {
     let mut h = Harness::new();
     // Two pages, the second PROT_NONE.
@@ -128,64 +170,102 @@ fn main() {
         check!(h, got == (libc::SIGBUS, at), "{name} across a granule: {got:x?} (want SIGBUS at {at:#x})");
     }
 
-    h.group("intra-granule-unaligned");
+    // Every offset in one granule: the access works while its bytes stay
+    // inside, and is SIGBUS at its own address once one does not.
+    const GRANULE: usize = 0x800;
+    let bytes_at = |at: usize, width: usize| (0..width).fold(0, |v, i| v | u64::from(byte(at + i)) << (8 * i));
+    h.group("inside-a-granule");
     for (name, width, f) in LOADS {
-        if width == 1 {
-            continue;
+        for off in 0..16 {
+            let at = base as u64 + (GRANULE + off) as u64;
+            let want = if off + width <= 16 { (0, bytes_at(GRANULE + off, width)) } else { (libc::SIGBUS, at) };
+            let got = outcome(|| f(at));
+            check!(h, got == want, "{name} at granule +{off}: {got:x?} (want {want:x?})");
         }
-        // Unaligned inside one 16-byte granule: +1 for 16-bit, +2 for 32-bit, +4 for 64-bit.
-        let at = base as u64 + 0x800 + width as u64 / 2;
-        let got = outcome(|| f(at));
-        check!(h, got == (libc::SIGBUS, at), "{name} unaligned inside granule: {got:x?} (want SIGBUS at {at:#x})");
     }
-    // Unaligned STXR without prior LDXR must also raise SIGBUS at `at`.
-    let at_stxr = base as u64 + 0x802;
-    let got_stxr = outcome(|| {
+    for (name, width, f) in PAIRS {
+        for off in 0..16 {
+            let at = base as u64 + (GRANULE + off) as u64;
+            let half = width / 2;
+            let want = if off + width <= 16 {
+                (0, bytes_at(GRANULE + off, half) ^ bytes_at(GRANULE + off + half, half).rotate_left(1))
+            } else {
+                (libc::SIGBUS, at)
+            };
+            let got = outcome(|| f(at));
+            check!(h, got == want, "{name} at granule +{off}: {got:x?} (want {want:x?})");
+        }
+    }
+
+    // The store half: the bytes it named take the value and the ones around
+    // them keep theirs. The child's copy of the page is private, so each case
+    // starts from the pattern again.
+    h.group("stores-inside-a-granule");
+    for (name, width, f) in STORES {
+        for off in 0..16 {
+            let at = base as u64 + (GRANULE + off) as u64;
+            let got = outcome(|| {
+                f(at, 0x1122_3344_5566_7788);
+                let wrong = (0..48).filter(|&i| {
+                    let here = GRANULE - 16 + i;
+                    let want = match here.checked_sub(GRANULE + off) {
+                        Some(n) if n < width => 0x1122_3344_5566_7788u64.to_le_bytes()[n],
+                        _ => byte(here),
+                    };
+                    // SAFETY: the mapped, readable first page.
+                    unsafe { base.add(here).read_volatile() != want }
+                });
+                wrong.count() as u64
+            });
+            let want = if off + width <= 16 { (0, 0) } else { (libc::SIGBUS, at) };
+            check!(h, got == want, "{name} at granule +{off}: {got:x?} (want {want:x?})");
+        }
+    }
+
+    // An STXR with no LDXR before it stores nothing and says 1, but its address
+    // is still checked.
+    h.group("a-store-with-no-monitor");
+    for off in [0u64, 2, 12, 13, 14] {
+        let at = base as u64 + GRANULE as u64 + off;
+        let got = outcome(|| {
+            let s: u64;
+            // SAFETY: mapped, writable memory; a fault ends the child.
+            unsafe { asm!("clrex", "stxr {s:w}, wzr, [{p}]", p = in(reg) at, s = out(reg) s) };
+            s
+        });
+        let want = if off <= 12 { (0, 1) } else { (libc::SIGBUS, at) };
+        check!(h, got == want, "stxr w alone at granule +{off}: {got:x?} (want {want:x?})");
+    }
+
+    // Exercise the store-side alignment paths directly: armed `stxrh` across a
+    // granule boundary (after `ldxrb` at +15) and `stxp` across a granule.
+    h.group("store-alignment-paths");
+    let at_15 = base as u64 + GRANULE as u64 + 15;
+    let got = outcome(|| {
         let s: u64;
-        // SAFETY: mapped writable memory; alignment fault ends the child.
-        unsafe { asm!("stxr {s:w}, wzr, [{p}]", p = in(reg) at_stxr, s = out(reg) s) };
+        // SAFETY: mapped, writable memory; a fault ends the child.
+        unsafe { asm!("ldxrb wzr, [{p}]", "stxrh {s:w}, wzr, [{p}]", p = in(reg) at_15, s = out(reg) s) };
         s
     });
-    check!(h, got_stxr == (libc::SIGBUS, at_stxr), "unaligned stxr probe: {got_stxr:x?} (want SIGBUS at {at_stxr:#x})");
+    check!(h, got == (libc::SIGBUS, at_15), "armed stxrh across granule at +15: {got:x?}");
 
-    // Mixed-width LDXRB (arms monitor at odd address) followed by STXRH at the
-    // same odd address must hit c_stxr_cas alignment check and raise SIGBUS.
-    let at_odd = base as u64 + 0x801;
-    let got_mixed = outcome(|| {
-        let o: u64;
+    let at_9 = base as u64 + GRANULE as u64 + 9;
+    let got = outcome(|| {
         let s: u64;
-        // SAFETY: mapped writable memory; alignment fault ends the child.
-        unsafe {
-            asm!(
-                "ldxrb {o:w}, [{p}]",
-                "stxrh {s:w}, wzr, [{p}]",
-                p = in(reg) at_odd,
-                o = out(reg) o,
-                s = out(reg) s,
-            );
-        }
-        o | s
+        // SAFETY: mapped, writable memory; a fault ends the child.
+        unsafe { asm!("clrex", "stxp {s:w}, wzr, wzr, [{p}]", p = in(reg) at_9, s = out(reg) s) };
+        s
     });
-    check!(h, got_mixed == (libc::SIGBUS, at_odd), "ldxrb+stxrh at odd addr: {got_mixed:x?} (want SIGBUS at {at_odd:#x})");
+    check!(h, got == (libc::SIGBUS, at_9), "stxp w across granule at +9: {got:x?}");
 
-    // Intra-granule unaligned LDXP (32-bit pair at +4, 64-bit pair at +8) must raise SIGBUS.
-    let at_ldxp32 = base as u64 + 0x804;
-    let got_ldxp32 = outcome(|| {
-        let (a, b): (u64, u64);
-        // SAFETY: mapped writable memory; alignment fault ends the child.
-        unsafe { asm!("ldxp {a:w}, {b:w}, [{p}]", p = in(reg) at_ldxp32, a = out(reg) a, b = out(reg) b) };
-        a | b
+    let at_8 = base as u64 + GRANULE as u64 + 8;
+    let got = outcome(|| {
+        let s: u64;
+        // SAFETY: mapped, writable memory; a fault ends the child.
+        unsafe { asm!("clrex", "stxp {s:w}, xzr, xzr, [{p}]", p = in(reg) at_8, s = out(reg) s) };
+        s
     });
-    check!(h, got_ldxp32 == (libc::SIGBUS, at_ldxp32), "unaligned ldxp32 at +4: {got_ldxp32:x?} (want SIGBUS at {at_ldxp32:#x})");
-
-    let at_ldxp64 = base as u64 + 0x808;
-    let got_ldxp64 = outcome(|| {
-        let (a, b): (u64, u64);
-        // SAFETY: mapped writable memory; alignment fault ends the child.
-        unsafe { asm!("ldxp {a:x}, {b:x}, [{p}]", p = in(reg) at_ldxp64, a = out(reg) a, b = out(reg) b) };
-        a | b
-    });
-    check!(h, got_ldxp64 == (libc::SIGBUS, at_ldxp64), "unaligned ldxp64 at +8: {got_ldxp64:x?} (want SIGBUS at {at_ldxp64:#x})");
+    check!(h, got == (libc::SIGBUS, at_8), "stxp x across granule at +8: {got:x?}");
 
     h.group("casp-unaligned");
     let at = base as u64 + 0x808;

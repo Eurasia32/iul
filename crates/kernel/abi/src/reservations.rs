@@ -25,7 +25,10 @@ impl Reservation {
 
     /// Whether any of `pages` pages from `start` falls in this range.
     pub fn overlaps(&self, start: page_t, pages: pages_t) -> bool {
-        self.start < start + pages && self.end() > start
+        pages > 0
+            && self.pages > 0
+            && self.start < start.saturating_add(pages)
+            && self.start.saturating_add(self.pages) > start
     }
 
     /// The part of this range in `[start, end)`, if there is one.
@@ -63,12 +66,18 @@ impl Reservations {
     /// Add ranges, in the order of their addresses, to a part of the address space that
     /// has none. All of them or, when there is no memory for the list, none.
     pub fn add(&mut self, new: impl Iterator<Item = Reservation> + Clone) -> Result<(), TryReserveError> {
-        self.0.try_reserve(new.clone().count())?;
-        let Some(first) = new.clone().next() else {
+        let non_empty = new.filter(|r| r.pages > 0);
+        let count = non_empty.clone().count();
+        if count == 0 {
             return Ok(());
-        };
+        }
+        self.0.try_reserve(count)?;
+        let first = non_empty.clone().next().unwrap();
         let at = self.0.partition_point(|r| r.start < first.start);
-        self.0.splice(at..at, new);
+        let old_len = self.0.len();
+        self.0.extend(non_empty);
+        let added = self.0.len() - old_len;
+        self.0[at..].rotate_right(added);
         self.join();
         debug_assert!(self.0.windows(2).all(|two| two[0].end() <= two[1].start), "one over another");
         Ok(())
@@ -76,20 +85,25 @@ impl Reservations {
 
     /// Change what is reserved of `[start, start + pages)`, leaving where it is.
     pub fn change(&mut self, start: page_t, pages: pages_t, f: impl Fn(&mut Reservation)) -> Result<(), TryReserveError> {
+        if pages == 0 {
+            return Ok(());
+        }
         // The range may begin in the middle of one and end in the middle of one.
         self.0.try_reserve(2)?;
-        let (from, to) = (self.cut(start), self.cut(start + pages));
+        let (from, to) = (self.cut(start), self.cut(start.saturating_add(pages)));
         self.0[from..to].iter_mut().for_each(f);
         self.join();
         Ok(())
     }
 
-    /// Take `[start, start + pages)` out of what is reserved. Cannot fail.
-    pub fn remove(&mut self, start: page_t, pages: pages_t) {
+    /// Take `[start, start + pages)` out of what is reserved. Cannot fail;
+    /// returns any split-off tail that had to be dropped on allocation failure
+    /// so the caller can refund its promised anonymous budget.
+    pub fn remove(&mut self, start: page_t, pages: pages_t) -> Option<Reservation> {
         if pages == 0 {
-            return;
+            return None;
         }
-        let end = start + pages;
+        let end = start.saturating_add(pages);
         let mut from = self.0.partition_point(|r| r.end() <= start);
         if let Some(r) = self.0.get_mut(from).filter(|r| r.start < start) {
             let whole = *r;
@@ -100,8 +114,9 @@ impl Reservations {
                 // guest has not taken up.
                 if self.0.try_reserve(1).is_ok() {
                     self.0.insert(from, tail);
+                    return None;
                 }
-                return;
+                return Some(tail);
             }
         }
         let to = from + self.0[from..].partition_point(|r| r.end() <= end);
@@ -109,6 +124,7 @@ impl Reservations {
         if let Some(r) = self.0.get_mut(from).filter(|r| r.start < end) {
             *r = Reservation { start: end, pages: r.end() - end, ..*r };
         }
+        None
     }
 
     /// Make a boundary at `at`, for which there is room, and answer what starts there or is

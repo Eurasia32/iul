@@ -45,7 +45,6 @@ pub mod scalarfp;
 pub mod shift;
 pub mod three_diff;
 pub mod three_same;
-pub mod vecldst;
 
 /// Which element widths an operation is defined for.
 ///
@@ -156,10 +155,6 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
     }
     // `DUP`, `INS` between vectors, `UMOV` and `SMOV`.
     if let Some(r) = lane::dup_ins_umov(g, insn) {
-        return r;
-    }
-    // The three quadword accesses whose encodings land in this class.
-    if let Some(r) = vecldst::decode(g, insn) {
         return r;
     }
     if let Some(r) = modimm::decode(g, insn) {

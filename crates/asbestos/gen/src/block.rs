@@ -19,7 +19,7 @@ use crate::gadgets::*;
 use offloadprebuilt::SpecFn;
 
 /// Make the block: one allocation of the header and the code, the jump slots
-/// resolved, the block's own address filled in where a call gadget needs it,
+/// resolved, the address of its own code filled in where a call gadget needs it,
 /// and the address range it covers recorded. `None` if the allocation fails.
 pub(crate) fn gen_end(st: &crate::State) -> Option<std::ptr::NonNull<ffi::fiber_block>> {
     let header = ffi::fiber_block {
@@ -31,7 +31,7 @@ pub(crate) fn gen_end(st: &crate::State) -> Option<std::ptr::NonNull<ffi::fiber_
         used: 0,
         jump_ip: [std::ptr::null_mut(); 2],
         old_jump_ip: [0; 2],
-        hash_next: std::ptr::null_mut(),
+        node: u32::MAX,
         is_jetsam: false.into(),
         code: [],
     };
@@ -48,7 +48,7 @@ pub(crate) fn gen_end(st: &crate::State) -> Option<std::ptr::NonNull<ffi::fiber_
             }
         }
         if st.block_patch_ip != 0 {
-            *code.add(st.block_patch_ip as usize) = b as usize as u64;
+            *code.add(st.block_patch_ip as usize) = code as usize as u64;
         }
     }
     Some(block)

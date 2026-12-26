@@ -106,7 +106,7 @@ pub(crate) fn futex_backing(held: &mut ReadGuard<'_>, addr: u64) -> kernel_futex
         return kernel_futex::Backing::Unmapped;
     }
     // Looked up again: resolving may have let the lock go.
-    let Some(entry) = held.pt(page) else {
+    let Some(entry) = held.pt(addr >> ffi::PAGE_BITS) else {
         return kernel_futex::Backing::Unmapped;
     };
     if entry.flags() & ffi::P_SHARED == 0 {
