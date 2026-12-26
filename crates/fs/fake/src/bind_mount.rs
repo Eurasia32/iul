@@ -294,5 +294,6 @@ pub unsafe extern "C" fn fakefs_bind_unmount(linux_path: *const c_char) -> c_int
     if let Some(db) = fakefs.db() {
         meta_restore(db, registered_rel.as_bytes());
     }
+    fakefs_paths_changed_pub();
     0
 }

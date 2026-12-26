@@ -35,22 +35,28 @@ pub fn name_on<'a>(mount: &ffi::mount, path: &'a [u8]) -> Name<'a> {
     }
 }
 
+/// Notify that guest path mappings changed (e.g. bind mount/unmount or hook
+/// change) so per-description cached inotify names are invalidated.
+pub fn names_moved() {
+    inotify::names_moved();
+}
+
 /// The file `fd` is open on was written (`IN_MODIFY`), had something other than
 /// its contents changed (`IN_ATTRIB`), or is being closed after an open for
 /// writing (`IN_CLOSE_WRITE`).
 ///
-/// The name is the one the file has now ([`known_name`]). It was the one it was
-/// opened by, kept on every writable description for this.
+/// The name is the one this description has now ([`known_name`]).
 pub fn fd_touched(fd: &ffi::fd, mask: u32) {
-    if !inotify::wanted(mask) {
+    let (any, by_name) = inotify::wanted_pair(mask);
+    if !any {
         return;
     }
     let (Some(mount), Some(inode)) = (fd.mount(), fd.inode()) else {
         return;
     };
     // An `O_TMPFILE` file has no name to go by.
-    let named = inotify::wanted_by_name(mask) && fd.unnamed.is_none();
-    let known = named.then(|| known_name(fd, mount, inode));
+    let named = by_name && fd.unnamed.is_none();
+    let known = named.then(|| known_name(fd, mount));
     inotify::report(&Change::Touched {
         at: known.as_deref().map_or(Name::NONE, |k| Name {
             dir: k.dir.map(|ino| Inode { ino, dev: mount.dev() }),
@@ -71,38 +77,33 @@ pub fn fd_touched(fd: &ffi::fd, mask: u32) {
 /// and until 2026-12-25 it was done on every write while any directory was
 /// watched for them, which is how most file watchers work.
 ///
-/// Kept on the inode, so it goes with the last description. What is kept is the
-/// directory's inode, which a rename of the directory or of anything above it
-/// leaves alone. A rename by somebody else on the host is not noticed: its
-/// writer goes on under the name this kernel knows, as it does on Linux for a
-/// network filesystem that another client renames on.
-///
-/// Not of a file with a second name. An event is by the name the description was
-/// opened by, and the inode does not say which that is: what was written through
-/// `d2/b` was reported as `d1/a`, to `d1`'s watch. Nor a name that is not the file's any
-/// more, which a tmpfs answers for the description that was opened by it: there may be
-/// another description, opened by the one that is left.
-fn known_name(fd: &ffi::fd, mount: &ffi::mount, inode: &ffi::inode_data) -> Arc<ffi::KnownName> {
+/// Kept on the open file description (`ffi::fd`) rather than shared `inode_data`
+/// so two descriptions opened via different hard links (or one whose link was
+/// unlinked while another remains) never overwrite or suppress each other's
+/// directory watch events.
+fn known_name(fd: &ffi::fd, mount: &ffi::mount) -> Arc<ffi::KnownName> {
     // Before looking: see `inotify::name_era`.
     let era = inotify::name_era();
-    let slot = || inode.known_name.lock().unwrap_or_else(PoisonError::into_inner);
+    let slot = || fd.known_name.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(known) = slot().as_ref().filter(|k| k.era == era) {
         return Arc::clone(known);
     }
     let mut buf = [0u8; ffi::MAX_PATH as usize + 1];
     // A removed file may have none.
-    let has_path = mount.fs.is_some_and(|fs| fs.getpath(fd, &mut buf) >= 0);
-    let at = if has_path { name_on(mount, ffi::path_bytes(&buf)) } else { Name::NONE };
+    let res = mount.fs.map_or(guest_errno::c_int_::ENOENT, |fs| fs.getpath(fd, &mut buf));
+    let at = if res >= 0 { name_on(mount, ffi::path_bytes(&buf)) } else { Name::NONE };
     let known = Arc::new(ffi::KnownName { era, dir: at.dir.map(|d| d.ino), name: at.name.into() });
-    // Having no name is an answer too. A name in a directory that could not be
-    // asked is none: it may be the next time.
-    let only_name = || {
-        let path = std::ffi::CStr::from_bytes_until_nul(&buf).ok();
-        let there = path.and_then(|path| mount.fs?.stat(mount, path)?.ok());
-        there.is_some_and(|st| st.inode == inode.number && st.nlink <= 1)
-    };
-    if at.name.is_empty() || at.dir.is_some() && only_name() {
-        *slot() = Some(Arc::clone(&known));
+    // Cache resolved names and confirmed missing paths (`ENOENT` or empty path
+    // on a successful `getpath`). Do not cache transient failures (e.g.
+    // `ENAMETOOLONG`) or a name whose parent directory could not be stat'd.
+    let cacheable = at.dir.is_some()
+        || res == guest_errno::c_int_::ENOENT
+        || (res >= 0 && at.name.is_empty());
+    if cacheable {
+        let mut guard = slot();
+        if guard.as_ref().is_none_or(|k| k.era < era) {
+            *guard = Some(Arc::clone(&known));
+        }
     }
     known
 }
@@ -197,30 +198,49 @@ mod tests {
         inotify::set_wanted(wants(&[(9, inotify::IN_MODIFY), (DIR, inotify::IN_CREATE)]));
         assert_eq!(told(write), (vec![(None, String::new(), FILE)], 0), "a file's watch needs no name");
         inotify::set_wanted(wants(&[(DIR, inotify::IN_MODIFY)]));
-        assert_eq!(told(write), (vec![(Some(DIR), "f".into(), FILE)], 3), "a directory's does");
+        assert_eq!(told(write), (vec![(Some(DIR), "f".into(), FILE)], 2), "a directory's does");
 
         // And then it is known, until a name moves.
         let named = |name: &str| (Some(DIR), String::from(name), FILE);
         assert_eq!(told(|| (0..10).for_each(|_| write())), (vec![named("f"); 10], 0));
         *PATH.lock().unwrap() = Some("/d/g");
         inotify::names_moved();
-        assert_eq!(told(|| (0..10).for_each(|_| write())), (vec![named("g"); 10], 3));
-        // Or the file has a second one, and is written by either.
+        assert_eq!(told(|| (0..10).for_each(|_| write())), (vec![named("g"); 10], 2));
+
+        // Two descriptions sharing the same inode keep independent cached names:
+        // writing a live hardlink first and an unlinked/empty-path description
+        // second (or vice versa) never pollutes the other description.
+        let mut fd2 = ffi::fd::with_ops(None);
+        fd2.mount = mount.as_ptr();
+        fd2.type_ = ffi::S_IFREG as ffi::mode_t_;
+        fd2.inode = fd.inode.clone();
         LINKS.store(2, Ordering::Relaxed);
         inotify::names_moved();
-        let by = |name| {
-            *PATH.lock().unwrap() = Some(name);
-            write();
-        };
-        assert_eq!(told(|| [by("/d/g"), by("/d/h"), by("/d/g")].into_iter().collect()).0, [named("g"), named("h"), named("g")]);
-        // Or this was opened by one that has gone, or that is another file's now, and by
-        // the one that is left another was.
+        *PATH.lock().unwrap() = Some("/d/g");
+        assert_eq!(told(|| fd_touched(&fd, inotify::IN_MODIFY)), (vec![named("g")], 2));
+        *PATH.lock().unwrap() = Some("/d/h");
+        assert_eq!(told(|| fd_touched(&fd2, inotify::IN_MODIFY)), (vec![named("h")], 2));
+        // Both are now cached independently (0 host calls on repeat).
+        assert_eq!(
+            told(|| {
+                fd_touched(&fd, inotify::IN_MODIFY);
+                fd_touched(&fd2, inotify::IN_MODIFY);
+            }),
+            (vec![named("g"), named("h")], 0)
+        );
+        // Unlinked/empty-path fd1 does not suppress live hardlink fd2.
         LINKS.store(1, Ordering::Relaxed);
         inotify::names_moved();
-        let heard = told(|| ["/d/gone", "/d/g", "/d/g"].into_iter().for_each(by)).0;
-        assert_eq!(heard, [named("gone"), named("g"), named("g")]);
+        *PATH.lock().unwrap() = Some("");
+        assert_eq!(told(|| fd_touched(&fd, inotify::IN_MODIFY)), (vec![(None, String::new(), FILE)], 1));
+        *PATH.lock().unwrap() = Some("/d/h");
+        assert_eq!(told(|| fd_touched(&fd2, inotify::IN_MODIFY)), (vec![named("h")], 2));
+        // Reverse order: live fd2 cached first, then unlinked fd1 still reports its own path.
         inotify::names_moved();
-        assert_eq!(told(|| ["/d/taken", "/d/g"].into_iter().for_each(by)).0, [named("taken"), named("g")]);
+        *PATH.lock().unwrap() = Some("/d/g");
+        assert_eq!(told(|| fd_touched(&fd2, inotify::IN_MODIFY)), (vec![named("g")], 2));
+        *PATH.lock().unwrap() = Some("/d/gone");
+        assert_eq!(told(|| fd_touched(&fd, inotify::IN_MODIFY)), (vec![named("gone")], 2));
         // Or goes: that there is none is remembered as well.
         *PATH.lock().unwrap() = None;
         inotify::names_moved();

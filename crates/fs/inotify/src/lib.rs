@@ -28,7 +28,7 @@
 //! `fs/cmsg-rs` were both written to make impossible.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod model;
 
@@ -50,10 +50,15 @@ pub type ReportFn = fn(&Change<'_>);
 /// Installed once by `crates/kernel/inotifycalls`, which owns the instances.
 static HOOK: OnceLock<ReportFn> = OnceLock::new();
 
-/// Everything any watch asked for. See [`wanted`].
-static WANTED: AtomicU32 = AtomicU32::new(0);
-/// What the watches on directories did. See [`wanted_by_name`].
-static WANTED_BY_NAME: AtomicU32 = AtomicU32::new(0);
+/// Packed watch masks: low 32 bits are `any` (all watches), high 32 bits are
+/// `by_name` (watches on directories). Packed into one `AtomicU64` so a reader
+/// on weakly-ordered architectures (ARM64) never observes a torn pair.
+static WANTED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pack_wants(wants: Wants) -> u64 {
+    u64::from(wants.any) | (u64::from(wants.by_name) << 32)
+}
 
 /// Install the dispatcher. The first call wins; later ones are ignored, which
 /// makes this safe to call from every `inotify_init1`.
@@ -63,14 +68,20 @@ pub fn set_report_hook(f: ReportFn) {
 
 /// The registry, saying what its watches ask for between them. Under its lock.
 pub fn set_wanted(wants: Wants) {
-    WANTED.store(wants.any, Ordering::Relaxed);
-    WANTED_BY_NAME.store(wants.by_name, Ordering::Relaxed);
+    WANTED.store(pack_wants(wants), Ordering::Relaxed);
 }
 
 /// The registry, for one more watch. Under its lock.
 pub fn want_also(wants: Wants) {
-    WANTED_BY_NAME.fetch_or(wants.by_name, Ordering::Relaxed);
-    WANTED.fetch_or(wants.any, Ordering::Relaxed);
+    WANTED.fetch_or(pack_wants(wants), Ordering::Relaxed);
+}
+
+/// Single atomic load of both `(wanted(mask), wanted_by_name(mask))`, avoiding
+/// a torn read between the two masks.
+#[inline]
+pub fn wanted_pair(mask: u32) -> (bool, bool) {
+    let packed = WANTED.load(Ordering::Relaxed);
+    ((packed as u32) & mask != 0, ((packed >> 32) as u32) & mask != 0)
 }
 
 /// Whether any watch asked for any of `mask` -- `IN_IGNORED` for "is there a
@@ -81,7 +92,7 @@ pub fn want_also(wants: Wants) {
 /// One that races the very first `inotify_add_watch` is one the watcher had not
 /// asked about yet.
 pub fn wanted(mask: u32) -> bool {
-    WANTED.load(Ordering::Relaxed) & mask != 0
+    wanted_pair(mask).0
 }
 
 /// Whether a watch on a directory asked for any of `mask`.
@@ -91,7 +102,7 @@ pub fn wanted(mask: u32) -> bool {
 /// by the file: `tail -f` made every write in the guest, to whatever file, ask
 /// the host for a path and `stat` the directory above it, until 2026-12-25.
 pub fn wanted_by_name(mask: u32) -> bool {
-    WANTED_BY_NAME.load(Ordering::Relaxed) & mask != 0
+    wanted_pair(mask).1
 }
 
 /// How many times a name was taken away or moved, or a file given another. See

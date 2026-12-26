@@ -84,8 +84,6 @@ pub struct inode_data {
     /// add one, so a check that raced such a change cannot set the bit from
     /// what it read before. `crates/fs/inode` owns the transitions.
     pub nosec: std::sync::atomic::AtomicU32,
-    /// Where its name was found last. No other lock is taken under this one.
-    pub known_name: std::sync::Mutex<Option<std::sync::Arc<KnownName>>>,
     /// A `GuestLock` and not a `std::sync::Mutex`: a blocking `fcntl` or
     /// `flock` waits on [`INODE_LOCK_RELEASED`] through `wait_for`, the only
     /// wait a signal can interrupt.
@@ -134,7 +132,6 @@ impl inode_data {
             writers: Default::default(),
             write_hint: Default::default(),
             nosec: Default::default(),
-            known_name: Default::default(),
             state: GuestLock::new(InodeState::default(), 1),
         }
     }
