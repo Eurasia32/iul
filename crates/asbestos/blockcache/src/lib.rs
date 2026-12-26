@@ -26,6 +26,28 @@
 //! [`Cache`]'s map since 2026-10-17. The header lost the four list nodes, and
 //! `code` moved again with nothing told.
 //!
+//! # What the guest is owed when it rewrites its code
+//!
+//! A store invalidates the blocks of the page it lands on, on its way through
+//! `mem_ptr`; [`Asbestos::invalidate_page`] is that path. It misses two stores:
+//!
+//! - one through **another mapping** of the memory, whose guest page is not the
+//!   one the blocks were compiled from;
+//! - one that lands while another thread's compile is between verifying its
+//!   block and indexing it. The store finds no block, clears the page's mark, and
+//!   the block goes in behind it. From then on the page has blocks and no mark,
+//!   so the storing thread's translation stays good and no later store misses
+//!   either: a page patched by one thread and run by another got there within
+//!   fifty rounds, and then ran the old code in every round.
+//!
+//! The architecture has an instruction for exactly this, so [`slow_ic_ivau`] is
+//! what makes both good: it invalidates the page it names, and waits for a compile
+//! already reading it. Until 2026-12-25 it only read the page.
+//!
+//! The rest of the contract is `ISB`'s, which ends the block it is in
+//! (`crates/asbestos/gen`'s `system.rs`), so the dispatch loop notices the
+//! invalidation before the next instruction.
+//!
 //! # Ownership
 //!
 //! The compiler allocates a block and hands it over; this owns it from
@@ -39,8 +61,9 @@ pub mod chain;
 mod cache;
 pub use cache::Cache;
 
+use std::ffi::c_int;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 // The shared Rust types and constants are re-exported by kernel-taskview.
 use emu_abi as ffi;
@@ -79,6 +102,24 @@ pub struct Asbestos {
     /// The cache's occupancy bits, for the one question asked **without** the
     /// lock: [`Asbestos::page_has_blocks`].
     occupied: Arc<[AtomicBool]>,
+    /// The page a block is being compiled from, or [`NOT_COMPILING`]. One is
+    /// enough: a compile holds the cache lock from before it reads the first
+    /// instruction until the block is indexed. Written by [`Asbestos::compiling`].
+    compiling: AtomicU64,
+}
+
+/// No page: a page number is an address without its low twelve bits.
+const NOT_COMPILING: u64 = u64::MAX;
+
+/// A block is being compiled, until this is dropped. See [`Asbestos::compiling`].
+#[must_use = "dropping it says the compile is over"]
+pub struct Compiling<'a>(&'a AtomicU64);
+
+impl Drop for Compiling<'_> {
+    fn drop(&mut self) {
+        // Release: whoever reads this sees the block in the index.
+        self.0.store(NOT_COMPILING, Ordering::Release);
+    }
 }
 
 /// A block inside the cache is reached only under its lock; the raw `mmu` is
@@ -102,6 +143,7 @@ impl Asbestos {
             jetsam_lock: Default::default(),
             cache: locks::mutex::Mutex::new(cache),
             occupied,
+            compiling: AtomicU64::new(NOT_COMPILING),
         }))
         .cast()
     }
@@ -159,7 +201,7 @@ impl Asbestos {
             cache.retire(block);
         }
         if !doomed.is_empty() {
-            self.invalidate_gen.fetch_add(1, Ordering::Relaxed);
+            self.invalidate_gen.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -168,6 +210,38 @@ impl Asbestos {
     /// no lock.
     pub fn invalidate_page(&self, page: u64) {
         if self.page_has_blocks(page) {
+            self.invalidate_range(page, page + 1);
+        }
+    }
+
+    /// Say that a block starting on `page` is about to be compiled. Held until
+    /// the block is in the index, or is given up; `_cache` is the proof that the
+    /// lock is held for as long.
+    pub fn compiling(&self, _cache: &mut Cache, page: u64) -> Compiling<'_> {
+        self.compiling.store(page, Ordering::Relaxed);
+        // Before the first instruction is read: see `code_changed`.
+        fence(Ordering::SeqCst);
+        Compiling(&self.compiling)
+    }
+
+    /// The guest says it has rewritten code on `page`: `IC IVAU`. Every block
+    /// touching the page goes, whatever the store that rewrote it did.
+    ///
+    /// Issued a cache line at a time over ranges with nothing compiled in them,
+    /// so the empty case is a fence and two loads, with no lock.
+    ///
+    /// **An empty index is not enough to answer that nothing is there**, because
+    /// a compile that has read the old bytes and not finished is not in it. The
+    /// store came before this fence and `compiling` was published before the
+    /// compile read anything, so either the compile read the new bytes or it is
+    /// seen here -- and then taking the lock waits for it, and finds its block. A
+    /// block may run on into the next page, which is why that one counts as well.
+    pub fn code_changed(&self, page: u64) {
+        fence(Ordering::SeqCst);
+        // Before the index: a compile that ended in between has indexed its block.
+        let compiling = self.compiling.load(Ordering::Acquire);
+        let read = page == compiling || page.checked_sub(1) == Some(compiling);
+        if read || self.page_has_blocks(page) {
             self.invalidate_range(page, page + 1);
         }
     }
@@ -193,6 +267,25 @@ impl Asbestos {
             unsafe { self.cache().free_jetsam() };
         }
     }
+}
+
+/// `IC IVAU, Xt`: operand `Xt`. See [`Asbestos::code_changed`].
+///
+/// The address is a data address, so its top byte is ignored. One nothing is
+/// mapped at does nothing: there are no blocks there.
+///
+/// # Safety
+/// The `slow_call` gadget's: `cpu` and `tlb` are the running frame's, and so is
+/// the address space `tlb` names.
+pub unsafe extern "C" fn slow_ic_ivau(cpu: *mut ffi::cpu_state, tlb: *mut ffi::tlb, _addr: u64, arg: u64) -> c_int {
+    // SAFETY: the caller's contract; only this thread writes the registers.
+    let (regs, asbestos) = unsafe { (&(*cpu).regs, Asbestos::of((*(*tlb).mmu).asbestos)) };
+    // Register 31 is XZR here, which names page zero.
+    let addr = regs.get(arg as usize & 0x1f).copied().unwrap_or(0) & 0x00ff_ffff_ffff_ffff;
+    if let Some(asbestos) = asbestos {
+        asbestos.code_changed(addr >> ffi::PAGE_BITS);
+    }
+    ffi::SLOW_OK
 }
 
 #[cfg(test)]
@@ -266,6 +359,52 @@ mod tests {
         unsafe { Asbestos::free(a) };
     }
 
+    /// A compile in progress has read the page and put nothing in the index yet.
+    /// `IC IVAU` on another thread must wait for it and take its block, on the
+    /// page it starts on and on the one it may run into.
+    #[test]
+    fn a_block_still_being_compiled_is_not_missed() {
+        for page in [1, 2] {
+            let a = Asbestos::create(std::ptr::null_mut());
+            // SAFETY: just made, freed below.
+            let asb = unsafe { Asbestos::of(a) }.unwrap();
+            std::thread::scope(|s| {
+                let mut cache = asb.cache();
+                let compiling = asb.compiling(&mut cache, 1);
+                // A page nothing is compiled from does not wait for the lock.
+                asb.code_changed(3);
+                let changed = s.spawn(|| asb.code_changed(page));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(!changed.is_finished(), "page {page}: answered before the compile was over");
+                unsafe { cache.insert(block(0x1ff0, 0x2010)) };
+                drop(compiling);
+                drop(cache);
+            });
+            assert!(!asb.page_has_blocks(1) && !asb.page_has_blocks(2), "page {page}: and the block went");
+            assert_eq!(asb.invalidate_gen.load(Ordering::Relaxed), 1, "page {page}");
+            asb.collect_jetsam();
+            unsafe { Asbestos::free(a) };
+        }
+    }
+
+    /// With nothing compiled or compiling, `IC IVAU` changes nothing: no thread
+    /// is made to throw its caches away.
+    #[test]
+    fn a_line_with_no_code_in_it_invalidates_nothing() {
+        let a = Asbestos::create(std::ptr::null_mut());
+        // SAFETY: just made, freed below.
+        let asb = unsafe { Asbestos::of(a) }.unwrap();
+        unsafe { asb.cache().insert(block(0x5000, 0x5020)) };
+        asb.code_changed(1);
+        asb.code_changed(u64::MAX >> 12);
+        assert_eq!(asb.invalidate_gen.load(Ordering::Relaxed), 0);
+        assert!(asb.page_has_blocks(5));
+        asb.code_changed(5);
+        assert_eq!(asb.invalidate_gen.load(Ordering::Relaxed), 1);
+        assert!(!asb.page_has_blocks(5));
+        unsafe { Asbestos::free(a) };
+    }
+
     #[test]
     fn a_second_block_for_one_address_stays_until_its_page_is_invalidated() {
         // IUL_NO_BLOCK_CACHE=2 compiles a fresh block on every dispatch. The
@@ -329,6 +468,42 @@ mod tests {
             c.retire(ha);
             c.retire(hb);
             c.free_jetsam();
+        }
+    }
+
+    /// A retired block's **own** exits go back to guest addresses too. A thread
+    /// may be inside it, and its next exit must not run what was retired with it:
+    /// a store that patches its own page retires the block doing the store and
+    /// the block it branches to, and left the branch chained when the first was
+    /// retired first.
+    #[test]
+    fn a_retired_block_jumps_into_nothing() {
+        const FAKE: u64 = 1 << 63;
+        for a_first in [true, false] {
+            let mut c = Cache::new();
+            let (a, b) = (block(0x1000, 0x101f), block(0x1020, 0x103f));
+            // `a` exits to `b` and to itself, a loop that falls out into `b`.
+            let slots = unsafe { (&raw mut (*a).code).cast::<u64>() };
+            unsafe {
+                for (i, target) in [0x1020u64, 0x1000].into_iter().enumerate() {
+                    let slot = slots.add(i);
+                    *slot = FAKE | target;
+                    (*a).jump_ip[i] = slot;
+                    (*a).old_jump_ip[i] = FAKE | target;
+                }
+                let (ha, hb) = (c.insert(a), c.insert(b));
+                c.try_chain(a, b);
+                c.try_chain(a, a);
+                assert_eq!(*slots, (*b).code.as_ptr() as u64, "chained to b");
+                assert_eq!(*slots.add(1), slots as u64, "and to itself");
+                for h in if a_first { [ha, hb] } else { [hb, ha] } {
+                    c.retire(h);
+                }
+                assert_eq!(*slots, FAKE | 0x1020, "a retired first: {a_first}");
+                assert_eq!(*slots.add(1), FAKE | 0x1000, "the loop, a retired first: {a_first}");
+                assert!(c.preds.is_empty());
+                c.free_jetsam();
+            }
         }
     }
 
