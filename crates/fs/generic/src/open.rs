@@ -228,25 +228,41 @@ fn open_inner(
     // The mount's failure is its reference's to release, which `?` does by
     // dropping `mount` here; on the success path it is handed to the fd below.
     let nofollow = if own_link { ffi::O_NOFOLLOW_ as c_int } else { 0 };
-    // A file is emptied through its descriptor, which has to be one that can: a
-    // read-only open is that for the guest alone, whose flags are stored below. By
-    // name until 2026-12-26, and the name may have been given to another file since
-    // the caller was found to have write permission for this one. Only a file: a FIFO
-    // opened for both does not wait for its writer.
-    let for_the_truncation = truncating
-        && !creating
-        && flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
-        // If `O_CREAT` was requested and the file was just unlinked, the open
-        // will create a regular file; without `O_CREAT`, a missing path must
-        // stay `O_RDONLY` so read-only bind mounts report `ENOENT`, not `EROFS`.
-        && mount.stat(&path).map_or(create, |st| is(st.mode, S_IFREG));
-    let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
-    let fd = mount.fs().open(
-        mount.get(),
-        path.as_cstr(),
-        (flags | nofollow | access) & !(ffi::O_TRUNC_ as c_int),
-        mode,
-    )?;
+    let open_flags = (flags | nofollow) & !(ffi::O_TRUNC_ as c_int);
+    // When `O_CREAT | O_TRUNC` is asked on a name that did not exist during the
+    // walk, probe with `O_EXCL` first so we know atomically whether *this* open
+    // created the file (matching Linux's `FMODE_CREATED`). If another process
+    // raced and created it first, `EEXIST` drops us onto the existing-file path
+    // so `O_TRUNC` still runs on the existing file.
+    let (fd, creating) = if creating && truncating && flags & ffi::O_EXCL_ as c_int == 0 {
+        match mount.fs().open(mount.get(), path.as_cstr(), open_flags | ffi::O_EXCL_ as c_int, mode) {
+            Ok(fd) => (fd, true),
+            Err(Errno::EEXIST) => {
+                let for_the_truncation = flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
+                    && mount.stat(&path).map_or(create, |st| is(st.mode, S_IFREG));
+                let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
+                let fd = mount.fs().open(mount.get(), path.as_cstr(), open_flags | access, mode)?;
+                (fd, false)
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        // A file is emptied through its descriptor, which has to be one that can: a
+        // read-only open is that for the guest alone, whose flags are stored below. By
+        // name until 2026-12-26, and the name may have been given to another file since
+        // the caller was found to have write permission for this one. Only a file: a FIFO
+        // opened for both does not wait for its writer.
+        let for_the_truncation = truncating
+            && !creating
+            && flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
+            // If `O_CREAT` was requested and the file was just unlinked, the open
+            // will create a regular file; without `O_CREAT`, a missing path must
+            // stay `O_RDONLY` so read-only bind mounts report `ENOENT`, not `EROFS`.
+            && mount.stat(&path).map_or(create, |st| is(st.mode, S_IFREG));
+        let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
+        let fd = mount.fs().open(mount.get(), path.as_cstr(), open_flags | access, mode)?;
+        (fd, creating)
+    };
     // Unpublished until every refusal below has been asked, so a refusal drops
     // it -- the host descriptor with it -- and nothing outside this function
     // ever saw it. It was published first and filled in through `unsafe {

@@ -272,7 +272,9 @@ fn sendfile64(
 ) -> Result<i64, Errno> {
     strace!("sendfile64({out_no}, {in_no}, {offset_addr:#x}, {count})");
     let (in_fd, out_fd) = copy_ends(in_no, out_no, true, true)?;
-    refuse_appending(&out_fd)?;
+    if !fd_is_fifo(&out_fd) {
+        refuse_appending(&out_fd)?;
+    }
     // The input must be seekable. `splice_direct_to_actor`:
     //
     //     /*

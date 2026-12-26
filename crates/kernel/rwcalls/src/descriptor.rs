@@ -143,9 +143,13 @@ pub(crate) fn pread_at(fd: &Fd, buf: &mut [u8], off: i64) -> i64 {
 // nothing else ever did. The export and its prototype in `fs/fd.h` went on
 // 2026-09-04.
 pub(crate) fn fd_pread_slice(fd: &ffi::fd, buf: &mut [u8], off: i64) -> i64 {
+    if fd.is_path_only() {
+        return guest_errno::i64_::EBADF;
+    }
     let ops = crate::driver(fd);
     let caps = ops.caps();
-    // What has no position is `ESPIPE` whatever it was opened for, as on Linux.
+    // What has no position is `ESPIPE` whatever non-O_PATH mode it was opened
+    // for, as on Linux.
     if !has_position(fd, caps, false) {
         return guest_errno::i64_::ESPIPE;
     }
@@ -199,6 +203,9 @@ pub fn fd_pwrite(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
 }
 
 pub(crate) fn fd_pwrite_slice(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
+    if fd.is_path_only() {
+        return guest_errno::i64_::EBADF;
+    }
     let ops = crate::driver(fd);
     let caps = ops.caps();
     if !has_position(fd, caps, true) {
