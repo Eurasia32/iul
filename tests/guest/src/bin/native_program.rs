@@ -27,6 +27,7 @@ fn exec(sh: &str, script: &str) -> ! {
 /// A child that does `f`, or is killed in ten seconds.
 fn child(flags: c_int, f: impl FnOnce()) -> c_int {
     let pid = unsafe { libc::syscall(libc::SYS_clone, (flags | libc::SIGCHLD) as c_long, 0, 0, 0, 0) } as c_int;
+    assert!(pid >= 0, "clone failed: {pid}");
     if pid == 0 {
         unsafe { libc::alarm(10) };
         f();

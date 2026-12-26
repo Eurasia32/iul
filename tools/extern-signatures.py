@@ -462,7 +462,8 @@ def header_findings() -> tuple[int, list[str]]:
             continue
         compared += 1
         if have[0] != want:
-            for a, b in zip(want + [None] * len(have[0]), have[0]):
+            from itertools import zip_longest
+            for a, b in zip_longest(want, have[0]):
                 if a != b:
                     out.append(f"{have[1]}: struct {name}: {a} in iul.h and {b} here")
                     break

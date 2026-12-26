@@ -107,7 +107,7 @@ pub fn claim_log_descriptor() {
 /// Put `/dev/null` at `at`, unless something is there: that is the embedder's.
 #[cfg(iul_log_handler_dprintf)]
 fn claim(at: libc::c_int) {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     // SAFETY: a question about a number, which has no memory contract.
     if unsafe { libc::fcntl(at, libc::F_GETFD) } != -1 {
         return;
@@ -118,7 +118,11 @@ fn claim(at: libc::c_int) {
     // SAFETY: `null` is open, and `at` was not. Close-on-exec, or a program
     // started natively has it too.
     unsafe {
-        if libc::dup2(null.as_raw_fd(), at) != -1 {
+        if null.as_raw_fd() == at {
+            libc::fcntl(at, libc::F_SETFD, libc::FD_CLOEXEC);
+            // Keep `at` open for the life of the process rather than closing it on drop.
+            let _ = null.into_raw_fd();
+        } else if libc::dup2(null.as_raw_fd(), at) != -1 {
             libc::fcntl(at, libc::F_SETFD, libc::FD_CLOEXEC);
         }
     }

@@ -246,16 +246,17 @@ fn service_thread() {
 /// only so many threads, and every guest thread is one. A timer then runs from
 /// the next one armed after there is room. It ended the emulator until
 /// 2026-12-25, for the first timer a guest made with its last threads.
-fn ensure_started(svc: &mut Service) {
-    ensure_started_with(svc, || std::thread::Builder::new().name("iul-timers".into()).spawn(service_thread));
+fn ensure_started(svc: &mut Service) -> bool {
+    ensure_started_with(svc, || std::thread::Builder::new().name("iul-timers".into()).spawn(service_thread))
 }
 
 /// [`ensure_started`], with what starts a thread: a test refuses here, and does
 /// not use up the machine's.
-fn ensure_started_with<T>(svc: &mut Service, thread: impl FnOnce() -> std::io::Result<T>) {
+fn ensure_started_with<T>(svc: &mut Service, thread: impl FnOnce() -> std::io::Result<T>) -> bool {
     if !svc.started {
         svc.started = thread().is_ok();
     }
+    svc.started
 }
 
 // ---------------------------------------------------------------------------
@@ -310,8 +311,13 @@ pub fn timer_free(id: u64) {
 /// Arm, re-arm or disarm. `oldspec` gets what was there when requested.
 pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
     let old = with(|svc| {
-        ensure_started(svc);
-        let t = svc.timers.get_mut(&id)?;
+        let arming = !spec.value.is_zero();
+        if !ensure_started(svc) && arming {
+            return Err(-11);
+        }
+        let Some(t) = svc.timers.get_mut(&id) else {
+            return Err(-22);
+        };
         let n = now(t.clockid);
         // What was there. An inactive timer has *no* time remaining rather than
         // a negative one -- this reported `end - now` unconditionally, and a
@@ -327,10 +333,13 @@ pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
         };
         t.end = n.add(spec.value);
         t.interval = spec.interval;
-        t.active = !spec.value.is_zero();
-        Some(was)
+        t.active = arming;
+        Ok(was)
     });
-    let Some(was) = old else { return -22 };
+    let was = match old {
+        Ok(was) => was,
+        Err(e) => return e,
+    };
     if let Some(oldspec) = oldspec {
         *oldspec = was;
     }

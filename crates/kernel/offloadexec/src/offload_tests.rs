@@ -248,6 +248,7 @@ fn only_a_killed_process_leaves_its_output_behind() {
     assert!(began.elapsed() < std::time::Duration::from_secs(10));
     drop(kept);
 
+    let began = std::time::Instant::now();
     let (out, _) = pipes::outputs(&stdio, |work| {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -256,7 +257,6 @@ fn only_a_killed_process_leaves_its_output_behind() {
         Ok(())
     })
     .unwrap();
-    let began = std::time::Instant::now();
     out.unwrap().1.wait(|| false);
     assert!(began.elapsed() >= std::time::Duration::from_millis(300));
 
