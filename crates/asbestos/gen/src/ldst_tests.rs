@@ -421,3 +421,31 @@ fn a_literal_prefetch_is_a_hint_and_not_an_error() {
     // The SIMD side still has no fourth.
     assert!(!d.decodes(literal, lit(3, 1)));
 }
+
+/// Encodings next to one that exists, with a field that has to be zero or even. They ran
+/// as that one until 2026-12-26, where a CPU raises an illegal instruction.
+#[test]
+fn an_encoding_that_is_not_allocated_is_refused() {
+    let undefined = words(|g, _| g.undefined(), 0);
+    let refused = |insn| words(super::decode, insn) == undefined;
+    // LD1 {v8.b}[14], [x23] and the same with something in bits 20:16; post-indexed they
+    // are a register.
+    for (insn, reserved) in [
+        (0x0d40_7ae8, false),
+        (0x0d7a_efe8, true),
+        (0x0dda_7ae8, false),
+        // CASP x4, x5, x0, x1, [x31], and pairs that begin at an odd register.
+        (0x4824_7fe0, false),
+        (0x4825_7fe0, true),
+        (0x4824_7fe1, true),
+        (0x0824_7ff1, true),
+        // CAS, and that without its ones in bits 14:10.
+        (0xc8ac_ffef, false),
+        (0xc8ac_8fef, true),
+        // LDAR and STLR, which are beside it.
+        (0xc8df_fc20, false),
+        (0xc89f_fc20, false),
+    ] {
+        assert_eq!(refused(insn), reserved, "{insn:#010x}");
+    }
+}
