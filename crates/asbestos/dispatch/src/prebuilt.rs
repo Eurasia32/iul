@@ -50,15 +50,17 @@ pub(super) unsafe fn name_the_faulting_instruction(frame: *mut Frame, tlb: *mut 
     if block.is_null() {
         return;
     }
-    let (pc, used) = unsafe { ((*block).addr, (*block).used()) };
+    let (pc, end, used) = unsafe { ((*block).addr, (*block).end_addr(), (*block).used()) };
     let offset = cursor.wrapping_sub(Block::code(block) as u64) as usize / size_of::<u64>();
     let at = if (1..used).contains(&offset) {
-        unsafe { asbestos_gen::compile::guest_pc_at_offset(pc, tlb, offset) }
+        // SAFETY: this thread's TLB, between two blocks; what has the page maps none.
+        unsafe { emu_tlb::access::Tlb::new(tlb).code_page(pc) }
+            .and_then(|page| asbestos_gen::compile::guest_pc_at_offset(pc, page, offset))
     } else {
         None
     };
     // The block's start is the next best answer.
-    unsafe { (*frame).cpu.pc = at.filter(|&at| at >= pc).unwrap_or(pc) };
+    unsafe { (*frame).cpu.pc = at.filter(|&at| (pc..=end).contains(&at)).unwrap_or(pc) };
 }
 
 // A frame per nesting depth, kept for the life of the thread.

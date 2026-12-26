@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use pagetable::memlock;
+use pagetable::memlock::{self, Held};
 use taskview::ffi;
 
 const PAGE: u64 = 0x6000;
@@ -49,8 +49,7 @@ fn a_store_waits_for_the_block_that_is_being_compiled() {
         unsafe { cache.insert(block.as_ptr()) };
     });
     assert!(asbestos.cache().lookup(AT).is_null(), "and has thrown it away");
-    // SAFETY: the read lock is held, for the statement.
-    assert!(!unsafe { let _held = reading(); pagetable::mmu_code_page_intact(mmu, PAGE) });
+    assert_eq!(reading().pt(PAGE).unwrap().flags() & ffi::P_CODE, 0);
 
     writing().unmap_always(PAGE, 1);
     unsafe {

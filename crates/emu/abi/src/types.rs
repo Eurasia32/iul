@@ -244,7 +244,8 @@ pub struct fiber_block {
     pub node: u32,
     /// How many words of code there are.
     used: u16,
-    /// Where the last byte of its instructions is, from `addr` on: less than a page.
+    /// Where the last byte of its instructions is, from `addr` on. They are all on one
+    /// page.
     last: u16,
     /// Set under the cache lock when the block is invalidated, and read
     /// **without** it by the dispatch loop before it tries to chain -- so an
@@ -291,6 +292,10 @@ const _: () = assert!(
      out of the header."
 );
 
+/// The instructions of one page of guest memory, which other guest threads may be
+/// writing.
+pub type CodePage = [std::sync::atomic::AtomicU32; crate::PAGE_SIZE as usize / 4];
+
 impl fiber_block {
     /// What an exit's word has beside the guest address it goes to, until it is chained
     /// and the word is where the other block's code is. An address has 48 bits.
@@ -302,7 +307,7 @@ impl fiber_block {
     /// A header for the instructions from `addr` to the one that ends at `end_addr`, the
     /// address of its last byte.
     pub fn new(addr: addr_t, end_addr: addr_t) -> Self {
-        let last = u16::try_from(end_addr - addr).expect("a block is less than a page long");
+        let last = u16::try_from(end_addr - addr).expect("a block is of one page");
         fiber_block { addr, last, node: u32::MAX, ..Default::default() }
     }
 

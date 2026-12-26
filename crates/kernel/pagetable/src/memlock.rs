@@ -203,6 +203,15 @@ impl<'a> ReadGuard<'a> {
         let held = unsafe { crate::space::ReadHeld::assume(self.mem()) };
         crate::discard::zero_shared(&held, start, pages)
     }
+
+    /// Retire any blocks compiled from `page` after its bytes changed under the
+    /// read lock (for writes that do not issue a guest `IC IVAU`, such as
+    /// ptrace / `/proc/<pid>/mem`).
+    pub fn code_changed(&self, page: u64) {
+        // SAFETY: this guard holds the read lock.
+        let held = unsafe { crate::space::ReadHeld::assume(self.mem()) };
+        held.code_changed(page);
+    }
 }
 
 impl Drop for ReadGuard<'_> {

@@ -51,11 +51,10 @@ counters!(
     ST_POKE_CALLS,
 );
 
-// W^X: how often a page was marked as holding code, how often the compile had
-// to be redone because the mark did not survive it, and how often it gave up.
-// `st_wx_clears` is `crates/kernel/pagetable`'s -- it counts the stores that
-// take a mark *off*, which is the other side of the same question.
-counters!(ST_WX_MARKS, ST_WX_RETRIES, ST_WX_GIVEUPS);
+// W^X: how often a page was marked as holding code. `st_wx_clears` is
+// `crates/kernel/pagetable`'s -- it counts the stores that take a mark *off*,
+// which is the other side of the same question.
+counters!(ST_WX_MARKS);
 
 mod pc;
 pub use pc::{diag_pc_hist, diag_pc_trace, dump_pc_hist, dump_pc_trace};
@@ -126,11 +125,9 @@ pub fn dump_wx_stats() {
         return;
     }
     eprintln!(
-        "[wx] marks={} clears={} retries={} giveups={}",
+        "[wx] marks={} clears={}",
         ST_WX_MARKS.load(RELAXED),
         wx_clears(),
-        ST_WX_RETRIES.load(RELAXED),
-        ST_WX_GIVEUPS.load(RELAXED),
     );
 }
 

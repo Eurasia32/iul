@@ -46,18 +46,28 @@ pub unsafe fn mmu_mark_code_page(mmu: *mut ffi::mmu, page: u64) -> c_int {
     1
 }
 
-/// Is the mark [`mmu_mark_code_page`] placed still there — has nothing written
-/// to the page since? A store that raced with compilation went through
-/// `mem_ptr` and cleared it.
+/// Whether `page` is still mapped at `host`, readable by the guest, and (for
+/// file-backed mappings) not past EOF or zapped by a truncation.
+///
+/// Checked after acquiring the block-cache lock so a compile never reads a
+/// stale or truncated `&CodePage`.
 ///
 /// # Safety
-/// As [`mmu_mark_code_page`].
-pub unsafe fn mmu_code_page_intact(mmu: *mut ffi::mmu, page: u64) -> bool {
+/// `mmu` belongs to a live address space whose read lock this thread holds.
+pub unsafe fn mmu_code_page_matches(mmu: *mut ffi::mmu, page: u64, host: *const u8) -> bool {
     // SAFETY: the caller's contract.
     let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
-    held.space()
-        .pt(page)
-        .is_some_and(|entry| entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0)
+    let Some(entry) = held.space().pt(page) else {
+        return false;
+    };
+    let flags = entry.flags();
+    if flags & (ffi::P_GUARD | ffi::P_NOACCESS) != 0 {
+        return false;
+    }
+    if entry.host().is_none_or(|p| p.cast_const() != host) {
+        return false;
+    }
+    flags & ffi::P_ANONYMOUS != 0 || !entry.past_eof_or_zapped()
 }
 
 /// The `struct mem` a `struct mmu` is embedded in.

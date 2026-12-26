@@ -332,4 +332,14 @@ impl ReadHeld {
             None => unmark(),
         }
     }
+
+    /// The bytes of `page` have been changed since [`ReadHeld::page_written`]: what has
+    /// been compiled from it meanwhile goes. For a change with no `IC IVAU` of the guest's
+    /// after it.
+    pub(crate) fn code_changed(&self, page: u64) {
+        // SAFETY: as `page_written`.
+        if let Some(asbestos) = unsafe { asbestos_blockcache::Asbestos::of((*self.0).mmu.asbestos) } {
+            asbestos.code_changed(page);
+        }
+    }
 }

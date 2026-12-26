@@ -33,9 +33,18 @@
 //! index is a marked one** (`P_CODE`), which is how the store, and an `munmap`, know
 //! that there is something to ask for here. The mark comes off under the cache lock,
 //! which a compile holds from before it marks the page to after the block is in the
-//! index, so there is no block that the store does not find. Until 2026-12-26 it did
-//! not wait for one: the block went in behind it, on a page without a mark, and
-//! stayed when the page was unmapped and something else was mapped there.
+//! index, so there is no block that the store does not find, and none is compiled from a
+//! page that is half patched by such a store.
+//!
+//! That was the cause of the `claude-cli` crashes: a guest JIT patches its own pages while
+//! another of its threads runs into them, and a block of torn bytes stays for as long as
+//! the page does. `IUL_NO_BLOCK_CACHE=2` made them disappear, for a block that is never
+//! used again does not serve them twice. The answer was a sequence lock, a compile that
+//! looked at the mark and the change generation when it was done and began again if either
+//! had moved, sixteen times at the most. Until 2026-12-26 the store did not wait for it
+//! either: it could land between that look and the block's going in, and the block was then
+//! on a page without a mark, where it stayed when the page was unmapped and something else
+//! mapped there.
 //!
 //! It misses two stores:
 //!
@@ -58,8 +67,6 @@
 //! [`Cache::insert`] until it is freed, either directly or by way of the jetsam
 //! list. Nothing else frees one.
 
-
-pub mod chain;
 
 #[path = "cache.rs"]
 mod cache;
@@ -188,15 +195,15 @@ impl Asbestos {
         locks::try_locked!(&self.cache)
     }
 
-    /// Does a block touch this page? **The fast path**, with no lock: a racy
+    /// Is there a block of this page? **The fast path**, with no lock: a racy
     /// false positive costs the slow path and nothing else; a false negative
     /// is impossible, because a block is indexed before anything can reach it
     /// and the bit is set with it.
     pub fn page_has_blocks(&self, page: u64) -> bool {
-        self.occupied[cache::bucket(page)].load(Ordering::Relaxed)
+        self.occupied[cache::bucket(page)].load(Ordering::Acquire)
     }
 
-    /// Throw away every block touching a page in `start .. end`. The caller
+    /// Throw away every block of a page in `start .. end`. The caller
     /// does not hold the cache lock.
     pub fn invalidate_range(&self, start: u64, end: u64) {
         self.retire_range(&mut self.cache(), start, end);
@@ -233,14 +240,14 @@ impl Asbestos {
     /// the block is in the index, or is given up; `_cache` is the proof that the
     /// lock is held for as long.
     pub fn compiling(&self, _cache: &mut Cache, page: u64) -> Compiling<'_> {
-        self.compiling.store(page, Ordering::Relaxed);
+        self.compiling.store(page, Ordering::Release);
         // Before the first instruction is read: see `code_changed`.
         fence(Ordering::SeqCst);
         Compiling(&self.compiling)
     }
 
     /// The guest says it has rewritten code on `page`: `IC IVAU`. Every block
-    /// touching the page goes, whatever the store that rewrote it did.
+    /// of the page goes, whatever the store that rewrote it did.
     ///
     /// Issued a cache line at a time over ranges with nothing compiled in them,
     /// so the empty case is a fence and two loads, with no lock.
@@ -249,14 +256,11 @@ impl Asbestos {
     /// a compile that has read the old bytes and not finished is not in it. The
     /// store came before this fence and `compiling` was published before the
     /// compile read anything, so either the compile read the new bytes or it is
-    /// seen here -- and then taking the lock waits for it, and finds its block. A
-    /// block may run on into the next page, which is why that one counts as well.
+    /// seen here -- and then taking the lock waits for it, and finds its block.
     pub fn code_changed(&self, page: u64) {
         fence(Ordering::SeqCst);
         // Before the index: a compile that ended in between has indexed its block.
-        let compiling = self.compiling.load(Ordering::Acquire);
-        let read = page == compiling || page.checked_sub(1) == Some(compiling);
-        if read || self.page_has_blocks(page) {
+        if self.compiling.load(Ordering::Acquire) == page || self.page_has_blocks(page) {
             self.invalidate_range(page, page + 1);
         }
     }
@@ -339,14 +343,15 @@ mod tests {
     }
 
     #[test]
-    fn a_block_that_spans_two_pages_is_indexed_under_both() {
-        // Which is what the C's two `page` list nodes were for: an munmap of
-        // either page has to find it.
+    fn a_block_is_found_by_its_page() {
         let mut c = Cache::new();
-        let b = unsafe { c.insert(block(0x1ff0, 0x2010)) };
-        assert_eq!(c.blocks_in(1, 2), vec![b], "the page it starts in");
-        assert_eq!(c.blocks_in(2, 3), vec![b], "and the one it ends in");
-        assert!(c.blocks_in(3, 4).is_empty());
+        let b = unsafe { c.insert(block(0x1ff0, 0x1fff)) };
+        // A table apart, and so in the same bucket.
+        let other = unsafe { c.insert(block(0x40_1ff0, 0x40_1fff)) };
+        assert_eq!(c.blocks_in(1, 2), vec![b]);
+        assert_eq!(c.blocks_in(0x401, 0x402), vec![other]);
+        assert!(c.blocks_in(0, 1).is_empty() && c.blocks_in(2, 0x401).is_empty());
+        assert_eq!(c.blocks_in(0, 1 << 36).len(), 2, "and each once in a range wider than the table");
     }
 
     #[test]
@@ -354,10 +359,10 @@ mod tests {
         // The whole point of the jetsam list: another thread may be executing
         // the block right now, and what makes the wait is jetsam_lock.
         let mut c = Cache::new();
-        let b = unsafe { c.insert(block(0x1ff0, 0x2010)) };
+        let b = unsafe { c.insert(block(0x1ff0, 0x1fff)) };
         c.retire(b);
         assert!(c.lookup(0x1ff0).is_null());
-        assert!(c.blocks_in(1, 3).is_empty(), "out of both pages");
+        assert!(c.blocks_in(1, 3).is_empty());
         assert_eq!(c.size(), (0, 0));
         assert!(
             unsafe { (*b.as_ptr()).is_jetsam.load(Ordering::Relaxed) },
@@ -366,22 +371,21 @@ mod tests {
         unsafe { c.free_jetsam() };
     }
 
-    /// The lock-free answer follows the locked one: set by an insert on
-    /// either page a block spans, cleared when the last block in the bucket
-    /// goes. A false negative here is a store to code that the JIT keeps
+    /// The lock-free answer follows the locked one: set by an insert, cleared
+    /// when the last block in the bucket goes. A false negative here is a store to code that the JIT keeps
     /// running stale.
     #[test]
     fn the_lock_free_page_answer_follows_the_index() {
         let a = Asbestos::create(std::ptr::null_mut());
         // SAFETY: just made, freed below.
         let asb = unsafe { Asbestos::of(a) }.unwrap();
-        let b = block(0x1ff0, 0x2010);
         assert!(!asb.page_has_blocks(1));
-        unsafe { asb.cache().insert(b) };
-        assert!(asb.page_has_blocks(1) && asb.page_has_blocks(2), "both pages");
-        assert!(!asb.page_has_blocks(3));
+        unsafe { asb.cache().insert(block(0x1ff0, 0x1fff)) };
+        unsafe { asb.cache().insert(block(0x1000, 0x1003)) };
+        assert!(asb.page_has_blocks(1));
+        assert!(!asb.page_has_blocks(2));
         asb.invalidate_page(1);
-        assert!(!asb.page_has_blocks(1) && !asb.page_has_blocks(2), "and cleared");
+        assert!(!asb.page_has_blocks(1), "and cleared");
         assert_eq!(asb.invalidate_gen.load(Ordering::Relaxed), 1, "and the generation moved");
         asb.collect_jetsam();
         assert!(!asb.cache().has_jetsam(), "and freed, with no thread in the JIT");
@@ -389,31 +393,28 @@ mod tests {
     }
 
     /// A compile in progress has read the page and put nothing in the index yet.
-    /// `IC IVAU` on another thread must wait for it and take its block, on the
-    /// page it starts on and on the one it may run into.
+    /// `IC IVAU` on another thread must wait for it and take its block.
     #[test]
     fn a_block_still_being_compiled_is_not_missed() {
-        for page in [1, 2] {
-            let a = Asbestos::create(std::ptr::null_mut());
-            // SAFETY: just made, freed below.
-            let asb = unsafe { Asbestos::of(a) }.unwrap();
-            std::thread::scope(|s| {
-                let mut cache = asb.cache();
-                let compiling = asb.compiling(&mut cache, 1);
-                // A page nothing is compiled from does not wait for the lock.
-                asb.code_changed(3);
-                let changed = s.spawn(|| asb.code_changed(page));
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                assert!(!changed.is_finished(), "page {page}: answered before the compile was over");
-                unsafe { cache.insert(block(0x1ff0, 0x2010)) };
-                drop(compiling);
-                drop(cache);
-            });
-            assert!(!asb.page_has_blocks(1) && !asb.page_has_blocks(2), "page {page}: and the block went");
-            assert_eq!(asb.invalidate_gen.load(Ordering::Relaxed), 1, "page {page}");
-            asb.collect_jetsam();
-            unsafe { Asbestos::free(a) };
-        }
+        let a = Asbestos::create(std::ptr::null_mut());
+        // SAFETY: just made, freed below.
+        let asb = unsafe { Asbestos::of(a) }.unwrap();
+        std::thread::scope(|s| {
+            let mut cache = asb.cache();
+            let compiling = asb.compiling(&mut cache, 1);
+            // A page nothing is compiled from does not wait for the lock.
+            asb.code_changed(2);
+            let changed = s.spawn(|| asb.code_changed(1));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!changed.is_finished(), "answered before the compile was over");
+            unsafe { cache.insert(block(0x1ff0, 0x1fff)) };
+            drop(compiling);
+            drop(cache);
+        });
+        assert!(!asb.page_has_blocks(1), "and the block went");
+        assert_eq!(asb.invalidate_gen.load(Ordering::Relaxed), 1);
+        asb.collect_jetsam();
+        unsafe { Asbestos::free(a) };
     }
 
     /// With nothing compiled or compiling, `IC IVAU` changes nothing: no thread

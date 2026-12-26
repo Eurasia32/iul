@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn an_isb_ends_the_block() {
         let ends = |insn: u32| {
-            let mut b = crate::Builder::start(0);
+            let mut b = crate::Builder::start(0, &crate::harness::EMPTY);
             decode(&mut b.decoder(), insn) == BLOCK_ENDS
         };
         assert!(ends(0xd503_3fdf), "isb");

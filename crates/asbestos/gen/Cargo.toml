@@ -15,9 +15,6 @@ emu-abi = { path = "../../emu/abi" }
 # The calling thread's guest pid, for a debug line. A hook, so that a layer-0
 # crate does not name a `kernel` one for it.
 util-currentpid = { path = "../../util/currentpid" }
-# The diagnostics globals, as a Rust call. They were an `extern "C"` block
-# here, which is a dependency edge cargo cannot see.
-asbestos-diag = { path = "../diag" }
 util-signpost = { path = "../../util/signpost" }
 util-logchan = { path = "../../util/logchan" }
 emu-tlb = { path = "../../emu/tlb" }

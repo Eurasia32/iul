@@ -13,19 +13,27 @@ use std::sync::atomic::{AtomicI32, Ordering};
 /// Where the handler reports: the write end of the parent's pipe.
 static REPORT: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" fn on_segv(_s: i32, info: *mut libc::siginfo_t, _c: *mut libc::c_void) {
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FaultInfo {
+    sig: i32,
+    code: i32,
+    addr: u64,
+}
+
+extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, _c: *mut libc::c_void) {
     // SAFETY: the kernel's siginfo for this signal; `write` and `_exit` are
     // async-signal-safe.
     unsafe {
-        let addr = (*info).si_addr() as u64;
-        libc::write(REPORT.load(Ordering::SeqCst), (&raw const addr).cast(), 8);
+        let report = FaultInfo { sig, code: (*info).si_code, addr: (*info).si_addr() as u64 };
+        libc::write(REPORT.load(Ordering::SeqCst), (&raw const report).cast(), std::mem::size_of::<FaultInfo>());
         libc::_exit(0);
     }
 }
 
-/// The `si_addr` a child reports after branching to `target`, or `None` if it
-/// did not fault.
-fn fault_address(target: u64) -> Option<u64> {
+/// The signal, `si_code`, and `si_addr` a child reports after branching to
+/// `target`, or `None` if it did not fault.
+fn fault_info(target: u64) -> Option<FaultInfo> {
     let mut pipe = [0; 2];
     // SAFETY: a two-element array.
     assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
@@ -47,13 +55,19 @@ fn fault_address(target: u64) -> Option<u64> {
     }
     // SAFETY: as above.
     unsafe { libc::close(pipe[1]) };
-    let mut v = [0u8; 8];
-    // SAFETY: eight writable bytes.
-    let n = unsafe { libc::read(pipe[0], v.as_mut_ptr().cast(), 8) };
+    let mut v = [0u8; std::mem::size_of::<FaultInfo>()];
+    // SAFETY: sized writable buffer.
+    let n = unsafe { libc::read(pipe[0], v.as_mut_ptr().cast(), v.len()) };
     let mut st = 0;
     // SAFETY: our child.
     unsafe { libc::waitpid(pid, &mut st, 0) };
-    (n == 8).then(|| u64::from_ne_bytes(v))
+    (n == v.len() as isize).then(|| unsafe { std::ptr::read_unaligned(v.as_ptr().cast::<FaultInfo>()) })
+}
+
+/// The `si_addr` a child reports after branching to `target`, or `None` if it
+/// did not fault.
+fn fault_address(target: u64) -> Option<u64> {
+    fault_info(target).map(|f| f.addr)
 }
 
 extern "C" fn returns_seven() -> u64 {
@@ -107,18 +121,27 @@ fn load_fault_address(addr: u64) -> Option<u64> {
     }
     // SAFETY: as above.
     unsafe { libc::close(pipe[1]) };
-    let mut v = [0u8; 8];
-    // SAFETY: eight writable bytes.
-    let n = unsafe { libc::read(pipe[0], v.as_mut_ptr().cast(), 8) };
+    let mut v = [0u8; std::mem::size_of::<FaultInfo>()];
+    // SAFETY: sized writable buffer.
+    let n = unsafe { libc::read(pipe[0], v.as_mut_ptr().cast(), v.len()) };
     let mut st = 0;
     // SAFETY: our child.
     unsafe { libc::waitpid(pid, &mut st, 0) };
-    (n == 8).then(|| u64::from_ne_bytes(v))
+    (n == v.len() as isize).then(|| unsafe { std::ptr::read_unaligned(v.as_ptr().cast::<FaultInfo>()).addr })
 }
 
 fn main() {
     let mut h = Harness::new();
     h.group("bad-pc");
+    // Two bytes into code that is there: the CPU has no instruction to run at one, and
+    // the interpreter read the four bytes across two of them.
+    let between = returns_seven as *const () as u64 + 2;
+    let got = fault_info(between);
+    check!(
+        h,
+        got == Some(FaultInfo { sig: libc::SIGBUS, code: libc::BUS_ADRALN, addr: between }),
+        "a pc between two instructions: {got:#x?}"
+    );
     let tagged = 0x0001_0000_0000_4000u64;
     let got = fault_address(tagged);
     check!(h, got == Some(tagged), "a non-canonical pc: si_addr {got:#x?}");

@@ -398,7 +398,13 @@ impl SpaceMut<'_> {
                 *reached = page;
 
                 let old = entry.flags();
-                let new = flags | (old & P_META);
+                let mut new = flags | (old & P_META);
+                // What was compiled from the page goes with the right to read it, or a
+                // branch to it runs on where Linux has a fault.
+                if new & ffi::P_NOACCESS != 0 {
+                    self.invalidate(at, old);
+                    new &= !ffi::P_CODE;
+                }
                 entry.set_flags(new);
                 // An mprotect that makes an anonymous page reachable charges for it and
                 // one that takes it away gives it back. Without this a page mapped
@@ -516,8 +522,14 @@ impl SpaceMut<'_> {
         }
         // `mapped` skips a whole absent subtree, which is what makes
         // `mlockall`'s sweep of the entire address space cheap.
-        for (_, entry) in self.space().mapped(start, pages) {
-            entry.set_flags((entry.flags() | set) & !clear);
+        for (at, entry) in self.space().mapped(start, pages) {
+            let old = entry.flags();
+            let mut new = (old | set) & !clear;
+            if set & ffi::P_GUARD != 0 {
+                self.invalidate(at, old);
+                new &= !ffi::P_CODE;
+            }
+            entry.set_flags(new);
         }
         // A guard changes what an access may do, so every cached translation
         // of these pages has to go.

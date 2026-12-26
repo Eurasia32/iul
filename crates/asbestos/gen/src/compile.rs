@@ -5,26 +5,24 @@
 //! belongs here and the two C ABI shims it needed — one to call it and one to
 //! free a block the caller threw away — are gone.
 //!
-//! # The block is bounded to a page
+//! # A block is of one page
 //!
-//! A block that spanned two pages would have to be invalidated when either
-//! changed, and the page index in `crates/asbestos/blockcache` records one. So
-//! the loop stops as soon as the *next* instruction could cross, which on a
-//! fixed-width instruction set is a page less one instruction's worth of slack.
+//! What a page says changes with the page: a store to it, or its being unmapped, throws
+//! away the blocks compiled from it, and `crates/asbestos/blockcache` finds them by it.
+//! A block that ran on into the next page belonged to both until 2026-12-26. It was on two
+//! lists, had two pages marked, and was compiled twice, for the second page is only known
+//! when it has been read. And reading it could map it, which takes the lock on the address
+//! space for writing, under the cache's lock that every other thread in there may be
+//! waiting for: a deadlock, for code next to a page that is reserved and not yet used.
+//!
+//! So the compiler has the page, and nothing but the page. The block goes on at the next
+//! one by an exit like any other's, which is chained like any other's.
 
 use crate::ffi;
 
-/// Compile the block starting at `ip`, or `None` if the allocation failed or nothing
-/// can be read there.
-///
-/// Which is not a block that faults: nothing would throw one away when something is
-/// mapped at `ip`.
-///
-/// # Safety
-/// `tlb` is this thread's, and the caller holds `asbestos->lock` — the W^X
-/// protocol in `crates/asbestos/dispatch` is what establishes that the page
-/// being read has not changed underneath.
-pub unsafe fn compile(ip: u64, tlb: *mut ffi::tlb) -> Option<*mut ffi::fiber_block> {
+/// Compile the block starting at `ip`, which is on `page`, or `None` if the allocation
+/// failed.
+pub fn compile(ip: u64, page: &ffi::CodePage) -> Option<std::ptr::NonNull<ffi::fiber_block>> {
     // Ends at whichever of this function's three exits is taken. It was a
     // `finish` closure called at each of them until 2026-09-06, which is the
     // hand-written half of what a guard does.
@@ -42,7 +40,7 @@ pub unsafe fn compile(ip: u64, tlb: *mut ffi::tlb) -> Option<*mut ffi::fiber_blo
         );
     }
 
-    let mut b = crate::Builder::start(ip);
+    let mut b = crate::Builder::start(ip, page);
 
     // A guest function with a host implementation compiles to one gadget that
     // runs it and resumes at the guest's link register. Lossless: no
@@ -53,37 +51,19 @@ pub unsafe fn compile(ip: u64, tlb: *mut ffi::tlb) -> Option<*mut ffi::fiber_blo
         // convention.
         if let Some(spec) = offloadprebuilt::native_offload_prebuilt_lookup(ip) {
             crate::block::gen_prebuilt_block(&mut b, spec);
-            return b.finish().map(std::ptr::NonNull::as_ptr);
+            return b.finish();
         }
     }
 
-    loop {
-        // SAFETY: the caller's contract.
-        if unsafe { crate::step::gen_step(&mut b, tlb) } == crate::BLOCK_ENDS {
-            if b.ip() == ip {
-                return None;
-            }
-            break;
-        }
-        // No block may span two pages: the invalidation index records one page
-        // per block. Stopping with an instruction's worth of slack left is what
-        // guarantees it. Nor may its code be longer than its header can say.
-        if b.ip() - ip >= ffi::PAGE_SIZE as u64 - 15 || b.code().len() > ffi::fiber_block::MAX_CODE - 256 {
-            b.decoder().exit();
+    while crate::step::gen_step(&mut b) != crate::BLOCK_ENDS {
+        // Nor may its code be longer than its header can say.
+        if b.code().len() > ffi::fiber_block::MAX_CODE - 256 {
+            let next = b.ip();
+            b.decoder().go_on(next);
             break;
         }
     }
-    debug_assert!(b.ip() - ip <= ffi::PAGE_SIZE as u64);
-    b.finish().map(std::ptr::NonNull::as_ptr)
-}
-
-/// Compile, as `crates/asbestos/dispatch`'s seqlock calls it: a null pointer
-/// rather than an `Option`, because the C protocol it implements had one.
-///
-/// # Safety
-/// As [`compile`].
-pub unsafe fn compile_raw(ip: u64, tlb: *mut ffi::tlb) -> *mut ffi::fiber_block {
-    unsafe { compile(ip, tlb) }.unwrap_or(std::ptr::null_mut())
+    b.finish()
 }
 
 /// Which guest instruction produced the code word at `offset` in the block that
@@ -117,12 +97,9 @@ pub unsafe fn compile_raw(ip: u64, tlb: *mut ffi::tlb) -> *mut ffi::fiber_block 
 /// begin *strictly before* `offset`, not the one whose range contains it: a
 /// memory gadget that is the last thing its instruction emits leaves the cursor
 /// exactly at the next instruction's first word.
-///
-/// # Safety
-/// `tlb` is this thread's, and the guest page holding the block is readable.
-pub unsafe fn guest_pc_at_offset(ip: u64, tlb: *mut ffi::tlb, offset: usize) -> Option<u64> {
+pub fn guest_pc_at_offset(ip: u64, page: &ffi::CodePage, offset: usize) -> Option<u64> {
     // A scratch decode: never finished, so no block is made.
-    let mut b = crate::Builder::start(ip);
+    let mut b = crate::Builder::start(ip, page);
 
     let mut found = None;
     loop {
@@ -130,14 +107,15 @@ pub unsafe fn guest_pc_at_offset(ip: u64, tlb: *mut ffi::tlb, offset: usize) -> 
             // Past it already, and every later instruction is further past.
             break;
         }
-        // SAFETY: the caller's contract.
-        let more = unsafe { crate::step::gen_step(&mut b, tlb) };
+        let more = crate::step::gen_step(&mut b);
         // `orig_ip` is this instruction's address, recorded by `Gen::begin`.
-        found = Some(b.orig_ip());
-        if more == crate::BLOCK_ENDS {
-            break;
+        // At a page boundary `gen_step` advances past the page before emitting
+        // the fallthrough exit; ignore that synthetic step so `found` stays on
+        // the last real instruction of this page.
+        if b.orig_ip() >> ffi::PAGE_BITS == ip >> ffi::PAGE_BITS {
+            found = Some(b.orig_ip());
         }
-        if b.ip() - ip >= ffi::PAGE_SIZE as u64 - 15 || b.code().len() >= ffi::fiber_block::MAX_CODE - 256 {
+        if more == crate::BLOCK_ENDS || b.code().len() > ffi::fiber_block::MAX_CODE - 256 {
             break;
         }
     }
@@ -147,7 +125,7 @@ pub unsafe fn guest_pc_at_offset(ip: u64, tlb: *mut ffi::tlb, offset: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::with_guest_memory;
+    use crate::harness::page;
 
     /// The map from a code offset back to the instruction that produced it.
     ///
@@ -161,60 +139,87 @@ mod tests {
         // add x0, x0, #1 / add x1, x1, #2 / add x2, x2, #3 / ret
         let words = [0x9100_0400u32, 0x9100_0821, 0x9100_0c42, 0xd65f_03c0];
         let last_insn = BASE + (words.len() as u64 - 1) * 4;
-        with_guest_memory(BASE, &words, || {
-            let at = |offset| unsafe { guest_pc_at_offset(BASE, std::ptr::null_mut(), offset) };
+        let page = page(BASE, &words);
+        let at = |offset| guest_pc_at_offset(BASE, &page, offset);
 
-            // Nothing has started at offset 0.
-            assert_eq!(at(0), None);
-            // The first word is the first instruction's gadget pointer, and the
-            // cursor is always at least one past it when a gadget faults.
-            assert_eq!(at(1), Some(BASE));
+        // Nothing has started at offset 0.
+        assert_eq!(at(0), None);
+        // The first word is the first instruction's gadget pointer, and the
+        // cursor is always at least one past it when a gadget faults.
+        assert_eq!(at(1), Some(BASE));
 
-            let mut previous = BASE;
-            let mut reached_each = vec![BASE];
-            for offset in 1..64usize {
-                let Some(pc) = at(offset) else {
-                    panic!("offset {offset} named no instruction");
-                };
-                assert!(
-                    pc >= previous,
-                    "offset {offset}: {pc:#x} after {previous:#x}"
-                );
-                assert!(
-                    (BASE..=last_insn).contains(&pc),
-                    "offset {offset}: {pc:#x} is outside the block"
-                );
-                if pc != previous {
-                    reached_each.push(pc);
-                }
-                previous = pc;
-            }
-            // Every instruction in the block is named by some offset — if the
-            // walk skipped one, a fault in it would be reported as its
-            // neighbour.
-            assert_eq!(
-                reached_each,
-                (0..words.len() as u64)
-                    .map(|i| BASE + i * 4)
-                    .collect::<Vec<_>>(),
-                "each instruction owns a range of offsets"
+        let mut previous = BASE;
+        let mut reached_each = vec![BASE];
+        for offset in 1..64usize {
+            let Some(pc) = at(offset) else {
+                panic!("offset {offset} named no instruction");
+            };
+            assert!(
+                pc >= previous,
+                "offset {offset}: {pc:#x} after {previous:#x}"
             );
-            // Past the end, the last instruction is the answer rather than
-            // nothing: an offset that large can only come from a corrupt
-            // cursor, and the caller bounds it against `block->used` anyway.
-            assert_eq!(at(1000), Some(last_insn));
-        });
+            assert!(
+                (BASE..=last_insn).contains(&pc),
+                "offset {offset}: {pc:#x} is outside the block"
+            );
+            if pc != previous {
+                reached_each.push(pc);
+            }
+            previous = pc;
+        }
+        // Every instruction in the block is named by some offset — if the
+        // walk skipped one, a fault in it would be reported as its
+        // neighbour.
+        assert_eq!(
+            reached_each,
+            (0..words.len() as u64)
+                .map(|i| BASE + i * 4)
+                .collect::<Vec<_>>(),
+            "each instruction owns a range of offsets"
+        );
+        // Past the end, the last instruction is the answer rather than
+        // nothing: an offset that large can only come from a corrupt
+        // cursor, and the caller bounds it against `block->used` anyway.
+        assert_eq!(at(1000), Some(last_insn));
     }
 
-    /// Without readable memory the decoder cannot get past the first
-    /// instruction, so every block is one long. Asserted because it is what the
-    /// *other* tests in this crate depend on — a stub that started returning
-    /// zeroes would make them fuse and decode `udf`.
+    /// The last instruction of a page is the last of its block, which goes on at the next
+    /// page by an exit that is chained like a branch's: it leaves by the word that
+    /// `set_exit` was told of, and not to the dispatch loop.
     #[test]
-    fn unreadable_guest_memory_ends_the_block_at_once() {
-        assert_eq!(
-            unsafe { guest_pc_at_offset(0x2000, std::ptr::null_mut(), 4) },
-            Some(0x2000)
-        );
+    fn a_block_ends_with_its_page() {
+        const NOP: u32 = 0xd503_201f;
+        let last = 0x1000 + ffi::PAGE_SIZE as u64 - 12;
+        let page = page(last, &[NOP, NOP, NOP]);
+        let block = compile(last, &page).expect("allocation").as_ptr();
+        // SAFETY: just made, and freed once, below.
+        unsafe {
+            assert_eq!((*block).end_addr(), 0x1fff);
+            let (word, unchained) = ffi::fiber_block::exit(block, 0).expect("an exit");
+            assert_eq!((*word, unchained), (0x2000 | ffi::fiber_block::UNCHAINED, 0x2000 | ffi::fiber_block::UNCHAINED));
+            assert!(ffi::fiber_block::exit(block, 1).is_none());
+            ffi::fiber_block::free(block);
+        }
+    }
+
+    /// Two instructions that are one gadget anywhere else are two where they are on two
+    /// pages: the second may change without the first.
+    #[test]
+    fn nothing_is_read_past_the_page() {
+        // movz x0, #1 / movk x0, #1, lsl #16
+        let words = [0xd280_0020, 0xf2a0_0020];
+        let length = |at: u64| {
+            let page = page(at, &words);
+            let block = compile(at, &page).expect("allocation").as_ptr();
+            // SAFETY: just made, and freed once.
+            unsafe {
+                let last = (*block).end_addr();
+                ffi::fiber_block::free(block);
+                last + 1 - at
+            }
+        };
+        assert_eq!(length(0x1ffc), 4);
+        // And the zeroes after them, which are an instruction that ends the block.
+        assert_eq!(length(0x1000), 12);
     }
 }

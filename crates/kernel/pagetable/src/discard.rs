@@ -177,7 +177,19 @@ impl Run<'_> {
         }
         // SAFETY: mapped pages of memory this crate mapped, under the lock that
         // keeps them so, and open to the host: `opened`, or raised just above.
-        unsafe { at.write_bytes(0, self.len) };
+        // Atomic 32-bit stores avoid a data race against concurrent block
+        // compilation reading the same page via `&CodePage` (`&[AtomicU32]`).
+        debug_assert!(self.len.is_multiple_of(std::mem::size_of::<std::sync::atomic::AtomicU32>()));
+        debug_assert!((at as usize).is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU32>()));
+        let words = unsafe {
+            std::slice::from_raw_parts(
+                at.cast::<std::sync::atomic::AtomicU32>(),
+                self.len / std::mem::size_of::<std::sync::atomic::AtomicU32>(),
+            )
+        };
+        for word in words {
+            word.store(0, Ordering::Relaxed);
+        }
         if let Some((offset, len)) = whole
             && give_back_to_host(self.data.host().cast::<u8>().wrapping_add(offset), len)
         {
@@ -270,6 +282,22 @@ fn unmark_read(held: &ReadHeld, page: u64, entry: &PtEntry) -> bool {
     had_code
 }
 
+/// [`zero`], beside threads that run and compile. One may have compiled a block from a
+/// page between the mark's going and the zeroes, and the guest has no `IC IVAU` to do
+/// for this, so what there is of each page goes once more when the zeroes are there --
+/// those that got them, if not all did.
+fn zero_while_read(held: &ReadHeld, pages: impl Iterator<Item = u64> + Clone) -> Result<(), Errno> {
+    let done = zero(
+        held.space(),
+        pages.clone(),
+        false,
+        |page, entry| unmark_read(held, page, entry),
+        || held.changed(),
+    );
+    pages.for_each(|page| held.code_changed(page));
+    done
+}
+
 /// `MADV_REMOVE` of shared anonymous memory: the pages of the object are
 /// zeroed, for everybody who maps it. Not given back to the host: the other
 /// processes go on storing to them, and no lock of this space stops that.
@@ -286,13 +314,7 @@ pub(crate) fn zero_shared(held: &ReadHeld, start: u64, pages: u64) -> Result<(),
         if some.is_empty() {
             return Ok(());
         }
-        zero(
-            held.space(),
-            some.iter().copied(),
-            false,
-            |page, entry| unmark_read(held, page, entry),
-            || held.changed(),
-        )?;
+        zero_while_read(held, some.iter().copied())?;
     }
 }
 
@@ -318,14 +340,7 @@ pub(crate) fn chunk(held: &mut ReadHeld, start: u64, pages: u64) -> Result<Optio
         held.upgraded(|space| space.discard(start, pages))?;
     } else {
         // Decided under the lock that is still held.
-        let pages = those(&decided, Need::Zero);
-        zero(
-            held.space(),
-            pages,
-            false,
-            |page, entry| unmark_read(held, page, entry),
-            || held.changed(),
-        )?;
+        zero_while_read(held, those(&decided, Need::Zero))?;
     }
     Ok((start + pages < end).then_some(start + pages))
 }

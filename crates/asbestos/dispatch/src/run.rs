@@ -6,65 +6,6 @@ fn page_of(addr: u64) -> ffi::page_t {
     addr >> PAGE_BITS
 }
 
-/// The address space, as the W^X protocol sees it: a page can be marked as
-/// holding code, the mark can be checked, and `changes` is the sequence.
-struct Pages(*mut ffi::mmu);
-
-impl compile::CodePages for Pages {
-    fn mark(&self, page: ffi::page_t) -> c_int {
-        unsafe { pagetable::mmu_mark_code_page(self.0, page) }
-    }
-    fn intact(&self, page: ffi::page_t) -> bool {
-        unsafe { pagetable::mmu_code_page_intact(self.0, page) }
-    }
-    fn generation(&self) -> u64 {
-        unsafe { (*self.0).changes.load(Ordering::Acquire) }
-    }
-}
-
-/// A compiled block, as the protocol sees it: the page its last instruction is
-/// on, which is what decides whether a second page needs covering.
-struct Fresh(std::ptr::NonNull<Block>);
-
-impl compile::Compiled for Fresh {
-    fn end_page(&self) -> ffi::page_t {
-        page_of(unsafe { (*self.0.as_ptr()).end_addr() })
-    }
-}
-
-/// Compile the block at `ip` under the W^X seqlock. See [`compile`].
-///
-/// `_cache` is the proof the cache lock is held, which freeing a discarded
-/// block's chain links asks for.
-///
-/// # Safety
-/// `tlb` is live.
-unsafe fn compile_protected(
-    asbestos: &Asbestos,
-    _cache: &mut asbestos_blockcache::Cache,
-    ip: u64,
-    tlb: *mut Tlb,
-) -> *mut Block {
-    let pages = Pages(asbestos.mmu);
-    let counters = compile::Counters {
-        marks: &ST_WX_MARKS,
-        retries: &ST_WX_RETRIES,
-        giveups: &ST_WX_GIVEUPS,
-    };
-    let block = compile::compile_protected(
-        &pages,
-        page_of(ip),
-        &counters,
-        || {
-            let b = unsafe { asbestos_gen::compile::compile_raw(ip, tlb) };
-            std::ptr::NonNull::new(b).map(Fresh)
-        },
-        // SAFETY: a block no index ever held, under the cache lock.
-        |b| unsafe { asbestos_blockcache::chain::free_orphan(b.0.as_ptr()) },
-    );
-    block.map_or(std::ptr::null_mut(), |b| b.0.as_ptr())
-}
-
 /// The two block counts that end a quantum, and why there are two.
 ///
 /// With nobody waiting for the address space, letting go costs a lock release
@@ -326,10 +267,14 @@ impl<'a> Run<'a> {
         unsafe { quantum_over((*self.cpu).mmu, self.cycle(), since) }
     }
 
-    /// Whether there is an instruction to read at `ip`.
-    fn fetchable(&self, ip: u64) -> bool {
+    /// The page of instructions `ip` is on, if the guest may read it.
+    ///
+    /// # Safety
+    /// `emu_tlb::access::Tlb::code_page`'s: nothing maps a page while the answer is used.
+    unsafe fn code_page(&self, ip: u64) -> Option<&'a ffi::CodePage> {
         // SAFETY: this thread's TLB, and it is in the address space: `new`'s contract.
-        unsafe { emu_tlb::access::Tlb::new(self.tlb) }.read_array::<4>(ip).is_some()
+        // The rest is the caller's.
+        unsafe { emu_tlb::access::Tlb::new(self.tlb).code_page(ip) }
     }
 
     /// The fault of a pc nothing can be compiled from, recorded in the frame for
@@ -461,22 +406,39 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     // Before the lock, because a page that is only promised is mapped here: that
     // takes the address space's lock for writing, which waits for every other thread
     // in it, and one of those may be waiting for this one.
-    if !run.fetchable(ip) {
-        return std::ptr::null_mut();
-    }
-
+    //
     // One release however many ways out: the compile failure below used to
     // write its own, four lines from the other.
-    let mut cache = run.asbestos.cache();
+    // SAFETY: the address space this thread is in; what follows reads the page and maps
+    // none.
+    let found = unsafe {
+        let mmu = run.asbestos.mmu;
+        let changes = &(*mmu).changes;
+        let page_num = page_of(ip);
+        still_there(
+            changes,
+            || run.code_page(ip),
+            || run.asbestos.cache(),
+            |page| pagetable::mmu_code_page_matches(mmu, page_num, (*page as *const ffi::CodePage).cast()),
+        )
+    };
+    let Some((page, mut cache)) = found else {
+        return std::ptr::null_mut();
+    };
     let mut block = if fresh { std::ptr::null_mut() } else { cache.lookup(ip) };
     if block.is_null() {
         // Until the block is in the index, or there is not going to be one.
         let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
-        // SAFETY: the TLB is this thread's (`Run::new`).
-        block = unsafe { compile_protected(run.asbestos, &mut cache, ip, run.tlb) };
-        if block.is_null() {
-            return std::ptr::null_mut();
+        // Marked before it is read, so that what is stored to it from now on is seen: see
+        // `asbestos_blockcache`. It is mapped, or there would not have been a page.
+        // SAFETY: the address space this thread is in, whose lock it holds for the quantum.
+        if unsafe { pagetable::mmu_mark_code_page(run.asbestos.mmu, page_of(ip)) } > 0 {
+            ST_WX_MARKS.fetch_add(1, Ordering::Relaxed);
         }
+        let Some(fresh) = asbestos_gen::compile::compile(ip, page) else {
+            return std::ptr::null_mut();
+        };
+        block = fresh.as_ptr();
         // SAFETY: just compiled, owned by nothing else.
         unsafe { cache.insert(block) };
         run.count(&ST_BLOCK_COMPILE);
@@ -485,6 +447,40 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
         run.set_cached(ip, block);
     }
     block
+}
+
+/// What `look` finds, once `lock` has been waited for: looked for again if the address
+/// space has changed meanwhile, and always verified by `still_valid` under the held lock.
+/// `None` if there is nothing or the page did not stay valid.
+///
+/// The thread's lock on the address space keeps the page mapped, and does not keep a file
+/// as long as it was. One that is cut short while this thread waits says so by the
+/// generation or by `still_valid`, and a page past its end cannot be read: the host raises
+/// `SIGBUS`, which ends the emulator outside of a gadget.
+///
+/// Not for ever: other threads that compile from pages that can be written move the
+/// generation each time, so after the retry budget is spent we accept `there` only if
+/// `still_valid` confirms it is still safe to read.
+fn still_there<T, G>(
+    changes: &AtomicU64,
+    mut look: impl FnMut() -> Option<T>,
+    mut lock: impl FnMut() -> G,
+    mut still_valid: impl FnMut(&T) -> bool,
+) -> Option<(T, G)> {
+    let mut tries = 16;
+    loop {
+        let before = changes.load(Ordering::Acquire);
+        let there = look()?;
+        let held = lock();
+        tries -= 1;
+        let unchanged = changes.load(Ordering::Acquire) == before;
+        if (unchanged || tries == 0) && still_valid(&there) {
+            return Some((there, held));
+        }
+        if tries == 0 {
+            return None;
+        }
+    }
 }
 
 /// Patch the previous block's exit to jump straight into this one.
@@ -764,6 +760,41 @@ mod tests {
             emu_tlb::tlb_free(tlb);
             Asbestos::free(jit);
         }
+    }
+
+    /// What the lock was waited for is looked at again if anything has changed since, with
+    /// the lock let go: looking may map a page, which waits for threads that wait for it.
+    #[test]
+    fn a_page_is_looked_at_again_after_a_change() {
+        use std::cell::Cell;
+        struct Held<'a>(&'a Cell<bool>);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        // How often it is looked at, when the first `moves` waits see a change.
+        let looks = |moves: u32| {
+            let (changes, held, looked) = (AtomicU64::new(1), Cell::new(false), Cell::new(0));
+            let look = || {
+                assert!(!held.get(), "looked at under the lock");
+                looked.set(looked.get() + 1);
+                Some(looked.get())
+            };
+            let lock = || {
+                changes.fetch_add((looked.get() <= moves) as u64, Ordering::Relaxed);
+                held.set(true);
+                Held(&held)
+            };
+            let (found, guard) = still_there(&changes, look, lock, |_| true).unwrap();
+            assert!(held.get() && found == looked.get(), "the last look is the one that counts");
+            drop(guard);
+            looked.get()
+        };
+        assert_eq!((looks(0), looks(1), looks(3)), (1, 2, 4));
+        assert_eq!(looks(u32::MAX), 16, "and not for ever");
+        assert!(still_there(&AtomicU64::new(1), || None::<()>, || unreachable!("nothing to wait for") as (), |_| true).is_none());
+        assert!(still_there(&AtomicU64::new(1), || Some(()), || (), |_| false).is_none());
     }
 
     /// Another thread's `mmap` moves the address space's generation. What this

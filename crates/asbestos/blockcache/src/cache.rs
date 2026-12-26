@@ -19,6 +19,14 @@ pub(crate) fn bucket(page: u64) -> usize {
     (page as usize) % PAGE_BUCKETS
 }
 
+/// The bits of an unchained exit that are the guest pc: the low 56, keeping
+/// bits 55:48 intact so an unmapped high-bit target faults at its real address
+/// (matching `control.S`'s `0x00ffffffffffffff` mask in `unchained`). Bit 63 is
+/// [`Block::UNCHAINED`], which says that the word is an address. Chaining puts
+/// a pointer to the code of the block there instead, so the last gadget jumps
+/// straight to it.
+const EXIT_PC_MASK: u64 = (1 << 56) - 1;
+
 /// No node, and no element of a list.
 const NONE: u32 = u32::MAX;
 
@@ -62,15 +70,14 @@ struct Node {
     /// The first element of the list of exits that jump straight into it. An
     /// element is `node * 2 + exit`.
     preds: u32,
-    /// Its place in the list of each of its pages. An element is
-    /// `node * 2 + which page`.
-    pages: [Link; 2],
+    /// Its place in the list of its page. An element is the node.
+    page: Link,
     exits: [Exit; 2],
 }
 
-const _: () = assert!(size_of::<Node>() == 56, "56 bytes a block, for every block there is");
+const _: () = assert!(size_of::<Node>() == 48, "48 bytes a block, for every block there is");
 
-/// Which node an element is of, and which of its two.
+/// Which node an exit is of, and which of its two.
 fn element(e: u32) -> (usize, usize) {
     ((e >> 1) as usize, (e & 1) as usize)
 }
@@ -103,8 +110,7 @@ impl Held {
 ///
 /// # The page lists are the owner and `by_addr` is a lookup
 ///
-/// Every live block is in the list of each of the one or two pages it touches;
-/// `by_addr` says which block a *dispatch* should run for an address, and there
+/// Every live block is in the list of the page it was compiled from; `by_addr` says which block a *dispatch* should run for an address, and there
 /// can be a block it no longer finds. `IUL_NO_BLOCK_CACHE=2` compiles a fresh
 /// block on every dispatch, so the previous one is behind the newest in its
 /// chain while a thread may still be executing it, and an invalidation finds it
@@ -212,12 +218,8 @@ impl Cache {
 
     /// The nodes on the list of page bucket `b`.
     fn on_page(&self, b: usize) -> impl Iterator<Item = usize> + '_ {
-        let some = |e: u32| (e != NONE).then_some(e);
-        std::iter::successors(some(self.by_page[b]), move |&e| {
-            let (node, which) = element(e);
-            some(self.nodes[node].pages[which].next)
-        })
-        .map(|e| element(e).0)
+        let some = |n: u32| (n != NONE).then_some(n as usize);
+        std::iter::successors(some(self.by_page[b]), move |&n| some(self.nodes[n].page.next))
     }
 
     /// The exits that jump straight into the block of `node`, as elements.
@@ -283,46 +285,34 @@ impl Cache {
         }
     }
 
-    /// The page buckets a block is on the lists of: one, or two when it spans a
-    /// boundary -- but one when both pages fall in the same, since a walk of it
-    /// finds the block by either.
-    fn buckets(&self, b: Held) -> (usize, Option<usize>) {
-        let (first, second) = self.pages(b);
-        (bucket(first), second.map(bucket).filter(|&s| s != bucket(first)))
+    /// The page a block was compiled from.
+    fn page(&self, b: Held) -> u64 {
+        page_of(self.header(b).addr)
     }
 
-    /// The pages a block touches: one, or two when it spans a boundary.
-    fn pages(&self, b: Held) -> (u64, Option<u64>) {
-        let header = self.header(b);
-        let (a, e) = (page_of(header.addr), page_of(header.end_addr()));
-        (a, (a != e).then_some(e))
-    }
-
-    /// Put a block on the list of bucket `b`, by its `which`th page.
-    fn push_page(&mut self, b: usize, node: usize, which: usize) {
-        let e = (node * 2 + which) as u32;
-        let next = std::mem::replace(&mut self.by_page[b], e);
+    /// Put a block on the list of its page's bucket.
+    fn push_page(&mut self, node: usize) {
+        let b = bucket(self.page(self.block(node)));
+        let next = std::mem::replace(&mut self.by_page[b], node as u32);
         if next != NONE {
-            let (n, w) = element(next);
-            self.nodes[n].pages[w].prev = e;
+            self.nodes[next as usize].page.prev = node as u32;
         }
-        self.nodes[node].pages[which] = Link { prev: NONE, next };
-        self.occupied[b].store(true, Ordering::Relaxed);
+        self.nodes[node].page = Link { prev: NONE, next };
+        self.occupied[b].store(true, Ordering::Release);
     }
 
-    /// Take a block off the list of bucket `b`.
-    fn unlink_page(&mut self, b: usize, node: usize, which: usize) {
-        let Link { prev, next } = std::mem::replace(&mut self.nodes[node].pages[which], UNLINKED);
+    /// Take a block off that list.
+    fn unlink_page(&mut self, node: usize) {
+        let Link { prev, next } = std::mem::replace(&mut self.nodes[node].page, UNLINKED);
         if next != NONE {
-            let (n, w) = element(next);
-            self.nodes[n].pages[w].prev = prev;
+            self.nodes[next as usize].page.prev = prev;
         }
         if prev != NONE {
-            let (n, w) = element(prev);
-            self.nodes[n].pages[w].next = next;
+            self.nodes[prev as usize].page.next = next;
         } else {
+            let b = bucket(self.page(self.block(node)));
             self.by_page[b] = next;
-            self.occupied[b].store(next != NONE, Ordering::Relaxed);
+            self.occupied[b].store(next != NONE, Ordering::Release);
         }
     }
 
@@ -360,7 +350,7 @@ impl Cache {
     pub unsafe fn insert(&mut self, block: *mut Block) -> Held {
         let block = Held(NonNull::new(block).expect("a compiled block is not null"));
         self.mem_used += self.header(block).used();
-        let new = Node { block: Some(block), next: NONE, preds: NONE, pages: [UNLINKED; 2], exits: [UNCHAINED; 2] };
+        let new = Node { block: Some(block), next: NONE, preds: NONE, page: UNLINKED, exits: [UNCHAINED; 2] };
         let node = if self.free == NONE {
             self.nodes.push(new);
             self.nodes.len() - 1
@@ -373,11 +363,8 @@ impl Cache {
         assert!(node < (NONE / 2) as usize, "block cache node index overflow");
         // SAFETY: the caller's contract; nothing else has the block yet.
         unsafe { (*block.as_ptr()).node = node as u32 };
-        let (first, second) = self.buckets(block);
-        self.push_page(first, node, 0);
-        if let Some(second) = second {
-            self.push_page(second, node, 1);
-        }
+        debug_assert_eq!(page_of(self.header(block).end_addr()), self.page(block), "a block is of one page");
+        self.push_page(node);
         // Last writer wins: prepended, so a lookup finds the newest, and the
         // block it displaces stays on its page's list for an invalidation to
         // find.
@@ -392,11 +379,7 @@ impl Cache {
         let node = self.node_of(block) as usize;
         self.mem_used = self.mem_used.saturating_sub(self.header(block).used());
         self.unlink_addr(node);
-        let (first, second) = self.buckets(block);
-        self.unlink_page(first, node, 0);
-        if let Some(second) = second {
-            self.unlink_page(second, node, 1);
-        }
+        self.unlink_page(node);
         self.count -= 1;
         self.nodes[node].block = None;
         self.nodes[node].next = std::mem::replace(&mut self.free, node as u32);
@@ -418,7 +401,7 @@ impl Cache {
         self.jetsam.push(block);
     }
 
-    /// Does a block touch this page? With the lock held; [`Asbestos`] answers
+    /// Is there a block of this page? With the lock held; [`Asbestos`] answers
     /// the same question without it.
     pub fn page_has_blocks(&self, page: u64) -> bool {
         // The bucket is shared with every page congruent to this one mod 1024,
@@ -429,38 +412,17 @@ impl Cache {
         self.by_page[bucket(page)] != NONE
     }
 
-    /// Every block that touches a page in `start .. end`.
+    /// Every block of a page in `start .. end`.
     pub(crate) fn blocks_in(&self, start: u64, end: u64) -> Vec<Held> {
         // Over the buckets the range can reach, filtering by the block's own
-        // pages -- a bucket holds blocks from every page congruent to it. A
-        // range wider than the table reaches all of them.
-        let wide = end.saturating_sub(start) as usize >= PAGE_BUCKETS;
-        let mut found: Vec<Held> = Vec::new();
-        let visit = |b: usize, out: &mut Vec<Held>| {
-            for block in self.on_page(b).map(|n| self.block(n)) {
-                let (first, second) = self.pages(block);
-                let hit = (first >= start && first < end)
-                    || second.is_some_and(|p| p >= start && p < end);
-                if hit {
-                    out.push(block);
-                }
-            }
-        };
-        if wide {
-            for b in 0..PAGE_BUCKETS {
-                visit(b, &mut found);
-            }
-        } else {
-            for page in start..end {
-                visit(bucket(page), &mut found);
-            }
-        }
-        // A block spanning two pages of the range can be seen twice, and
-        // retiring it twice would put it on the jetsam list twice and free it
-        // twice.
-        found.sort_unstable();
-        found.dedup();
-        found
+        // page -- a bucket holds blocks from every page congruent to it. A
+        // range wider than the table reaches all of them, and each once.
+        (start..end)
+            .take(PAGE_BUCKETS)
+            .flat_map(|page| self.on_page(bucket(page)))
+            .map(|n| self.block(n))
+            .filter(|&b| (start..end).contains(&self.page(b)))
+            .collect()
     }
 
     /// Free everything on the jetsam list. The caller has established that no
@@ -512,7 +474,7 @@ impl Cache {
                 let cur = slot.load(Ordering::Relaxed);
                 if (cur & Block::UNCHAINED) == 0
                     || cur != unchained
-                    || cur & chain::FAKE_IP_PC_MASK != (*to).addr
+                    || cur & EXIT_PC_MASK != (*to).addr
                 {
                     continue;
                 }
@@ -634,8 +596,9 @@ mod table_tests {
             if next() % 3 != 0 {
                 // Few pages, some a table apart, so that buckets are shared.
                 let page = next() % 12 + [0, 1024][next() as usize % 2];
-                let addr = (page << 12) + (next() % 1024) * 4;
-                let b = unsafe { c.insert(block(addr, addr + (next() % 32) * 4 + 3)) };
+                let at = next() % 1024;
+                let addr = (page << 12) + at * 4;
+                let b = unsafe { c.insert(block(addr, addr + (next() % 32).min(1023 - at) * 4 + 3)) };
                 there.entry(addr).or_default().push(b);
             } else {
                 let page = next() % 12;
@@ -652,7 +615,9 @@ mod table_tests {
             }
             let mut all: Vec<Held> = there.values().flatten().copied().collect();
             all.sort_unstable();
-            assert_eq!(c.blocks_in(0, 1 << 36), all);
+            let mut found = c.blocks_in(0, 1 << 36);
+            found.sort_unstable();
+            assert_eq!(found, all);
             assert_eq!(c.size().0, all.len());
             for (&addr, blocks) in &there {
                 assert_eq!(NonNull::new(c.lookup(addr)).map(Held), blocks.last().copied(), "{addr:#x}: the newest");
@@ -709,7 +674,7 @@ mod table_tests {
         let b = block(0x2000, 0x2003);
         let b_code = unsafe { (*b).code.as_ptr() as usize as u64 };
         // Collide c_blk's guest addr with b's host code address.
-        let c_blk = block(b_code & chain::FAKE_IP_PC_MASK, (b_code & chain::FAKE_IP_PC_MASK) + 3);
+        let c_blk = block(b_code & EXIT_PC_MASK, (b_code & EXIT_PC_MASK) + 3);
         unsafe {
             let slot = Block::code(a).add(1);
             *slot = FAKE | 0x2000;

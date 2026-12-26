@@ -158,14 +158,12 @@ mod tests {
     /// What `insns` compile to: the gadget the block ends in and its operands, or
     /// `None` if the first is a gadget of its own.
     fn fused(insns: &[u32]) -> Option<(u64, Vec<u64>)> {
-        crate::harness::with_guest_memory(0x1000, insns, || {
-            let mut b = crate::Builder::start(0x1000);
-            // SAFETY: the harness's memory, which needs no TLB.
-            let ended = unsafe { crate::step::gen_step(&mut b, std::ptr::null_mut()) } == crate::BLOCK_ENDS;
-            ended.then(|| {
-                assert_eq!(b.ip(), 0x1000 + 4 * insns.len() as u64, "all of them, and no more");
-                (b.code()[0], b.code()[1..b.code().len() - 2].to_vec())
-            })
+        let page = crate::harness::page(0x1000, insns);
+        let mut b = crate::Builder::start(0x1000, &page);
+        let ended = crate::step::gen_step(&mut b) == crate::BLOCK_ENDS;
+        ended.then(|| {
+            assert_eq!(b.ip(), 0x1000 + 4 * insns.len() as u64, "all of them, and no more");
+            (b.code()[0], b.code()[1..b.code().len() - 2].to_vec())
         })
     }
 

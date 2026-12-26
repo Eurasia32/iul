@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn a_select_reads_zero_for_register_31() {
         let words = |insn: u32| {
-            let mut b = crate::Builder::start(0);
+            let mut b = crate::Builder::start(0, &crate::harness::EMPTY);
             cond_select(&mut b.decoder(), insn);
             b.code().to_vec()
         };

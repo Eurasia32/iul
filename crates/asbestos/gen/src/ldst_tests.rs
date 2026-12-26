@@ -60,8 +60,8 @@ fn the_structure_opcodes_separate_count_from_interleaving() {
 }
 
 /// The words `insn` compiles to.
-fn words(f: fn(&mut crate::Gen<'_>, u32) -> std::ffi::c_int, insn: u32) -> Vec<u64> {
-    let mut b = crate::Builder::start(0);
+fn words(f: fn(&mut crate::Gen<'_, '_>, u32) -> std::ffi::c_int, insn: u32) -> Vec<u64> {
+    let mut b = crate::Builder::start(0, &crate::harness::EMPTY);
     f(&mut b.decoder(), insn);
     b.code().to_vec()
 }
@@ -109,23 +109,20 @@ fn register_31_is_told_apart_by_what_it_is_for() {
 /// Which gadgets of a run of instructions are entered after the load of their first
 /// source, which is so where `_value` is that source: see `Gen::start`.
 fn entered(insns: &[u32]) -> Vec<bool> {
-    crate::harness::with_guest_memory(0x1000, insns, || {
-        let mut b = crate::Builder::start(0x1000);
-        // SAFETY: the harness's memory, which needs no TLB.
-        let step = |b: &mut crate::Builder| unsafe { crate::step::gen_step(b, std::ptr::null_mut()) };
-        insns
-            .iter()
-            .map(|_| {
-                let mut alone = crate::Builder::start(b.ip());
-                step(&mut alone);
-                let at = b.code().len();
-                step(&mut b);
-                let (entry, gadget) = (b.code()[at], alone.code()[0]);
-                assert!(entry == gadget || entry == gadget + crate::INSTRUCTION, "the same gadget");
-                entry != gadget
-            })
-            .collect()
-    })
+    let page = crate::harness::page(0x1000, insns);
+    let mut b = crate::Builder::start(0x1000, &page);
+    insns
+        .iter()
+        .map(|_| {
+            let mut alone = crate::Builder::start(b.ip(), &page);
+            crate::step::gen_step(&mut alone);
+            let at = b.code().len();
+            crate::step::gen_step(&mut b);
+            let (entry, gadget) = (b.code()[at], alone.code()[0]);
+            assert!(entry == gadget || entry == gadget + crate::INSTRUCTION, "the same gadget");
+            entry != gadget
+        })
+        .collect()
 }
 
 /// The value one instruction makes is given to the next, and only that, and only if
