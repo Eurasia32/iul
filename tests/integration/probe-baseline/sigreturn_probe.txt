@@ -1,0 +1,32 @@
+## a handler that changes its frame, and returns
+nothing but the FPSIMD record                  -> it goes on
+no record                                      -> SIGSEGV, SEGV_ACCERR, at sp
+an ESR record                                  -> it goes on
+a record nobody knows                          -> SIGSEGV, SEGV_ACCERR, at sp
+a record of no bytes                           -> SIGSEGV, SEGV_ACCERR, at sp
+a record of four bytes                         -> SIGSEGV, SEGV_ACCERR, at sp
+a record of eight bytes                        -> SIGSEGV, SEGV_ACCERR, at sp
+a record that goes past the end                -> SIGSEGV, SEGV_ACCERR, at sp
+a record of nearly four gigabytes              -> SIGSEGV, SEGV_ACCERR, at sp
+an end that has a size                         -> SIGSEGV, SEGV_ACCERR, at sp
+no end                                         -> SIGSEGV, SEGV_ACCERR, at sp
+an FPSIMD record of 16 bytes                   -> SIGSEGV, SEGV_ACCERR, at sp
+an FPSIMD record that is 16 bytes too long     -> SIGSEGV, SEGV_ACCERR, at sp
+two FPSIMD records                             -> SIGSEGV, SEGV_ACCERR, at sp
+the FPSIMD record second                       -> it goes on
+an EXTRA record that points nowhere            -> SIGSEGV, SEGV_ACCERR, at sp
+pstate: EL1                                    -> SIGSEGV, SEGV_ACCERR, at sp
+pstate: AArch32                                -> SIGSEGV, SEGV_ACCERR, at sp
+pstate: interrupts masked                      -> SIGSEGV, SEGV_ACCERR, at sp
+pstate: a bit that means nothing               -> it goes on
+pc between two instructions                    -> SIGBUS, BUS_ADRALN, at pc
+pc above the address space                     -> SIGSEGV, SEGV_MAPERR, at pc
+## a program that calls it
+on a frame of its own                          -> it goes there
+on one that ends with its mapping              -> it goes there
+on one whose end is behind its mapping         -> SIGSEGV, SEGV_ACCERR, at somewhere else
+on zeroes                                      -> SIGSEGV, SEGV_ACCERR, at 0
+on zeroes, sp eight bytes off                  -> SIGSEGV, SEGV_ACCERR, at sp
+on a page that cannot be read                  -> SIGSEGV, SEGV_ACCERR, at 0
+on nothing                                     -> SIGSEGV, SEGV_ACCERR, at 0
+on a frame of which half is there              -> SIGSEGV, SEGV_ACCERR, at 0
