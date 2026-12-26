@@ -311,6 +311,28 @@ fn untouched(h: &mut Harness) {
     }
 }
 
+/// A stack grows into what is free below it, and not into another mapping.
+fn below_the_stack(h: &mut Harness) {
+    h.group("a-reservation-below-the-stack");
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let line = maps.lines().find(|l| l.ends_with("[stack]")).expect("a [stack] line in /proc/self/maps");
+    let bottom = usize::from_str_radix(line.split_once('-').unwrap().0, 16).unwrap();
+    // Within RLIMIT_STACK of the top, and behind the gap Linux keeps.
+    let len = 132 * MB;
+    let at = bottom - 2 * MB - len;
+    let got = map(at, len, libc::PROT_NONE, ANON | libc::MAP_FIXED_NOREPLACE);
+    check!(h, got == at, "placed at {got:#x}, asked for {at:#x}");
+    let last = at + len - PAGE;
+    let sig = ends(|| {
+        load(last);
+    });
+    check!(h, sig == libc::SIGSEGV, "a load from the last page of it ends with signal {sig}");
+    check!(h, protect(last, PAGE, libc::PROT_READ) == 0 && load(last) == 0, "and is answered once it may be read");
+    let sig = ends(|| store(last, 1));
+    check!(h, sig == libc::SIGSEGV, "a store with signal {sig}");
+    unmap(at, len);
+}
+
 /// `/proc/self/maps` says where nothing is mapped, also between two mappings alike.
 fn holes(h: &mut Harness) {
     h.group("a-hole-is-not-listed");
@@ -379,6 +401,7 @@ fn main() {
     sharing(&mut h);
     untouched(&mut h);
     holes(&mut h);
+    below_the_stack(&mut h);
     execute_only(&mut h);
     vdso(&mut h);
     std::process::exit(h.finish());

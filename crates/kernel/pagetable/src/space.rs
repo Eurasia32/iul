@@ -101,15 +101,9 @@ impl<'a> Space<'a> {
         page.min(end)
     }
 
-    /// The first mapped page above `page`, or `None`.
-    pub(crate) fn next_mapped(self, page: u64) -> Option<u64> {
-        let mem_pages = ffi::MEM_PAGES;
-        let mut p = page;
-        self.next_page(&mut p);
-        while p < mem_pages && self.pt(p).is_none() {
-            self.next_page(&mut p);
-        }
-        (p < mem_pages).then_some(p)
+    /// What is mapped or reserved next above `page`: where it starts, and its flags.
+    pub(crate) fn above(self, page: u64) -> Option<(u64, u32)> {
+        self.extents(page + 1, ffi::MEM_PAGES).next().map(|x| (x.start, x.flags))
     }
 
     /// The reservation `page` is in, as a copy.

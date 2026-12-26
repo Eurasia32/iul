@@ -105,7 +105,10 @@ fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
 /// Is a fault at `page` the stack growing down, and is it within `RLIMIT_STACK`?
 ///
 /// Answers the first already-mapped page above it, which is where the growth
-/// stops.
+/// stops. Only if that is the stack's: what is reserved below the stack is a mapping of
+/// its own, and Linux grows no stack through one. Reserved ranges were passed over until
+/// 2026-12-26, so a load from a `PROT_NONE` one a little below the stack was answered with
+/// a page.
 ///
 /// The limit gets 128 KB of slack, because userspace derives its own stack
 /// bound as `SP_at_entry - RLIMIT_STACK` while this counts from the stack VMA's
@@ -118,12 +121,8 @@ fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
 ///
 /// Called on a guest thread -- `rlimit` reads `current`.
 fn growsdown_to(space: Space<'_>, page: u64) -> Option<u64> {
-    let above = space.next_mapped(page)?;
-    let above_flags = space
-        .pt(above)
-        .expect("next_mapped answers a mapped page")
-        .flags();
-    if above_flags & ffi::P_GROWSDOWN == 0 {
+    let (above, flags) = space.above(page)?;
+    if flags & ffi::P_GROWSDOWN == 0 {
         return None;
     }
     const SLACK: u64 = 131072;
@@ -168,8 +167,9 @@ const MAX_GROW: u64 = 256;
 /// As [`growsdown_to`], on a guest thread.
 fn resolve_absent(held: &mut ReadHeld, page: u64) -> bool {
     // Under the read lock: decide what kind of absence this is.
-    let grow_to = growsdown_to(held.space(), page);
-    if grow_to.is_none() && held.space().find_reservation(page).is_none() {
+    let reserved = held.space().find_reservation(page).is_some();
+    let grow_to = if reserved { None } else { growsdown_to(held.space(), page) };
+    if grow_to.is_none() && !reserved {
         return false; // not the guest's page, and never was
     }
 
@@ -182,9 +182,10 @@ fn resolve_absent(held: &mut ReadHeld, page: u64) -> bool {
         // Another thread may have mapped it while the lock was down. A
         // host refusal leaves the page absent, which the caller's lookup
         // then reports.
-        if space.space().pt(page).is_none() {
+        let now = space.space();
+        if now.pt(page).is_none() && now.find_reservation(page).is_none() {
             // Up to what is there now, which may be more than there was.
-            let above = space.space().next_mapped(page).map_or(above, |now| now.min(above));
+            let above = now.above(page).map_or(above, |(start, _)| start.min(above));
             let end = above.min(page + MAX_GROW);
             let count = end - page;
             // `P_READ` too, and the *same* flags the initial stack page
