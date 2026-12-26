@@ -11,7 +11,8 @@ use iul as _;
 
 use std::sync::Arc;
 
-use mmapcalls::{mm, sys_madvise, sys_mmap64, sys_mprotect, sys_munmap};
+use mmapcalls::{mm, sys_madvise, sys_mmap64, sys_mprotect, sys_mremap, sys_munmap};
+use pagetable::memlock::{Held, ReadGuard};
 use taskview::ffi;
 
 const PAGE: u64 = 4096;
@@ -26,6 +27,7 @@ const LAZY: u32 = ffi::MMAP_NORESERVE;
 const DONTNEED: u32 = 4;
 const DONTNEED_LOCKED: u32 = 24;
 const REMOVE: u32 = 9;
+const MAYMOVE: u32 = 1;
 
 /// Bind this thread to a task whose address space is `mm`. Leaked: a test's
 /// task lives as long as its thread.
@@ -250,4 +252,37 @@ fn shared_memory_is_the_objects() {
     });
     let now: Vec<_> = (0..4).map(|i| load(p + i * PAGE).unwrap()).collect();
     assert_eq!(now, [1, 0, 0, 4]);
+}
+
+/// What a range grows by is made as the range is: in leaves of the page table, and a host
+/// page at a time for memory that the guest said it would use little of.
+#[test]
+fn a_range_grows_by_memory_of_its_own_kind() {
+    fresh();
+    for (flags, step) in [(0, 64), (LAZY, 4)] {
+        let p = map(0, 300 * MB, RW, PRIVATE | flags);
+        let p = sys_mremap(p, 300 * MB, 400 * MB, MAYMOVE, 0).unwrap() as u64;
+        let at = p + 350 * MB;
+        assert!(store(at, 1));
+        let around = at / PAGE - 128..at / PAGE + 128;
+        let held = ReadGuard::current().unwrap();
+        assert_eq!(around.filter(|page| held.pt(*page).is_some()).count(), step, "{flags:#x}");
+        drop(held);
+        sys_munmap(p, 400 * MB).unwrap();
+    }
+}
+
+/// The budget is asked when memory is promised: a page fault has nobody to refuse to.
+#[test]
+fn memory_is_refused_when_it_is_mapped() {
+    use guest_errno::Errno;
+    fresh();
+    let quarter = u64::from(ffi::ANON_MMAP_LIMIT_PAGES) / 4 * PAGE;
+    for _ in 0..2 {
+        let p = map(0, 3 * quarter, RW, PRIVATE);
+        assert_eq!(sys_mmap64(0, 2 * quarter, RW, PRIVATE, -1, 0), Err(Errno::ENOMEM));
+        assert_eq!(sys_mremap(p, 3 * quarter, 5 * quarter, MAYMOVE, 0), Err(Errno::ENOMEM));
+        // Given back by the `munmap`, or the second round has nothing to map.
+        sys_munmap(p, 3 * quarter).unwrap();
+    }
 }

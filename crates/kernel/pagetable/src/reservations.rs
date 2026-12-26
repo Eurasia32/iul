@@ -155,7 +155,7 @@ impl SpaceMut<'_> {
         };
         let first = page - page % around;
         let (mut low, mut high) = (first.max(r.start), (first + around).min(r.end()));
-        if around == u64::from(DENSE) {
+        if around == DENSE {
             // And as much again as has been made next to that: a program that fills a range
             // has all of it in a few steps, where each took a leaf's worth, and one that
             // uses a little of it pays for no more than twice that.
