@@ -107,6 +107,73 @@ fn t_descriptor(h: &mut Harness, dir: &str) {
     }
 }
 
+/// What a descriptor was opened for comes before everything but a negative offset: before
+/// the caller's memory, and before a write takes the set-id bits off the file. Until
+/// 2026-12-26 a `write` that was refused had done that, so whoever could read a
+/// set-user-ID program could make it an ordinary one.
+fn t_mode(h: &mut Harness, dir: &str) {
+    h.group("a descriptor that was not opened for it");
+    let (a, b) = (format!("{dir}/a"), format!("{dir}/b"));
+    put(&a, 0o4755);
+    put(&b, 0o644);
+    let (ro, wo) = (open(&a, libc::O_RDONLY), open(&b, libc::O_WRONLY));
+    let append = open(&b, libc::O_WRONLY | libc::O_APPEND);
+    let folder = open(dir, libc::O_RDONLY);
+    let mut p = [0i32; 2];
+    unsafe { libc::pipe(p.as_mut_ptr()) };
+    unsafe { libc::write(p[1], b"piped".as_ptr().cast(), 5) };
+    let x = b"x".as_ptr().cast::<libc::c_void>();
+    let bad = 8 as *mut libc::c_void;
+    let null = std::ptr::null_mut::<libc::c_void>();
+    let e = |r: isize| if r < 0 { sys::errno() } else { 0 };
+    let one = libc::iovec { iov_base: x.cast_mut(), iov_len: 1 };
+    let copy = |i, o, n| e(unsafe { libc::copy_file_range(i, null.cast(), o, null.cast(), n, 0) });
+    let splice = |i, o| e(unsafe { libc::splice(i, null.cast(), o, null.cast(), 3, 0) });
+    let send = |o, i, n| e(unsafe { libc::sendfile(o, i, null.cast(), n) });
+    const EBADF: i32 = libc::EBADF;
+    for (what, got, want) in unsafe {
+        [
+            ("write", e(libc::write(ro, x, 1)), EBADF),
+            ("write of nothing", e(libc::write(ro, x, 0)), EBADF),
+            ("write from nowhere", e(libc::write(ro, bad, 1)), EBADF),
+            ("read into nowhere", e(libc::read(wo, bad, 1)), EBADF),
+            ("writev", e(libc::writev(ro, &one, 1)), EBADF),
+            ("writev of nothing there", e(libc::writev(ro, bad.cast(), 1)), EBADF),
+            ("readv of nothing there", e(libc::readv(wo, bad.cast(), 1)), EBADF),
+            ("pwrite", e(libc::pwrite(ro, x, 1, 0)), EBADF),
+            ("pwritev", e(libc::pwritev(ro, &one, 1, 0)), EBADF),
+            ("pread", e(libc::pread(wo, bad, 1, 0)), EBADF),
+            ("pread of a pipe's write end", e(libc::pread(p[1], bad, 1, 0)), libc::ESPIPE),
+            ("pwrite of a pipe's read end", e(libc::pwrite(p[0], x, 1, 0)), libc::ESPIPE),
+            ("pread before the start", e(libc::pread(wo, bad, 1, -1)), libc::EINVAL),
+            ("preadv before the start", e(libc::preadv(wo, bad.cast(), 1, -5)), libc::EINVAL),
+            ("sendfile from it", send(wo, wo, 3), EBADF),
+            ("sendfile to it", send(ro, ro, 3), EBADF),
+            ("sendfile of nothing to it", send(ro, ro, 0), EBADF),
+            ("sendfile to one that appends", send(append, ro, 3), libc::EINVAL),
+            ("copy_file_range from it", copy(wo, wo, 3), EBADF),
+            ("copy_file_range to it", copy(ro, ro, 0), EBADF),
+            ("copy_file_range to one that appends", copy(ro, append, 3), EBADF),
+            ("copy_file_range to a directory", copy(wo, folder, 3), libc::EISDIR),
+            ("splice to it", splice(p[0], ro), EBADF),
+            ("splice from it", splice(wo, p[1]), EBADF),
+            ("splice from a pipe's write end", splice(p[1], wo), EBADF),
+            ("splice to one that appends", splice(p[0], append), libc::EINVAL),
+        ]
+    } {
+        check!(h, got == want, "{what}: {got}, wanted {want}");
+    }
+    let mode = stat(&a).st_mode & 0o7777;
+    check!(h, mode == 0o4755, "and none of it was a write to the file: {mode:o}");
+    check!(h, text(&a) == "hello" && text(&b) == "hello", "which has what it had: {:?} {:?}", text(&a), text(&b));
+    for fd in [ro, wo, append, folder, p[0], p[1]] {
+        sys::close(fd);
+    }
+    for f in [&a, &b] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
 fn t_open(h: &mut Harness, dir: &str) {
     h.group("O_RDONLY | O_TRUNC");
     let f = format!("{dir}/f");
@@ -211,6 +278,7 @@ fn main() {
     unsafe { libc::chmod(cpath(dir).as_ptr(), 0o777) };
     t_descriptor(&mut h, dir);
     t_open(&mut h, dir);
+    t_mode(&mut h, dir);
     let _ = std::fs::remove_file(format!("{dir}/f"));
     unsafe {
         if libc::geteuid() == 0 {

@@ -11,6 +11,9 @@ use super::*;
 /// A filesystem may implement `read`, or only `pread` — in which case the file
 /// position is applied here and advanced afterwards.
 pub(crate) fn fd_read(fd: &Fd, buf: &mut [u8]) -> i64 {
+    if !opened_for(fd, false) {
+        return guest_errno::i64_::EBADF;
+    }
     let (ops, caps) = (fd.driver(), fd.caps());
     if caps.read {
         ops.read(fd, buf) as i64
@@ -45,20 +48,34 @@ pub(crate) fn fd_read(fd: &Fd, buf: &mut [u8]) -> i64 {
 /// says `EBADF`. A fix whose own blast radius is every descriptor type needs
 /// the distinction the kernel it is copying makes.
 pub(crate) fn no_method(fd: &Fd, writing: bool) -> i64 {
-    let mode = fd.flags() & ffi::O_ACCMODE_;
-    let allowed = if writing {
-        mode == ffi::O_WRONLY_ || mode == ffi::O_RDWR_
-    } else {
-        mode == ffi::O_RDONLY_ || mode == ffi::O_RDWR_
-    };
-    if allowed {
+    if opened_for(fd, writing) {
         guest_errno::i64_::EINVAL
     } else {
         guest_errno::i64_::EBADF
     }
 }
 
+/// Whether the guest opened the description to read, or to write: Linux's
+/// `FMODE_READ` and `FMODE_WRITE`, which `vfs_read` and `vfs_write` ask before
+/// anything else.
+///
+/// The host was left to ask it of a file until 2026-12-26. A `write` that it then
+/// refused had taken the set-id bits off the file first, as a write does: whoever
+/// could read a set-user-ID program could make it an ordinary one. And the host's
+/// descriptor may be one for more than the guest's (`O_RDONLY | O_TRUNC`).
+pub(crate) fn opened_for(fd: &ffi::fd, writing: bool) -> bool {
+    match fd.flags() & ffi::O_ACCMODE_ {
+        ffi::O_RDWR_ => true,
+        ffi::O_WRONLY_ => writing,
+        ffi::O_RDONLY_ => !writing,
+        _ => false,
+    }
+}
+
 pub(crate) fn fd_write(fd: &Fd, buf: &[u8]) -> i64 {
+    if !opened_for(fd, true) {
+        return guest_errno::i64_::EBADF;
+    }
     let (ops, caps) = (fd.driver(), fd.caps());
     if let Err(e) = remove_privs(fd, buf) {
         return e;
@@ -125,11 +142,15 @@ pub(crate) fn pread_at(fd: &Fd, buf: &mut [u8], off: i64) -> i64 {
 pub(crate) fn fd_pread_slice(fd: &ffi::fd, buf: &mut [u8], off: i64) -> i64 {
     let ops = crate::driver(fd);
     let caps = ops.caps();
+    // What has no position is `ESPIPE` whatever it was opened for, as on Linux.
+    if !has_position(caps, false) {
+        return guest_errno::i64_::ESPIPE;
+    }
+    if !opened_for(fd, false) {
+        return guest_errno::i64_::EBADF;
+    }
     if caps.read_at {
         return ops.pread(fd, buf, off) as i64;
-    }
-    if !(caps.seek && caps.read) {
-        return guest_errno::i64_::ESPIPE;
     }
     let saved = ops.lseek(fd, 0, ffi::LSEEK_CUR as c_int);
     if saved < 0 {
@@ -146,6 +167,11 @@ pub(crate) fn fd_pread_slice(fd: &ffi::fd, buf: &mut [u8], off: i64) -> i64 {
     let back = ops.lseek(fd, saved, ffi::LSEEK_SET as c_int);
     debug_assert!(back >= 0);
     res
+}
+
+/// Whether a file with these operations can be read, or written, at an offset.
+pub(crate) fn has_position(caps: ffi::Caps, writing: bool) -> bool {
+    if writing { caps.write_at || caps.seek && caps.write } else { caps.read_at || caps.seek && caps.read }
 }
 
 pub(crate) fn pwrite_at(fd: &Fd, buf: &[u8], off: i64) -> i64 {
@@ -166,14 +192,17 @@ pub fn fd_pwrite(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
 pub(crate) fn fd_pwrite_slice(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
     let ops = crate::driver(fd);
     let caps = ops.caps();
+    if !has_position(caps, true) {
+        return guest_errno::i64_::ESPIPE;
+    }
+    if !opened_for(fd, true) {
+        return guest_errno::i64_::EBADF;
+    }
     if let Err(e) = remove_privs(fd, buf) {
         return e;
     }
     if caps.write_at {
         return wrote(fd, ops.pwrite(fd, buf, off) as i64);
-    }
-    if !(caps.seek && caps.write) {
-        return guest_errno::i64_::ESPIPE;
     }
     let saved = ops.lseek(fd, 0, ffi::LSEEK_CUR as c_int);
     if saved < 0 {
