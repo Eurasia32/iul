@@ -588,6 +588,33 @@ mod tests {
         dir
     }
 
+    /// A host that lets a file go to group 20 and to no other user, as macOS does for a
+    /// user who is not root.
+    #[test]
+    fn a_group_the_host_allows_is_given_without_the_user_it_refuses() {
+        let given = std::cell::RefCell::new(Vec::new());
+        let host = |uid: Option<Uid>, gid: Option<Gid>| {
+            if uid.is_some() || gid.is_some_and(|g| g != Gid::from_raw(20)) {
+                return Err(errno::EPERM);
+            }
+            given.borrow_mut().push(gid.map(Gid::as_raw));
+            Ok(())
+        };
+        let chown = |uid, gid| (host_chown(ffi::Owner { uid, gid }, host), given.take());
+        assert_eq!(chown(Some(0), Some(20)), (0, vec![Some(20)]));
+        assert_eq!(chown(Some(0), None), (0, vec![]));
+        assert_eq!(chown(None, Some(0)), (0, vec![]));
+        assert_eq!(chown(None, Some(20)), (0, vec![Some(20)]));
+        // Any other refusal is the guest's to hear, and nothing is asked twice.
+        let calls = std::cell::Cell::new(0);
+        let gone = |_, _| {
+            calls.set(calls.get() + 1);
+            Err(guest_errno::c_int_::ENOENT)
+        };
+        assert_eq!(host_chown(ffi::Owner { uid: Some(0), gid: Some(20) }, gone), guest_errno::c_int_::ENOENT);
+        assert_eq!(calls.get(), 1);
+    }
+
     /// This machine has `mkfifoat`, so the lookup finds it -- which is the
     /// half that says the name and the lookup are right.
     #[test]
