@@ -67,7 +67,7 @@ mod watch;
 use watch::dump_stage_trace;
 pub use watch::{
     diag_arm_watchpoint, dump_gadget_profile_if_built, dump_watch_hits,
-    jit_trace_regs, set_peek32_hook, stage_trace_on, watch_pages,
+    jit_trace_regs, jit_watch_write_hit, set_peek32_hook, stage_trace_on, watch_pages,
     watch_record_memptr, watch_window,
 };
 
