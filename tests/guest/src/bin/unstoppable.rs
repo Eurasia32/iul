@@ -58,9 +58,13 @@ fn lets_others_map(f: fn()) -> bool {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, &mut st, 0);
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let reap = Instant::now();
+    while reap.elapsed() < Duration::from_secs(2) {
+        if unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) } == pid {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
     false
 }
