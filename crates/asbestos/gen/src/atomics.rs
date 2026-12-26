@@ -21,6 +21,13 @@
 //! are exactly this pair on arm64, so Dekker-style locks rely on it.
 //! `tests/guest/src/bin/ordering_litmus.rs` looks for it.
 //!
+//! And an atomic with both `A` and `L` is a full barrier, for the plain accesses on either
+//! side of it too: compilers make `__sync_fetch_and_add` of an `LDADDAL` and nothing else.
+//! That is of the one instruction. The loop is not, whose `stlxr` a later load may pass --
+//! Linux has a `dmb ish` after its own for this (8e86f0b409a4) -- and a library built for
+//! `aarch64-apple-ios` has the loop, since there are devices without the instruction. So
+//! there it has a barrier after it ([`Gen::slow_atomic`]).
+//!
 //! What is left with a plain access has `dmb ish` on **both** sides of it, for the same
 //! reason: the pairs `LDAXP` and `STLXP`, an access that is not aligned to its size, and,
 //! with one, the sign-extending `LDAPUR`, which is RCpc and may pass an earlier `STLR`.
@@ -34,9 +41,18 @@ use super::*;
 // Atomics
 // ---------------------------------------------------------------------------
 
+impl Gen<'_, '_> {
+    /// `f(arg)`, which has both the acquire and the release, for an atomic with `acquire`
+    /// and `release`.
+    fn slow_atomic(&mut self, f: emu_tlb::access::SlowFn, arg: u64, acquire: bool, release: bool) {
+        self.slow_call(f, arg);
+        if cfg!(not(target_feature = "lse")) && acquire && release {
+            self.barrier();
+        }
+    }
+}
+
 /// `LDADD`, `LDCLR`, `LDEOR`, `LDSET`, the four extremes and `SWP`.
-///
-/// The acquire and release bits are not looked at: the operation has both.
 pub(super) fn atomic_rmw(g: &mut Gen, insn: u32) -> c_int {
     let size = (insn >> 30) & 0x3;
     let rs = (insn >> 16) & 0x1f;
@@ -50,9 +66,11 @@ pub(super) fn atomic_rmw(g: &mut Gen, insn: u32) -> c_int {
     }
 
     g.address(rn);
-    g.slow_call(
+    g.slow_atomic(
         emu_tlb::access::slow_atomic_rmw,
         rs as u64 | ((size as u64) << 8) | ((op as u64) << 16) | ((rt as u64) << 24),
+        insn & 1 << 23 != 0,
+        insn & 1 << 22 != 0,
     );
     DECODED
 }
@@ -76,7 +94,7 @@ pub(super) fn casp(g: &mut Gen, insn: u32, wide: bool) -> c_int {
     g.address(rn);
     let f: emu_tlb::access::SlowFn =
         if wide { emu_tlb::access::slow_casp } else { emu_tlb::access::slow_casp32 };
-    g.slow_call(f, rs as u64 | ((rt as u64) << 8));
+    g.slow_atomic(f, rs as u64 | ((rt as u64) << 8), insn & 1 << 22 != 0, insn & 1 << 15 != 0);
     DECODED
 }
 
@@ -89,7 +107,8 @@ pub(super) fn cas(g: &mut Gen, insn: u32) -> c_int {
     let rt = insn & 0x1f;
 
     g.address(rn);
-    g.slow_call(emu_tlb::access::slow_atomic_cas, rs as u64 | ((rt as u64) << 8) | ((size as u64) << 16));
+    let arg = rs as u64 | ((rt as u64) << 8) | ((size as u64) << 16);
+    g.slow_atomic(emu_tlb::access::slow_atomic_cas, arg, insn & 1 << 22 != 0, insn & 1 << 15 != 0);
     DECODED
 }
 

@@ -464,9 +464,17 @@ fn an_ordered_access_has_no_barrier_beside_it() {
         assert_eq!(words(decode, insn), want, "{insn:#010x}");
     }
     let barrier = at(gadget_dmb);
-    for insn in [0xf8e0_0041u32, 0xc8e0_fc41, 0x4860_fc42, 0xc800_fc41] {
-        // ldaddal, casal, caspal, stlxr
+    // ldadda, ldaddl, casa, casl, caspa, stlxr
+    for insn in [0xf8a0_0041u32, 0xf860_0041, 0xc8e0_7c41, 0xc8a0_fc41, 0x4860_7c42, 0xc800_fc41] {
         assert!(!words(super::decode, insn).contains(&barrier), "{insn:#010x}");
+    }
+    // ldaddal, swpal, casal, caspal: full barriers, which a loop on the host is not.
+    let after = usize::from(cfg!(not(target_feature = "lse")));
+    for insn in [0xf8e0_0041u32, 0xf8e0_8041, 0xc8e0_fc41, 0x4860_fc42] {
+        let words = words(super::decode, insn);
+        assert_eq!(words.iter().filter(|&&w| w == barrier).count(), after, "{insn:#010x}");
+        let place = |w| words.iter().position(|&at| at == w);
+        assert!(after == 0 || place(barrier) > place(at(gadget_slow_call)), "{insn:#010x}");
     }
     // ldaxp and stlxp are made of loads and of a swap that is a loop on some hosts.
     assert_eq!(words(super::decode, 0xc87f_8c41).iter().filter(|&&w| w == barrier).count(), 2);

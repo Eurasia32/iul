@@ -11,6 +11,9 @@
 //! and loads the value. `said && value == 0` is forbidden for a release and an acquire,
 //! and for plain accesses with a barrier of stores and one of loads.
 //!
+//! And of an atomic with both, which is a full barrier: no access after it, a plain one
+//! neither, is satisfied before it or before what came before it.
+//!
 //! `stlr -> ldapr` is the control: LDAPR is RCpc and may pass an earlier STLR,
 //! so the count is printed and not asserted (hardware may or may not show it).
 
@@ -58,6 +61,12 @@ side!(ldaddl_ldar, "mov x9, #1", "ldaddl x9, xzr, [x10]", "ldar x15, [x11]");
 side!(stlxp_ldaxp, "mov x9, #1",
     "2: ldxp x12, x14, [x10]", "stlxp w13, x9, x9, [x10]", "cbnz w13, 2b",
     "ldaxp x15, x14, [x11]");
+
+// A full barrier, beside plain accesses.
+side!(swpal_ldr, "mov x9, #1", "swpal x9, xzr, [x10]", "ldr x15, [x11]");
+side!(casal_ldr, "mov x9, #1", "mov x12, #0", "casal x12, x9, [x10]", "ldr x15, [x11]");
+side!(caspal_ldr, "mov x12, #0", "mov x13, #0", "mov x14, #1", "mov x15, #1", "caspal x12, x13, x14, x15, [x10]", "ldr x15, [x11]");
+side!(str_ldaddal_ldr, "mov x9, #1", "str x9, [x10]", "add x12, x10, #8", "ldaddal xzr, x13, [x12]", "ldr x15, [x11]");
 
 // An access that is not aligned to its size, in one granule: another way through here. The
 // value has a bit in every byte.
@@ -136,7 +145,11 @@ fn main() {
     let n: u32 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(100_000);
     let mut h = Harness::new();
     h.group("ordering");
-    let cases: [(&str, Side); 11] = [
+    let cases: [(&str, Side); 15] = [
+        ("swpal -> ldr", swpal_ldr),
+        ("casal -> ldr", casal_ldr),
+        ("caspal -> ldr", caspal_ldr),
+        ("str, ldaddal -> ldr", str_ldaddal_ldr),
         ("stlr -> ldar", stlr_ldar),
         ("stlur -> ldar", stlur_ldar),
         ("stlxr -> ldaxr", stlxr_ldaxr),
