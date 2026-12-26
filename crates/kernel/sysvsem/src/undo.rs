@@ -57,11 +57,6 @@ impl Undos {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The list `t` holds, made if it had none: Linux's `get_undo_list`.
-    fn list(&self, t: &task) -> Arc<UndoList> {
-        Arc::clone(self.lock().entry(key(t)).or_default())
-    }
-
     /// Every adjustment to set `id`, of one semaphore or of all, is forgotten.
     fn forget(&self, id: i32, sem: Option<usize>) {
         // Shared lists are visited once per holder, which is harmless.
@@ -88,18 +83,23 @@ pub(super) fn record_undo(id: i32, ops: &[Op]) {
     }
     // A task the group exit gave up on has left its list and is not to make
     // another: nobody would take it off that one.
-    let list = taskview::with_current_task(|t| (!t.exiting.get()).then(|| undos().list(t))).flatten();
-    let Some(list) = list else {
-        return;
-    };
-    let mut list = list.lock();
-    for o in undone() {
-        let slot = list.entry((id, o.num as usize)).or_insert(0);
-        *slot -= o.op as i32;
-        if *slot == 0 {
-            list.remove(&(id, o.num as usize));
+    // Keep `Arc<UndoList>` inside `Undos`'s lock so `leave_undo_list`'s
+    // `Arc::into_inner` never races an escaped stack clone and drops undos.
+    let undos = undos();
+    taskview::with_current_task(|t| {
+        if t.exiting.get() {
+            return;
         }
-    }
+        let mut map = undos.lock();
+        let mut list = map.entry(key(t)).or_default().lock();
+        for o in undone() {
+            let slot = list.entry((id, o.num as usize)).or_insert(0);
+            *slot = slot.saturating_sub(i32::from(o.op));
+            if *slot == 0 {
+                list.remove(&(id, o.num as usize));
+            }
+        }
+    });
 }
 
 /// Forget everybody's adjustments to one semaphore of a set, or with `None` to
@@ -118,8 +118,9 @@ pub(super) fn forget_undos_of(id: i32, sem: Option<usize>) {
 pub fn share_undo_list(child: &task) {
     taskview::with_current_task(|me| {
         let undos = Undos::of(me);
-        let list = undos.list(me);
-        undos.lock().insert(key(child), list);
+        let mut map = undos.lock();
+        let list = Arc::clone(map.entry(key(me)).or_default());
+        map.insert(key(child), list);
     });
 }
 

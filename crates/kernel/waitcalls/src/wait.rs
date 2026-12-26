@@ -141,7 +141,8 @@ fn reap_if_zombie(
     let exit_code = group.exit_pending().unwrap_or(task.exit_code()) as i32;
     out.set_child(offset::CHILD_STATUS, exit_code);
 
-    let total = group.times().own();
+    // With what it reaped itself, for the caller's rusage and for its total.
+    let total = group.times().reaped_with();
     let (utime, stime) = (total.utime(), total.stime());
     if options & opt::NOWAIT == 0
         && let Some(mine) = Group::current(pids)

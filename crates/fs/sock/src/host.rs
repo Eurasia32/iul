@@ -172,7 +172,7 @@ pub(crate) fn connect_now(fd: BorrowedFd<'_>, addr: &[u8]) -> HostResult<()> {
     let flags = fcntl_getfl(fd)?;
     fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
     let answer = connect(fd, addr);
-    fcntl_setfl(fd, flags)?;
+    let _ = fcntl_setfl(fd, flags);
     answer
 }
 
@@ -268,7 +268,10 @@ pub(crate) fn setsockopt_int(fd: BorrowedFd<'_>, level: c_int, name: c_int, valu
 /// `sys/socket.h`, where it has been since before iOS 13 (xnu-6153), and passed
 /// through by `sendto` and `sendmsg` as every flag is. The alternative is two
 /// `fcntl`s around each send.
+#[cfg(target_vendor = "apple")]
 const SEND_NOW: c_int = 0x20000;
+#[cfg(not(target_vendor = "apple"))]
+const SEND_NOW: c_int = libc::MSG_DONTWAIT;
 
 /// `sendmsg`, without waiting for room: `bufs` to `name` if one is given,
 /// carrying `rights` as the one descriptor of an `SCM_RIGHTS` message if one is
@@ -483,10 +486,13 @@ pub(crate) fn recv_msg(
             return false;
         }
         for raw in m.data.as_chunks::<4>().0 {
-            // SAFETY: a descriptor the host just installed in this process for
-            // this message, which nothing else has seen.
-            let fd = unsafe { OwnedFd::from_raw_fd(c_int::from_ne_bytes(*raw)) };
-            rights.get_or_insert(fd);
+            let raw_fd = c_int::from_ne_bytes(*raw);
+            if raw_fd >= 0 {
+                // SAFETY: a descriptor the host just installed in this process for
+                // this message, which nothing else has seen.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                rights.get_or_insert(fd);
+            }
         }
         false
     });

@@ -129,7 +129,10 @@ fn collect(
                     Some(got) if !peek => {
                         got.bytes += n;
                         got.full_len = got.bytes;
+                        got.flags |= new.flags;
+                        got.control.extend(new.control);
                         got.rights = new.rights;
+                        got.rights_unseen |= new.rights_unseen;
                         got.bytes
                     }
                     got => got.insert(new).bytes,

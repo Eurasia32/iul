@@ -125,7 +125,22 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
 fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, oflags: u32) -> isize {
     let driver = |write: &dyn Fn(&[u8]) -> isize| {
         let made: Vec<u8> = bytes.iter().flat_map(|&b| { let (made, n) = output(oflags, b); made.into_iter().take(n) }).collect();
-        whole_bytes(oflags, bytes, made.len(), write(&made))
+        let sent = write(&made);
+        let Ok(sent) = usize::try_from(sent) else {
+            return sent;
+        };
+        if sent == 0 || sent >= made.len() {
+            return bytes.len() as isize;
+        }
+        let (mut went, boundary) = whole_bytes_boundary(oflags, bytes, sent);
+        if went == 0 && boundary > sent {
+            let tail = &made[sent..boundary];
+            let rest = write(tail);
+            if rest >= 0 && (rest == 0 || rest as usize >= tail.len()) {
+                went = whole_bytes_boundary(oflags, bytes, boundary).0;
+            }
+        }
+        if went > 0 { went as isize } else { EAGAIN as isize }
     };
     if let Some(write) = tty.external {
         return driver(&|made| write(tty, made, blocking) as isize);
@@ -148,26 +163,20 @@ fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, oflags: u32) -> isize
     }
 }
 
-/// What a driver's answer is in the caller's bytes: it took `sent` of the
-/// `made` bytes `bytes` became.
-///
-/// A newline it took half of has not gone. Nothing at all is **all of it**,
-/// which is what every answer that was not an error meant to the drivers
-/// written before this counted: an embedder's `write` that has no room says so
-/// with an errno.
-fn whole_bytes(oflags: u32, bytes: &[u8], made: usize, sent: isize) -> isize {
-    let Ok(sent) = usize::try_from(sent) else {
-        return sent;
-    };
-    if sent == 0 || sent >= made {
-        return bytes.len() as isize;
-    }
+/// How many caller bytes are completely covered by `sent` expanded bytes, and
+/// the expanded offset ending the partially-written character if `sent` split
+/// a 2-byte sequence (equal to `sent` if it ended on a boundary).
+fn whole_bytes_boundary(oflags: u32, bytes: &[u8], sent: usize) -> (usize, usize) {
     let mut out = 0;
-    let went = bytes.iter().take_while(|&&byte| {
-        out += output(oflags, byte).1;
-        out <= sent
-    });
-    went.count() as isize
+    for (i, &byte) in bytes.iter().enumerate() {
+        let n = output(oflags, byte).1;
+        if out + n > sent {
+            let boundary = if out < sent { out + n } else { sent };
+            return (i, boundary);
+        }
+        out += n;
+    }
+    (bytes.len(), sent)
 }
 
 /// Output processing, a byte at a time: what one becomes, and how many of the

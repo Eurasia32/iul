@@ -84,17 +84,21 @@ pub enum Parked {
 ///
 /// `None` waits for ever.
 pub fn park(on: Option<(BorrowedFd<'_>, For)>, timeout: Option<Duration>, wake: c_int, stop: impl FnOnce() -> bool) -> Parked {
-    let old = block(&[wake]);
-    let ended = if stop() {
+    struct Restore(libc::sigset_t);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore(&self.0);
+        }
+    }
+    let guard = Restore(block(&[wake]));
+    if stop() {
         Parked::Interrupted
     } else {
-        let mut during = old;
+        let mut during = guard.0;
         // SAFETY: a local set.
         unsafe { libc::sigdelset(&mut during, wake) };
         select(on, timeout, &during)
-    };
-    restore(&old);
-    ended
+    }
 }
 
 fn select(on: Option<(BorrowedFd<'_>, For)>, timeout: Option<Duration>, mask: &libc::sigset_t) -> Parked {
@@ -113,6 +117,7 @@ fn select(on: Option<(BorrowedFd<'_>, For)>, timeout: Option<Duration>, mask: &l
     }
     // An `fd_set` is an array of words, one bit a descriptor. 64-bit ones, the
     // larger of the two hosts'; both number bits from the least significant.
+    const _: () = assert!(cfg!(target_endian = "little"));
     const BITS: usize = u64::BITS as usize;
     let mut near = [0u64; 1024 / BITS];
     let mut far = Vec::new();

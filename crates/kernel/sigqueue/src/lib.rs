@@ -192,6 +192,17 @@ impl Pending {
         Some(found)
     }
 
+    /// Whether any queued entry matches `pred`, without altering queue order.
+    pub fn has(&self, pred: impl Fn(&SigInfo) -> bool) -> bool {
+        self.queue.iter().any(pred)
+    }
+
+    /// Borrow the first queued entry matching `pred` in place, preserving
+    /// signal number and queue order.
+    pub fn find_mut(&mut self, pred: impl Fn(&SigInfo) -> bool) -> Option<&mut SigInfo> {
+        self.queue.iter_mut().find(|info| pred(info))
+    }
+
     /// Drop every entry that `keep` does not select, and rebuild the mask from
     /// what is left.
     pub fn retain(&mut self, keep: impl Fn(&SigInfo) -> bool) {
@@ -334,9 +345,31 @@ impl Signals {
         (self.own.mask() | self.shared_seen(shared)) & !self.blocked != 0
     }
 
+    /// Whether a delivery pass would find anything to do: Linux's
+    /// `TIF_SIGPENDING`, and a mask to put back.
+    ///
+    /// **False means a pass would leave everything as it is**, but for one
+    /// thing: [`Signals::recalc`] could still turn `shared_hint` on, for a
+    /// signal of the process's that another thread was chosen for. This thread
+    /// then took it if it came back to the guest twice before the other did.
+    /// Linux recomputes the flag only where something changed, and so does
+    /// this; what the chosen thread cannot take it hands on itself, when it
+    /// blocks the signal, stops waiting for it, or exits.
+    pub fn wants_a_pass(&self) -> bool {
+        self.own.mask() & !self.blocked != 0
+            || self.shared_hint
+            || self.newly_blocked != 0
+            || self.saved_mask.is_some()
+    }
+
     /// Whether this thread would take `sig` if it were sent to the group.
     pub fn wants(&self, sig: c_int) -> bool {
-        self.blocked & !self.waiting & mask_of(sig) == 0
+        self.held() & mask_of(sig) == 0
+    }
+
+    /// What this thread would leave where it is: blocked, and not waited for.
+    pub fn held(&self) -> u64 {
+        self.blocked & !self.waiting
     }
 
     /// Record an arriving signal of this thread's own.
@@ -405,6 +438,17 @@ impl Signals {
     pub fn recalc(&mut self, shared: &Pending) -> u64 {
         self.shared_hint &= shared.mask() & !self.blocked != 0;
         std::mem::take(&mut self.newly_blocked) & self.blocked & shared.mask()
+    }
+
+    /// Whether any queued signal of this thread's own matches `pred`.
+    pub fn has_own(&self, pred: impl Fn(&SigInfo) -> bool) -> bool {
+        self.own.has(pred)
+    }
+
+    /// Borrow the first queued signal of this thread's own matching `pred` in
+    /// place.
+    pub fn find_own_mut(&mut self, pred: impl Fn(&SigInfo) -> bool) -> Option<&mut SigInfo> {
+        self.own.find_mut(pred)
     }
 
     /// Drop every queued signal of this thread's own that `keep` does not

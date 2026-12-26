@@ -183,6 +183,26 @@ impl<'a> ReadGuard<'a> {
         // SAFETY: this guard holds the read lock and nothing borrows it.
         unsafe { crate::fault::mem_ptr(self.mem(), addr, kind) }
     }
+
+    /// `MADV_DONTNEED` of what is mapped in the range, a piece of it: answers
+    /// the page to go on from, `None` when the range is done. In pieces so that
+    /// whoever waits for the lock gets it in between; the caller drops this
+    /// guard and takes another. `EAGAIN` when the host refused memory.
+    ///
+    /// `&mut self` as [`ReadGuard::resolve`], and for its reason.
+    pub fn discard(&mut self, start: u64, pages: u64) -> Result<Option<u64>, Errno> {
+        // SAFETY: this guard holds the read lock and nothing borrows it.
+        let mut held = unsafe { crate::space::ReadHeld::assume(self.mem()) };
+        crate::discard::chunk(&mut held, start, pages)
+    }
+
+    /// `MADV_REMOVE`: zero the shared anonymous memory in the range, which
+    /// every mapping of it sees. `EAGAIN` when the host refused.
+    pub fn zero_shared(&mut self, start: u64, pages: u64) -> Result<(), Errno> {
+        // SAFETY: as `discard`.
+        let held = unsafe { crate::space::ReadHeld::assume(self.mem()) };
+        crate::discard::zero_shared(&held, start, pages)
+    }
 }
 
 impl Drop for ReadGuard<'_> {
@@ -331,6 +351,11 @@ pub trait Held {
     /// The entry for `page`, or `None` when nothing is mapped.
     fn pt(&self, page: u64) -> Option<&PtEntry> {
         self.space().pt(page)
+    }
+
+    /// Whether anything is mapped or reserved at `page` or above.
+    fn mapped_from(&self, page: u64) -> bool {
+        !self.space().is_hole(page, ffi::MEM_PAGES.saturating_sub(page))
     }
 
     /// Step to the next page that could hold a mapping.

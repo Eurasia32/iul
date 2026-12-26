@@ -40,6 +40,10 @@ fn record(notification: &Notification) {
 /// Whether the signal last recorded is still waiting to be taken.
 static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn pending(_notification: &Notification) -> bool {
+    PENDING.load(Ordering::SeqCst)
+}
+
 fn amend(notification: &Notification) -> bool {
     let pending = PENDING.load(Ordering::SeqCst);
     if pending {
@@ -48,7 +52,7 @@ fn amend(notification: &Notification) -> bool {
     pending
 }
 
-const RECORD: Notify = Notify { send: record, amend };
+const RECORD: Notify = Notify { send: record, pending, amend };
 
 fn in_ms(ms: i64) -> Spec {
     Spec {
@@ -222,4 +226,20 @@ fn expirations_while_a_signal_is_pending_are_its_overrun() {
 
     armed.expired(u64::MAX);
     assert_eq!(armed.last_taken(), c_int::MAX - 1, "and it stops at the top");
+
+    // Re-arming while a signal is pending must not overwrite its pending overrun.
+    let timers = Timers::new();
+    let id = timers.create(CLOCK_MONOTONIC, Some(RECORD), 14, 0, SOMEONE);
+    let armed = timers.with(id, |s| Arc::clone(&s.armed)).unwrap();
+    PENDING.store(false, Ordering::SeqCst);
+    armed.expired(1);
+    PENDING.store(true, Ordering::SeqCst);
+    armed.expired(5);
+    let mut old = Spec::default();
+    assert_eq!(timers.set(id, false, Spec::default(), &mut old), 0);
+    assert_eq!(timers.overrun(id), 0, "still pending; last_taken does not mutate queue");
+    assert_eq!(LAST.lock().unwrap().overrun, 5, "pending si_overrun preserved");
+    PENDING.store(false, Ordering::SeqCst);
+    assert_eq!(timers.overrun(id), 5, "taken signal reports preserved overrun");
+    timers.delete(id);
 }

@@ -117,6 +117,9 @@ pub(super) struct SocketState {
     /// from that call and Darwin `EISCONN`, and this is what tells them apart.
     pub(super) connect_in_progress: AtomicBool,
 
+    /// Serialises temporary `O_NONBLOCK` toggling during blocking `connect`.
+    pub(super) connect_lock: Mutex<()>,
+
     /// `shutdown(SHUT_RD)` or `SHUT_RDWR` has been called. What it changes is
     /// a blocking `accept`, which Linux ends with `EINVAL` -- the one already
     /// waiting and any that starts later. The host's own shutdown ends
@@ -244,11 +247,11 @@ pub(super) fn host_revents(fd: &ffi::fd, revents: c_int) -> c_int {
         let refused = state.refused.load(Ordering::Acquire);
         return if refused { revents & !c_int::from(libc::POLLOUT) } else { revents };
     }
-    if !state.write_shut.load(Ordering::Relaxed) {
+    if !state.write_shut.load(Ordering::Acquire) {
         return revents;
     }
     let out = revents | libc::POLLOUT as c_int;
-    if state.read_shut.load(Ordering::Relaxed) || (revents & libc::POLLIN as c_int != 0 && peer_finished(fd, state)) {
+    if state.read_shut.load(Ordering::Acquire) || (revents & libc::POLLIN as c_int != 0 && peer_finished(fd, state)) {
         return out;
     }
     out & !hup
