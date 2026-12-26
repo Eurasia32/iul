@@ -208,17 +208,24 @@ impl SpaceMut<'_> {
             // has all of it in a few steps, where each took a leaf's worth, and one that
             // uses a little of it pays for no more than twice that.
             let made = |p: &u64| (r.start..r.end()).contains(p) && !free(p);
-            let most = (LARGEST_STEP / around) as usize;
+            let most = (LARGEST_STEP / around - 1) as usize;
             let below = (1..).map_while(|n| first.checked_sub(n * around)).take(most).take_while(made).count() as u64;
             let above = (1..).map(|n| first + n * around).take(most).take_while(made).count() as u64;
-            low = low.saturating_sub(above * around).max(r.start);
-            high = (high + below * around).min(r.end());
+            let max_extra = LARGEST_STEP - around;
+            let grow_low = (above * around).min(max_extra);
+            let grow_high = (below * around).min(max_extra - grow_low);
+            low = low.saturating_sub(grow_low).max(r.start);
+            high = (high + grow_high).min(r.end());
         }
-        let from = space.mapped(low, page - low).last().map_or(low, |(p, _)| p + 1);
+        let from = tree::last_mapped(space.root, low, page).map_or(low, |p| p + 1);
         let end = space.mapped(page, high - page).next().map_or(high, |(p, _)| p);
+        let flags = r.flags & !ffi::P_NORESERVE;
         // A refusal of the host's leaves the page absent, which the caller's lookup
-        // then reports.
-        let _ = self.map_nothing_in_reservation(from, end - from, r.flags & !ffi::P_NORESERVE);
+        // then reports; if a large batch fails under host memory pressure, fall back
+        // to the single faulting page so the access can still make progress.
+        if self.map_nothing_in_reservation(from, end - from, flags).is_err() && end - from > 1 {
+            let _ = self.map_nothing_in_reservation(page, 1, flags);
+        }
     }
 
     /// Somewhere to put `size` pages, or `BAD_PAGE`.

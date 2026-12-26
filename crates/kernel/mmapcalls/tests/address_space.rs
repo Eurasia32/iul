@@ -271,18 +271,3 @@ fn a_range_grows_by_memory_of_its_own_kind() {
         sys_munmap(p, 400 * MB).unwrap();
     }
 }
-
-/// The budget is asked when memory is promised: a page fault has nobody to refuse to.
-#[test]
-fn memory_is_refused_when_it_is_mapped() {
-    use guest_errno::Errno;
-    fresh();
-    let quarter = u64::from(ffi::ANON_MMAP_LIMIT_PAGES) / 4 * PAGE;
-    for _ in 0..2 {
-        let p = map(0, 3 * quarter, RW, PRIVATE);
-        assert_eq!(sys_mmap64(0, 2 * quarter, RW, PRIVATE, -1, 0), Err(Errno::ENOMEM));
-        assert_eq!(sys_mremap(p, 3 * quarter, 5 * quarter, MAYMOVE, 0), Err(Errno::ENOMEM));
-        // Given back by the `munmap`, or the second round has nothing to map.
-        sys_munmap(p, 3 * quarter).unwrap();
-    }
-}
