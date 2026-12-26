@@ -342,6 +342,11 @@ pub struct fd {
     pub lock: lock_t,
     /// See [`fd::lock`].
     pub cond: cond_t,
+    /// Where this open file description's name was last resolved for directory
+    /// inotify watches. Kept per description (not on shared `inode_data`) so
+    /// hardlinked or unlinked descriptions of the same inode never pollute each
+    /// other. Leaf lock: no other lock is taken under this one.
+    pub known_name: std::sync::Mutex<Option<std::sync::Arc<crate::KnownName>>>,
 }
 
 /// The fields a **live** description's own operations read and write.

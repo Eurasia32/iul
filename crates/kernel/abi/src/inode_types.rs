@@ -41,6 +41,17 @@ pub struct InodeState {
     pub locks: Option<Box<dyn Any + Send>>,
 }
 
+/// The name a file had, for telling the watch on its directory about it. See
+/// `crates/fs/fdobj`'s `watch`, which makes these and reads them.
+pub struct KnownName {
+    /// `inotify::name_era` from before it was looked up: it is the file's name
+    /// for as long as that number stays.
+    pub era: u64,
+    /// The inode of the directory, and `None` if the file has no name.
+    pub dir: Option<ino_t>,
+    pub name: Box<[u8]>,
+}
+
 /// The condition [`inode_data::state`] carries: a file lock was released.
 pub const INODE_LOCK_RELEASED: u32 = 0;
 
