@@ -118,14 +118,17 @@ fn translator() -> &'static Translator {
 /// The two globals it compares against are `crates/asbestos/diag`'s.
 ///
 /// **This is a contract with the gadgets**, which compute the same index in
-/// assembly, and with `emu/tlb.h`, which computes it in a `forceinline`. The
-/// two halves of an address are exclusive-ored so that a stride of exactly
-/// `TLB_SIZE` pages — which a page-table walk or a large `memset` produces —
-/// does not hit one entry over and over.
+/// assembly (`tlb_lookup` in `gadgets.h`). The two halves of a page number are
+/// added so that a stride of exactly `TLB_SIZE` pages — which a page-table walk
+/// or a large `memset` produces — does not hit one entry over and over.
+///
+/// Added and not exclusive-ored, as they were until 2026-12-26, because a page
+/// and the next may never share an entry: the gadgets find out that an access
+/// straddles the two by the entry its start hashes to not being the page it ends
+/// on. Thirty-two bits of the page number are as many as the sum needs.
 pub(crate) fn index(addr: u64) -> usize {
-    let bits = ffi::PAGE_BITS as u64;
-    (((addr >> bits) ^ (addr >> (bits + ffi::TLB_BITS as u64))) & (ffi::TLB_SIZE as u64 - 1))
-        as usize
+    let page = (addr >> ffi::PAGE_BITS) as u32;
+    (page.wrapping_add(page >> ffi::TLB_BITS) & (ffi::TLB_SIZE - 1)) as usize
 }
 
 /// The page an address is in, as an entry's `page` field holds it: the address
@@ -142,8 +145,11 @@ pub(crate) fn index(addr: u64) -> usize {
 /// now, so the two cannot disagree — and `index` says why that matters: it is
 /// a contract with the gadgets, which compute the same thing in assembly.
 pub(crate) fn page_base(addr: u64) -> u64 {
-    addr & !(ffi::PAGE_SIZE as u64 - 1)
+    addr & !WITHIN_PAGE
 }
+
+/// The bits of an address that say where in its page it is.
+pub(crate) const WITHIN_PAGE: u64 = ffi::PAGE_SIZE as u64 - 1;
 
 /// The derived mask is the constant that was written out, to the bit. This is
 /// a contract with the gadgets rather than an internal convenience, so the
@@ -231,7 +237,6 @@ pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
             }
             (*tlb).space = (*mmu).space;
         }
-        (*tlb).dirty_page = EMPTY;
         (*tlb).mem_changes = generation(mmu);
     }
 }
@@ -247,7 +252,7 @@ pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
 const CLEAR: ffi::tlb_entry = ffi::tlb_entry {
     page: EMPTY,
     page_if_writable: EMPTY,
-    data_minus_addr: 0,
+    host: 0,
     gen_: 0,
 };
 
@@ -370,7 +375,7 @@ fn leave_the_space(tlb: &mut ffi::tlb) {
     tlb.mmu = std::ptr::null_mut();
     tlb.mem_changes = 0;
     if let Some(frame) = &mut tlb.frame {
-        frame.last_block = std::ptr::null_mut();
+        frame.last_code = std::ptr::null_mut();
     }
 }
 
@@ -420,11 +425,11 @@ pub unsafe extern "C" fn tlb_handle_miss(
         return std::ptr::null_mut();
     }
 
+    debug_assert_eq!(ptr as u64 & WITHIN_PAGE, 0, "a guest page starts at a multiple of its size");
     unsafe {
-        (*tlb).dirty_page = page;
         let entry = &mut (*tlb).entries[index(addr)];
         entry.page = page;
-        entry.data_minus_addr = (ptr as usize).wrapping_sub(page as usize);
+        entry.host = ptr as usize;
         // The generation this host pointer is valid for. A hit is trustworthy
         // only while `mmu->changes` still equals it.
         // bindgen renames `gen` to `gen_`: it is a keyword in edition 2024.
@@ -443,7 +448,7 @@ pub unsafe extern "C" fn tlb_handle_miss(
                 page
             }
         };
-        (entry.data_minus_addr.wrapping_add(addr as usize)) as *mut c_void
+        ptr.wrapping_byte_add((addr & WITHIN_PAGE) as usize)
     }
 }
 
@@ -453,9 +458,8 @@ mod tests {
 
     #[test]
     fn the_index_is_what_the_gadgets_compute() {
-        // `((addr >> 12) ^ (addr >> 25)) & 8191`. Written out here because the
-        // assembly computes it independently -- this is one of the two places
-        // that have to agree, and the other cannot be tested from Rust.
+        // Written out as the assembly has it, which computes it on its own:
+        // `lsr x9, x7, #12; add w9, w9, w9, lsr #13; ubfiz x9, x9, #5, #13`.
         assert_eq!(ffi::TLB_BITS, 13);
         assert_eq!(ffi::TLB_SIZE, 8192);
         for addr in [
@@ -465,15 +469,29 @@ mod tests {
             0xdead_b000,
             0xffff_f000,
             0x1_2345_6789,
+            0xc0_0000_0000,
+            0xffff_ffff_f000,
         ] {
-            let want = (((addr >> 12) ^ (addr >> 25)) & 8191) as usize;
+            let page = (addr >> 12) & 0xffff_ffff;
+            let want = ((page + (page >> 13)) & 8191) as usize;
             assert_eq!(index(addr), want, "{addr:#x}");
+        }
+    }
+
+    /// Or an access that straddles the two would find the second page where it
+    /// looks for the first, and take it for a hit.
+    #[test]
+    fn a_page_and_the_next_never_share_an_entry() {
+        // Everything the index sees of a page number is its low 26 bits, but for
+        // the wrap at 32, which is the last of these.
+        for page in (0..1u64 << 26).chain([(1 << 32) - 1, (1 << 36) - 1]) {
+            assert_ne!(index(page << 12), index((page + 1) << 12), "{page:#x}");
         }
     }
 
     #[test]
     fn the_two_halves_of_an_address_are_mixed() {
-        // Which is the point of the exclusive-or: a stride of exactly TLB_SIZE
+        // Which is the point of the sum: a stride of exactly TLB_SIZE
         // pages -- what a page-table walk or a large memset produces -- would
         // otherwise land on one entry every time.
         let stride = 8192u64 << 12;
@@ -522,7 +540,7 @@ mod tests {
     unsafe fn fill(tlb: *mut ffi::tlb, page: u64) {
         unsafe {
             let gen_ = generation((*tlb).mmu) as usize;
-            (*tlb).entries[index(page)] = ffi::tlb_entry { page, page_if_writable: page, data_minus_addr: 0, gen_ };
+            (*tlb).entries[index(page)] = ffi::tlb_entry { page, page_if_writable: page, host: page as usize, gen_ };
         }
     }
 
@@ -560,7 +578,7 @@ mod tests {
             (*tlb).block_cache_gen = 3;
             let mut frame = ffi::fiber_frame::new_boxed();
             frame.ret_cache[9] = 1;
-            frame.last_block = std::ptr::dangling_mut();
+            frame.last_code = std::ptr::dangling_mut();
             (*tlb).frame = Some(frame);
 
             leave_the_space(&mut *tlb);
@@ -569,7 +587,7 @@ mod tests {
             assert_eq!(access::Tlb::new(tlb).cached(0x4000, true), Some(0x4000 as *mut u8));
             assert_eq!(((*tlb).block_cache[7], (*tlb).block_cache_gen), (block, 3));
             let frame = (*tlb).frame.as_ref().expect("the frame is kept, it is 33 KB of zeroes to make");
-            assert!(frame.last_block.is_null());
+            assert!(frame.last_code.is_null());
             assert_eq!(frame.ret_cache[9], 1);
 
             // The space is freed, and the next one is where it was. The thread is in it
@@ -630,8 +648,8 @@ mod tests {
     #[test]
     fn the_page_is_an_address_and_not_a_page_number() {
         // The entry compares against `addr & ~0xfff`, not `addr >> 12`, because
-        // `data_minus_addr` is the difference between a host pointer and the
-        // guest *address* -- a hit adds the full address back.
+        // the gadgets take the page out of the address with a mask, and one
+        // shift more would be one instruction more.
         assert_eq!(page_base(0x1234_5678), 0x1234_5000);
     }
 }

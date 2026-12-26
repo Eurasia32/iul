@@ -483,6 +483,21 @@ impl Creds {
         crate::mode_after_write(mode, self.capable(caps::CAP_FSETID), self.in_group(node_gid))
     }
 
+    /// [`crate::mode_after_chown`] for this caller.
+    pub fn mode_after_chown(&self, node_gid: u32, mode: u32) -> Option<u32> {
+        crate::mode_after_chown(mode, self.capable(caps::CAP_FSETID), self.in_group(node_gid))
+    }
+
+    /// Two-step Linux `chown_common` + `setattr_prepare` set-id reduction:
+    /// decide whether to drop set-id bits using the inode's original `old_gid`,
+    /// then if that produces a mode change, apply the resulting-group `S_ISGID`
+    /// check against `new_gid.unwrap_or(old_gid)`.
+    pub fn mode_after_chown_to(&self, old_gid: u32, new_gid: Option<u32>, mode: u32) -> Option<u32> {
+        let reduced = self.mode_after_chown(old_gid, mode)?;
+        let resulting_gid = new_gid.unwrap_or(old_gid);
+        Some(self.chmod_mode(resulting_gid, reduced))
+    }
+
     /// `utimensat`'s rule (`setattr_prepare` and `notify_change`): explicit
     /// times need the owner or `CAP_FOWNER` (`EPERM`); "now" also lets a
     /// caller who may write the file (`EACCES`).
@@ -586,5 +601,34 @@ impl Creds {
     pub fn set_securebits(&mut self, bits: u64) -> Result<(), c_int> {
         self.securebits = caps::securebits_change(self.securebits, bits, self.capable(CAP_SETPCAP))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod chown_mode_tests {
+    use super::*;
+
+    #[test]
+    fn mode_after_chown_uses_original_gid_then_resulting_gid() {
+        let mut c = Creds::default();
+        c.uid = Ids { real: 1000, eff: 1000, saved: 1000 };
+        c.gid = Ids { real: 100, eff: 100, saved: 100 };
+        c.fsuid = 1000;
+        c.fsgid = 100;
+        c.caps.effective = 0;
+
+        const REG: u32 = 0o100000;
+        const LNK: u32 = 0o120000;
+        // Same group (100 -> 100): caller is in original group 100, keeps mandatory-lock S_ISGID.
+        assert_eq!(c.mode_after_chown_to(100, Some(100), REG | 0o2640), None);
+        // Different original group (200 -> 100): caller is not in original group 200, drops S_ISGID.
+        assert_eq!(c.mode_after_chown_to(200, Some(100), REG | 0o2640), Some(REG | 0o0640));
+        // Original group 100 -> 200 with S_ISUID + S_ISGID (no S_IXGRP): S_ISUID triggers mode change,
+        // then resulting-group check against 200 also strips S_ISGID.
+        assert_eq!(c.mode_after_chown_to(100, Some(200), REG | 0o6640), Some(REG | 0o0640));
+        // Original group 100 -> 200 with only mandatory-lock S_ISGID: no initial mode change.
+        assert_eq!(c.mode_after_chown_to(100, Some(200), REG | 0o2640), None);
+        // Symlinks never strip mode bits on chown.
+        assert_eq!(c.mode_after_chown_to(200, Some(100), LNK | 0o6777), None);
     }
 }

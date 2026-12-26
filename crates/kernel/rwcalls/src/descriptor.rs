@@ -218,6 +218,13 @@ pub fn fd_pwrite(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
 }
 
 pub(crate) fn fd_pwrite_slice(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
+    wrote(fd, pwrite_untold(fd, buf, off))
+}
+
+/// [`fd_pwrite_slice`] without emitting `IN_MODIFY`, for transfers that emit
+/// `IN_ACCESS` on the source before `IN_MODIFY` on the destination once bytes
+/// have actually moved.
+pub(crate) fn pwrite_untold(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
     if fd.is_path_only() {
         return guest_errno::i64_::EBADF;
     }
@@ -233,7 +240,7 @@ pub(crate) fn fd_pwrite_slice(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
         return e;
     }
     if caps.write_at {
-        return wrote(fd, ops.pwrite(fd, buf, off) as i64);
+        return ops.pwrite(fd, buf, off) as i64;
     }
     let saved = ops.lseek(fd, 0, ffi::LSEEK_CUR as c_int);
     if saved < 0 {
@@ -246,5 +253,5 @@ pub(crate) fn fd_pwrite_slice(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
     let res = ops.write(fd, buf) as i64;
     let back = ops.lseek(fd, saved, ffi::LSEEK_SET as c_int);
     debug_assert!(back >= 0);
-    wrote(fd, res)
+    res
 }

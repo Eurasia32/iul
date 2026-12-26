@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// The gadget set. Named for the **host** they run on, not the guest they
 /// implement: same-architecture dispatch is the point of this engine, and
 /// `gadgets-aarch64` is the only set that exists.
-const GADGETS: &[&str] = &["entry", "memory", "control", "math", "crypto", "features"];
+const GADGETS: &[&str] = &["entry", "memory", "control", "integer", "math", "crypto", "features"];
 
 fn main() {
     // The host, checked here rather than left to fail as an unrecognised

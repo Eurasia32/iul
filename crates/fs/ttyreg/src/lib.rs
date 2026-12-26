@@ -241,6 +241,29 @@ impl<T> Registry<T> {
         true
     }
 
+    pub fn update_attrs(
+        &mut self,
+        num: c_int,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        perms: Option<u32>,
+    ) -> bool {
+        if !self.is_live(num) {
+            return false;
+        }
+        let a = &mut self.attrs[num as usize];
+        if let Some(uid) = uid {
+            a.uid = uid;
+        }
+        if let Some(gid) = gid {
+            a.gid = gid;
+        }
+        if let Some(perms) = perms {
+            a.perms = perms;
+        }
+        true
+    }
+
     pub fn set_attr(&mut self, num: c_int, which: c_int, value: u32) -> bool {
         if !self.is_live(num) {
             return false;
@@ -459,6 +482,10 @@ mod tests {
         assert_eq!(r.attrs(0), Some((501, 20, 0o600)));
         assert!(!r.set_attr(0, 99, 1), "an attribute that does not exist");
         assert!(!r.set_attr(3, ATTR_UID, 1), "a number with nothing in it");
+        assert!(r.update_attrs(0, Some(1000), Some(100), Some(0o620)));
+        assert_eq!(r.attrs(0), Some((1000, 100, 0o620)));
+        assert!(r.update_attrs(0, None, None, None));
+        assert!(!r.update_attrs(3, None, None, None), "closed pty fails even on no-op chown");
     }
 
     /// A number handed out again must not carry the last owner's permissions.

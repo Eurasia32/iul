@@ -373,6 +373,7 @@ run "fault pc" "$IUL" -r "$ROOTFS" /tmp/fault_pc
 run "repeated and declined faults" "$IUL" -r "$ROOTFS" /tmp/fault_repeat
 run "a signal against a thread about to block" "$IUL" -r "$ROOTFS" /tmp/signal_wake_race
 run "instruction semantics" "$IUL" -r "$ROOTFS" /tmp/insn_semantics
+run "every integer load and store form, on random operands" "$IUL" -r "$ROOTFS" /tmp/ldst_forms
 run "a load-exclusive touches its own bytes only" "$IUL" -r "$ROOTFS" /tmp/exclusive_bounds
 run "TIOCSPGRP argument rules" "$IUL" -r "$ROOTFS" /tmp/tty_pgrp
 run "terminal hangup" "$IUL" -r "$ROOTFS" /tmp/tty_hangup
@@ -1177,6 +1178,8 @@ run "pidfds: PIDFD_THREAD, PIDFD_NONBLOCK, pidfd_getfd, PIDFD_GET_INFO" "$IUL" -
 run "kcmp, sched_setattr, unshare, seccomp and the LSM list" "$IUL" -r "$ROOTFS" /tmp/procsec_semantics
 run "what SECCOMP_FILTER_FLAG_TSYNC gives the other threads" "$IUL" -r "$ROOTFS" /tmp/seccomp_tsync
 run "a multithreaded process exits promptly" "$IUL" -r "$ROOTFS" /tmp/exit_latency
+# A thread that never leaves the interpreter cannot be killed.
+run "a loop of nothing but branches or returns ends when it is killed" "$IUL" -r "$ROOTFS" /tmp/unstoppable
 run "mprotect over a mixed range" "$IUL" -r "$ROOTFS" /tmp/mprotect_runs
 run "mseal, guard pages, fork dispositions and process_madvise" "$IUL" -r "$ROOTFS" /tmp/mm_seal_guard
 run "mprotect does not cost per page" "$IUL" -r "$ROOTFS" /tmp/mprotect_scaling

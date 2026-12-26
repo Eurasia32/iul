@@ -44,42 +44,35 @@ const _: () = {
         "Offset of field: mmu::writers_waiting"
     );
 };
+/// One cached translation. The order is the lookup's: a read takes `page` and
+/// `gen_` in one load, a write `gen_` and `page_if_writable`. Thirty-two bytes,
+/// because the assembly indexes entries by a shift of five.
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct tlb_entry {
     pub page: page_t,
-    pub page_if_writable: page_t,
-    pub data_minus_addr: usize,
     /// The coherence generation: a snapshot of `mmu.changes` when this entry
     /// was populated, which is how a stale entry is detected — a page remapped
     /// by copy-on-write, `mmap` or `munmap` on another thread while this one
     /// was mid-block.
-    ///
-    /// It sits in what used to be the 32-byte padding slot, because the
-    /// assembly indexes entries by `lsl #5`.
     pub gen_: usize,
+    pub page_if_writable: page_t,
+    /// Where the page is in the host, a multiple of the guest's page size: the
+    /// gadgets put the low twelve bits of the address in it.
+    pub host: usize,
 }
 const _: () = {
     assert!(std::mem::size_of::<tlb_entry>() == 32, "Size of tlb_entry");
+    assert!(std::mem::align_of::<tlb_entry>() == 8, "Alignment of tlb_entry");
+    assert!(std::mem::offset_of!(tlb_entry, page) == 0, "Offset of field: tlb_entry::page");
+    assert!(std::mem::offset_of!(tlb_entry, gen_) == 8, "Offset of field: tlb_entry::gen_");
     assert!(
-        std::mem::align_of::<tlb_entry>() == 8,
-        "Alignment of tlb_entry"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, page) == 0,
-        "Offset of field: tlb_entry::page"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, page_if_writable) == 8,
+        std::mem::offset_of!(tlb_entry, page_if_writable) == 16,
         "Offset of field: tlb_entry::page_if_writable"
     );
     assert!(
-        std::mem::offset_of!(tlb_entry, data_minus_addr) == 16,
-        "Offset of field: tlb_entry::data_minus_addr"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, gen_) == 24,
-        "Offset of field: tlb_entry::gen_"
+        std::mem::offset_of!(tlb_entry, host) == 24,
+        "Offset of field: tlb_entry::host"
     );
 };
 /// No `Copy` since 2026-10-01: it owns its frame, and a 288 KB `Copy` was
@@ -87,7 +80,6 @@ const _: () = {
 #[repr(C)]
 pub struct tlb {
     pub mmu: *mut mmu,
-    pub dirty_page: page_t,
     /// The generation of `mmu` this thread last noted, all of it: thirty-two
     /// bits until 2026-12-26, beside four of padding.
     pub mem_changes: u64,
@@ -96,6 +88,9 @@ pub struct tlb {
     /// assembly's calling convention has nowhere else to put it. `emu/tlb.h`
     /// said "yes, this sucks" and it is still true.
     pub segfault_addr: addr_t,
+    /// Nothing: `entries` starts at a multiple of 32, so that an entry is in one
+    /// cache line, the allocation being page-aligned.
+    pub _pad: u64,
     pub entries: [tlb_entry; 8192usize],
     /// A block cache that survives a syscall, so the dispatch loop does not
     /// look a block up again after every interrupt. Its size must match
@@ -124,15 +119,11 @@ const _: () = {
         "Offset of field: tlb::mmu"
     );
     assert!(
-        std::mem::offset_of!(tlb, dirty_page) == 8,
-        "Offset of field: tlb::dirty_page"
-    );
-    assert!(
-        std::mem::offset_of!(tlb, mem_changes) == 16,
+        std::mem::offset_of!(tlb, mem_changes) == 8,
         "Offset of field: tlb::mem_changes"
     );
     assert!(
-        std::mem::offset_of!(tlb, segfault_addr) == 24,
+        std::mem::offset_of!(tlb, segfault_addr) == 16,
         "Offset of field: tlb::segfault_addr"
     );
     assert!(
@@ -354,6 +345,14 @@ impl fiber_block {
         b.wrapping_byte_add(std::mem::offset_of!(Self, code)).cast()
     }
 
+    /// The block whose first code word `code` is, and null for null.
+    pub fn of_code(code: *mut std::ffi::c_ulong) -> *mut Self {
+        if code.is_null() {
+            return std::ptr::null_mut();
+        }
+        code.wrapping_byte_sub(std::mem::offset_of!(Self, code)).cast()
+    }
+
     /// # Safety
     /// `b` came from [`fiber_block::alloc`], and nothing executes or refers to
     /// it any more.
@@ -367,18 +366,21 @@ impl fiber_block {
 #[repr(align(16))]
 pub struct fiber_frame {
     pub cpu: cpu_state,
-    /// What a pre-indexed access writes back to its base register: the address
-    /// the gadgets computed, before the top byte is dropped for the access.
-    /// `value_addr` cannot be it, because an access that crosses a page keeps
-    /// the address it translates there.
-    pub indexed_addr: addr_t,
-    pub value_addr: addr_t,
+    /// An access that straddles two pages goes through here.
     pub value: [u64; 4usize],
-    pub last_block: *mut fiber_block,
+    /// The code of the block that is running, or ran last: every way into a block
+    /// stores it. The only record of which one it is -- `cpu.pc` is not kept up
+    /// between blocks -- so a fault finds its block here. [`fiber_block::of_code`].
+    pub last_code: *mut std::ffi::c_ulong,
     pub jit_exit_sp: u64,
     /// Zero, always: what a gadget that takes its operands as offsets reads for
     /// `XZR`. Nothing writes it.
     pub zero: u64,
+    /// Where such a gadget puts what is loaded into `XZR`. Nothing reads it.
+    pub sink: u64,
+    /// What one gadget of an instruction leaves for the next, where the decoder
+    /// makes one out of two. Never live from one instruction to another.
+    pub temp: u64,
     /// The address space's count of invalidations, which the indirect branches
     /// compare with [`tlb::block_cache_gen`] before they take a block out of
     /// [`tlb::block_cache`], or null when every indirect branch must go through
@@ -411,27 +413,19 @@ const _: () = {
         "Offset of field: fiber_frame::cpu"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, indexed_addr) == 896,
-        "Offset of field: fiber_frame::indexed_addr"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_frame, value_addr) == 904,
-        "Offset of field: fiber_frame::value_addr"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_frame, value) == 912,
+        std::mem::offset_of!(fiber_frame, value) == 896,
         "Offset of field: fiber_frame::value"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, last_block) == 944,
-        "Offset of field: fiber_frame::last_block"
+        std::mem::offset_of!(fiber_frame, last_code) == 928,
+        "Offset of field: fiber_frame::last_code"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, jit_exit_sp) == 952,
+        std::mem::offset_of!(fiber_frame, jit_exit_sp) == 936,
         "Offset of field: fiber_frame::jit_exit_sp"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, zero) == 960,
+        std::mem::offset_of!(fiber_frame, zero) == 944,
         "Offset of field: fiber_frame::zero"
     );
     assert!(

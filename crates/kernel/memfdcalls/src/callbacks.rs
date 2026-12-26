@@ -212,12 +212,19 @@ pub(super) fn memfd_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
             }
         }
         // The owner is this crate's, not the host file's.
-        ffi::Attr::Uid(uid) => {
-            m.uid.store(uid, Ordering::Relaxed);
-            return 0;
-        }
-        ffi::Attr::Gid(gid) => {
-            m.gid.store(gid, Ordering::Relaxed);
+        ffi::Attr::Owner(to) => {
+            if let Some(mode) = to.mode {
+                let err = realfs::realfs_fsetattr(fd, ffi::Attr::Mode(mode));
+                if err < 0 {
+                    return err;
+                }
+            }
+            if let Some(uid) = to.uid {
+                m.uid.store(uid, Ordering::Relaxed);
+            }
+            if let Some(gid) = to.gid {
+                m.gid.store(gid, Ordering::Relaxed);
+            }
             return 0;
         }
     }

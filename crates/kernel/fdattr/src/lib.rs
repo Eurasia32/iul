@@ -119,26 +119,23 @@ fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
         done(fs_generic::remove_privs(fd))?;
     }
     done(fs.fsetattr(fd, a))?;
-    let what = if matches!(a, ffi::Attr::Size(_)) { inotify::IN_MODIFY } else { inotify::IN_ATTRIB };
-    fs_fdobj::watch::fd_touched(fd, what);
-    if !matches!(a, ffi::Attr::Size(_)) {
-        fs_generic::privs_changed(fd);
-    }
     if let Some(st) = stat
-        && matches!(a, ffi::Attr::Uid(_) | ffi::Attr::Gid(_))
+        && matches!(a, ffi::Attr::Owner(_))
     {
-        // A change of ownership takes the set-id bits with it -- see
-        // creds::mode_after_chown for which ones and why S_IXGRP decides
-        // the setgid half -- and the file's capabilities, `ATTR_KILL_PRIV`.
+        // A change of ownership takes the set-id bits (carried in `Owner::mode`
+        // and applied atomically with ownership above) and the file's
+        // capabilities, `ATTR_KILL_PRIV`.
         // Best effort: the ownership change has already happened and
         // reporting a failure here would be reporting the wrong thing.
         if st.mode & 0o170000 != 0o040000 {
             fs.fxattr(fd, ffi::XattrCall::Remove { name: c"security.capability" });
         }
-        if let Some(reduced) = kernel_creds::mode_after_chown(st.mode) {
-            // The mode bits fit: `mode_after_chown` only clears.
-            fs.fsetattr(fd, ffi::Attr::Mode(reduced as ffi::mode_t_));
-        }
+    }
+    if !matches!(a, ffi::Attr::Size(_)) {
+        fs_generic::privs_changed(fd);
+    }
+    if let Some(what) = fs_generic::event_of(a) {
+        fs_fdobj::watch::fd_touched(fd, what);
     }
     Ok(())
 }
@@ -165,13 +162,7 @@ pub fn sys_fchmod(num: c_int, mode: c_uint) -> Result<(), Errno> {
 pub fn sys_fchown32(num: c_int, owner: c_uint, group: c_uint) -> Result<(), Errno> {
     strace!("fchown({num}, {owner}, {group})");
     let fd = Fd::get(num)?;
-    if owner != u32::MAX {
-        set_attr(&fd, ffi::Attr::Uid(owner))?;
-    }
-    if group != u32::MAX {
-        set_attr(&fd, ffi::Attr::Gid(group))?;
-    }
-    Ok(())
+    set_attr(&fd, ffi::Attr::Owner(ffi::Owner::of_call(owner, group)))
 }
 
 pub fn sys_ftruncate64(num: c_int, size: i64) -> Result<(), Errno> {
