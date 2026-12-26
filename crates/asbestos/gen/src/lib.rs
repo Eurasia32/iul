@@ -106,8 +106,10 @@ pub(crate) mod slot {
         if r == 31 { offset_of!(fiber_frame, sink) as u64 } else { base(r) }
     }
 
-    /// A vector register, whole. It is a place like the others, but an operand word
-    /// has it in sixteens: see [`ops`].
+    /// A vector register, whole (byte offset from `_cpu`, 16-byte aligned).
+    /// Callers packing a vector offset into [`ops`]'s 8-bit `second`/`dest`
+    /// field pass `vector(r) / 2` so `ops`'s `/ 8` yields the offset in
+    /// sixteens.
     pub fn vector(r: u32) -> u64 {
         const { assert!(FP.is_multiple_of(16)) };
         (FP + 16 * r as usize) as u64
@@ -121,8 +123,15 @@ pub(crate) mod slot {
     /// layout is at the top of `control.S`. The first source is a whole offset,
     /// so that the load of it is also what takes it out of the word.
     pub fn ops(first: u64, second: u64, dest: u64, imm: u16) -> u64 {
-        // The last of the places, in eights, is what has to fit in eight bits.
+        // The last of the places, in eights, is what has to fit in eight bits;
+        // `addressed::reg_offset` also passes `2 * slot::source(rm)` for word
+        // index scaling, so `source(rm) / 4` must fit in eight bits too.
         const { assert!(offset_of!(fiber_frame, temp) / 8 < 1 << 8) };
+        const { assert!(offset_of!(fiber_frame, zero) / 4 < 1 << 8) };
+        const { assert!((REGS + 31 * 8) / 4 < 1 << 8) };
+        debug_assert!(first < (1 << 32), "first offset {first} overflows 32 bits");
+        debug_assert!(second.is_multiple_of(8) && second / 8 < (1 << 8), "second offset {second} out of range");
+        debug_assert!(dest.is_multiple_of(8) && dest / 8 < (1 << 8), "dest offset {dest} out of range");
         first | ((second / 8) << 32) | ((dest / 8) << 40) | ((imm as u64) << 48)
     }
 }
