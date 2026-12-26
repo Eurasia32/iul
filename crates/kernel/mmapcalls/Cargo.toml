@@ -29,4 +29,9 @@ kernel-usercopy = { path = "../usercopy" }
 # Whether a shared mapping is under a write seal, which mprotect has to ask.
 kernel-memfdcalls = { path = "../memfdcalls" }
 
+# `tests/` binds a task, which is `kernel-taskcalls`' and above this crate, and
+# that links the whole engine. A dev-dependency may point back.
 [dev-dependencies]
+iul = { path = "../../iul" }
+kernel-taskcalls = { path = "../taskcalls" }
+asbestos-gadgets = { path = "../../asbestos/gadgets" }

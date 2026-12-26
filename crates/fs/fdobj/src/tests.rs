@@ -36,11 +36,12 @@ fn the_allocation_is_the_size_the_c_measures() {
     // until `dir` became a `OnceLock<Box<HostDir>>`, 424 until the union of
     // driver states became one owned `Option<Box<dyn Any>>`, 432 until
     // 2026-11-13, when `unnamed` (`O_TMPFILE`'s `Option<Box<Unnamed>>`) took
-    // eight; 440 until `inotify_path` went; 424 until 2026-12-26, when
-    // `opened_as` came, the path of a fakefs directory. The one assertion of the size:
+    // eight; 440 until `inotify_path` went; 424 until 2026-12-26, when per-description
+    // `known_name` took twenty-four bytes; 448 until later that day, when `opened_as`
+    // came, the path of a fakefs directory. The one assertion of the size:
     // `crates/fs/adhoc` asserts the offsets it reads and no longer a second
     // copy of this number.
-    assert_eq!(size_of::<ffi::fd>(), 440);
+    assert_eq!(size_of::<ffi::fd>(), 464);
 }
 
 use status::{Kind, SETFL_MASK, at_open, setfl};
