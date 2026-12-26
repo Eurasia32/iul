@@ -197,11 +197,18 @@ fn a_fork_racing_stores_is_still_a_snapshot() {
     parent.write().map_nothing(0x1000, PAGES, RW).unwrap();
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _stop_guard = StopOnDrop(&stop);
         for t in 0..2 {
             let (parent, stop) = (&parent, &stop);
             s.spawn(move || {
                 let mut n = 0;
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Acquire) {
                     n += 1;
                     for page in (t..PAGES).step_by(2) {
                         assert_eq!(parent.load(0x1000 + page), n - 1, "a store of this thread's was lost");
@@ -221,7 +228,6 @@ fn a_fork_racing_stores_is_still_a_snapshot() {
                 assert_eq!(child.load(0x1000 + i), seen[i as usize], "page {i} changed under the child");
             }
         }
-        stop.store(true, Ordering::Relaxed);
     });
 }
 

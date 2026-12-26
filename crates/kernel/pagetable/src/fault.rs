@@ -96,6 +96,11 @@ fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
     if kind == ffi::MEM_WRITE as c_int && !writable(entry.flags()) {
         return std::ptr::null_mut();
     }
+    if kind == ffi::MEM_WRITE_PTRACE as c_int
+        && entry.flags() & (ffi::P_COW | ffi::P_GUARD | ffi::P_SHARED) != 0
+    {
+        return std::ptr::null_mut();
+    }
     entry
         .host()
         .unwrap()
@@ -325,6 +330,11 @@ unsafe fn past_eof_or_zapped(mut held: ReadHeld, mem: *mut ffi::mem, addr: u64, 
 #[cold]
 #[inline(never)]
 fn forced_write_can_land(entry: &PtEntry) -> bool {
+    if entry.flags() & ffi::P_SHARED != 0 {
+        // Shared mappings refuse FOLL_FORCE writes below; do not open or mark
+        // their host pages writable before that refusal runs.
+        return false;
+    }
     if entry.flags() & ffi::P_ANONYMOUS == 0 || entry.data().is_none_or(|d| d.in_shared_host_page()) {
         // A file's page is read-only to the host and is copied first; a slot
         // is always writable.
@@ -333,8 +343,11 @@ fn forced_write_can_land(entry: &PtEntry) -> bool {
     let (Some(host), Some(data)) = (entry.host(), entry.data()) else {
         return false;
     };
+    if crate::mapping::protect_host_run(host as usize, PAGE_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+        return false;
+    }
     data.set_opened(true);
-    crate::mapping::protect_host_run(host as usize, PAGE_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE) == 0
+    true
 }
 
 /// The host address a guest access should use, resolving the fault if there is
@@ -388,16 +401,17 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // "no permission bits" rejected the stack and took the smoke suite
         // from 20 passed to 20 failed.
         //
-        // A ptrace write is exempt: a debugger may write a page the process
-        // itself cannot, which is what the branch below exists for.
-        if flags & ffi::P_NOACCESS != 0 && (!ptrace || !forced_write_can_land(entry)) {
-            return std::ptr::null_mut();
-        }
         // A guard page (`MADV_GUARD_INSTALL`) refuses every access, a
         // debugger's included: Linux's guard marker faults for
         // `access_remote_vm` too, which is why `process_vm_readv` of one is
-        // EFAULT there.
+        // EFAULT there. Checked before `P_NOACCESS` so a ptrace write never
+        // opens a host page behind a guarded `PROT_NONE` mapping.
         if flags & ffi::P_GUARD != 0 {
+            return std::ptr::null_mut();
+        }
+        // A ptrace write is exempt: a debugger may write a page the process
+        // itself cannot, which is what the branch below exists for.
+        if flags & ffi::P_NOACCESS != 0 && (!ptrace || !forced_write_can_land(entry)) {
             return std::ptr::null_mut();
         }
         // After the protection, which is Linux's order: a store to a

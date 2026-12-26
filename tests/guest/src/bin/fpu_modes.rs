@@ -86,6 +86,25 @@ fn main() -> std::process::ExitCode {
         "the mode survives a handler that changed it: {after:#018x}"
     );
 
+    // A control bit of a feature the kernel does not advertise is RES0: it
+    // reads back as zero and switches nothing on. They were the host's to
+    // decide, so on a CPU newer than the one the guest is told about, a guest
+    // could turn on behaviour no hwcap mentions.
+    h.group("unadvertised-bits");
+    const HWCAP2_AFP: u64 = 1 << 20;
+    const HWCAP2_EBF16: u64 = 1 << 32;
+    let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
+    let kept: u64;
+    unsafe {
+        std::arch::asm!("msr fpcr, {c}", "mrs {o}, fpcr", "msr fpcr, xzr",
+            c = in(reg) 0xffff_ffffu64, o = out(reg) kept);
+    }
+    for (name, bits, cap) in [("FIZ, AH and NEP", 0x7u64, HWCAP2_AFP), ("EBF", 1 << 13, HWCAP2_EBF16)] {
+        check!(h, hwcap2 & cap != 0 || kept & bits == 0,
+            "{name} stay clear without the hwcap: fpcr reads {kept:#x}, AT_HWCAP2 {hwcap2:#x}");
+    }
+    check!(h, kept & 0x07c0_0000 == 0x07c0_0000, "RMode, FZ, DN and AHP are kept: {kept:#x}");
+
     // execve resets it, in the hardware as well as in cpu_state. Checked by
     // the child below, which re-runs this binary with an argument.
     h.group("execve");

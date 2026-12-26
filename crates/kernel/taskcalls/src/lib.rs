@@ -217,10 +217,11 @@ struct Place(());
 
 impl Place {
     fn take() -> Option<Place> {
-        let before = THREADS.fetch_add(1, Ordering::Relaxed);
-        let place = Place(());
-        // Dropped if there was no room, which takes the count back.
-        (before < THREAD_LIMIT.load(Ordering::Relaxed)).then_some(place)
+        let limit = THREAD_LIMIT.load(Ordering::Relaxed);
+        THREADS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1))
+            .ok()
+            .map(|_| Place(()))
     }
 
     /// Give it to the calling thread. A thread-local, because a guest thread

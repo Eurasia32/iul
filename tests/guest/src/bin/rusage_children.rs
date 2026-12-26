@@ -48,14 +48,26 @@ fn times_children() -> i64 {
     t.tms_cutime as i64 + t.tms_cstime as i64
 }
 
+fn process_cpu_ms() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+        (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+    } else {
+        0
+    }
+}
+
 /// A child that certainly uses CPU, reaped.
 fn burn_a_child(ms: u64) {
     // SAFETY: the child only computes and calls _exit, both async-signal-safe.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        let start = Instant::now();
+        let wall_start = Instant::now();
+        let cpu_start = process_cpu_ms();
         let mut x = 0u64;
-        while start.elapsed().as_millis() < ms as u128 {
+        while process_cpu_ms().saturating_sub(cpu_start) < ms
+            && wall_start.elapsed().as_millis() < (ms as u128).saturating_mul(10).max(5_000)
+        {
             for i in 0..10_000u64 {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(i);
             }

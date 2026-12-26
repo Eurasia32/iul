@@ -31,9 +31,10 @@
 //! `CLZ`/`CLS`/`RBIT`/`REV`, and the multiplies including the widening ones.
 
 use crate::gadgets::*;
-use crate::{DECODED, Gadget, Gen, fuse};
+use crate::{DECODED, Gadget, Gen, ffi, fuse};
 use asbestos_crypto::slow;
 use std::ffi::c_int;
+use std::mem::offset_of;
 
 pub fn decode(g: &mut Gen, insn: u32) -> c_int {
     let op0 = (insn >> 30) & 1;
@@ -124,10 +125,9 @@ fn logical_shifted(g: &mut Gen, insn: u32) -> c_int {
 
     // A logical operation of a register with itself has a constant answer.
     if rn == rm && n == 0 && opc != 3 {
-        // `EOR Xd, Xn, Xn` is zero, which is a `MOVZ` of nothing.
-        if opc == 2 && rd != 31 {
-            g.gadget(gadget_movz);
-            g.emit(rd as u64 | ((sf as u64) << 32));
+        // `EOR Xd, Xn, Xn` is zero.
+        if opc == 2 {
+            g.constant(rd, 0);
             return DECODED;
         }
         // `AND` and `ORR` of a register with itself are that register.
@@ -402,22 +402,34 @@ fn cond_select(g: &mut Gen, insn: u32) -> c_int {
     if op2 > 1 {
         return g.undefined();
     }
-    let gadget = match (op << 1) | op2 {
-        0 => gadget_csel,
-        1 => gadget_csinc,
-        2 => gadget_csinv,
-        3 => gadget_csneg,
-        _ => return g.undefined(),
-    };
-    g.gadget(gadget);
-    g.emit(
-        rd as u64
-            | ((rn as u64) << 8)
-            | ((rm as u64) << 16)
-            | ((cond as u64) << 24)
-            | ((sf as u64) << 28),
-    );
+    // A write to `WZR` or `XZR` is no write, and selecting has no other effect.
+    if rd == 31 {
+        return DECODED;
+    }
+    // `AL` and `NV` both hold, always: the first operand, at the width.
+    if cond >= 14 {
+        if rn == 31 {
+            g.constant(rd, 0);
+        } else {
+            g.gadget(if sf != 0 { gadget_mov_reg } else { gadget_mov_reg32 });
+            g.emit(rd as u64 | ((rn as u64) << 16));
+        }
+        return DECODED;
+    }
+    g.gadget(SELECT[((op << 1) | op2) as usize][cond as usize]);
+    g.emit(operand(rd) | operand(rn) << 16 | operand(rm) << 32);
+    g.emit(if sf != 0 { u64::MAX } else { 0xffff_ffff });
     DECODED
+}
+
+/// Where a gadget that takes offsets finds register `r`, or for 31 the zero it
+/// reads instead. As a destination it is one of the thirty-one.
+fn operand(r: u32) -> u64 {
+    let at = match r {
+        31 => offset_of!(ffi::fiber_frame, zero),
+        r => offset_of!(ffi::fiber_frame, cpu) + offset_of!(ffi::cpu_state, regs) + 8 * r as usize,
+    };
+    at as u64
 }
 
 /// Two-source: the divides, the register shifts and the eight CRC32
@@ -731,6 +743,28 @@ mod tests {
         }
         // `S` is unallocated for the whole group and was already refused.
         assert!(!d.decodes(cond_select, csel(0, 0, 0) | (1 << 29)));
+    }
+
+    /// `XZR` is an operand like any other -- `CSET` has two of them -- and what it
+    /// reads must be the frame's zero, not the stack pointer that follows `x30`.
+    #[test]
+    fn a_select_reads_zero_for_register_31() {
+        let words = |insn: u32| {
+            let mut b = crate::Builder::start(0);
+            cond_select(&mut b.decoder(), insn);
+            b.code().to_vec()
+        };
+        // cset w5, eq: csinc w5, wzr, wzr, ne.
+        let cset = words(0x1a9f_17e5);
+        let zero = std::mem::offset_of!(crate::ffi::fiber_frame, zero) as u64;
+        let x5 = std::mem::offset_of!(crate::ffi::cpu_state, regs) as u64 + 40;
+        assert_eq!(cset, [
+            crate::gadgets::gadget_csinc_ne as *const () as usize as u64,
+            x5 | zero << 16 | zero << 32,
+            0xffff_ffff,
+        ]);
+        assert!(words(0x9a82_003f).is_empty(), "csel xzr, x1, x2, eq is nothing");
+        assert_eq!(words(0x9a82_e3e0)[1..], [0, 0], "csel x0, xzr, x2, al is zero");
     }
 
     /// Each `CRC32` form fixes the width of its source, so `sf` is part of the

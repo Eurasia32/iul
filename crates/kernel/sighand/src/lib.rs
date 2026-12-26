@@ -38,13 +38,74 @@
 use std::ffi::c_int;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel_sigdisp::{Disposition, Table};
 use kernel_sigqueue::{Pending, Signals};
 use util_guestlock::{GuestGuard, GuestLock};
 
 pub use util_guestlock::Woke;
+
+/// Lock-free summary of a task's [`Signals`] state, kept outside
+/// `UnsafeCell<Signals>` so readers without `sighand`'s lock never alias a
+/// `&mut Signals` held under that lock.
+///
+/// Written only by [`QueueGuard::publish`] (and on task construction before
+/// publication).
+pub struct SignalMirror {
+    /// Whether this thread has a signal to take, or a mask to put back, on its
+    /// way to the guest. Starts `true`: nothing has looked yet.
+    attention: AtomicBool,
+    /// Snapshot of [`Signals::held`] (`blocked & !waiting`), read by signal
+    /// routing under `pids_lock` without taking `sighand`'s lock.
+    held: AtomicU64,
+}
+
+impl SignalMirror {
+    pub const fn new() -> Self {
+        Self {
+            attention: AtomicBool::new(true),
+            held: AtomicU64::new(0),
+        }
+    }
+
+    /// Initialize `held` before the task is published to other threads.
+    pub fn init_held(&mut self, held: u64) {
+        *self.held.get_mut() = held;
+    }
+
+    #[inline]
+    pub fn attention(&self) -> bool {
+        self.attention.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn held(&self) -> u64 {
+        self.held.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn wants(&self, sig: c_int) -> bool {
+        self.held() & kernel_sigqueue::mask_of(sig) == 0
+    }
+
+    fn publish(&self, q: &Signals) {
+        let now = q.wants_a_pass();
+        if self.attention.load(Ordering::Relaxed) != now {
+            self.attention.store(now, Ordering::Release);
+        }
+        let held = q.held();
+        if self.held.load(Ordering::Relaxed) != held {
+            self.held.store(held, Ordering::Release);
+        }
+    }
+}
+
+impl Default for SignalMirror {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 // `abi.rs` was here until 2026-10-17. It had been six entry points that kept
 // the strong count by hand while `struct task` held a `*mut SigHand`; the field
@@ -134,7 +195,7 @@ pub struct QueueGuard<'a> {
     guard: SigHandGuard<'a>,
     queue: NonNull<Signals>,
     shared: NonNull<Pending>,
-    attention: &'a AtomicBool,
+    mirror: &'a SignalMirror,
 }
 
 impl Drop for QueueGuard<'_> {
@@ -145,14 +206,10 @@ impl Drop for QueueGuard<'_> {
 }
 
 impl QueueGuard<'_> {
-    /// Write the flag, under the lock. `Release`, for the thread that reads it
-    /// without: whoever sees it set sees what set it, though it takes the lock
-    /// before it acts on any of that.
+    /// Publish the mirror fields, under the lock. `Release`, for threads that
+    /// read them without the lock.
     fn publish(&self) {
-        let now = self.queue().wants_a_pass();
-        if self.attention.load(Ordering::Relaxed) != now {
-            self.attention.store(now, Ordering::Release);
-        }
+        self.mirror.publish(self.queue());
     }
 
     pub fn queue(&self) -> &Signals {
@@ -234,7 +291,7 @@ pub struct Queue<'a> {
     hand: &'a SigHand,
     queue: NonNull<Signals>,
     shared: NonNull<Pending>,
-    attention: &'a AtomicBool,
+    mirror: &'a SignalMirror,
 }
 
 impl<'a> Queue<'a> {
@@ -242,14 +299,14 @@ impl<'a> Queue<'a> {
     ///
     /// As [`SigHand::lock_queue`], for `'a`: `q` is a live `Signals` of a task
     /// whose table is `hand`, `shared` is its thread group's shared set, and
-    /// both stay live for as long as the result is used. `attention` is the
-    /// same task's flag, which [`QueueGuard`] keeps.
-    pub unsafe fn new(hand: &'a SigHand, q: *mut Signals, shared: *mut Pending, attention: &'a AtomicBool) -> Queue<'a> {
+    /// both stay live for as long as the result is used. `mirror` is the same
+    /// task's [`SignalMirror`], which [`QueueGuard`] keeps current.
+    pub unsafe fn new(hand: &'a SigHand, q: *mut Signals, shared: *mut Pending, mirror: &'a SignalMirror) -> Queue<'a> {
         Queue {
             hand,
             queue: NonNull::new(q).expect("a live queue is not null"),
             shared: NonNull::new(shared).expect("a live group's set is not null"),
-            attention,
+            mirror,
         }
     }
 
@@ -263,18 +320,18 @@ impl<'a> Queue<'a> {
     ///
     /// Each is null or live for `'a`: `p` a handle the caller holds a
     /// reference to, `q` a queue of a task whose table it is, and `shared`
-    /// that task's group's set. `attention` is that task's flag.
+    /// that task's group's set. `mirror` is that task's [`SignalMirror`].
     pub unsafe fn from_raw(
         p: *mut SigHand,
         q: *mut Signals,
         shared: *mut Pending,
-        attention: &'a AtomicBool,
+        mirror: &'a SignalMirror,
     ) -> Option<Queue<'a>> {
         if p.is_null() || q.is_null() || shared.is_null() {
             return None;
         }
         // SAFETY: the caller's contract.
-        Some(unsafe { Queue::new(&*p, q, shared, attention) })
+        Some(unsafe { Queue::new(&*p, q, shared, mirror) })
     }
 
     pub fn hand(&self) -> &'a SigHand {
@@ -283,7 +340,7 @@ impl<'a> Queue<'a> {
 
     pub fn lock(&self) -> QueueGuard<'a> {
         // SAFETY: `Queue::new`'s contract.
-        unsafe { self.hand.lock_queue(self.queue.as_ptr(), self.shared.as_ptr(), self.attention) }
+        unsafe { self.hand.lock_queue(self.queue.as_ptr(), self.shared.as_ptr(), self.mirror) }
     }
 }
 
@@ -315,18 +372,18 @@ impl SigHand {
     /// `q` is a live `Signals` of a task whose table this is -- which is what
     /// makes this lock the one that covers it -- `shared` is that task's
     /// thread group's set, and both stay live while the guard does.
-    /// `attention` is that task's flag.
+    /// `mirror` is that task's [`SignalMirror`].
     pub unsafe fn lock_queue<'a>(
         &'a self,
         q: *mut Signals,
         shared: *mut Pending,
-        attention: &'a AtomicBool,
+        mirror: &'a SignalMirror,
     ) -> QueueGuard<'a> {
         QueueGuard {
             guard: self.lock(),
             queue: NonNull::new(q).expect("a live queue is not null"),
             shared: NonNull::new(shared).expect("a live group's set is not null"),
-            attention,
+            mirror,
         }
     }
 

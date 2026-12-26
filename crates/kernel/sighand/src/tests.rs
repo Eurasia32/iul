@@ -109,12 +109,12 @@ fn exec_drops_the_callers_alternate_stack_with_the_handlers() {
 fn a_task_with_no_table_has_no_queue() {
     let mut q = Signals::default();
     let mut shared = kernel_sigqueue::Pending::default();
-    let flag = AtomicBool::new(false);
-    assert!(unsafe { Queue::from_raw(std::ptr::null_mut(), &raw mut q, &raw mut shared, &flag) }.is_none());
+    let mirror = SignalMirror::new();
+    assert!(unsafe { Queue::from_raw(std::ptr::null_mut(), &raw mut q, &raw mut shared, &mirror) }.is_none());
     let sh = SigHand::new();
     let hand = Arc::as_ptr(&sh) as *mut SigHand;
-    assert!(unsafe { Queue::from_raw(hand, std::ptr::null_mut(), &raw mut shared, &flag) }.is_none());
-    assert!(unsafe { Queue::from_raw(hand, &raw mut q, std::ptr::null_mut(), &flag) }.is_none(), "a task with no group");
+    assert!(unsafe { Queue::from_raw(hand, std::ptr::null_mut(), &raw mut shared, &mirror) }.is_none());
+    assert!(unsafe { Queue::from_raw(hand, &raw mut q, std::ptr::null_mut(), &mirror) }.is_none(), "a task with no group");
 }
 
 /// The bit convention, which the C got wrong in two ways at once.
@@ -493,20 +493,33 @@ fn the_flag_is_what_the_queue_says_once_the_lock_is_free() {
     let sh = SigHand::new();
     let (mut q, mut shared) = (Signals::default(), kernel_sigqueue::Pending::default());
     // As a new task's: set, before anything has looked.
-    let flag = AtomicBool::new(true);
+    let mirror = SignalMirror::new();
     // SAFETY: this test's own, for its length.
-    let queue = unsafe { Queue::new(&sh, &raw mut q, &raw mut shared, &flag) };
-    let set = || flag.load(Ordering::Acquire);
+    let queue = unsafe { Queue::new(&sh, &raw mut q, &raw mut shared, &mirror) };
+    let set = || mirror.attention();
     let usr1 = kernel_sigqueue::mask_of(10);
 
     // Looking is enough to write it.
     assert!(!queue.deliverable());
     assert!(!set(), "an empty queue");
+    assert_eq!(mirror.held(), 0);
+    assert!(mirror.wants(10));
 
     queue.deliver(10, kernel_sigqueue::SigInfo::default(), true);
     assert!(set(), "a signal of its own");
     queue.lock().queue_mut().set_blocked(usr1);
     assert!(set(), "blocked since the last pass, so somebody may have to be told");
+    assert_eq!(mirror.held(), usr1);
+    assert!(!mirror.wants(10));
+    {
+        let mut guard = queue.lock();
+        guard.queue_mut().set_waiting(usr1);
+        guard.wait(Some(std::time::Duration::from_millis(1)));
+        assert_eq!(mirror.held(), 0, "waiting clears the signal from held while parked");
+        assert!(mirror.wants(10));
+        guard.queue_mut().set_waiting(0);
+    }
+    assert_eq!(mirror.held(), usr1);
     {
         let mut guard = queue.lock();
         let (own, shared) = guard.both_mut();
@@ -519,6 +532,7 @@ fn the_flag_is_what_the_queue_says_once_the_lock_is_free() {
     queue.restore_temporary_mask();
     queue.lock().queue_mut().set_blocked(0);
     assert!(set(), "unblocked");
+    assert_eq!(mirror.held(), 0);
 
     {
         let mut guard = queue.lock();

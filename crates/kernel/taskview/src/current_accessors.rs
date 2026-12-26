@@ -286,9 +286,9 @@ pub fn with_current_queue<R>(f: impl FnOnce(kernel_sighand::Queue<'_>) -> R) -> 
     // call for `with_current_group`'s reasons.
     let shared = with_current_group(|g| g.shared_signals.get()).unwrap_or(std::ptr::null_mut());
     // Not lent the task for the length of `f`, which may be the thread's end.
-    let (signals, attention) = with_current_task(|t| (t.signals.get(), &raw const t.attention))?;
-    // SAFETY: as above, and the flag is the task's as the queue is.
-    unsafe { kernel_sighand::Queue::from_raw(current_sighand(), signals, shared, &*attention) }.map(f)
+    let (signals, mirror) = with_current_task(|t| (t.signals.get(), &raw const t.signal_mirror))?;
+    // SAFETY: as above, and the mirror is the task's as the queue is.
+    unsafe { kernel_sighand::Queue::from_raw(current_sighand(), signals, shared, &*mirror) }.map(f)
 }
 
 /// Publish a replacement table, answering the one it replaced.
