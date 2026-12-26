@@ -49,13 +49,8 @@ pub fn sys_mincore(addr: u64, length: u64, vec_addr: u64) -> Result<(), Errno> {
     let start = page_of(addr);
 
     // The whole range has to be mapped, not just its first page.
-    {
-        let guard = mem_read();
-        for i in 0..pages {
-            if !mmap_page_mapped(&guard, start + i) {
-                return Err(Errno::ENOMEM);
-            }
-        }
+    if !mem_read().covered(start, pages) {
+        return Err(Errno::ENOMEM);
     }
 
     let mem = usercopy::GuestMem::current();

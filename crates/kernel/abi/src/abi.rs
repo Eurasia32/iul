@@ -170,7 +170,7 @@ mod tests {
     /// `crates/util/synctypes` and `crates/emu/abi`, are re-exported, and their
     /// layouts are contracts in exactly the same way — `cpu_state`'s with the
     /// gadgets, `lock_t`'s with a `-DLOCK_DEBUG=1` build.
-    const SOURCES: [&str; 17] = [
+    const SOURCES: [&str; 18] = [
         include_str!("tty_types.rs"),
         include_str!("filesystem_types.rs"),
         // Here since 2026-09-11 because `FsHandle` is what `iul.h`'s four
@@ -180,6 +180,7 @@ mod tests {
         include_str!("inode_types.rs"),
         include_str!("io_types.rs"),
         include_str!("memory_types.rs"),
+        include_str!("reservations.rs"),
         include_str!("network_types.rs"),
         include_str!("register_types.rs"),
         include_str!("../../siginfo/src/lib.rs"),
@@ -231,10 +232,15 @@ mod tests {
         ),
         (
             "Reservation",
-            "A value in `mem`'s `Vec`, and nothing else: it was the \
+            "A value in `Reservations`, and nothing else: it was the \
              `malloc`ed node of an intrusive list, `mem_reservation`, until \
              2026-09-29, and its layout was asserted because a `next` pointer \
              threaded through it. No C, assembly or guest reads one.",
+        ),
+        (
+            "Reservations",
+            "The list of them, a `Vec` that is kept in order, in the part of \
+             `mem` that `crates/kernel/pagetable` alone reads.",
         ),
         (
             "statfsbuf",

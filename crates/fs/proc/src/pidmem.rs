@@ -160,44 +160,36 @@ pub(crate) fn vm_counts(entry: &mut ffi::proc_entry) -> Result<VmCounts, Missing
     // For identity: compared, never dereferenced.
     let exefile: *mut ffi::fd =
         held.image().exefile.as_ref().map_or(std::ptr::null_mut(), |f| f.as_ptr());
-    let mut page: u64 = 0;
-    while page < ffi::MEM_PAGES {
-        if let Some(pt) = held.pt(page) {
-            c.total += 1;
-            let data = pt.data();
-            let flags = pt.flags();
-            // Backed by real data, rather than a PROT_NONE reservation or a
-            // lazy anonymous page, is what counts as resident.
-            if let Some(data) = data {
-                c.resident += 1;
-                if flags & ffi::P_SHARED != 0 {
-                    c.shared += 1;
-                    // Shared first, because a shared file mapping is shmem to a
-                    // reader and counting it as file as well would make the
-                    // three overshoot the total.
-                    c.rss_shmem += 1;
-                } else if data.fd().is_some() {
-                    c.rss_file += 1;
-                } else {
-                    c.rss_anon += 1;
-                }
-            }
-            // See the module comment on the classification.
-            if flags & ffi::P_GROWSDOWN != 0 {
-                c.stack += 1;
-            } else if flags & ffi::P_EXEC != 0 {
-                let is_exe = data
-                    .is_some_and(|d| d.fd().is_some_and(|fd| fd.as_ptr() == exefile));
-                if is_exe {
-                    c.exe += 1;
-                } else {
-                    c.lib += 1;
-                }
-            } else if flags & ffi::P_WRITE != 0 {
-                c.data += 1;
+    for x in held.extents(0, ffi::MEM_PAGES) {
+        c.total += x.pages;
+        // Backed by real data, rather than reserved, is what counts as resident.
+        if let Some(data) = x.data() {
+            c.resident += x.pages;
+            if x.flags & ffi::P_SHARED != 0 {
+                c.shared += x.pages;
+                // Shared first, because a shared file mapping is shmem to a
+                // reader and counting it as file as well would make the
+                // three overshoot the total.
+                c.rss_shmem += x.pages;
+            } else if data.fd().is_some() {
+                c.rss_file += x.pages;
+            } else {
+                c.rss_anon += x.pages;
             }
         }
-        held.next_page(&mut page);
+        // See the module comment on the classification.
+        if x.flags & ffi::P_GROWSDOWN != 0 {
+            c.stack += x.pages;
+        } else if x.flags & ffi::P_EXEC != 0 {
+            let fd = x.data().and_then(|d| d.fd());
+            if fd.is_some_and(|fd| fd.as_ptr() == exefile) {
+                c.exe += x.pages;
+            } else {
+                c.lib += x.pages;
+            }
+        } else if x.flags & ffi::P_WRITE != 0 {
+            c.data += x.pages;
+        }
     }
     Ok(c)
 }
