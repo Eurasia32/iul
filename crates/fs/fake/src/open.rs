@@ -123,6 +123,10 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
         // Looked up again with the write lock held: two threads that open the
         // same new name both get here, and one file has one row.
         let mut tx = db.write();
+        if !tx.sound() {
+            tx.rollback();
+            return Err(Errno::EIO);
+        }
         // The create's own answer, rather than a third lookup: it returns the
         // inode it made and 0 when it made none.
         match tx.path_stat(path_c.to_bytes()) {
@@ -131,6 +135,10 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
                 tx.rollback();
             }
             None => {
+                if !tx.sound() {
+                    tx.rollback();
+                    return Err(Errno::EIO);
+                }
                 inode = tx.path_create(
                     path_c.to_bytes(),
                     &new_row(mode as u32 | libc::S_IFREG as u32, 0),
@@ -139,7 +147,7 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
                 // nothing and every later stat of this path answers ENOENT. Reported
                 // here instead.
                 if !tx.commit() {
-                    inode = 0;
+                    return Err(Errno::EIO);
                 }
             }
         }

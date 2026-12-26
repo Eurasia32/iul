@@ -62,6 +62,10 @@ pub fn fakefs_rs_mkdir(mount: &ffi::mount,
     // commit that goes back can take the directory with it.
     let db = mount_db(mount);
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     let via_bind = bind.is_some();
     let err = match &bind {
         Some((host, _)) => match std::fs::create_dir(host_path(host)) {
@@ -81,7 +85,14 @@ pub fn fakefs_rs_mkdir(mount: &ffi::mount,
     if !tx.commit() {
         // The host directory is there and nothing describes it, so the guest
         // would see neither the directory nor a way to remove it.
-        realfs::realfs_rmdir(mount, path);
+        match &bind {
+            Some((host, _)) => {
+                let _ = std::fs::remove_dir(host_path(host));
+            }
+            None => {
+                realfs::realfs_rmdir(mount, path);
+            }
+        }
         return EIO;
     }
     if via_bind {
@@ -112,6 +123,10 @@ pub fn fakefs_rs_symlink(mount: &ffi::mount,
 
     let db = mount_db(mount);
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     let rel = fix_path(link_c);
     let root = match root(mount) {
         Ok(root) => root,
@@ -205,9 +220,17 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
     // mkfifo(3) over an existing name reported that it had made one.
     let db = mount_db(mount);
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     if tx.path_stat(path_c.to_bytes()).is_some() {
         tx.rollback();
         return EEXIST;
+    }
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
     }
     let err = realfs::realfs_mknod(mount, path, host_mode as u16, 0);
     if err < 0 && err != EEXIST {

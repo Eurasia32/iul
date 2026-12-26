@@ -120,11 +120,16 @@ fn write_row(db: &fakedb::Db, path: &CStr, attr: ffi::Attr) -> Option<c_int> {
         return Some(0);
     }
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return Some(EIO);
+    }
     let (mut iul, inode) = match tx.path_stat(path.to_bytes()) {
         Some(pair) => pair,
         None => {
+            let sound = tx.sound();
             tx.rollback();
-            return None;
+            return if sound { None } else { Some(EIO) };
         }
     };
     apply(&mut iul, attr);
@@ -154,11 +159,19 @@ pub fn fakefs_rs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         return 0;
     }
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     let Some(mut iul) = tx.inode_stat(inode) else {
+        let sound = tx.sound();
+        tx.rollback();
+        if !sound {
+            return EIO;
+        }
         // No row: this descriptor was opened on a hook-routed path, whose
         // inode is the host's and is never stored. The change goes to the
         // host descriptor.
-        tx.rollback();
         return host_setattr(attr, |mode| {
             let Some(host) = fd.host() else {
                 return EIO;

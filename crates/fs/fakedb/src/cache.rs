@@ -46,17 +46,29 @@ pub(crate) enum Change {
     Settled(InodeT),
 }
 
+/// Which inodes may have a `stats` row with no `paths` entry.
+enum Unnamed {
+    /// Exact set of inodes that lost a name or were created unnamed since open.
+    Exact(HashSet<InodeT>),
+    /// Another connection wrote or the set exceeded `CACHE_MAX`; callers must ask
+    /// the database before skipping orphan cleanup.
+    Unknown,
+}
+
+impl Default for Unnamed {
+    fn default() -> Self {
+        Self::Exact(HashSet::new())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
     /// Which inode a path names, or that it names none. In the order of the paths, so
     /// that what is below a directory is a range.
     names: BTreeMap<Vec<u8>, Option<InodeT>>,
     rows: HashMap<InodeT, IulStat>,
-    /// The inodes that may have a row and no name: see `Db::inode_orphaned`. Not a cache,
-    /// so nothing empties it.
-    unnamed: HashSet<InodeT>,
-    /// `pragma data_version`, as it was when this was last known to be right.
-    version: i64,
+    /// The inodes that may have a row and no name: see `Db::inode_orphaned`.
+    unnamed: Unnamed,
 }
 
 impl Cache {
@@ -73,8 +85,14 @@ impl Cache {
         self.rows.get(&inode).copied()
     }
 
-    pub fn may_be_unnamed(&self, inode: InodeT) -> bool {
-        self.unnamed.contains(&inode)
+    /// `Some(false)` when `inode` is known to still have a path (skip cleanup),
+    /// `Some(true)` when it is known to need an orphan check, or `None` when
+    /// another connection's writes or overflow require checking the database.
+    pub fn may_be_unnamed(&self, inode: InodeT) -> Option<bool> {
+        match &self.unnamed {
+            Unnamed::Exact(set) => Some(set.contains(&inode)),
+            Unnamed::Unknown => None,
+        }
     }
 
     /// Keep what the database answered about a path.
@@ -114,21 +132,27 @@ impl Cache {
                 self.rows.remove(&inode);
             }
             Change::Unnamed(inode) => {
-                self.unnamed.insert(inode);
+                if let Unnamed::Exact(set) = &mut self.unnamed {
+                    if set.len() >= CACHE_MAX && !set.contains(&inode) {
+                        self.unnamed = Unnamed::Unknown;
+                    } else {
+                        set.insert(inode);
+                    }
+                }
             }
             Change::Settled(inode) => {
-                self.unnamed.remove(&inode);
+                if let Unnamed::Exact(set) = &mut self.unnamed {
+                    set.remove(&inode);
+                }
             }
         }
     }
 
-    /// The database is at `version`. If that is not what it was, another connection has
-    /// written to it.
-    pub fn at_version(&mut self, version: i64) {
-        if self.version != version {
-            self.clear();
-            self.version = version;
-        }
+    /// Another connection wrote or a rollback failed: cached entries and the exact
+    /// unnamed set can no longer be trusted.
+    pub fn external_change(&mut self) {
+        self.clear();
+        self.unnamed = Unnamed::Unknown;
     }
 
     pub fn clear(&mut self) {
