@@ -13,6 +13,7 @@ crate-type = ["rlib"]
 util-errno = { path = "../../util/errno" }
 # The ring, which is the log's and not this syscall's.
 util-logline = { path = "../../util/logline" }
+util-guestlock = { path = "../../util/guestlock" }
 kernel-usercopy = { path = "../usercopy" }
 util-strace = { path = "../../util/strace" }
 kernel-taskview = { path = "../taskview" }

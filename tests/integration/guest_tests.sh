@@ -349,6 +349,10 @@ run "fs_conformance: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
     "rm -rf /tmp/conf-fake; /tmp/fs_conformance /tmp/conf-fake $HOST_GIDS"
 run "fs_conformance: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
     "mkdir -p /mnt/conf && mount -t tmpfs none /mnt/conf && /tmp/fs_conformance /mnt/conf/s $HOST_GIDS"
+run "what may change a file or enter a directory: realfs" "$IUL" -r "$ROOTFS" /tmp/write_access /tmp/wa-real
+run "what may change a file or enter a directory: fakefs" "$IUL" -f "$FAKEFS" /tmp/write_access /tmp/wa-fake
+run "what may change a file or enter a directory: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    "mkdir -p /mnt/wa && mount -t tmpfs none /mnt/wa && /tmp/write_access /mnt/wa/s"
 run "syscall ABI" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /tmp/abi; /tmp/syscall_abi /tmp/abi'
 run "scheduling and I/O hints" "$IUL" -r "$ROOTFS" /bin/sh -c \
@@ -892,6 +896,12 @@ run "execve and #!" "$IUL" -r "$ROOTFS" /bin/sh -c \
 run "execve from a threaded process: realfs" "$IUL" -r "$ROOTFS" /tmp/exec_threads
 run "execve from a threaded process: fakefs" "$IUL" -f "$FAKEFS" /tmp/exec_threads
 run "execve ending parked and spinning threads, 200 rounds" "$IUL" -r "$ROOTFS" /tmp/exec_threads --stress 200
+# The same program over the guest's own shell and over the host's, which the
+# engine runs in its place (`-n`): an execve either way. macOS only, as `-n` is.
+run "an execve is one: emulated" "$IUL" -r "$ROOTFS" /tmp/native_program
+if [ -z "${IUL_SIMULATOR:-}" ] && [ "$(uname -s)" = Darwin ]; then
+    run "an execve is one: on the host" "$IUL" -r "$ROOTFS" -n hostsh=/bin/sh /tmp/native_program /bin/hostsh
+fi
 # A fatal signal ends the process when it is sent (Linux's complete_signal):
 # the status is the signal whatever the process does next, and an execve in
 # progress loses. Twice: as pid 1, which ignores what it has not caught, and

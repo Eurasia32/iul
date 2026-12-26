@@ -30,7 +30,7 @@ fn stream(fd: &ffi::fd) -> Option<&ffi::HostDir> {
     if let Some(dir) = fd.dir.get() {
         return Some(dir);
     }
-    let dup = rustix::io::dup(fd.host()?).ok()?;
+    let dup = rustix::io::fcntl_dupfd_cloexec(fd.host()?, 0).ok()?;
     let _ = fd.dir.set(Box::new(ffi::HostDir::open(dup).ok()?));
     fd.dir.get().map(|d| &**d)
 }

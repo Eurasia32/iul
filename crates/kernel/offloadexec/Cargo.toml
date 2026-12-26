@@ -11,17 +11,25 @@ crate-type = ["rlib"]
 
 [dependencies]
 util-errno = { path = "../../util/errno" }
-# For `set_offload_forward_hook`. Downward: this crate already reaches
+# For `set_offload_hooks`. Downward: this crate already reaches
 # delivery through `kernel-exitcalls`.
 kernel-signaldeliver = { path = "../signaldeliver" }
 fs-fakedb = { path = "../../fs/fakedb" }
 kernel-sighand = { path = "../sighand" }
 kernel-pids = { path = "../pids" }
 util-logline = { path = "../../util/logline" }
+util-fchdir = { path = "../../util/fchdir" }
 fs-fake = { path = "../../fs/fake" }
+# The walk that says where a guest path leads, and the mount it leads to.
+fs-generic = { path = "../../fs/generic" }
+fs-mounttable = { path = "../../fs/mounttable" }
+bindpath = { path = "../../fs/bindpath" }
 kernel-posixtimers = { path = "../../kernel/posixtimers" }
 kernel-exitcalls = { path = "../../kernel/exitcalls" }
 kernel-taskcalls = { path = "../../kernel/taskcalls" }
+# What an exec does past its point of no return.
+kernel-fdcalls = { path = "../../kernel/fdcalls" }
+kernel-futexcalls = { path = "../../kernel/futexcalls" }
 kernel-fsinfo = { path = "../../kernel/fsinfo" }
 fdtable = { path = "../../fs/fdtable" }
 kernel-procattr = { path = "../../kernel/procattr" }
@@ -29,6 +37,8 @@ kernel-creds = { path = "../../kernel/creds" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C
 # declaration; nothing here goes through it.
 fs-fdobj = { path = "../../fs/fdobj" }
+# A write to a guest pipe that does not wait.
+fs-pipecalls = { path = "../../fs/pipecalls" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 libc.workspace = true
@@ -36,4 +46,13 @@ rustix.workspace = true
 kernel-offloadreg = { path = "../offloadreg" }
 kernel-hostsignal = { path = "../hostsignal" }
 
+# `tests/` boots the kernel, which is above this crate and links the whole
+# engine. A dev-dependency may point back.
 [dev-dependencies]
+iul = { path = "../../iul" }
+asbestos-gadgets = { path = "../../asbestos/gadgets" }
+kernel-boot = { path = "../boot" }
+kernel-sigdisp = { path = "../sigdisp" }
+realfs = { path = "../../fs/realfs" }
+tmpfs = { path = "../../fs/tmpfs" }
+fs-mount = { path = "../../fs/mount" }
