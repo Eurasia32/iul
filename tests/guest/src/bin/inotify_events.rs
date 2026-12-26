@@ -494,6 +494,34 @@ fn t_who_hears_what(h: &mut Harness, dir: &str) {
         libc::sendfile(out, src, std::ptr::null_mut(), 5);
     })), modify);
 
+    // A descriptor written twice, and its file renamed in between: the name in
+    // the event is the one it has, not the one it was opened or written by.
+    let poke = |fd: i32| { unsafe { libc::pwrite(fd, c"z".as_ptr().cast(), 1, 0) }; };
+    case("writes before and after a rename", &[".", "f"], &|| with_fd("f", libc::O_RDWR, &|fd| {
+        poke(fd);
+        sys::rename(&p("f"), &p("h"));
+        poke(fd);
+    }), &[(".", IN_MODIFY, "f"), ("f", IN_MODIFY, ""), (".", IN_MOVED_FROM, "f"), (".", IN_MOVED_TO, "h"),
+          ("f", IN_MOVE_SELF, ""), (".", IN_MODIFY, "h"), ("f", IN_MODIFY, "")]);
+    case("writes before and after a move to another directory", &[".", "d"], &|| with_fd("f", libc::O_RDWR, &|fd| {
+        poke(fd);
+        sys::rename(&p("f"), &p("d/f"));
+        poke(fd);
+    }), &[(".", IN_MODIFY, "f"), (".", IN_MOVED_FROM, "f"), ("d", IN_MOVED_TO, "f"), ("d", IN_MODIFY, "f")]);
+    case("writes before and after the directory above moved", &["d"], &|| with_fd("d/x", libc::O_RDWR, &|fd| {
+        poke(fd);
+        sys::rename(&p("d"), &p("e"));
+        poke(fd);
+    }), &[("d", IN_MODIFY, "x"), ("d", IN_MOVE_SELF, ""), ("d", IN_MODIFY, "x")]);
+    case("writes before and after an exchange", &["."], &|| with_fd("f", libc::O_RDWR, &|fd| {
+        poke(fd);
+        unsafe {
+            libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c("f").as_ptr(), libc::AT_FDCWD, c("g").as_ptr(), 2);
+        }
+        poke(fd);
+    }), &[(".", IN_MODIFY, "f"), (".", IN_MOVED_FROM, "f"), (".", IN_MOVED_TO, "g"),
+          (".", IN_MOVED_FROM, "g"), (".", IN_MOVED_TO, "f"), (".", IN_MODIFY, "g")]);
+
     // A watch that did not ask to hear of the removal still ends with the file.
     let other = std::cell::RefCell::new(Vec::new());
     case("a file two instances watch", &["f"], &|| {

@@ -324,6 +324,12 @@ run() {
     # could reach. A run that stopped at `########## setpgid rules ##########`
     # with nothing after it is what showed this.
     if with_deadline "$@"; then rc=0; else rc=$?; fi
+    # A test that finished answers 0 or 1 and has printed why. Anything else is
+    # one that did not get there, and may have printed nothing: its status is
+    # all there is to go on, 128 and the signal for one that was killed.
+    if [ $rc -gt 1 ]; then
+        printf '  ended with status %s\n' "$rc" >> "$HOST_SCRATCH/run"
+    fi
     out=$(cat "$HOST_SCRATCH/run")
     printf '%s\n' "$out"
     if [ $rc -ne 0 ]; then
@@ -363,6 +369,7 @@ run "fault pc" "$IUL" -r "$ROOTFS" /tmp/fault_pc
 run "repeated and declined faults" "$IUL" -r "$ROOTFS" /tmp/fault_repeat
 run "a signal against a thread about to block" "$IUL" -r "$ROOTFS" /tmp/signal_wake_race
 run "instruction semantics" "$IUL" -r "$ROOTFS" /tmp/insn_semantics
+run "a load-exclusive touches its own bytes only" "$IUL" -r "$ROOTFS" /tmp/exclusive_bounds
 run "TIOCSPGRP argument rules" "$IUL" -r "$ROOTFS" /tmp/tty_pgrp
 run "terminal hangup" "$IUL" -r "$ROOTFS" /tmp/tty_hangup
 run "vhangup, and what a hangup reaches" "$IUL" -r "$ROOTFS" /tmp/tty_vhangup
@@ -502,7 +509,8 @@ run "inotify events: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
 # A futex on a page two processes share -- every PTHREAD_PROCESS_SHARED mutex
 # and every sem_t in shared memory is this shape. Every other futex test here
 # is within one process, where the two keyings are indistinguishable.
-run "a futex two processes share" "$IUL" -r "$ROOTFS" /tmp/futex_shared
+run "a futex two processes share: realfs" "$IUL" -r "$ROOTFS" /tmp/futex_shared /tmp
+run "a futex two processes share: fakefs" "$IUL" -f "$FAKEFS" /tmp/futex_shared /tmp
 run "futex timeouts" "$IUL" -r "$ROOTFS" /tmp/futex_timeout
 # The robust list is what a mutex whose owner died depends on, and storing it
 # without walking it is a hang rather than a wrong answer. It was written and
@@ -1152,6 +1160,10 @@ run "a multithreaded process exits promptly" "$IUL" -r "$ROOTFS" /tmp/exit_laten
 run "mprotect over a mixed range" "$IUL" -r "$ROOTFS" /tmp/mprotect_runs
 run "mseal, guard pages, fork dispositions and process_madvise" "$IUL" -r "$ROOTFS" /tmp/mm_seal_guard
 run "mprotect does not cost per page" "$IUL" -r "$ROOTFS" /tmp/mprotect_scaling
+# A reservation -- large MAP_NORESERVE or PROT_NONE memory, recorded and not
+# mapped -- answers MAP_FIXED, mprotect, a hint and MAP_SHARED as a mapping does.
+run "reservations behave as mappings" "$IUL" -r "$ROOTFS" /tmp/mm_lazy
+run "what MADV_DONTNEED leaves behind" "$IUL" -r "$ROOTFS" /tmp/madvise_dontneed
 # Where mprotect stops and what a page past the end of its file raises, on
 # both mounts a file mapping can come from (and a memfd, in each run).
 run "mprotect partway, and pages past the end of a file: realfs" "$IUL" -r "$ROOTFS" /tmp/mm_partial /tmp

@@ -35,10 +35,10 @@ fn survives(insn: u32, f: impl FnOnce(&mut State), ok: impl FnOnce(&State, &Stat
     libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }
 
-#[derive(Clone, Copy)]
-enum Kind { Sshr, Ushr, Ssra, Usra, Srshr, Srsra, Ursra, Sri }
+#[derive(Clone, Copy, Debug)]
+enum Kind { Shl, Sli, Sshr, Ushr, Ssra, Usra, Srshr, Srsra, Ursra, Sri }
 
-/// One immediate right shift, lane by lane, in 128-bit arithmetic so that a
+/// One immediate shift, lane by lane, in 128-bit arithmetic so that a right
 /// shift by the whole element width is just a shift.
 fn model(kind: Kind, d: [u64; 2], n: [u64; 2], esize: u32, shift: u32, q: bool) -> [u64; 2] {
     let (d, n) = (d[0] as u128 | (d[1] as u128) << 64, n[0] as u128 | (n[1] as u128) << 64);
@@ -49,8 +49,10 @@ fn model(kind: Kind, d: [u64; 2], n: [u64; 2], esize: u32, shift: u32, q: bool) 
         let lane = |v: u128| (v >> (i * esize)) & full;
         let (dn, nn) = (lane(d), lane(n));
         let sn = ((nn << (128 - esize)) as i128) >> (128 - esize);
-        let round = 1i128 << (shift - 1);
+        let round = if shift == 0 { 0 } else { 1i128 << (shift - 1) };
         let r = match kind {
+            Kind::Shl => nn << shift,
+            Kind::Sli => (dn & ((1 << shift) - 1)) | (nn << shift),
             Kind::Sshr => (sn >> shift) as u128,
             Kind::Ushr => nn >> shift,
             Kind::Ssra => dn.wrapping_add((sn >> shift) as u128),
@@ -67,6 +69,49 @@ fn model(kind: Kind, d: [u64; 2], n: [u64; 2], esize: u32, shift: u32, q: bool) 
     }
     [out as u64, (out >> 64) as u64]
 }
+
+/// Whether `cond` holds for `nzcv` (bits 31:28), as `ConditionHolds` defines it.
+fn holds(cond: u32, nzcv: u64) -> bool {
+    let bit = |at: u32| nzcv >> at & 1 != 0;
+    let (n, z, c, v) = (bit(31), bit(30), bit(29), bit(28));
+    let base = match cond >> 1 {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c && !z,
+        5 => n == v,
+        6 => n == v && !z,
+        _ => return true, // AL, and NV
+    };
+    base != (cond & 1 != 0)
+}
+
+/// The indexed forms through a pointer tagged in its top byte: the instruction,
+/// what it adds to the base, and its name. `x1` is the base and `x2`/`q2` what a
+/// store writes.
+const TAGGED: [(u32, i64, &str); 20] = [
+    (0x3840_1420, 1, "ldrb w0, [x1], #1"),
+    (0x3840_1c20, 1, "ldrb w0, [x1, #1]!"),
+    (0x3880_1420, 1, "ldrsb x0, [x1], #1"),
+    (0x3880_1c20, 1, "ldrsb x0, [x1, #1]!"),
+    (0x7840_2420, 2, "ldrh w0, [x1], #2"),
+    (0x7840_2c20, 2, "ldrh w0, [x1, #2]!"),
+    (0xb880_4420, 4, "ldrsw x0, [x1], #4"),
+    (0xb880_4c20, 4, "ldrsw x0, [x1, #4]!"),
+    (0x3800_1422, 1, "strb w2, [x1], #1"),
+    (0x7800_2c22, 2, "strh w2, [x1, #2]!"),
+    (0x3cc1_0420, 16, "ldr q0, [x1], #16"),
+    (0x3cc1_0c20, 16, "ldr q0, [x1, #16]!"),
+    (0x28c1_0820, 8, "ldp w0, w2, [x1], #8"),
+    (0x29c1_0820, 8, "ldp w0, w2, [x1, #8]!"),
+    (0x2981_0c22, 8, "stp w2, w3, [x1, #8]!"),
+    (0x68c1_0820, 8, "ldpsw x0, x2, [x1], #8"),
+    (0x69c1_0820, 8, "ldpsw x0, x2, [x1, #8]!"),
+    (0xacc1_0820, 32, "ldp q0, q2, [x1], #32"),
+    (0xadc1_0820, 32, "ldp q0, q2, [x1, #32]!"),
+    (0x4cdf_7020, 16, "ld1 {v0.16b}, [x1], #16"),
+];
 
 fn main() {
     unsafe { setup() };
@@ -345,6 +390,138 @@ fn main() {
     ] {
         let (_, ill) = exec(insn, |_| {});
         check!(h, ill, "{name} ({insn:#010x}) raises SIGILL");
+    }
+
+    h.group("ldpsw-sign-extends");
+    // It ran as the 32-bit LDP, which zero-extends: a pair of negative `int`s
+    // widened to `long` came back positive.
+    let words = [0x8000_0001u32, 0x7fff_ffff, 0xffff_fffe, 0x0000_0002, 0x8765_4321, 0xdead_beef];
+    let sext = |i: usize| words[i] as i32 as i64 as u64;
+    let base = (&raw const words[2]) as u64;
+    // (instruction, the first word loaded, what x1 moves by)
+    for (name, insn, first, moved) in [
+        ("ldpsw x0, x2, [x1]", 0x6940_0820u32, 2usize, 0i64),
+        ("ldpsw x0, x2, [x1, #8]", 0x6941_0820, 4, 0),
+        ("ldpsw x0, x2, [x1, #-8]", 0x697f_0820, 0, 0),
+        ("ldpsw x0, x2, [x1], #8", 0x68c1_0820, 2, 8),
+        ("ldpsw x0, x2, [x1, #-8]!", 0x69ff_0820, 0, -8),
+    ] {
+        let (a, _) = exec(insn, |s| s.x[1] = base);
+        check!(h, a.x[0] == sext(first) && a.x[2] == sext(first + 1) && a.x[1] == base.wrapping_add_signed(moved),
+            "{name}: {:#x} {:#x}, base {:+}", a.x[0], a.x[2], a.x[1].wrapping_sub(base) as i64);
+    }
+    let (a, _) = exec(0x6940_083f, |s| s.x[1] = base); // ldpsw xzr, x2, [x1]
+    check!(h, a.x[2] == sext(3), "ldpsw xzr, x2, [x1]: {:#x}", a.x[2]);
+    let (a, _) = exec(0x6941_7c20, |s| s.x[1] = base); // ldpsw x0, xzr, [x1, #8]
+    check!(h, a.x[0] == sext(4), "ldpsw x0, xzr, [x1, #8]: {:#x}", a.x[0]);
+    // From the stack pointer, which the stub leaves at the state: x1 is at +8.
+    let (a, _) = exec(0x6941_0be0, |s| s.x[1] = 0x7fff_ffff_8000_0001); // ldpsw x0, x2, [sp, #8]
+    check!(h, a.x[0] == 0xffff_ffff_8000_0001 && a.x[2] == 0x7fff_ffff,
+        "ldpsw x0, x2, [sp, #8]: {:#x} {:#x}", a.x[0], a.x[2]);
+
+    h.group("indexed-through-a-tagged-pointer");
+    // The top byte of a data address is ignored by the access and kept by the
+    // writeback. The generic post-indexed path translated the tagged address,
+    // which faulted, and the generic pre-indexed one wrote the base back
+    // without its tag.
+    let mut buf = [0x11u64; 16];
+    let at = (&raw mut buf[4]) as u64 | 0x5a << 56;
+    for (insn, moved, name) in TAGGED {
+        let ok = survives(insn, |s| s.x[1] = at, |_, a| a.x[1] == at.wrapping_add_signed(moved));
+        check!(h, ok, "{name}: reads or writes through the tag and keeps it");
+    }
+
+    h.group("msr-nzcv-keeps-only-the-flags");
+    // Bits 27:0 are RES0. They were stored, and read back by the next `mrs`.
+    for (x, want) in [(0xfdu64, 0u64), (0xffff_ffff_5fff_ffff, 0x5000_0000), (0xf000_0000, 0xf000_0000)] {
+        let (a, _) = exec(0xd51b_4201, |s| s.x[1] = x); // msr nzcv, x1
+        check!(h, a.nzcv == want, "msr nzcv of {x:#x}: {:#x} (want {want:#x})", a.nzcv);
+    }
+
+    h.group("conditional-select");
+    // Every condition against every flag value, at both widths, for each of
+    // the four operations and the register-31 shapes the aliases use.
+    let (vn, vm) = (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_ffff_ffffu64);
+    let mut wrong = 0u32;
+    let mut first = String::new();
+    for op in 0..4u32 {
+        for sf in 0..2u32 {
+            for (rd, rn, rm) in [(0u32, 1u32, 2u32), (0, 31, 31), (0, 31, 2), (0, 1, 31), (1, 1, 1), (31, 1, 2)] {
+                for cond in 0..16u32 {
+                    let insn = 0x1a80_0000 | sf << 31 | (op >> 1) << 30 | (op & 1) << 10
+                        | cond << 12 | rm << 16 | rn << 5 | rd;
+                    for flags in 0..16u64 {
+                        let nzcv = flags << 28;
+                        let (a, ill) = exec(insn, |s| {
+                            s.nzcv = nzcv;
+                            s.x[0] = 0x5555;
+                            s.x[1] = vn;
+                            s.x[2] = vm;
+                        });
+                        let read = |r: u32| match r { 31 => 0, 1 => vn, _ => vm };
+                        let other = match op {
+                            0 => read(rm),
+                            1 => read(rm).wrapping_add(1),
+                            2 => !read(rm),
+                            _ => read(rm).wrapping_neg(),
+                        };
+                        let r = if holds(cond, nzcv) { read(rn) } else { other };
+                        let r = if sf == 0 { r & 0xffff_ffff } else { r };
+                        let mut want = [0x5555, vn, vm];
+                        if rd != 31 {
+                            want[rd as usize] = r;
+                        }
+                        if ill || a.x[..3] != want || a.nzcv != nzcv {
+                            wrong += 1;
+                            if first.is_empty() {
+                                first = format!("{insn:#010x} nzcv {nzcv:#x}: {:x?} (want {want:x?})", &a.x[..3]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    check!(h, wrong == 0, "csel, csinc, csinv and csneg: {wrong} of 12288 wrong, first {first}");
+
+    h.group("vector-shift-by-immediate");
+    // Every amount at every element width, against the lane-by-lane model.
+    let d = [0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210];
+    let n = [0x8000_7fff_0001_ffffu64, 0x80ff_0080_ff01_7f80];
+    for (op, kind) in [
+        (0x0f00_5400u32, Kind::Shl), (0x2f00_5400, Kind::Sli), (0x2f00_4400, Kind::Sri),
+        (0x0f00_0400, Kind::Sshr), (0x2f00_0400, Kind::Ushr), (0x0f00_1400, Kind::Ssra), (0x2f00_1400, Kind::Usra),
+    ] {
+        let left = matches!(kind, Kind::Shl | Kind::Sli);
+        let (mut ran, mut wrong, mut first) = (0u32, 0u32, String::new());
+        for esize in [8u32, 16, 32, 64] {
+            for by in 0..esize {
+                // A left shift is `esize + amount`, a right one `2 * esize - amount`.
+                let (immhb, shift) = if left { (esize + by, by) } else { (2 * esize - by - 1, by + 1) };
+                for q in [false, true] {
+                    if esize == 64 && !q {
+                        continue;
+                    }
+                    // v0 from v1, and v0 from itself.
+                    for rn in [1u32, 0] {
+                        let insn = op | u32::from(q) << 30 | immhb << 16 | rn << 5;
+                        let (a, _) = exec(insn, |s| {
+                            s.q[0] = d;
+                            s.q[1] = n;
+                        });
+                        let want = model(kind, d, if rn == 0 { d } else { n }, esize, shift, q);
+                        ran += 1;
+                        if a.q[0] != want {
+                            wrong += 1;
+                            if first.is_empty() {
+                                first = format!("{insn:#010x}: {:x?} (want {want:x?})", a.q[0]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        check!(h, wrong == 0, "{kind:?}: {wrong} of {ran} wrong, first {first}");
     }
 
     std::process::exit(h.finish());

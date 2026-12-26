@@ -106,8 +106,25 @@ unsafe fn quantum_over(mmu: *mut ffi::mmu, cycle: i64, since: i64) -> bool {
 }
 
 /// Which of the 4096 per-thread cache slots a pc uses.
+///
+/// **A contract with `control.S`'s `indirect_branch`**, which computes the same
+/// slot in assembly.
 fn cache_slot(ip: u64) -> usize {
     ((ip ^ (ip >> 12)) & (ffi::FIBER_CACHE_SIZE as u64 - 1)) as usize
+}
+
+/// Whether an indirect branch may go straight to its block, or something wants
+/// the dispatch loop to see every one: a handler for a guest function, which is
+/// asked each time the function is called, and the switches and traces that are
+/// about the loop.
+fn branches_go_direct() -> bool {
+    let env = util_iulenv::env();
+    !(offloadsym::native_offload_sym_active()
+        || env.no_chain
+        || env.no_retcache
+        || env.pc_hist
+        || env.pc_trace_file.is_some()
+        || env.block_prof_file.is_some())
 }
 
 /// Everything a thread needs while it is in the JIT.
@@ -141,13 +158,27 @@ struct Run<'a> {
 impl<'a> Run<'a> {
     /// Take the quantum's state, holding `jetsam_lock` for reading until
     /// [`Run::leave`]: that is what stops jetsam cleanup freeing a block this
-    /// thread is executing.
+    /// thread is executing, or has in its block cache. The gadgets follow what is
+    /// in there without asking the loop, so the two orders that matter are here:
+    ///
+    /// - a block is retired, and `invalidate_gen` moved, before it can be freed,
+    ///   and freeing takes the write side of `jetsam_lock`. So a thread that has
+    ///   the read side either sees the move or is what the free is waiting for;
+    /// - the caller looks at `block_cache_stale` after this and before the first
+    ///   gadget, which is what empties a cache filled in an earlier quantum.
     ///
     /// # Safety
     /// `cpu` and `tlb` are this guest thread's own and `frame` a frame it owns,
     /// all live until the `Run` is left.
     unsafe fn new(cpu: *mut Cpu, tlb: *mut Tlb, asbestos: &'a Asbestos, frame: *mut Frame) -> Run<'a> {
         locks::wrlock::read_lock(&asbestos.jetsam_lock);
+        let gen_: *const AtomicU32 = if branches_go_direct() {
+            &asbestos.invalidate_gen
+        } else {
+            std::ptr::null()
+        };
+        // SAFETY: the caller's contract; no gadget is running on the frame yet.
+        unsafe { (*frame).invalidate_gen = gen_ };
         Run {
             cpu,
             tlb,
@@ -162,7 +193,7 @@ impl<'a> Run<'a> {
     #[inline]
     fn block_cache_stale(&self) -> bool {
         // SAFETY: `new`'s contract.
-        unsafe { (*self.tlb).block_cache_gen != self.asbestos.invalidate_gen.load(Ordering::Relaxed) }
+        unsafe { (*self.tlb).block_cache_gen != self.asbestos.invalidate_gen.load(Ordering::Acquire) }
     }
 
     /// Throw away everything that describes blocks: the per-thread cache and
@@ -171,13 +202,13 @@ impl<'a> Run<'a> {
         // SAFETY: `new`'s contract.
         unsafe {
             (*self.tlb).block_cache.fill(std::ptr::null_mut());
-            (*self.tlb).block_cache_gen = self.asbestos.invalidate_gen.load(Ordering::Relaxed);
+            (*self.tlb).block_cache_gen = self.asbestos.invalidate_gen.load(Ordering::Acquire);
             (*self.frame).ret_cache.fill(0);
         }
     }
 
-    /// And the TLB with them, for when the *mapping* changed rather than the
-    /// blocks.
+    /// And the TLB with them, for a host fault inside a gadget: something cached
+    /// here pointed at memory that is not there.
     fn drop_everything(&self) {
         // SAFETY: `new`'s contract.
         unsafe { emu_tlb::tlb_flush(self.tlb) };
@@ -189,7 +220,27 @@ impl<'a> Run<'a> {
     #[inline]
     fn mappings_moved(&self) -> bool {
         // SAFETY: `new`'s contract; the TLB's address space is live with it.
-        unsafe { (*self.tlb).mem_changes as u64 != (*(*self.tlb).mmu).changes.load(Ordering::Acquire) }
+        // Thirty-two bits of it, which is what the TLB records and the gadgets
+        // compare.
+        unsafe { (*self.tlb).mem_changes != (*(*self.tlb).mmu).changes.load(Ordering::Acquire) as u32 }
+    }
+
+    /// Note that the address space has moved on. **Nothing is thrown away**:
+    ///
+    /// - a TLB entry carries the generation it was filled at, and every lookup
+    ///   refuses one that is not current;
+    /// - a block, a cached pointer to one and a return target are about the bytes
+    ///   of a page, not where the page is. A mapping change that replaces a page
+    ///   invalidates its blocks, and `invalidate_gen` says so.
+    ///
+    /// This filled the TLB, the block cache and the return cache with nothing --
+    /// 320 KB of stores and then every hot block looked up again under the
+    /// process-wide cache lock -- in every running thread, for each `mmap` or
+    /// copy-on-write fault of any other. `emu_tlb::tlb_refresh` had stopped doing
+    /// the same on the way in from a syscall, for the first of the two reasons.
+    fn note_mappings_moved(&self) {
+        // SAFETY: `new`'s contract; the address space is the one it was.
+        unsafe { emu_tlb::tlb_refresh(self.tlb, (*self.tlb).mmu) };
     }
 
     /// The block in the per-thread cache slot `ip` uses.
@@ -269,6 +320,7 @@ impl<'a> Run<'a> {
         unsafe {
             (*self.frame).cpu.segfault_addr = 0;
             (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = false;
         }
     }
 
@@ -284,8 +336,8 @@ impl<'a> Run<'a> {
         unsafe { &(*self.frame).cpu }
     }
 
-    /// Run `block` until it leaves, with the crash handler told this thread is
-    /// in the JIT and where the block started.
+    /// Run `block` until it leaves, with the crash handler told what a gadget on
+    /// this thread has in its registers.
     ///
     /// # Safety
     /// `block` is a block of this address space, as `block_for` answers one.
@@ -294,12 +346,13 @@ impl<'a> Run<'a> {
         let jit = unsafe { self.jit.as_ref() };
         if let Some(jit) = jit {
             jit.saved_pc.store(self.pc(), Ordering::Relaxed);
-            jit.in_jit.store(1, Ordering::Relaxed);
+            jit.tlb.store(self.tlb as usize + std::mem::offset_of!(Tlb, entries), Ordering::Relaxed);
+            jit.cpu.store(self.frame as usize, Ordering::Relaxed);
         }
         // SAFETY: the caller's contract and `new`'s.
         let interrupt = unsafe { fiber_enter(block, self.frame, self.tlb) };
         if let Some(jit) = jit {
-            jit.in_jit.store(0, Ordering::Relaxed);
+            jit.cpu.store(0, Ordering::Relaxed);
         }
         interrupt
     }
@@ -335,6 +388,20 @@ impl<'a> Run<'a> {
         unsafe {
             (*self.frame).cpu.segfault_addr = addr;
             (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = false;
+            (*self.frame).cpu.pc = pc;
+        }
+        self.leave(INT_GPF)
+    }
+
+    /// Leave with `INT_GPF` marked as an alignment fault (`SIGBUS` /
+    /// `BUS_ADRALN`) for an AArch64 `pc` not on a 4-byte instruction boundary.
+    fn leave_on_misaligned_pc(self, pc: u64) -> c_int {
+        // SAFETY: `new`'s contract.
+        unsafe {
+            (*self.frame).cpu.segfault_addr = pc;
+            (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = true;
             (*self.frame).cpu.pc = pc;
         }
         self.leave(INT_GPF)
@@ -361,6 +428,7 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
         env.no_block_cache >= 2 || (env.no_jit_reuse && (0xc000_0000..0xe000_0000).contains(&ip));
     if fresh {
         let mut cache = run.asbestos.cache();
+        let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
         // SAFETY: the TLB is this thread's (`Run::new`).
         let block = unsafe { asbestos_gen::compile::compile_raw(ip, run.tlb) };
         if !block.is_null() {
@@ -383,6 +451,8 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     let mut cache = run.asbestos.cache();
     let mut block = cache.lookup(ip);
     if block.is_null() {
+        // Until the block is in the index, or there is not going to be one.
+        let _compiling = run.asbestos.compiling(&mut cache, page_of(ip));
         // SAFETY: as above.
         block = unsafe { compile_protected(run.asbestos, &mut cache, ip, run.tlb) };
         if block.is_null() {
@@ -489,7 +559,8 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
         // `blr`/`ret` landed on a `fake_ip` tag, or a sentinel pointer leaked
         // through guest memory -- a zero-initialised V8 heap slot plus pointer
         // tagging does it. Report it as a fault at the tagged address rather
-        // than compiling from it, which would read unmapped memory for ever.
+        // than compiling from it, which would read unmapped memory for ever. No
+        // block starts at one, so the indirect branches bring every one here.
         //
         // The pc stays as it is, as Linux leaves it in the signal frame: it
         // was masked to 48 bits here, and the fault handler then rewrote the
@@ -521,15 +592,22 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
             return run.leave(INT_PREBUILT_RET);
         }
 
+        // AArch64 instructions are 4-byte aligned; executing at `pc & 3 != 0`
+        // (e.g. via `rt_sigreturn`, `br`, or `ret`) raises a PC alignment fault
+        // (`SIGBUS` / `BUS_ADRALN` at `ip`).
+        if ip & 3 != 0 {
+            return run.leave_on_misaligned_pc(ip);
+        }
+
         // Symbol-level offload, if an embedder registered anything. Lossless:
         // nothing registered, no match, or a handler that declines all fall
         // through to the gadgets.
         if offloadsym::native_offload_sym_active() {
-            // A handler copies guest memory by value, so the TLB has to be
-            // fresh: after a `fork` or an `mmap` its entries point into the
-            // parent's copy-on-write pages.
+            // A handler copies guest memory by value, through the same lookup as
+            // everything else: after a `fork` or an `mmap` the entries that point
+            // into the parent's copy-on-write pages are stale by their stamps.
             if run.mappings_moved() {
-                run.drop_everything();
+                run.note_mappings_moved();
             }
             // SAFETY: this thread's CPU and TLB, between blocks.
             let dispatched =
@@ -591,10 +669,10 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
             crash_retries = 0;
         }
 
-        // Every block, because another thread's `mmap` invalidates every host
-        // pointer this thread has cached.
+        // Every block: the gadgets leave a chain for this loop when the
+        // generation they were told is not the current one.
         if run.mappings_moved() {
-            run.drop_everything();
+            run.note_mappings_moved();
         }
 
         if interrupt == INT_NONE && run.take_poke() {
@@ -645,6 +723,89 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quantum on an address space whose generation is `changes`, with nothing
+    /// mapped in it and no gadget to run.
+    fn with_run(changes: u64, f: impl FnOnce(&Run<'_>, &ffi::mmu)) {
+        let mut mmu = ffi::mmu { changes: AtomicU64::new(changes), ..Default::default() };
+        let jit = Asbestos::create(&raw mut mmu);
+        mmu.asbestos = jit;
+        let tlb = emu_tlb::tlb_new();
+        let mut cpu = Cpu::default();
+        let mut frame = Frame::new_boxed();
+        // SAFETY: all of it is this thread's, and live until it is freed here,
+        // after the quantum is left.
+        unsafe {
+            emu_tlb::tlb_refresh(tlb, &raw mut mmu);
+            let run = Run::new(&raw mut cpu, tlb, Asbestos::of(jit).unwrap(), &raw mut *frame);
+            f(&run, &mmu);
+            run.leave(INT_NONE);
+            emu_tlb::tlb_free(tlb);
+            Asbestos::free(jit);
+        }
+    }
+
+    /// Another thread's `mmap` moves the address space's generation. What this
+    /// thread has cached stays where it is: the translations are refused by their
+    /// stamps, and the blocks are still the blocks. An invalidation is what
+    /// empties the block caches.
+    #[test]
+    fn a_remap_elsewhere_throws_no_cache_away() {
+        with_run(0, |run, mmu| {
+            // Pointers, as everything on the frame and the TLB is reached.
+            let (frame, tlb) = (run.frame, run.tlb);
+            let block: *mut Block = std::ptr::dangling_mut();
+            run.set_cached(0x1000, block);
+            // SAFETY: the quantum's frame and TLB, with no gadget running.
+            unsafe {
+                (*frame).ret_cache[3] = 1;
+                (*tlb).entries[7].page = 0x7000;
+            }
+
+            mmu.changes.fetch_add(1, Ordering::Release);
+            assert!(run.mappings_moved());
+            run.note_mappings_moved();
+            assert!(!run.mappings_moved(), "and is not asked about again");
+            assert_eq!(run.cached(0x1000), block, "the block cache");
+            // SAFETY: as above.
+            let (target, page, stamp) =
+                unsafe { ((*frame).ret_cache[3], (*tlb).entries[7].page, (*tlb).entries[7].gen_ as u64) };
+            assert_eq!(target, 1, "the return targets");
+            assert_eq!(page, 0x7000, "the translations");
+            assert_ne!(stamp, mmu.changes.load(Ordering::Relaxed), "stale by their stamps");
+
+            run.asbestos.invalidate_gen.fetch_add(1, Ordering::Relaxed);
+            assert!(run.block_cache_stale());
+            run.drop_block_caches();
+            assert!(run.cached(0x1000).is_null());
+            // SAFETY: as above.
+            assert_eq!(unsafe { (*frame).ret_cache[3] }, 0);
+        });
+    }
+
+    /// The TLB keeps thirty-two bits of a counter that has sixty-four. Compared
+    /// whole, the two never agreed again once it passed the first.
+    #[test]
+    fn a_generation_past_thirty_two_bits_can_still_be_current() {
+        with_run((1 << 32) + 5, |run, _| assert!(!run.mappings_moved()));
+    }
+
+    /// The gadgets compare with the address space's own count, unless something
+    /// wants every branch in the loop -- and then `invalidate_gen` is null so
+    /// `indirect_branch` always misses into the dispatch loop.
+    #[test]
+    fn an_indirect_branch_asks_about_this_address_space() {
+        with_run(0, |run, _| {
+            // SAFETY: the quantum's frame, with no gadget running.
+            let asked = unsafe { (*run.frame).invalidate_gen };
+            if branches_go_direct() {
+                assert!(!asked.is_null());
+                assert!(std::ptr::eq(asked, &run.asbestos.invalidate_gen));
+            } else {
+                assert!(asked.is_null());
+            }
+        });
+    }
 
     #[test]
     fn the_quantum_has_two_bounds_and_the_short_one_needs_a_waiter() {

@@ -148,13 +148,6 @@ pub mod prctl {
     }
 }
 
-/// Does any mapped page of the range have flags `pred` is true of? An
-/// unmapped page is not asked: whether the range has one is a different
-/// answer (`ENOMEM`) that the operation itself gives.
-pub(crate) fn any_mapped_page(held: &impl Held, page: u64, pages: u64, pred: impl Fn(u32) -> bool) -> bool {
-    held.extents(page, pages).any(|x| pred(x.flags))
-}
-
 /// A copy for `fork`: the same mappings, copy-on-write.
 ///
 /// It was `copy_nonoverlapping` of the whole struct followed by undoing the
@@ -332,8 +325,8 @@ pub fn record_stack_ranges(r: StackRanges) {
     image.stack_start = r.stack_start;
 }
 
-/// `IUL_NO_DONTNEED=1` treats `MADV_DONTNEED` as a no-op, to test whether the
-/// in-place zeroing loses concurrent writes.
+/// `IUL_NO_DONTNEED=1` treats `MADV_DONTNEED` as a no-op, to tell whether a
+/// guest's trouble comes from the discard.
 pub(crate) fn mmap_no_dontneed() -> bool {
     util_iulenv::env().no_dontneed
 }
@@ -552,40 +545,6 @@ pub(crate) fn mmap_msync_page(held: &impl Held, page: u64) -> MsyncPage {
 /// is load-bearing.
 pub(crate) fn mmap_page_mapped(held: &impl Held, page: u64) -> bool {
     held.pt(page).is_some() || held.find_reservation(page).is_some()
-}
-
-/// What `MADV_DONTNEED` does to one page.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Discard {
-    /// Nothing: a page that is not in the table -- a demand-faulted page is
-    /// already zero -- a shared page, whose bytes live in the object every
-    /// mapping of it reaches (Linux drops this process's page table entries
-    /// and the next access finds the same bytes; this zeroed shared anonymous
-    /// memory until 2026-11-11, which wiped it for every process that shared
-    /// it), and a private file page nobody has written, which is the file's
-    /// already.
-    Nothing,
-    /// Zero it in place: private anonymous memory.
-    Zero,
-    /// A private copy of a file page: drop it, and the file's page shows
-    /// again. Zeroing one **must not** happen: bun `MADV_DONTNEED`s its 164 MB
-    /// embedded bytecode cache expecting the bytes to page back in from the
-    /// file, and zeroing them corrupted the cache mid-decode.
-    Revert,
-}
-
-pub(crate) fn mmap_discard(held: &impl Held, page: u64) -> Discard {
-    let Some(pt) = held.pt(page) else {
-        return Discard::Nothing;
-    };
-    if pt.flags() & ffi::P_SHARED != 0 {
-        return Discard::Nothing;
-    }
-    match pt.file_page() {
-        Some((data, _)) if pt.data().is_some_and(|own| std::sync::Arc::ptr_eq(own, data)) => Discard::Nothing,
-        Some(_) => Discard::Revert,
-        None => Discard::Zero,
-    }
 }
 
 // ------------------------------------------------------------ diagnostics

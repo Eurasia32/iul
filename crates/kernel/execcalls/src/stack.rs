@@ -124,9 +124,13 @@ fn map_vdso(held: &mut MemWrite) -> Result<(), Failed> {
     // which printed `---p` in /proc/<pid>/maps for a region the guest both
     // reads and calls into -- and made the one mapping every process has that
     // is definitely executable look like it was not.
+    // Copy-on-write from the start, as every process maps the one image and it
+    // is read-only data of this binary: `mprotect(PROT_WRITE)` on the vdso is
+    // allowed on Linux, and a debugger may write it whatever its protection.
+    let flags = ffi::P_READ | ffi::P_EXEC | ffi::P_COW;
     // SAFETY: the image is this binary's own data and lives for ever; the
     // page table knows not to `munmap` it.
-    unsafe { held.map(page, vdso_pages, vdso_bytes.cast_mut().cast(), 0, ffi::P_READ | ffi::P_EXEC) }.map_err(|e| Failed::Fatal(e.as_c_int()))?;
+    unsafe { held.map(page, vdso_pages, vdso_bytes.cast_mut().cast(), 0, flags) }.map_err(|e| Failed::Fatal(e.as_c_int()))?;
     held.name_region(page, c"[vdso]");
     held.image_mut().vdso = page << ffi::PAGE_BITS;
 

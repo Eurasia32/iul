@@ -338,7 +338,14 @@ struct fs_info *current_fs(void);
 struct fdtable *current_files(void);
 int current_pid(void);
 
-/* Run the task on a thread of its own. It does not return to you. */
+/* Run the task on a thread of its own; does not return on success.
+ *
+ * If there is no thread for it -- the host will not make another, or the guest
+ * has 4096 -- the process ends instead as if killed by SIGKILL: the exit hook is called
+ * with its pid and status 9 on *this* thread, and task_start returns, so do
+ * not hold a lock across this call that the hook takes. Its pty, descriptors
+ * and memory are given back as at any exit. It aborted the application until
+ * 2026-12-25, and still does for the first process. */
 void task_start(struct task *task);
 
 /* Called as a guest process ends, with its pid and the raw wait(2) status it

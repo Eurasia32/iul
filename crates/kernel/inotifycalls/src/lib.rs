@@ -200,7 +200,7 @@ fn inotify_close(fd: &mut ffi::fd) -> c_int {
         entries.retain(|e| !e.names(fd));
         // Only here does what is wanted shrink: a watch that is removed while
         // its instance lives costs the changes it asked for a lookup each.
-        inotify::set_wanted(entries.iter().fold(0, |all, e| all | e.instance.wants()));
+        inotify::set_wanted(entries.iter().fold(inotify::Wants::default(), |all, e| all.and(e.instance.wants())));
     });
     0
 }
@@ -304,10 +304,13 @@ pub fn sys_inotify_add_watch(
         let Some(entry) = entries.iter_mut().find(|e| e.names(fd)) else {
             return Err(Errno::EBADF);
         };
-        let inode = inotify::Inode { ino: stat.inode, dev: stat.dev };
-        let wd = entry.instance.add_watch(inode, mask);
+        let file = inotify::File {
+            inode: inotify::Inode { ino: stat.inode, dev: stat.dev },
+            is_dir: stat.mode & ffi::S_IFMT == ffi::S_IFDIR,
+        };
+        let wd = entry.instance.add_watch(file, mask);
         if wd >= 0 {
-            inotify::want_also(mask);
+            inotify::want_also(inotify::Wants::of(file, mask));
         }
         Errno::split(wd as i64)
     })
