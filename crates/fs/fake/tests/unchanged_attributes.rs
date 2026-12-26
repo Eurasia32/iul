@@ -43,14 +43,17 @@ fn an_attribute_a_file_has_is_not_written_again() {
         assert_eq!(fakefs.0.fsetattr(&fd, attr), 0);
         (by_path != before, log() != by_path)
     };
-    for same in [ffi::Attr::Uid(0), ffi::Attr::Gid(0), ffi::Attr::Mode(0o640)] {
+    let owner = |uid, gid| ffi::Attr::Owner(ffi::Owner { uid, gid });
+    for same in [owner(Some(0), None), owner(None, Some(0)), owner(Some(0), Some(0)), owner(None, None), ffi::Attr::Mode(0o640)] {
         assert_eq!(writes(same), (false, false));
         assert_eq!(is(), made);
     }
     // And one that is another is written, once.
     assert_eq!(writes(ffi::Attr::Mode(0o600)), (true, false));
-    assert_eq!(writes(ffi::Attr::Uid(1000)), (true, false));
-    assert_eq!((is().mode, is().uid), (made.mode & !0o777 | 0o600, 1000));
+    assert_eq!(writes(owner(Some(1000), Some(100))), (true, false));
+    assert_eq!((is().mode, is().uid, is().gid), (made.mode & !0o777 | 0o600, 1000, 100));
+    assert_eq!(writes(owner(None, Some(7))), (true, false));
+    assert_eq!((is().uid, is().gid), (1000, 7), "the one that is not named stays");
     drop(fd);
 
     // What a file is replaced by is how most programs save one. The row of the one that

@@ -137,8 +137,8 @@ const _: () = {
  * depends on *this* crate. Same constraint, and same one-commit rule, as
  * `sighand` and `sigqueue_state` -- `taskview::ffi` globs both crates and a
  * name defined in each is ambiguous rather than shadowed. */
-/// One attribute a `setattr` changes: `chown`'s owner or its group, `chmod`'s
-/// mode, `truncate`'s size.
+/// What a `setattr` changes: `chown`'s owner and group, `chmod`'s mode,
+/// `truncate`'s size.
 ///
 /// A `#[repr(C)]` tag beside a union until 2026-09-29 -- the C's
 /// `struct attr`, rendered by bindgen and then kept by hand. No C read it by
@@ -150,10 +150,29 @@ const _: () = {
 /// little-endian machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attr {
-    Uid(uid_t_),
-    Gid(uid_t_),
+    Owner(Owner),
     Mode(mode_t_),
     Size(off_t_),
+}
+
+/// Whose a file is to be: `None` leaves that one, which is what `chown` means by -1.
+///
+/// One change, as it is one call. It was an attribute for each until 2026-12-26, so a
+/// `chown` whose group was refused had been half done -- the set-id bits were gone -- and
+/// one that succeeded walked the path, wrote the row and looked for a file capability
+/// twice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: Option<uid_t_>,
+    pub gid: Option<uid_t_>,
+}
+
+impl Owner {
+    /// Of the two numbers `chown` is given.
+    pub fn of_call(uid: u32, gid: u32) -> Owner {
+        let given = |id: u32| (id != u32::MAX).then_some(id);
+        Owner { uid: given(uid), gid: given(gid) }
+    }
 }
 
 #[cfg(test)]

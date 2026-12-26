@@ -10,7 +10,7 @@ use crate::{
 
 // ----------------------------------------------------------------- setattr
 
-/// The one field this attribute changes, applied to a `meta.db` row.
+/// What this attribute changes, applied to a `meta.db` row.
 ///
 /// `attr_size` is not one of them: realfs owns the size and `meta.db` stores
 /// none. Both callers route it away before reaching here, so arriving is an
@@ -19,8 +19,10 @@ use crate::{
 /// recorded nowhere.
 fn apply(iul: &mut fakedb::IulStat, attr: ffi::Attr) -> bool {
     match attr {
-        ffi::Attr::Uid(uid) => iul.uid = uid,
-        ffi::Attr::Gid(gid) => iul.gid = gid,
+        ffi::Attr::Owner(to) => {
+            iul.uid = to.uid.unwrap_or(iul.uid);
+            iul.gid = to.gid.unwrap_or(iul.gid);
+        }
         ffi::Attr::Mode(mode) => {
             let fmt = libc::S_IFMT as u32;
             iul.mode = (iul.mode & fmt) | (u32::from(mode) & !fmt);
@@ -32,9 +34,8 @@ fn apply(iul: &mut fakedb::IulStat, attr: ffi::Attr) -> bool {
 
 /// Whether the row says already what this attribute would make it say.
 ///
-/// `tar`, `cp -p` and `install` tell every file they have made whose it is, one call for
-/// the user and one for the group, and it is theirs. Each was a write transaction that
-/// wrote the row as it was.
+/// `tar`, `cp -p` and `install` tell every file they have made whose it is, and it is
+/// theirs. It was a write transaction that wrote the row as it was.
 fn says_so_already(iul: fakedb::IulStat, attr: ffi::Attr) -> bool {
     let mut then = iul;
     apply(&mut then, attr) && then == iul

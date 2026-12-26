@@ -311,8 +311,10 @@ fn adhoc_fstat(fd: &ffi::fd) -> Result<ffi::statbuf, c_int> {
 /// copies whole.
 fn adhoc_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
     match attr {
-        ffi::Attr::Uid(uid) => fd.set_attr_uid(uid),
-        ffi::Attr::Gid(gid) => fd.set_attr_gid(gid),
+        ffi::Attr::Owner(to) => {
+            to.uid.into_iter().for_each(|uid| fd.set_attr_uid(uid));
+            to.gid.into_iter().for_each(|gid| fd.set_attr_gid(gid));
+        }
         // The type bits are the object's and not the caller's: a chmod
         // changes permission, not what the thing is.
         ffi::Attr::Mode(mode) => {

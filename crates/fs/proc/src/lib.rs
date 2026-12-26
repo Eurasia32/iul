@@ -190,7 +190,7 @@ fn proc_readlink(_mount: &ffi::mount,
 fn proc_setattr(attr: ffi::Attr) -> c_int {
     match attr {
         ffi::Attr::Mode(_) => EPERM,
-        ffi::Attr::Size(_) | ffi::Attr::Uid(_) | ffi::Attr::Gid(_) => 0,
+        ffi::Attr::Size(_) | ffi::Attr::Owner(_) => 0,
     }
 }
 

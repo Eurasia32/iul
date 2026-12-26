@@ -321,7 +321,7 @@ pub fn generic_setattrat(
     }
     let err = mount.fs().setattr(
 mount.get(), path.as_cstr(), attr);
-    if err >= 0 && matches!(attr, ffi::Attr::Uid(_) | ffi::Attr::Gid(_)) {
+    if err >= 0 && matches!(attr, ffi::Attr::Owner(_)) {
         // A change of ownership takes the set-id bits with it, and the file's
         // capabilities (`ATTR_KILL_PRIV`, measured). Best effort: the
         // ownership change is done, and failing here would report the wrong

@@ -460,22 +460,11 @@ pub fn realfs_setattr(mount: &ffi::mount,
     // flag serves both directions.
     const NOFOLLOW: AtFlags = AtFlags::SYMLINK_NOFOLLOW;
     match attr {
-        ffi::Attr::Uid(uid) => chown_result(rx(fs::chownat(
+        ffi::Attr::Owner(to) => chown_result(rx(fs::chownat(
             root,
             at_path(path),
-            Some(Uid::from_raw(uid)),
-            None,
-            NOFOLLOW,
-        ))),
-        // -1, not the gid, in the owner argument. The C passed the gid
-        // there and -1 as the group, so a chgrp changed the owner instead
-        // of the group — and then swallowed the EPERM that came back,
-        // reporting success for an operation that did nothing at all.
-        ffi::Attr::Gid(gid) => chown_result(rx(fs::chownat(
-            root,
-            at_path(path),
-            None,
-            Some(Gid::from_raw(gid)),
+            to.uid.map(Uid::from_raw),
+            to.gid.map(Gid::from_raw),
             NOFOLLOW,
         ))),
         ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| {
@@ -494,17 +483,9 @@ pub fn realfs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         Err(e) => return e,
     };
     match attr {
-        ffi::Attr::Uid(uid) => chown_result(rx(fs::fchown(
-            host,
-            Some(Uid::from_raw(uid)),
-            None,
-        ))),
-        // See realfs_setattr: the group goes in the group argument.
-        ffi::Attr::Gid(gid) => chown_result(rx(fs::fchown(
-            host,
-            None,
-            Some(Gid::from_raw(gid)),
-        ))),
+        ffi::Attr::Owner(to) => {
+            chown_result(rx(fs::fchown(host, to.uid.map(Uid::from_raw), to.gid.map(Gid::from_raw))))
+        }
         ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m)))),
         ffi::Attr::Size(size) => status(
             u64::try_from(size)

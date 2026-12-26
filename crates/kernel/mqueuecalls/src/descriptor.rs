@@ -216,8 +216,10 @@ impl ffi::FsOps for MqueueFs {
         let mut s = d.mq.queue.lock();
         match attr {
             ffi::Attr::Mode(mode) => s.inode.mode = S_IFREG | (u32::from(mode) & 0o7777),
-            ffi::Attr::Uid(uid) => s.inode.uid = uid,
-            ffi::Attr::Gid(gid) => s.inode.gid = gid,
+            ffi::Attr::Owner(to) => {
+                s.inode.uid = to.uid.unwrap_or(s.inode.uid);
+                s.inode.gid = to.gid.unwrap_or(s.inode.gid);
+            }
             // `do_sys_ftruncate` wants the description open for writing, and
             // answers `EINVAL` rather than `EBADF` without it.
             ffi::Attr::Size(size) => {

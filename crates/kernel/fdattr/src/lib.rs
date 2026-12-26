@@ -123,7 +123,7 @@ fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
         fs_generic::privs_changed(fd);
     }
     if let Some(st) = stat
-        && matches!(a, ffi::Attr::Uid(_) | ffi::Attr::Gid(_))
+        && matches!(a, ffi::Attr::Owner(_))
     {
         // A change of ownership takes the set-id bits with it -- see
         // creds::mode_after_chown for which ones and why S_IXGRP decides
@@ -163,13 +163,7 @@ pub fn sys_fchmod(num: c_int, mode: c_uint) -> Result<(), Errno> {
 pub fn sys_fchown32(num: c_int, owner: c_uint, group: c_uint) -> Result<(), Errno> {
     strace!("fchown({num}, {owner}, {group})");
     let fd = Fd::get(num)?;
-    if owner != u32::MAX {
-        set_attr(&fd, ffi::Attr::Uid(owner))?;
-    }
-    if group != u32::MAX {
-        set_attr(&fd, ffi::Attr::Gid(group))?;
-    }
-    Ok(())
+    set_attr(&fd, ffi::Attr::Owner(ffi::Owner::of_call(owner, group)))
 }
 
 pub fn sys_ftruncate64(num: c_int, size: i64) -> Result<(), Errno> {
