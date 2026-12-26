@@ -309,7 +309,8 @@ pub fn another_of(fd: &ffi::fd, flags: c_int) -> Result<NewFd, c_int> {
     new.type_ = fd.type_;
     new.stat = fd.stat;
     new.inode = fd.inode.clone();
-    let writing = flags as u32 & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0;
+    let writing = flags as u32 & ffi::O_PATH_ == 0
+        && flags as u32 & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0;
     if writing && u32::from(fd.type_) & 0o170000 == 0o100000 {
         let err = new.inode().map_or(0, fs_inode::inode_get_write_access);
         if err < 0 {

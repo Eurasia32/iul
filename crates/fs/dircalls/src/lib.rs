@@ -125,13 +125,14 @@ pub fn sys_getdents64(f: c_int, dirents: u64, count: u32) -> Result<c_int, Errno
         // Put the entry that did not fit back before answering, so a caller
         // that grows its buffer and retries sees it.
         seekdir(fd, ptr);
-        // `iterate_dir`'s, whatever there was to list.
-        fs_fdobj::watch::fd_touched(fd, inotify::IN_ACCESS);
     }
 
     if too_small {
         return Err(Errno::EINVAL);
     }
+    // `iterate_dir`'s, outside `fd->lock` to keep lock ordering clean and
+    // skipped when the buffer was too small (`EINVAL`).
+    fs_fdobj::watch::fd_touched(&fd, inotify::IN_ACCESS);
     let bytes = buf.as_slice();
     if bytes.is_empty() {
         return Ok(0);

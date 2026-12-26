@@ -153,11 +153,13 @@ impl Found {
 /// Linux exempts exactly that mode, because tools read a process's effective
 /// uid off the directory's owner. Measured by `dumpable_probe`.
 ///
-/// `None` when there is no such task.
-pub(crate) fn dump_owner(pid: ffi::pid_t_, mode: u32) -> Option<(u32, u32)> {
+/// Bound to `entry`'s task identity so PID reuse cannot expose a new process's
+/// credentials through an old `/proc/<pid>` descriptor. `None` when there is
+/// no such task.
+pub(crate) fn dump_owner_of(entry: &ffi::proc_entry, mode: u32) -> Option<(u32, u32)> {
     const PER_PROCESS_DIR: u32 = libc::S_IFDIR as u32 | 0o555;
     const SUID_DUMP_USER: c_int = 1;
-    let found = Found::for_pid(pid)?;
+    let found = Found::get(entry)?;
     let task = found.task();
     let hidden = task.has_left() || found.group().tgroup().attr.dumpable() != SUID_DUMP_USER;
     if mode != PER_PROCESS_DIR && hidden {
@@ -179,9 +181,10 @@ pub(crate) fn leader_left(group: Group<'_>) -> Option<Task<'_>> {
     group.leader_task().filter(|leader| group.threads().all(|t| t.pid() != leader.pid()))
 }
 
-/// How many threads `pid`'s process has, for `task`'s link count.
-pub(crate) fn threads(pid: ffi::pid_t_) -> Option<i64> {
-    Found::for_pid(pid).map(|f| thread_count(f.group()))
+/// How many threads `entry`'s process has, bound to `entry.task` so PID reuse
+/// cannot leak a different process's thread count.
+pub(crate) fn threads_of(entry: &ffi::proc_entry) -> Option<i64> {
+    Found::get(entry).map(|f| thread_count(f.group()))
 }
 
 /// `task->general_lock`, held for a scope.

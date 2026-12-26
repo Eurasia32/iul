@@ -328,20 +328,44 @@ mod mountinfo_tests {
     #[test]
     fn a_parent_is_the_longest_prefix_on_a_component_boundary() {
         let t = table();
-        assert_eq!(parent_of(b"/dev/pts", &t), Some(2));
-        assert_eq!(parent_of(b"/devices", &t), Some(1));
-        assert_eq!(parent_of(b"/dev", &t), Some(1));
-        assert_eq!(parent_of(b"/proc", &t), Some(1));
-        // The root has no parent; the caller reports it as its own.
-        assert_eq!(parent_of(b"/", &t), None);
+        assert_eq!(parent_of(b"/", &t[..0]), None);
+        assert_eq!(parent_of(b"/dev", &t[..1]), Some(1));
+        assert_eq!(parent_of(b"/dev/pts", &t[..2]), Some(2));
+        assert_eq!(parent_of(b"/proc", &t[..3]), Some(1));
+        assert_eq!(parent_of(b"/devices", &t[..4]), Some(1));
     }
 
-    /// Two mounts on one point: the later one covers the other, and is what a
-    /// mount below them is on.
+    /// Two mounts on one point: the later one covers the earlier one (taking it
+    /// as its parent), and earlier submounts keep the mount they were actually
+    /// mounted onto rather than a later overmount.
     #[test]
     fn the_parent_is_the_mount_that_shows() {
-        let t = [row(1, "/", "x", "real", 0, 0), row(2, "/a", "x", "tmpfs", 0, 0), row(3, "/a", "x", "tmpfs", 0, 0), row(4, "/a/b", "x", "tmpfs", 0, 0)];
-        assert_eq!(parent_of(b"/a/b", &t), Some(3));
+        let t = [
+            row(1, "/", "x", "real", 0, 0),
+            row(2, "/a", "x", "tmpfs", 0, 0),
+            row(3, "/a", "x", "tmpfs", 0, 0),
+            row(4, "/a/b", "x", "tmpfs", 0, 0),
+        ];
+        assert_eq!(parent_of(b"/a", &t[..2]), Some(2));
+        assert_eq!(parent_of(b"/a/b", &t[..3]), Some(3));
+
+        // Submount (id 3) created before overmount on /a (id 4): id 3's parent
+        // stays id 2, while id 4's parent is id 2.
+        let over = [
+            row(1, "/", "x", "real", 0, 0),
+            row(2, "/a", "x", "tmpfs", 0, 0),
+            row(3, "/a/b", "x", "tmpfs", 0, 0),
+            row(4, "/a", "x", "tmpfs", 0, 0),
+        ];
+        let text = String::from_utf8(mountinfo(&over)).unwrap();
+        let parents: Vec<(u32, u32)> = text
+            .lines()
+            .map(|l| {
+                let mut f = l.split_whitespace();
+                (f.next().unwrap().parse().unwrap(), f.next().unwrap().parse().unwrap())
+            })
+            .collect();
+        assert_eq!(parents, vec![(1, 1), (2, 1), (3, 2), (4, 2)]);
     }
 
     /// Ten fields, the `-` between the optional ones and the type, and the

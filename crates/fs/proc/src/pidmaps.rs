@@ -110,7 +110,14 @@ fn mapping(pt: &pagetable::PtEntry) -> Option<&Arc<pagetable::Data>> {
 
 /// Walk one address space and record its regions. `mem->lock` is held for the
 /// walk and nothing else.
+///
+/// `[heap]` is whatever region the program break is in, Linux's
+/// `vma_is_initial_heap`, and not a name some page carries. It was one until
+/// 2026-12-25, given by `brk` to the pages it mapped and read off a region's
+/// first: a break right behind the bss is one region with it, which starts
+/// with a page of the bss, so such a program had no heap to be found.
 fn walk(held: &pagetable::memlock::ReadGuard<'_>) -> Vec<Raw> {
+    let (start_brk, brk) = (held.image().start_brk, held.image().brk);
     let mut regions: Vec<Raw> = Vec::new();
     let mut page: u64 = 0;
     while page < ffi::MEM_PAGES {
@@ -154,6 +161,11 @@ fn walk(held: &pagetable::memlock::ReadGuard<'_>) -> Vec<Raw> {
             held.next_page(&mut page);
         }
         let end = page;
+        // Retained, because `resolve` runs with no lock held and the mapping
+        // can go in between.
+        let fd = data.and_then(|d| d.fd()).cloned();
+        let in_break = (start << ffi::PAGE_BITS) < brk && (end << ffi::PAGE_BITS) > start_brk;
+        let heap = (in_break && fd.is_none()).then_some(c"[heap]");
 
         // Report what was collected rather than nothing, if this cannot grow.
         if regions.try_reserve(1).is_err() {
@@ -167,10 +179,8 @@ fn walk(held: &pagetable::memlock::ReadGuard<'_>) -> Vec<Raw> {
             // remapped. Linux prints 0 for a mapping with no file.
             file_offset: start_pt.file_page().map_or(0, |(d, offset)| d.file_offset() + offset) as u64,
             flags: start_flags,
-            name: data.and_then(|d| d.name()),
-            // Retained, because `resolve` runs with no lock held and the
-            // mapping can go in between.
-            fd: data.and_then(|d| d.fd()).cloned(),
+            name: data.and_then(|d| d.name()).or(heap),
+            fd,
             stack: start_flags & ffi::P_GROWSDOWN != 0,
             counts,
         });
@@ -319,4 +329,59 @@ pub fn proc_maps_dump(buf: &mut ffi::proc_data) {
         return;
     };
     crate::maps::format(&regions, buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pagetable::memlock::{ReadGuard, WriteGuard};
+
+    const RW: u32 = ffi::P_READ | ffi::P_WRITE;
+
+    /// The regions of an address space whose break runs from page 0x20 to page
+    /// 0x28, laid out by `f`: where each starts and ends, and its name.
+    fn regions(f: impl FnOnce(&mut WriteGuard<'_>)) -> Vec<(u64, u64, Option<&'static str>)> {
+        let mem: *mut ffi::mem = Box::into_raw(Box::new(ffi::mem::default()));
+        // SAFETY: just made, this thread's alone, and freed below with no
+        // guard of it left.
+        unsafe {
+            pagetable::mem_init(mem);
+            let mut held = WriteGuard::new(mem);
+            held.image_mut().start_brk = 0x20 << ffi::PAGE_BITS;
+            held.image_mut().brk = 0x28 << ffi::PAGE_BITS;
+            f(&mut held);
+            drop(held);
+            let found = walk(&ReadGuard::new(mem));
+            pagetable::mem_destroy(mem);
+            drop(Box::from_raw(mem));
+            let page = |addr: u64| addr >> ffi::PAGE_BITS;
+            found.iter().map(|r| (page(r.start), page(r.end), r.name.map(|n| n.to_str().unwrap()))).collect()
+        }
+    }
+
+    #[test]
+    fn the_heap_is_the_region_the_break_is_in() {
+        // Behind the bss with nothing in between: one region, as on Linux.
+        let found = regions(|m| {
+            m.map_nothing(0x1e, 2, RW).unwrap();
+            m.map_nothing(0x20, 8, RW).unwrap();
+        });
+        assert_eq!(found, [(0x1e, 0x28, Some("[heap]"))]);
+
+        // musl puts a guard page over the first of it, which is in it too.
+        let found = regions(|m| {
+            m.map_nothing(0x1e, 2, RW).unwrap();
+            m.map_nothing(0x20, 1, ffi::P_NOACCESS).unwrap();
+            m.map_nothing(0x21, 7, RW).unwrap();
+        });
+        assert_eq!(found, [(0x1e, 0x20, None), (0x20, 0x21, Some("[heap]")), (0x21, 0x28, Some("[heap]"))]);
+
+        // Next to it on either side, and not part of it.
+        let found = regions(|m| {
+            m.map_nothing(0x1f, 1, ffi::P_READ).unwrap();
+            m.map_nothing(0x20, 8, RW).unwrap();
+            m.map_nothing(0x28, 1, ffi::P_READ).unwrap();
+        });
+        assert_eq!(found, [(0x1f, 0x20, None), (0x20, 0x28, Some("[heap]")), (0x28, 0x29, None)]);
+    }
 }

@@ -178,7 +178,7 @@ pub(super) fn netlink_send(sock: Sock<'_>, buffer: &[u8]) -> c_int {
         // several datagrams are what a real kernel sends for a large dump too.
         // Splitting anywhere else would hand it half a header.
         for chunk in netlink_chunks(&reply) {
-            if let Err(e) = rustix::net::send(end, chunk, rustix::net::SendFlags::empty()) {
+            if let Err(e) = rustix::net::send(end, chunk, rustix::net::SendFlags::DONTWAIT) {
                 return Errno::from_negative_or_eio(kernel_errno::raised(e.raw_os_error())).as_c_int();
             }
         }

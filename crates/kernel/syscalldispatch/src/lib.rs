@@ -213,8 +213,34 @@ pub unsafe fn handle_interrupt(interrupt: c_int) {
 
 /// What every interrupt does on its way back to the guest: take any signals,
 /// and sit out a group stop.
+///
+/// Nearly always there is neither, and finding that out takes no lock. It took
+/// five until 2026-12-25, all of them the process's, on every syscall: 50 ns
+/// for a thread on its own, and 1.7 us for each of eight.
+///
+/// Not asked after an `EINTR`: a signal is why, and `nothing_to_receive` says
+/// why that is not left to a flag. `x0` is the guest's own after anything but
+/// a syscall, and one that happens to look like it costs the long way.
+///
+/// # Safety
+/// `cpu` is the calling guest thread's, between guest instructions.
 #[inline(always)]
 unsafe fn after_interrupt(cpu: *mut ffi::cpu_state) {
+    // SAFETY: the caller's contract.
+    let answered_eintr = unsafe { (*cpu).regs[0] } == EINTR as i64 as u64;
+    if !answered_eintr && signaldeliver::receive::nothing_to_receive() {
+        return;
+    }
+    // SAFETY: the caller's contract.
+    unsafe { receive_and_stop(cpu) }
+}
+
+/// The long way of [`after_interrupt`].
+///
+/// # Safety
+/// As [`after_interrupt`].
+#[inline(never)]
+unsafe fn receive_and_stop(cpu: *mut ffi::cpu_state) {
     let traced_stop = signaldeliver::receive::receive_signals();
 
     // What `/proc/<pid>/syscall` reports while this thread sits out a stop:

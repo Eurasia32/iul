@@ -59,8 +59,11 @@ pub(super) fn memfd_write(fd: &ffi::fd, buf: &[u8]) -> isize {
         return isize_::EBADF;
     };
     let _turn = open.turn();
-    // At the end under O_APPEND, and the position follows it there.
-    let at = if fd.flags() & ffi::O_APPEND_ != 0 {
+    // At the end under O_APPEND, serialized across all descriptions of this
+    // memfd so concurrent appenders never overwrite each other.
+    let appending = fd.flags() & ffi::O_APPEND_ != 0;
+    let _append = appending.then(|| open.file.append_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let at = if appending {
         match size_of(fd) {
             Ok(size) => size,
             Err(_) => return isize_::EIO,

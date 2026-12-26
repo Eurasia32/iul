@@ -134,7 +134,14 @@ pub fn sys_kcmp(pid1: c_int, pid2: c_int, ty: c_int, idx1: u64, idx2: u64) -> Re
         KCMP_SYSVSEM => {
             let undo = |t: &kernel_pids::Task<'_>| {
                 let tgid = t.tgid();
-                if sysvsem::has_undo(&t.task().nsproxy().ipc, tgid) { tgid as usize } else { 0 }
+                if t.task()
+                    .nsproxy_of_other()
+                    .is_some_and(|ns| sysvsem::has_undo(&ns.ipc, tgid))
+                {
+                    tgid as usize
+                } else {
+                    0
+                }
             };
             (undo(&t1), undo(&t2))
         }

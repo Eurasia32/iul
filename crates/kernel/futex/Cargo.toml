@@ -14,6 +14,9 @@ crate-type = ["rlib"]
 [dependencies]
 util-errno = { path = "../../util/errno" }
 util-guestlock = { path = "../../util/guestlock" }
+# A condition variable per parked thread, and the call that wakes one.
+util-synctypes = { path = "../../util/synctypes" }
+util-waitfor = { path = "../../util/waitfor" }
 
 [dev-dependencies]
 kernel-sighand = { path = "../sighand" }

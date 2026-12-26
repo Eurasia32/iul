@@ -247,12 +247,18 @@ fn t_waitid(h: &mut Harness) {
     );
 
     // The fifth argument, which the man page leaves out: the child's rusage,
-    // as wait4 answers it. This one works for some 60 ms first.
+    // as wait4 answers it. Burn at least 40 ms of actual thread CPU time so a
+    // busy host cannot preempt the child below the assertion floor.
     let pid = spawn(|| {
-        let start = std::time::Instant::now();
+        let thread_cpu_ns = || -> u64 {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+        };
+        let start = thread_cpu_ns();
         let mut n = 0u64;
-        while start.elapsed().as_millis() < 60 {
-            n = std::hint::black_box(n + 1);
+        while thread_cpu_ns().saturating_sub(start) < 40_000_000 {
+            n = std::hint::black_box(n.wrapping_add(1));
         }
         0
     });

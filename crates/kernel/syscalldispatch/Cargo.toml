@@ -49,4 +49,11 @@ kernel-ptrace = { path = "../ptrace" }
 kernel-seccomp = { path = "../seccomp" }
 kernel-sigqueue = { path = "../sigqueue" }
 
+# `tests/` boots the kernel, which is above this crate and links the whole
+# engine. A dev-dependency may point back.
 [dev-dependencies]
+iul = { path = "../../iul" }
+kernel-boot = { path = "../boot" }
+realfs = { path = "../../fs/realfs" }
+asbestos-gadgets = { path = "../../asbestos/gadgets" }
+kernel-sigdisp = { path = "../sigdisp" }

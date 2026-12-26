@@ -117,6 +117,10 @@ struct Memfd {
     /// a System V segment's IPC namespace, which `on_unmapped` and `shmdt`
     /// reach the segment through after the task has left it.
     owner: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// Held by `O_APPEND` writes across all descriptions of this memfd so
+    /// concurrent appenders never observe the same EOF offset and overwrite
+    /// each other. Lock order: `Open::turn` -> `Memfd::append_lock`.
+    append_lock: Mutex<()>,
     /// The owner: the creator's fs ids, or what `fchown` set since. Kept
     /// here rather than on the host file, whose owner a host user cannot
     /// change and which is the host's user anyway.
@@ -332,6 +336,7 @@ fn make(
         seals: AtomicU32::new(seals),
         on_unmapped,
         owner,
+        append_lock: Mutex::new(()),
         uid: AtomicU32::new(uid),
         gid: AtomicU32::new(gid),
         shared_maps: AtomicU32::new(0),

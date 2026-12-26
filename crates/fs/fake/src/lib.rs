@@ -75,7 +75,7 @@ use std::ffi::{CStr, c_char, c_int, c_ulong};
 /// is 4096; this is the larger, so a buffer sized by it holds either.
 const PATH_MAX: usize = 4096;
 
-use guest_errno::c_int_::{EINVAL, EIO, ENAMETOOLONG, ENOENT, EROFS, EXDEV};
+use guest_errno::c_int_::{EBUSY, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, EXDEV};
 
 // ------------------------------------------------------- the bind-mount edge
 
@@ -136,6 +136,45 @@ pub(crate) fn is_under_bind_mount(mount: &ffi::mount, path: &CStr) -> bool {
 /// to ask. `tests/read_only_bind.rs` goes through them.
 pub(crate) fn is_under_readonly_bind_mount(mount: &ffi::mount, path: &CStr) -> bool {
     bindmount::bindmount_is_read_only_for(owner_of(mount), path)
+}
+
+/// Single-lock snapshot of bind-mount state for `path` on `mount`.
+pub(crate) fn inspect_bind(mount: &ffi::mount, path: &CStr) -> bindmount::PathInfo {
+    bindmount::bindmount_inspect_for(owner_of(mount), path, PATH_MAX)
+}
+
+/// Single-lock snapshot of bind-mount state for `(a, b)` on `mount`.
+pub(crate) fn inspect_bind_pair(
+    mount: &ffi::mount,
+    a: &CStr,
+    b: &CStr,
+) -> (bindmount::PathInfo, bindmount::PathInfo, bool) {
+    bindmount::bindmount_inspect_pair_for(owner_of(mount), a, b, PATH_MAX)
+}
+
+/// Why the guest may not take the name away, if a bind mount is at it:
+/// Linux's `EBUSY`, or the `EROFS` of a strictly enclosing read-only mount.
+pub(crate) fn point_refusal(info: &bindmount::PathInfo) -> Option<c_int> {
+    info.is_point.then_some(if info.parent_read_only { EROFS } else { EBUSY })
+}
+
+/// Whether `path` is the root boundary of an embedder translate hook route
+/// (`path` is hook-routed, while its parent is not, or `path` is `/`).
+pub(crate) fn is_hook_root(mount: &ffi::mount, path: &CStr) -> bool {
+    let Some(norm) = bindpath::normalize_bytes(path.to_bytes(), PATH_MAX) else {
+        return true;
+    };
+    if norm == b"/" {
+        return true;
+    }
+    let parent = match norm.iter().rposition(|&b| b == b'/') {
+        Some(0) | None => &b"/"[..],
+        Some(at) => &norm[..at],
+    };
+    let Ok(parent_c) = std::ffi::CString::new(parent) else {
+        return true;
+    };
+    !matches!(translate(mount, &parent_c), Some((_, true)))
 }
 
 /// The same for a description: whether the path it was opened by is under a
@@ -233,6 +272,7 @@ pub(crate) fn fakefs_path_generation_get() -> u64 {
 /// answer, but not to one from before the bump that it caches afterwards.
 pub(crate) fn fakefs_paths_changed_pub() {
     PATH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    fs_fdobj::watch::names_moved();
 }
 
 /// The descriptor operations a fakefs file gets: realfs's, with `readdir` and
@@ -443,12 +483,14 @@ fn io_err(e: std::io::Error) -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn fakefs_set_path_translate_hook(hook: Option<bindmount::TranslateHook>) {
     bindmount::bindmount_set_translate_hook(hook);
+    fs_fdobj::watch::names_moved();
 }
 
 /// The other direction: a host path back to the guest path it came from.
 #[unsafe(no_mangle)]
 pub extern "C" fn fakefs_set_path_reverse_hook(hook: Option<bindmount::ReverseHook>) {
     bindmount::bindmount_set_reverse_hook(hook);
+    fs_fdobj::watch::names_moved();
 }
 
 /// Where the fakefs's `data/` directory is on the host, so that a bind mount

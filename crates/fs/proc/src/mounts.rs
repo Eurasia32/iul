@@ -189,8 +189,8 @@ pub(crate) struct MountRow {
 /// The whole file, as a pure function of the table.
 pub(crate) fn mountinfo(rows: &[MountRow]) -> Vec<u8> {
     let mut s = Vec::new();
-    for row in rows {
-        let parent = parent_of(&row.point, rows).unwrap_or(row.id);
+    for (idx, row) in rows.iter().enumerate() {
+        let parent = parent_of(&row.point, &rows[..idx]).unwrap_or(row.id);
         let opts = options(row.flags);
         let (major, minor) = (fs_devices::dev_major(row.dev), fs_devices::dev_minor(row.dev));
         s.extend_from_slice(format!("{} {parent} {major}:{minor} / ", row.id).as_bytes());
@@ -224,17 +224,20 @@ pub(crate) fn options(flags: u32) -> String {
     opts.join(",")
 }
 
-/// The id of the mount `point` sits under: the longest *proper* prefix of it
-/// that ends on a component boundary, and the last of those mounted on one
-/// point, which is the one that shows. `None` for the root, which has none.
-pub(crate) fn parent_of(point: &[u8], all: &[MountRow]) -> Option<u32> {
+/// The id of the mount `point` sits under among the mounts that already
+/// existed before it (`earlier`): the longest prefix on a component boundary
+/// (including an exact-match overmount), and the latest such mount when
+/// several share a point. `None` for the root, which has none.
+pub(crate) fn parent_of(point: &[u8], earlier: &[MountRow]) -> Option<u32> {
     let mut best: Option<(usize, u32)> = None;
-    for other in all {
-        if other.point.len() >= point.len() || !point.starts_with(&other.point) {
+    for other in earlier {
+        if other.point.len() > point.len() || !point.starts_with(&other.point) {
             continue;
         }
-        // "/a" is under "/", and "/ab" is not under "/a".
-        let boundary = other.point == b"/" || point.get(other.point.len()) == Some(&b'/');
+        // "/a" is under "/" or overmounted onto "/a"; "/ab" is not under "/a".
+        let boundary = other.point == point
+            || other.point == b"/"
+            || point.get(other.point.len()) == Some(&b'/');
         if boundary && best.is_none_or(|(len, _)| other.point.len() >= len) {
             best = Some((other.point.len(), other.id));
         }
