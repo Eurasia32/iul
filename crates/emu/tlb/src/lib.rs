@@ -220,7 +220,11 @@ pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
         // at, no generation is used twice, and the lookups (here, `cached`, and
         // the gadgets' inline one) refuse one that is not current. Flushing
         // wrote all 256 KB of the table.
-        (*tlb).mmu = mmu;
+        // The lock for [`give_back`], which looks at `mmu` from another thread.
+        let _tables = ((*tlb).mmu != mmu || (*tlb).space != (*mmu).space).then(tables);
+        if (*tlb).mmu != mmu {
+            (*tlb).mmu = mmu;
+        }
         if (*tlb).space != (*mmu).space {
             // A cached block has no such stamp. A table that has had no address
             // space yet is still the zeroes `tlb_new` got, and not written.
@@ -286,6 +290,63 @@ struct Spare(std::ptr::NonNull<ffi::tlb>);
 // SAFETY: a table nothing points at, on its way from one thread to another.
 unsafe impl Send for Spare {}
 
+/// The table of every guest thread. Under the lock each is mapped, and the address space
+/// it is in stays the one it says.
+static TABLES: std::sync::Mutex<Vec<Table>> = std::sync::Mutex::new(Vec::new());
+
+struct Table(*mut ffi::tlb);
+// SAFETY: what is used of it by a thread that does not own it is said by [`give_back`].
+unsafe impl Send for Table {}
+
+fn tables() -> std::sync::MutexGuard<'static, Vec<Table>> {
+    TABLES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Give the host the memory of what the threads of an address space have cached, for a host
+/// that is short of it, and answer how many bytes that is at the most. Of a process that
+/// waits it is most of what it does not share with others, and it is found again a page at
+/// a time.
+///
+/// New pages take the place of the old ones: of zeroes, which is a table of nothing. The
+/// fields before the entries and behind the blocks stay as they are, with the entries that
+/// share a page of the host's with them.
+///
+/// # Safety
+/// No thread of the address space `mmu` is in the interpreter, or can enter it, until this
+/// returns.
+pub unsafe fn give_back(mmu: *const ffi::mmu) -> usize {
+    // SAFETY: no preconditions.
+    let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let from = std::mem::offset_of!(ffi::tlb, entries).next_multiple_of(host_page);
+    let end = std::mem::offset_of!(ffi::tlb, block_cache_gen) / host_page * host_page;
+    let mut bytes = 0;
+    for table in tables().iter() {
+        // SAFETY: mapped, and `mmu` changes only under the lock that is held. The range is
+        // whole pages of the table's own mapping, which only the interpreter reads, and
+        // `tlb_refresh` writes with the lock.
+        unsafe {
+            if !std::ptr::eq((*table.0).mmu, mmu) {
+                continue;
+            }
+            let (prot, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_FIXED);
+            // Refused, the old pages are still there, and still true.
+            if libc::mmap(table.0.byte_add(from).cast(), end - from, prot, flags, -1, 0) != libc::MAP_FAILED {
+                bytes += end - from;
+            }
+        }
+    }
+    bytes
+}
+
+/// And the tables kept for threads to come.
+pub fn give_back_spares() {
+    let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|p| p.into_inner()));
+    for spare in spares.into_iter().flatten() {
+        // SAFETY: from `map_table`, and nothing else has it.
+        unsafe { unmap_table(spare.0.as_ptr()) };
+    }
+}
+
 /// A TLB for one guest thread: one that a thread left, or a new one, in a mapping of
 /// its own.
 ///
@@ -302,7 +363,9 @@ unsafe impl Send for Spare {}
 pub fn tlb_new() -> *mut ffi::tlb {
     LIVE.fetch_add(1, Ordering::Relaxed);
     let spare = SPARE.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find_map(Option::take);
-    spare.map_or_else(map_table, |s| s.0.as_ptr())
+    let tlb = spare.map_or_else(map_table, |s| s.0.as_ptr());
+    tables().push(Table(tlb));
+    tlb
 }
 
 fn map_table() -> *mut ffi::tlb {
@@ -332,8 +395,12 @@ fn map_table() -> *mut ffi::tlb {
 /// `tlb` came from [`tlb_new`] and nothing holds it any more.
 pub unsafe fn tlb_free(tlb: *mut ffi::tlb) {
     LIVE.fetch_sub(1, Ordering::Relaxed);
-    // SAFETY: the caller's contract.
-    unsafe { leave_the_space(&mut *tlb) };
+    {
+        let mut tables = tables();
+        // SAFETY: the caller's contract.
+        unsafe { leave_the_space(&mut *tlb) };
+        tables.retain(|t| !std::ptr::eq(t.0, tlb));
+    }
     let left = std::ptr::NonNull::new(tlb).map(Spare);
     if let Some(place) = SPARE.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find(|s| s.is_none()) {
         *place = left;
@@ -589,6 +656,40 @@ mod tests {
                 assert!((*tlb).frame.as_ref().is_none_or(|f| f.ret_cache.iter().all(|&r| r == 0)));
             }
             unmap_table(tlb);
+        }
+    }
+
+    /// What a thread that waits is robbed of it finds again, and no other thread loses any.
+    #[test]
+    fn a_table_that_is_given_back_is_one_of_nothing() {
+        let (mut here, mut there) = (new_space(), new_space());
+        let (waits, other) = (tlb_new(), tlb_new());
+        let block: *mut ffi::fiber_block = std::ptr::dangling_mut();
+        // SAFETY: this thread's, and nothing is in the interpreter.
+        unsafe {
+            for (tlb, mmu) in [(waits, &raw mut here), (other, &raw mut there)] {
+                tlb_refresh(tlb, mmu);
+                // In every page of the host's that it has.
+                (*tlb).entries.fill(ffi::tlb_entry { page: 0x4000, page_if_writable: 0x4000, host: 0x4000, gen_: generation(mmu) as usize });
+                (*tlb).block_cache.fill(block);
+                (*tlb).block_cache_gen = 7;
+            }
+            let given = give_back(&raw const here);
+            assert!(given > size_of::<ffi::tlb>() * 7 / 8 && given < size_of::<ffi::tlb>());
+            let left = (*waits).entries.iter().filter(|e| e.gen_ != 0).count();
+            assert_eq!((*waits).entries.len() - left, ((*waits).entries.iter().rev().take_while(|e| e.gen_ == 0)).count(), "all but the first of them");
+            assert!(left < 512 && (*waits).block_cache.iter().take(2048).all(|b| b.is_null()));
+            assert_eq!(((*waits).mmu, (*waits).block_cache_gen, (*waits).mem_changes), (&raw mut here, 7, generation(&raw mut here)));
+            assert!((*other).entries.iter().all(|e| e.gen_ != 0) && (*other).block_cache.iter().all(|&b| b == block));
+
+            // And it is as good as it was.
+            fill(waits, 0x1234_5000);
+            assert_eq!(access::Tlb::new(waits).cached(0x1234_5000, true), Some(0x1234_5000 as *mut u8));
+
+            // One that has left is of no address space, and is not looked for.
+            tlb_free(waits);
+            assert_eq!(give_back(&raw const here), 0);
+            tlb_free(other);
         }
     }
 

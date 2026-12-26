@@ -100,18 +100,20 @@ fn each_space(mut f: impl FnMut(&ffi::mmu)) {
     }
 }
 
-/// Give back what is kept of the guest's code that no thread is running: the blocks of
-/// every process whose threads are all in system calls. That is a quarter of what `node`
-/// or `python` has when it waits, and is made again, block by block, as it goes on. Answers
-/// how many bytes there were.
+/// Give back what is kept for the guest's threads to run faster, of every process whose
+/// threads are all in system calls: the blocks, a quarter of what `node` or `python` has when
+/// it waits, and what each thread has cached of the page table. Both are made again, block
+/// by block and page by page, as it goes on. Answers how many bytes there were.
 pub fn give_back() -> usize {
     let mut bytes = 0;
     each_space(|mmu| {
         // SAFETY: made before the space was entered here, and freed after it is taken out.
         if let Some(asbestos) = unsafe { asbestos_blockcache::Asbestos::of(mmu.asbestos) } {
-            bytes += asbestos.give_back();
+            // SAFETY: no thread is in the interpreter in this space while `also` runs.
+            bytes += asbestos.give_back(|| unsafe { emu_tlb::give_back(mmu) });
         }
     });
+    emu_tlb::give_back_spares();
     bytes
 }
 

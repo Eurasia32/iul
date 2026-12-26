@@ -268,13 +268,13 @@ impl Asbestos {
 
     /// Free every block, if no thread is inside one, and answer how many bytes that was: for
     /// a host that is short of memory. The next branch finds nothing and compiles what it
-    /// needs.
+    /// needs. `also` frees what else the interpreter alone uses, while no thread is in it.
     ///
     /// The write side of `jetsam_lock`, as in [`Asbestos::collect_jetsam`], and for its
     /// reason. A thread that comes in after this empties its own caches first, for the
     /// generation has moved. A page stays marked for a block it had, which costs the next
     /// store to it one look.
-    pub fn give_back(&self) -> usize {
+    pub fn give_back(&self, also: impl FnOnce() -> usize) -> usize {
         let Some(_quiet) = locks::write_tryguard!(&self.jetsam_lock) else {
             return 0;
         };
@@ -282,7 +282,8 @@ impl Asbestos {
         self.invalidate_gen.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the write side of `jetsam_lock` is held, so no thread is inside a block,
         // and each looks at the generation before it uses a pointer it kept.
-        unsafe { cache.give_back() }
+        let blocks = unsafe { cache.give_back() };
+        blocks + also()
     }
 
     /// Free the blocks waiting to be freed, if this thread is the one that
@@ -454,14 +455,14 @@ mod tests {
         fill();
         asb.invalidate_page(1);
         locks::wrlock::read_lock(&asb.jetsam_lock);
-        assert_eq!(asb.give_back(), 0, "a thread is in the JIT");
+        assert_eq!(asb.give_back(|| unreachable!("with a thread in the JIT")), 0);
         assert!(!asb.cache().lookup(0x2000).is_null());
         // SAFETY: taken above.
         unsafe { locks::wrlock::read_unlock(&asb.jetsam_lock) };
 
         let generation = asb.invalidate_gen.load(Ordering::Relaxed);
         let blocks = asb.cache().size().0;
-        assert!(asb.give_back() >= blocks * (size_of::<Block>() + 8 * 8 + 48));
+        assert!(asb.give_back(|| 1 << 40) >= (1 << 40) + blocks * (size_of::<Block>() + 8 * 8 + 48));
         assert_ne!(asb.invalidate_gen.load(Ordering::Relaxed), generation, "every thread drops what it kept");
         assert_eq!(asb.cache().size(), (0, 0));
         assert!(!asb.cache().has_jetsam() && asb.cache().lookup(0x2000).is_null());
