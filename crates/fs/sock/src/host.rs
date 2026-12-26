@@ -19,6 +19,7 @@
 //! that knows where the family is in them.
 
 use std::ffi::c_int;
+use std::io::{IoSlice, IoSliceMut};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use rustix::io::Errno as HostErrno;
@@ -124,16 +125,25 @@ fn protocol(raw: c_int) -> Option<Protocol> {
 /// `domain`, `ty` and `protocol` are the host's, already translated; `ty` may
 /// carry the host's type flags.
 pub(crate) fn socket(domain: c_int, ty: c_int, proto: c_int) -> HostResult<OwnedFd> {
-    rustix::net::socket(AddressFamily::from_raw(domain as _), SocketType::from_raw(ty as u32), protocol(proto))
+    let fd = rustix::net::socket(
+        AddressFamily::from_raw(domain as _),
+        SocketType::from_raw(ty as u32),
+        protocol(proto),
+    )?;
+    let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
+    Ok(fd)
 }
 
 pub(crate) fn socketpair(domain: c_int, ty: c_int, proto: c_int) -> HostResult<(OwnedFd, OwnedFd)> {
-    rustix::net::socketpair(
+    let (a, b) = rustix::net::socketpair(
         AddressFamily::from_raw(domain as _),
         SocketType::from_raw(ty as u32),
         SocketFlags::empty(),
         protocol(proto),
-    )
+    )?;
+    let _ = rustix::io::fcntl_setfd(&a, rustix::io::FdFlags::CLOEXEC);
+    let _ = rustix::io::fcntl_setfd(&b, rustix::io::FdFlags::CLOEXEC);
+    Ok((a, b))
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +173,18 @@ pub(crate) fn disconnect(fd: BorrowedFd<'_>) -> HostResult<()> {
     }
 }
 
+/// `connect` without waiting for the answer, on a socket whose own calls wait:
+/// `EINPROGRESS` for one that has to. The flag is put back, since the
+/// description's is what a host program given this descriptor goes by.
+pub(crate) fn connect_now(fd: BorrowedFd<'_>, addr: &[u8]) -> HostResult<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let flags = fcntl_getfl(fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    let answer = connect(fd, addr);
+    let _ = fcntl_setfl(fd, flags);
+    answer
+}
+
 /// This end's name.
 pub(crate) fn sockname(fd: BorrowedFd<'_>) -> HostResult<AddrBuf> {
     let mut out = AddrBuf::new();
@@ -182,41 +204,26 @@ pub(crate) fn peername(fd: BorrowedFd<'_>) -> HostResult<AddrBuf> {
 }
 
 /// Accept one connection, and its peer's address as the host wrote it.
+///
+/// Blocking, whatever the listener is: Darwin's hands its own flag on, and
+/// Linux's does not.
 pub(crate) fn accept(fd: BorrowedFd<'_>) -> HostResult<(OwnedFd, AddrBuf)> {
     let mut peer = AddrBuf::new();
     let (addr, len) = peer.parts();
     // SAFETY: as `sockname`.
     let n = check(unsafe { libc::accept(fd.as_raw_fd(), addr, len) } as isize)?;
     // SAFETY: `accept` just made it, and nothing else has the number.
-    Ok((unsafe { OwnedFd::from_raw_fd(n as c_int) }, peer))
+    let client = unsafe { OwnedFd::from_raw_fd(n as c_int) };
+    let _ = rustix::io::fcntl_setfd(&client, rustix::io::FdFlags::CLOEXEC);
+    rustix::fs::fcntl_setfl(&client, rustix::fs::OFlags::empty())?;
+    Ok((client, peer))
 }
 
 // ---------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------
 
-/// `flags` is the host's `MSG_*`, already translated.
-pub(crate) fn send_to(fd: BorrowedFd<'_>, buf: &[u8], flags: c_int, addr: Option<&[u8]>) -> HostResult<usize> {
-    let flags = SendFlags::from_bits_retain(flags as u32);
-    match addr {
-        Some(addr) => rustix::net::sendto(fd, buf, flags, &Addr(addr)),
-        None => rustix::net::send(fd, buf, flags),
-    }
-}
-
-/// Bytes received into `buf`, and the sender's address as the host wrote it
-/// -- which it does not for a connected socket; see [`AddrBuf::is_some`].
-pub(crate) fn recv_from(fd: BorrowedFd<'_>, buf: &mut [u8], flags: c_int) -> HostResult<(usize, AddrBuf)> {
-    let mut from = AddrBuf::new();
-    let (addr, len) = from.parts();
-    // SAFETY: `buf` is `buf.len()` writable bytes, and `addr` as `sockname`.
-    let n = check(unsafe { libc::recvfrom(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), flags, addr, len) })?;
-    // The host's count is of the datagram, which `MSG_TRUNC` lets exceed the
-    // buffer on some hosts; what is *in* the buffer is the smaller.
-    Ok((n.min(buf.len()), from))
-}
-
-/// The same, without asking for the address.
+/// Bytes received into `buf`, and nothing about them.
 pub(crate) fn recv(fd: BorrowedFd<'_>, buf: &mut [u8], flags: c_int) -> HostResult<usize> {
     rustix::net::recv(fd, buf, RecvFlags::from_bits_retain(flags as u32)).map(|(n, _)| n)
 }
@@ -263,26 +270,36 @@ pub(crate) fn setsockopt_int(fd: BorrowedFd<'_>, level: c_int, name: c_int, valu
 // Messages
 // ---------------------------------------------------------------------------
 
-/// `sendmsg`: `bufs` to `name` if one is given, carrying `rights` as the one
-/// descriptor of an `SCM_RIGHTS` message if one is given.
+/// `MSG_NBIO`, which is a send's `MSG_DONTWAIT`.
+///
+/// **Darwin reads `MSG_DONTWAIT` only when receiving.** `sosendcheck` asks the
+/// socket's own flag and this one before it sleeps for room, so a send that said
+/// not to wait waited, for as long as the reader took. From the kernel's half of
+/// `sys/socket.h`, where it has been since before iOS 13 (xnu-6153), and passed
+/// through by `sendto` and `sendmsg` as every flag is. The alternative is two
+/// `fcntl`s around each send.
+#[cfg(target_vendor = "apple")]
+const SEND_NOW: c_int = 0x20000;
+#[cfg(not(target_vendor = "apple"))]
+const SEND_NOW: c_int = libc::MSG_DONTWAIT;
+
+/// `sendmsg`, without waiting for room: `bufs` to `name` if one is given,
+/// carrying `rights` as the one descriptor of an `SCM_RIGHTS` message if one is
+/// given.
 ///
 /// A message with no vectors is legal and sends no bytes, but the host
 /// refuses `msg_iovlen == 0` -- Darwin's `sendit` answers `EMSGSIZE` -- so
 /// that case goes as a single vector of length zero.
 pub(crate) fn send_msg(
     fd: BorrowedFd<'_>,
-    bufs: &[Vec<u8>],
+    bufs: &[IoSlice<'_>],
     name: Option<&[u8]>,
     rights: Option<BorrowedFd<'_>>,
     flags: c_int,
 ) -> HostResult<usize> {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage};
-    use std::io::IoSlice;
 
-    let mut iov: Vec<IoSlice<'_>> = bufs.iter().map(|b| IoSlice::new(b)).collect();
-    if iov.is_empty() {
-        iov.push(IoSlice::new(&[]));
-    }
+    let bufs = if bufs.is_empty() { &[IoSlice::new(&[])] } else { bufs };
     let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let passed = rights.map(|r| [r]);
@@ -291,10 +308,25 @@ pub(crate) fn send_msg(
         let pushed = control.push(SendAncillaryMessage::ScmRights(passed));
         debug_assert!(pushed);
     }
-    let flags = SendFlags::from_bits_retain(flags as u32);
+    let flags = SendFlags::from_bits_retain((flags | SEND_NOW) as u32);
     match name {
-        Some(name) => rustix::net::sendmsg_addr(fd, &Addr(name), &iov, &mut control, flags),
-        None => rustix::net::sendmsg(fd, &iov, &mut control, flags),
+        Some(name) => rustix::net::sendmsg_addr(fd, &Addr(name), bufs, &mut control, flags),
+        None => rustix::net::sendmsg(fd, bufs, &mut control, flags),
+    }
+}
+
+impl Received {
+    /// What [`recv`] answers: a count and nothing else to say.
+    pub(crate) fn of(bytes: usize) -> Received {
+        Received {
+            bytes,
+            full_len: bytes,
+            flags: 0,
+            name: AddrBuf { len: 0, ..AddrBuf::new() },
+            rights: None,
+            rights_unseen: false,
+            control: Vec::new(),
+        }
     }
 }
 
@@ -304,7 +336,7 @@ pub(crate) struct Received {
     pub(crate) bytes: usize,
     /// The message's whole length, when the caller asked for it with
     /// `datagram_len`: Linux's answer to `MSG_TRUNC` on a message socket,
-    /// which Darwin does not give ([`pending_datagram_len`]). `bytes`
+    /// which Darwin does not give ([`pending_len`]). `bytes`
     /// otherwise.
     pub(crate) full_len: usize,
     /// The host's `msg_flags`, untranslated.
@@ -312,26 +344,31 @@ pub(crate) struct Received {
     /// The sender, as the host wrote it; see [`AddrBuf::is_some`].
     pub(crate) name: AddrBuf,
     /// The descriptor an `SCM_RIGHTS` carried, owned -- so it closes however
-    /// the caller ends, which is what the placeholder is for.
+    /// the caller ends. See `crate::rights`.
     pub(crate) rights: Option<OwnedFd>,
+    /// There is such a descriptor, and this was a peek: what Darwin puts where
+    /// its number goes is then zeros, or on an older one the kernel's own
+    /// pointer. Taken for a number, the first was the host's standard input, and
+    /// it was closed.
+    pub(crate) rights_unseen: bool,
     /// Every other control message, in the host's terms; see
     /// `crate::ancillary`.
     pub(crate) control: Vec<HostCmsg>,
 }
 
-/// The size of the datagram at the head of the receive queue: Darwin's
-/// `SO_NREAD`, which for a message socket is the first message's length --
-/// not the queue's total, which `FIONREAD` answers. 0 for an empty queue and
-/// for a zero-length datagram alike.
+/// What there is to receive: Darwin's `SO_NREAD`. A stream's bytes; and for a
+/// message socket the first message's length -- not the queue's total, which
+/// `FIONREAD` answers. 0 for an empty queue and for a zero-length datagram
+/// alike.
 ///
-/// For `MSG_TRUNC` on a message socket, where Linux answers the datagram's
+/// The second is for `MSG_TRUNC` on a message socket, where Linux answers the datagram's
 /// full length and Darwin answers what fitted (measured: a 1000-byte datagram
 /// into 10 bytes is 10 here, 1000 there). Read **under the caller's peek or
 /// receive of that same message** -- see [`recv_msg`]'s `trunc` -- because the
 /// head can change between this and the receive on a socket another thread
 /// also reads; then the answer is the length of whichever message was taken,
 /// as long as nothing else took it first.
-pub(crate) fn pending_datagram_len(fd: BorrowedFd<'_>) -> HostResult<usize> {
+pub(crate) fn pending_len(fd: BorrowedFd<'_>) -> HostResult<usize> {
     let mut n: c_int = 0;
     let mut len = size_of::<c_int>() as libc::socklen_t;
     // SAFETY: `n` is a local `c_int` and `len` says so.
@@ -339,10 +376,63 @@ pub(crate) fn pending_datagram_len(fd: BorrowedFd<'_>) -> HostResult<usize> {
     Ok(n.max(0) as usize)
 }
 
+/// Whether an urgent byte's mark is ahead or here: what the host's `select`
+/// calls an exceptional condition, and its `poll` says nothing of. Asking
+/// changes nothing. See `crate::urgent`.
+pub(crate) fn has_mark(fd: BorrowedFd<'_>) -> bool {
+    use rustix::event::{FdSetElement, Timespec, fd_set_insert, fd_set_num_elements, select};
+    let nfds = fd.as_raw_fd() + 1;
+    // One word for most, and as many as a number past `FD_SETSIZE` needs.
+    let (mut few, mut many) = ([FdSetElement::default(); 32], Vec::new());
+    let words = fd_set_num_elements(1, nfds);
+    let set = if words <= few.len() {
+        &mut few[..words]
+    } else {
+        many.resize(words, FdSetElement::default());
+        &mut many[..]
+    };
+    fd_set_insert(set, fd.as_raw_fd());
+    // SAFETY: the one descriptor in the set is borrowed, so it is open.
+    unsafe { select(nfds, None, None, Some(set), Some(&Timespec { tv_sec: 0, tv_nsec: 0 })) }.is_ok_and(|n| n > 0)
+}
+
+/// Whether the socket has been read up to an urgent byte's mark.
+pub(crate) fn at_mark(fd: BorrowedFd<'_>) -> HostResult<bool> {
+    /// Darwin's `_IOR('s', 7, int)`, which `libc` does not have.
+    const SIOCATMARK: libc::c_ulong = 0x4004_7307;
+    let mut at: c_int = 0;
+    // SAFETY: the request writes one `int`, and `at` is one.
+    check(unsafe { libc::ioctl(fd.as_raw_fd(), SIOCATMARK, &raw mut at) } as isize)?;
+    Ok(at != 0)
+}
+
+/// Whether `SO_OOBINLINE` is enabled on the socket.
+pub(crate) fn oobinline(fd: BorrowedFd<'_>) -> bool {
+    getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_OOBINLINE).is_ok_and(|v| v != 0)
+}
+
+/// The urgent byte, **taken**: a host `MSG_PEEK` is no gentler. Never waits.
+pub(crate) fn recv_urgent(fd: BorrowedFd<'_>) -> HostResult<u8> {
+    let mut byte = [0u8; 1];
+    match recv(fd, &mut byte, libc::MSG_OOB | libc::MSG_DONTWAIT)? {
+        0 => Err(HostErrno::INVAL),
+        _ => Ok(byte[0]),
+    }
+}
+
 /// Whether something is waiting to be received, without waiting for it.
 pub(crate) fn readable_now(fd: BorrowedFd<'_>) -> bool {
     let mut p = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
     rustix::event::poll(&mut p, Some(&rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 })).is_ok_and(|n| n > 0)
+}
+
+/// Whether nothing will arrive after what is waiting: the peer has finished
+/// sending, or the connection is gone.
+pub(crate) fn at_end(fd: BorrowedFd<'_>) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut p = [PollFd::new(&fd, PollFlags::IN)];
+    let _ = poll(&mut p, Some(&Timespec { tv_sec: 0, tv_nsec: 0 }));
+    p[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
 }
 
 /// One control message as the host delivered it: Darwin's level and type,
@@ -381,7 +471,7 @@ pub(crate) fn parse_host_cmsgs(buf: &[u8]) -> Vec<HostCmsg> {
 /// sender is reported as the host wrote it.
 pub(crate) fn recv_msg(
     fd: BorrowedFd<'_>,
-    bufs: &mut [Vec<u8>],
+    bufs: &mut [IoSliceMut<'_>],
     want_name: bool,
     want_control: bool,
     flags: c_int,
@@ -392,7 +482,7 @@ pub(crate) fn recv_msg(
     // between, which a guest sharing one datagram socket between threads
     // has asked for; the answer is then the next message's length, never
     // less than what was copied (`max` below).
-    let pending = if datagram_len { Some(pending_datagram_len(fd)?) } else { None };
+    let pending = if datagram_len { Some(pending_len(fd)?) } else { None };
     let mut empty = [0u8; 1];
     let mut iov: Vec<libc::iovec> = bufs
         .iter_mut()
@@ -438,18 +528,25 @@ pub(crate) fn recv_msg(
     let mut control = parse_host_cmsgs(&raw);
     // The descriptors an `SCM_RIGHTS` carried are this process's now and
     // nothing else has their numbers: owned at once, so each closes however
-    // the caller ends. The first is the placeholder; a second cannot arrive,
-    // and would be closed.
-    let mut rights = None;
+    // the caller ends. One is all that is ever sent; a second would be
+    // closed.
+    let (mut rights, mut rights_unseen) = (None, false);
     control.retain(|m| {
         if m.level != libc::SOL_SOCKET || m.ty != libc::SCM_RIGHTS {
             return true;
         }
+        if flags & libc::MSG_PEEK != 0 {
+            rights_unseen = true;
+            return false;
+        }
         for raw in m.data.as_chunks::<4>().0 {
-            // SAFETY: a descriptor the host just installed in this process for
-            // this message, which nothing else has seen.
-            let fd = unsafe { OwnedFd::from_raw_fd(c_int::from_ne_bytes(*raw)) };
-            rights.get_or_insert(fd);
+            let raw_fd = c_int::from_ne_bytes(*raw);
+            if raw_fd >= 0 {
+                // SAFETY: a descriptor the host just installed in this process for
+                // this message, which nothing else has seen.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                rights.get_or_insert(fd);
+            }
         }
         false
     });
@@ -459,6 +556,7 @@ pub(crate) fn recv_msg(
         flags: msg_flags,
         name,
         rights,
+        rights_unseen,
         control,
     })
 }

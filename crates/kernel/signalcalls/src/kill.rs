@@ -92,7 +92,7 @@ fn kill_everything(guard: &PidsGuard, sig: c_uint) -> Result<(), Errno> {
     let me = taskview::current();
     let mut answer = Err(Errno::EPERM);
     for pid in 2..MAX_PID {
-        let Some(task) = guard.find_live(pid) else {
+        let Some(task) = guard.find(pid) else {
             continue;
         };
         if task.raw() == me || !task.is_leader() {
@@ -143,7 +143,10 @@ pub(super) fn do_kill(
         return kill_group(&guard, -pid, sig, None);
     }
 
-    let Some(task) = guard.find_live(pid) else {
+    // Zombies included. One is there until it is reaped, so a signal to it is
+    // sent and means nothing: `kill(pid, 0)` of a child nobody has waited for
+    // is 0.
+    let Some(task) = guard.find(pid) else {
         return Err(Errno::ESRCH);
     };
     // If tgid is nonzero, it must be correct.

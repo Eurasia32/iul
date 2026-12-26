@@ -218,6 +218,93 @@ fn main() {
     unsafe { libc::close(inf) };
     let _ = std::fs::remove_file(src);
 
+    h.group("an-open-of-a-fifo-waits-for-its-other-end");
+    // The same three answers, for a call that has no descriptor yet.
+    let fifo = c"/tmp/signal_interrupt_fifo";
+    unsafe { libc::unlink(fifo.as_ptr()) };
+    check!(h, unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } == 0, "a fifo: errno {}", errno());
+    // The other end, from another thread. Wait until the reader is about to
+    // call `open`, then keep retrying until the reader finishes (bounded by a
+    // generous deadline) so a slow reader can never outlive the writer and hang.
+    let other_end = |signal: Option<i32>, done: std::sync::Arc<std::sync::atomic::AtomicBool>| {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            if let Some(sig) = signal {
+                unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, sig) };
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            for _ in 0..250 {
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+                let fd = unsafe { libc::open(fifo.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
+                if fd >= 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    unsafe { libc::close(fd) };
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // If the reader is still blocked despite retries, wake it with a
+            // blocking open would still pair, or fail visibly via SIGKILL/alarm.
+            if !done.load(Ordering::Acquire) {
+                let fd = unsafe { libc::open(fifo.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+            }
+        })
+    };
+    let open = || {
+        let fd = unsafe { libc::open(fifo.as_ptr(), libc::O_RDONLY) };
+        let e = errno();
+        unsafe { libc::close(fd) };
+        (fd, e)
+    };
+    install(libc::SIGUSR1, false);
+    RAN.store(0, Ordering::SeqCst);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = other_end(Some(libc::SIGUSR1), done.clone());
+    let (fd, e) = open();
+    done.store(true, Ordering::Release);
+    t.join().ok();
+    check!(h, fd == -1 && e == libc::EINTR && RAN.load(Ordering::SeqCst) == 1,
+        "a caught signal ends it: fd={fd} errno={e}");
+    install(libc::SIGUSR1, true);
+    RAN.store(0, Ordering::SeqCst);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = other_end(Some(libc::SIGUSR1), done.clone());
+    let (fd, e) = open();
+    done.store(true, Ordering::Release);
+    t.join().ok();
+    check!(h, fd >= 0 && RAN.load(Ordering::SeqCst) == 1,
+        "with SA_RESTART it goes on: fd={fd} errno={e} handler {}", RAN.load(Ordering::SeqCst));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = other_end(Some(libc::SIGUSR2), done.clone());
+    let (fd, e) = open();
+    done.store(true, Ordering::Release);
+    t.join().ok();
+    check!(h, fd >= 0, "an ignored one does nothing: fd={fd} errno={e}");
+    // A stop runs no handler.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        let (fd, e) = open();
+        unsafe { libc::_exit(if fd >= 0 { 0 } else { e }) };
+    }
+    let mut st = 0;
+    unsafe {
+        libc::usleep(80_000);
+        libc::kill(child, libc::SIGSTOP);
+        libc::waitpid(child, &mut st, libc::WUNTRACED);
+        libc::kill(child, libc::SIGCONT);
+        libc::usleep(80_000);
+    }
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    other_end(None, done).join().ok();
+    unsafe { libc::waitpid(child, &mut st, 0) };
+    check!(h, libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "nor does a stop: status={st:#x}");
+    unsafe { libc::unlink(fifo.as_ptr()) };
+
     unsafe { libc::close(p[0]) };
     unsafe { libc::close(p[1]) };
     std::process::exit(h.finish());

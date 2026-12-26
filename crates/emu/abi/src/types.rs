@@ -230,7 +230,7 @@ pub struct asbestos {
 /// instructions a guest has run, so it is as small as what it says allows: 32 bytes,
 /// where it was 64 until 2026-12-26.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct fiber_block {
     pub addr: addr_t,
     /// Where each exit goes, from `addr` on: see [`fiber_block::set_exit`]. A branch
@@ -252,6 +252,21 @@ pub struct fiber_block {
     /// write: undefined behaviour however harmless the hint it reads.
     pub is_jetsam: std::sync::atomic::AtomicBool,
     pub code: [std::ffi::c_ulong; 0],
+}
+
+impl Default for fiber_block {
+    fn default() -> Self {
+        Self {
+            addr: 0,
+            end_addr: 0,
+            used: 0,
+            jump_ip: [std::ptr::null_mut(); 2],
+            old_jump_ip: [0; 2],
+            node: u32::MAX,
+            is_jetsam: std::sync::atomic::AtomicBool::new(false),
+            code: [],
+        }
+    }
 }
 const _: () = {
     assert!(std::mem::size_of::<fiber_block>() == 32, "32 bytes a block, for every block there is");

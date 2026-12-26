@@ -249,6 +249,97 @@ fn main() {
     tstop_tx.send(0).ok();
     tid_thread.join().ok();
 
+    h.group("asked-from-a-thread-that-is-not-the-leader");
+    // Both numbers name processes, so 0 is this one and its own pid is itself,
+    // whichever of its threads asks. Answering 0 with the thread's own id made
+    // `setpgid(0, 0)` the EINVAL above.
+    let mut pair = [0i32; 2];
+    check!(h, unsafe { libc::pipe(pair.as_mut_ptr()) } == 0, "a pipe");
+    let mover = unsafe { libc::fork() };
+    if mover == 0 {
+        let answers = std::thread::spawn(|| {
+            let me = unsafe { libc::getpid() };
+            let zero = setpgid(0, 0);
+            let named = setpgid(me, 0);
+            [zero.0, zero.1, named.0, named.1, unsafe { libc::getpgid(0) }, me]
+        }).join().unwrap_or([-1; 6]);
+        unsafe { libc::write(pair[1], answers.as_ptr().cast(), 24) };
+        unsafe { libc::_exit(0) };
+    }
+    unsafe { libc::close(pair[1]) };
+    let mut got = [0i32; 6];
+    let n = unsafe { libc::read(pair[0], got.as_mut_ptr().cast(), 24) };
+    unsafe { libc::close(pair[0]) };
+    check!(h, n == 24, "the child answers: {n}");
+    check!(h, got[0] == 0, "setpgid(0, 0): r={} errno={}", got[0], got[1]);
+    check!(h, got[2] == 0, "setpgid(getpid(), 0): r={} errno={}", got[2], got[3]);
+    check!(h, got[4] == mover && got[5] == mover, "and it moved: {} want={mover}", got[4]);
+
+    h.group("a-child-that-has-ended-is-there-until-it-is-reaped");
+    // Which is what makes a pid safe to use: it is not anybody else's until its
+    // parent has waited for it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::waitid(libc::P_PID, mover as u32, &mut info, libc::WEXITED | libc::WNOWAIT) };
+    check!(h, r == 0, "it has ended, and is not reaped: errno={}", errno());
+    let r = unsafe { libc::getpgid(mover) };
+    check!(h, r == mover, "getpgid: r={r} errno={}", errno());
+    let r = unsafe { libc::getsid(mover) };
+    check!(h, r == me, "getsid: r={r} errno={}", errno());
+    for sig in [0, libc::SIGTERM, libc::SIGKILL] {
+        let r = unsafe { libc::kill(mover, sig) };
+        check!(h, r == 0, "kill({sig}): r={r} errno={}", errno());
+    }
+    // musl's wrapper is `ENOSYS` and asks nobody.
+    let r = unsafe { libc::syscall(libc::SYS_sched_getscheduler, mover) };
+    check!(h, r == i64::from(libc::SCHED_OTHER), "sched_getscheduler: r={r} errno={}", errno());
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::syscall(libc::SYS_prlimit64, mover, libc::RLIMIT_NOFILE, 0usize, &raw mut lim)
+    };
+    check!(h, r == 0 && lim.rlim_max != 0, "prlimit: r={r} errno={}", errno());
+    let mut st = 0;
+    let r = unsafe { libc::waitpid(mover, &mut st, 0) };
+    check!(h, r == mover && libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+        "and none of it changed how it ended: r={r} status={st:#x}");
+    let r = unsafe { libc::kill(mover, 0) };
+    check!(h, r == -1 && errno() == libc::ESRCH, "then it is gone: r={r} errno={}", errno());
+
+    h.group("a-process-whose-first-thread-has-ended");
+    // Not one that has ended, though Linux keeps a zombie at its pid: the rest
+    // of it is running, and `kill` reaches that.
+    let mut pair = [0i32; 2];
+    check!(h, unsafe { libc::pipe(pair.as_mut_ptr()) } == 0, "a pipe");
+    let headless = unsafe { libc::fork() };
+    if headless == 0 {
+        unsafe { libc::close(pipefd[1]) };
+        let w = pair[1];
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+            unsafe { libc::write(w, tid.to_le_bytes().as_ptr().cast(), 4) };
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            unsafe { libc::_exit(3) };
+        });
+        // Only this thread, not the process.
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+    }
+    unsafe { libc::close(pair[1]) };
+    let mut b = [0u8; 4];
+    let n = unsafe { libc::read(pair[0], b.as_mut_ptr().cast(), 4) };
+    unsafe { libc::close(pair[0]) };
+    let worker_tid = i32::from_le_bytes(b);
+    check!(h, n == 4 && worker_tid > 0, "its second thread is running: n={n} tid={worker_tid}");
+    let r = unsafe { libc::kill(headless, libc::SIGTERM) };
+    let e = errno();
+    check!(h, r == 0, "kill(SIGTERM): r={r} errno={e}");
+    if r != 0 && n == 4 && worker_tid > 0 {
+        unsafe { libc::syscall(libc::SYS_tgkill, headless, worker_tid, libc::SIGKILL) };
+    }
+    let mut st = 0;
+    unsafe { libc::waitpid(headless, &mut st, 0) };
+    check!(h, libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGTERM,
+        "and it ended by it: status={st:#x}");
+
     h.group("a-child-in-another-session");
     // A child that has left for a session of its own is no longer ours to
     // place, even though it is still our child.

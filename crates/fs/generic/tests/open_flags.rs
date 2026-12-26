@@ -40,6 +40,41 @@ fn open_err(path: &std::ffi::CStr, flags: c_int) -> c_int {
     0
 }
 
+/// A realfs on which somebody renames `theirs` over `mine` as soon as `mine` is open.
+struct Renamed;
+
+const REAL: &dyn ffi::FsOps = realfs::realfs.0;
+
+impl ffi::FsOps for Renamed {
+    fn name(&self) -> Option<&'static std::ffi::CStr> {
+        Some(c"renamed")
+    }
+    fn magic(&self) -> u32 {
+        REAL.magic()
+    }
+    fn mount(&self, mount: &mut ffi::mount) -> c_int {
+        REAL.mount(mount)
+    }
+    fn open(&self, mount: &ffi::mount, path: &std::ffi::CStr, flags: c_int, mode: c_int) -> Result<Box<ffi::fd>, guest_errno::Errno> {
+        let fd = REAL.open(mount, path, flags, mode)?;
+        let dir = std::path::Path::new(mount.source.to_str().unwrap());
+        std::fs::rename(dir.join("theirs"), dir.join("mine")).unwrap();
+        Ok(fd)
+    }
+    fn stat(&self, mount: &ffi::mount, path: &std::ffi::CStr) -> Option<Result<ffi::statbuf, c_int>> {
+        REAL.stat(mount, path)
+    }
+    fn fstat(&self, fd: &ffi::fd) -> Option<Result<ffi::statbuf, c_int>> {
+        REAL.fstat(fd)
+    }
+    fn setattr(&self, mount: &ffi::mount, path: &std::ffi::CStr, attr: ffi::Attr) -> c_int {
+        REAL.setattr(mount, path, attr)
+    }
+    fn fsetattr(&self, fd: &ffi::fd, attr: ffi::Attr) -> c_int {
+        REAL.fsetattr(fd, attr)
+    }
+}
+
 #[test]
 fn o_directory_and_o_nofollow_are_honoured() {
     // A tree of one file, one directory and a symlink to each.
@@ -87,5 +122,22 @@ fn o_directory_and_o_nofollow_are_honoured() {
     // `O_NOFOLLOW` is checked first in Linux too: ELOOP, not ENOTDIR.
     assert_eq!(open_err(c"/dirlink", nofollow | dir), -40, "ELOOP");
 
+    // `O_TRUNC` empties the file that was opened, whose permission was asked, and not
+    // what has its name by then. By name until 2026-12-26 when it was opened for reading.
+    std::fs::create_dir_all(root.join("mnt")).unwrap();
+    let other = root.with_extension("mnt");
+    std::fs::create_dir_all(&other).unwrap();
+    let mnt = std::ffi::CString::new(other.canonicalize().unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(fs_mount::mount(&Renamed, &mnt, c"/mnt", c"", 0), Ok(()));
+    for flags in [ffi::O_RDONLY_ | ffi::O_TRUNC_, ffi::O_WRONLY_ | ffi::O_TRUNC_] {
+        std::fs::write(other.join("mine"), b"mine").unwrap();
+        std::fs::write(other.join("theirs"), b"theirs").unwrap();
+        let mine = std::fs::File::open(other.join("mine")).unwrap();
+        assert_eq!(open_err(c"/mnt/mine", flags as c_int), 0);
+        assert_eq!(std::fs::read(other.join("mine")).unwrap(), b"theirs", "which has the name now");
+        assert_eq!(mine.metadata().unwrap().len(), 0, "and the one that was opened is empty");
+    }
+
+    let _ = std::fs::remove_dir_all(&other);
     let _ = std::fs::remove_dir_all(&root);
 }

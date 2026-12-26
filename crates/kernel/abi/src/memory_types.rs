@@ -1,30 +1,6 @@
 //! Guest virtual memory and address translation layouts.
 
-use crate::{addr_t, mmu, page_t, pages_t, wrlock_t};
-
-/// An address range promised to the guest but not yet backed -- V8's heap
-/// cage, reserved `PROT_NONE` and committed a chunk at a time.
-///
-/// A `malloc`ed node of an intrusive singly-linked list until 2026-09-29, with
-/// a `next` pointer, a clone-and-relink on every split and a `free` on every
-/// unlink, and a `!needs_drop` assertion standing where a destructor could not.
-/// A value in a `Vec` on [`mem`] now, which the address space owns.
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
-pub struct Reservation {
-    pub start: page_t,
-    pub pages: pages_t,
-    pub flags: std::ffi::c_uint,
-}
-
-impl Reservation {
-    /// Whether any of `pages` pages from `start` falls in this range.
-    pub fn overlaps(&self, start: page_t, pages: pages_t) -> bool {
-        pages > 0
-            && self.pages > 0
-            && self.start < start.saturating_add(pages)
-            && self.start.saturating_add(self.pages) > start
-    }
-}
+use crate::{Reservations, addr_t, mmu, page_t, wrlock_t};
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -58,7 +34,7 @@ pub struct Locked {
     pub pgdir: *mut pt_node,
     pub pgdir_used: std::ffi::c_int,
     pub mmap_hint: page_t,
-    pub reservations: Vec<Reservation>,
+    pub reservations: Reservations,
     /// Where `execve` put the running image.
     pub image: Image,
 }
