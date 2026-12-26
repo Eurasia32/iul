@@ -30,10 +30,6 @@ fs-pipecalls = { path = "../../fs/pipecalls" }
 kernel-usercopy = { path = "../usercopy" }
 util-strace = { path = "../../util/strace" }
 
-# inotify's three notify hooks, called by path: `kernel/inotify.h` was a
-# declaration no C read.
-kernel-inotifycalls = { path = "../inotifycalls" }
-
 # The `IN_*` event bits, which are Rust constants in the crate that
 # defines the events. `kernel/inotify.h` had a second copy.
 inotify = { path = "../../fs/inotify" }

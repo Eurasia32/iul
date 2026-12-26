@@ -393,8 +393,8 @@ pub struct fiber_frame {
     pub temp: u64,
     /// The address space's count of invalidations, which the indirect branches
     /// compare with [`tlb::block_cache_gen`] before they take a block out of
-    /// [`tlb::block_cache`]. Or a count that never matches, which sends every one
-    /// of them through the dispatch loop. Set for each quantum, never null in one.
+    /// [`tlb::block_cache`], or null when every indirect branch must go through
+    /// the dispatch loop. Set for each quantum.
     pub invalidate_gen: *const std::sync::atomic::AtomicU32,
     /// `temp`, for a vector: a multiple of sixteen bytes into the frame, as the
     /// vector registers are.
