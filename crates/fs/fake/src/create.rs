@@ -8,7 +8,7 @@ use crate::{
 
 // ------------------------------------------------------------ creation
 
-use guest_errno::c_int_::{EEXIST, EPERM};
+use guest_errno::c_int_::{EEXIST, ENOENT, EPERM};
 
 /// A new row's owner: the **fs** ids, which is what Linux stamps a creation
 /// with — every creation path there is `inode->i_uid = current_fsuid()`.
@@ -78,6 +78,29 @@ pub fn fakefs_rs_mkdir(mount: &ffi::mount,
         tx.rollback();
         return err;
     }
+    let stale = tx.path_stat(path_c.to_bytes());
+    if !tx.sound() {
+        tx.rollback();
+        match &bind {
+            Some((host, _)) => {
+                let _ = std::fs::remove_dir(host_path(host));
+            }
+            None => {
+                realfs::realfs_rmdir(mount, path);
+            }
+        }
+        return EIO;
+    }
+    let stale_ino = if let Some((row, old_ino)) = stale {
+        if row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+            tx.delete_tree(path_c.to_bytes());
+        } else {
+            tx.unlink(path_c.to_bytes());
+        }
+        old_ino
+    } else {
+        0
+    };
     tx.path_create(
         path_c.to_bytes(),
         &new_row(mode as u32 | libc::S_IFDIR as u32, 0),
@@ -94,6 +117,9 @@ pub fn fakefs_rs_mkdir(mount: &ffi::mount,
             }
         }
         return EIO;
+    }
+    if stale_ino != 0 {
+        fs_inode::inode_check_orphaned(mount, stale_ino);
     }
     if via_bind {
         record_write(path_c);
@@ -224,13 +250,33 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
         tx.rollback();
         return EIO;
     }
-    if tx.path_stat(path_c.to_bytes()).is_some() {
-        tx.rollback();
-        return EEXIST;
-    }
+    let stale = tx.path_stat(path_c.to_bytes());
     if !tx.sound() {
         tx.rollback();
         return EIO;
+    }
+    let mut stale_ino = 0;
+    if let Some((row, old_ino)) = stale {
+        // A name is taken only if its host entry is still there; a stale
+        // meta.db row whose host file disappeared (`ENOENT`) may be replaced
+        // cleanly. Propagate any other stat error without removing the row.
+        match realfs::realfs_stat(mount, path) {
+            Ok(_) => {
+                tx.rollback();
+                return EEXIST;
+            }
+            Err(e) if e != ENOENT => {
+                tx.rollback();
+                return e;
+            }
+            Err(_) => {}
+        }
+        stale_ino = old_ino;
+        if row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+            tx.delete_tree(path_c.to_bytes());
+        } else {
+            tx.unlink(path_c.to_bytes());
+        }
     }
     let err = realfs::realfs_mknod(mount, path, host_mode as u16, 0);
     if err < 0 && err != EEXIST {
@@ -249,6 +295,9 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
             realfs::realfs_unlink(mount, path);
         }
         return EIO;
+    }
+    if stale_ino != 0 {
+        fs_inode::inode_check_orphaned(mount, stale_ino);
     }
     0
 }

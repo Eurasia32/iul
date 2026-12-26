@@ -370,6 +370,7 @@ dependencies = [
  "iul",
  "kernel-boot",
  "kernel-errno",
+ "kernel-fsinfo",
  "kernel-taskview",
  "libc",
  "realfs",

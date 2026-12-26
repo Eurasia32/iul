@@ -313,16 +313,17 @@ fn lexically(path: &[u8]) -> Option<Vec<u8>> {
 
 /// The calling task's working directory, as the guest would name it.
 fn guest_cwd() -> Option<Vec<u8>> {
-    let (pwd, root) = taskview::with_current_fs(|fs| fs.pwd_and_root())?;
+    let bases = taskview::with_current_fs(|fs| fs.bases())?;
     let name = |fd: &ffi::fd| {
         let mut buf = vec![0u8; ffi::MAX_PATH as usize + 1];
         (fs_generic::generic_getpath(fd, &mut buf) >= 0).then(|| ffi::path_bytes(&buf).to_vec())
     };
-    let root = match root {
+    let root = match bases.root {
+        Some(_) if bases.root_is_top => b"/".to_vec(),
         Some(root) => name(&root)?,
         None => b"/".to_vec(),
     };
-    Some(fsinfo::relative_to_root(&name(&*pwd?)?, &root))
+    Some(fsinfo::relative_to_root(&name(&*bases.pwd?)?, &root))
 }
 
 /// The host directory the calling task's `/` is, `chroot` and all.
