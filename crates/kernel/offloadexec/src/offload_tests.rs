@@ -62,7 +62,7 @@ fn registering_a_handler_arms_signal_forwarding() {
     }
     let name = c"a-name-no-guest-will-execve";
     assert_eq!(
-        unsafe { crate::native_offload_add_handler(name.as_ptr(), nothing) },
+        unsafe { crate::native_offload_add_handler(name.as_ptr(), Some(nothing)) },
         0
     );
     assert!(signaldeliver::offload_hooks_installed());

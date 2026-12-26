@@ -56,6 +56,8 @@ fn main() -> std::process::ExitCode {
         kernel_boot::raise_nofile();
         if libc::dup2(libc::STDERR_FILENO, 666) < 0 {
             eprintln!("iul: no kernel log: {}", std::io::Error::last_os_error());
+        } else {
+            let _ = libc::fcntl(666, libc::F_SETFD, libc::FD_CLOEXEC);
         }
     }
 

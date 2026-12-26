@@ -1,5 +1,4 @@
-//! The cryptographic, CRC32, table and vector immediate-shift instructions as
-//! `slow_call`s.
+//! The cryptographic, CRC32 and table instructions as `slow_call`s.
 //!
 //! The vector entries read the registers their operand word names out of the
 //! running frame's FP register file and write the destination back; [`slow_crc32`]
@@ -14,7 +13,6 @@
 //! The operand layouts are the decoder's, unchanged: `rd | rn << 8 | rm << 16`,
 //! with a fourth field at bit 24 where an instruction has one.
 
-use crate::simd::{Shift, shift_imm};
 use crate::{crc32, pmull, sha3, sha512, sm};
 use emu_abi::{SLOW_OK, arm64_vreg, cpu_state, tlb};
 use std::ffi::c_int;
@@ -178,35 +176,6 @@ pub unsafe extern "C" fn slow_crc32(
         regs[d] = u64::from(out);
     }
     SLOW_OK
-}
-
-/// The immediate shifts: operand `rd | rn << 8 | shift << 16 | esize << 24 |
-/// q << 28`, `shift` eight bits wide because a right shift can be by 64.
-/// These were `extern "C"` helpers behind a gadget each until 2026-10-17, with
-/// the same save-everything glue `slow_call` has once.
-fn shift(f: &mut File, arg: u64, op: Shift, signed: bool) {
-    let (d, n) = (field(arg, 0), field(arg, 8));
-    let amount = (arg >> 16) as u32 & 0xff;
-    let esize = (arg >> 24) as u32 & 0xf;
-    let q = (arg >> 28) & 1 != 0;
-    f[d] = arm64_vreg::from_bytes(shift_imm(op, signed, f[d].bytes(), f[n].bytes(), amount, esize, q));
-}
-
-slow! {
-    /// `SHL` (vector): 32- and 64-bit elements; the gadget does the narrower.
-    fn slow_shl(f, arg) { shift(f, arg, Shift::Left, false) }
-    /// `SLI` (vector).
-    fn slow_sli(f, arg) { shift(f, arg, Shift::LeftInsert, false) }
-    /// `USHR` (vector).
-    fn slow_ushr(f, arg) { shift(f, arg, Shift::Right, false) }
-    /// `SSHR` (vector).
-    fn slow_sshr(f, arg) { shift(f, arg, Shift::Right, true) }
-    /// `USRA` (vector).
-    fn slow_usra(f, arg) { shift(f, arg, Shift::RightAccumulate, false) }
-    /// `SSRA` (vector).
-    fn slow_ssra(f, arg) { shift(f, arg, Shift::RightAccumulate, true) }
-    /// `SRI` (vector).
-    fn slow_sri(f, arg) { shift(f, arg, Shift::RightInsert, false) }
 }
 
 /// The table lookups: operand `rd | rn << 8 | rm << 16 | len << 24 | q << 28`.

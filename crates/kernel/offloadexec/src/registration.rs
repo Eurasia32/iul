@@ -17,7 +17,7 @@ fn register_file_if_new(db: &fakedb::Db, guest_path: &[u8], host_path: &Path) {
     if db.lookup_inode(guest_path) != 0 {
         return;
     }
-    let Ok(meta) = std::fs::metadata(host_path) else {
+    let Ok(meta) = std::fs::symlink_metadata(host_path) else {
         return;
     };
     if !meta.is_file() {
@@ -103,7 +103,11 @@ pub(super) fn register_new_files(argv: &[Vec<u8>]) {
     // From 1: argv[0] is the program, not a file it was asked about.
     for arg in argv.iter().skip(1) {
         let url = super::paths::in_file_url(arg);
-        if !arg.contains(&b'/') || url.is_none() && contains(arg, b"://") {
+        let is_bare_dotfile = !arg.contains(&b'/')
+            && arg.starts_with(b".")
+            && arg != b"."
+            && arg != b"..";
+        if (!arg.contains(&b'/') && !is_bare_dotfile) || (url.is_none() && contains(arg, b"://")) {
             continue;
         }
         let arg = url.map_or(arg.as_slice(), |(_, path)| path);

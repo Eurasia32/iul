@@ -97,8 +97,10 @@ static EXIT_HOOK: OnceLock<extern "C" fn(c_int, c_int)> = OnceLock::new();
 ///
 /// It runs from [`Deferred`]'s drop, holding no lock.
 #[unsafe(no_mangle)]
-pub extern "C" fn set_exit_hook(hook: extern "C" fn(pid: c_int, status: c_int)) {
-    let _ = EXIT_HOOK.set(hook);
+pub extern "C" fn set_exit_hook(hook: Option<extern "C" fn(pid: c_int, status: c_int)>) {
+    if let Some(hook) = hook {
+        let _ = EXIT_HOOK.set(hook);
+    }
 }
 
 use logline::printk;
@@ -407,6 +409,18 @@ pub unsafe fn do_exit(status: c_int) -> ! {
         util_hostsig::block(&[libc::SIGSEGV, libc::SIGBUS]);
     }
 
+    // SAFETY: the caller's contract, which is this one's.
+    unsafe { leave(status, true) };
+    exit_this_thread();
+}
+
+/// What an exit gives back and tells, all of it but the host thread: the body
+/// of [`do_exit`], and of [`never_ran`] for a task that had none. `ran` is
+/// whether this thread's CPU time is the task's.
+///
+/// # Safety
+/// The calling thread's `current` is the task, which does not run again.
+unsafe fn leave(status: c_int, ran: bool) {
     // Read now: the task is gone from `current` by the time PI waiters are
     // told, below.
     let tid = taskview::current_pid();
@@ -439,7 +453,7 @@ pub unsafe fn do_exit(status: c_int) -> ! {
         // which sums the list and the total under the lock, sees it exactly
         // once. It was recorded before the lock until 2026-11-11, which left a
         // window where it was in both.
-        let group_rusage = record_own_times(status);
+        let group_rusage = record_own_times(status, ran);
         let (leader, auto_reap, keep_tid) =
             detach_and_notify(pids.held(), &deferred, status, group_rusage);
 
@@ -489,12 +503,41 @@ pub unsafe fn do_exit(status: c_int) -> ! {
         }
     }
 
-    // By hand: `exit_this_thread` runs no destructor (see the module
-    // comment), so until 2026-11-12 nothing collected here was ever done --
+    // Out of the lock and before the caller's `exit_this_thread`, which runs
+    // no destructor (see the module comment). They were one function until
+    // 2026-12-25, and until 2026-11-12 nothing collected here was ever done:
     // a dead group's interval timer and POSIX timers were never freed on this
     // path.
     drop(deferred);
-    exit_this_thread();
+}
+
+/// A process whose only thread the host would not make: it ends as if killed
+/// by `SIGKILL` before it ran, on the calling thread, which goes on.
+/// `crates/kernel/taskcalls`' `task_start` reaches this through a hook, since
+/// an embedder's call has no way to answer and the session it was starting has
+/// to end somehow -- its exit hook, its terminal and its parent all hear of it.
+///
+/// `clone` does not come here: it can answer, so it undoes the child instead.
+///
+/// # Safety
+/// `task` is published, complete and was never started, so nothing runs it. It
+/// is a zombie or freed when this returns.
+pub unsafe fn never_ran(task: *mut ffi::task) {
+    let before = current();
+    // SAFETY: the caller's contract. `before` is whatever this thread was
+    // already running.
+    unsafe {
+        if before != task {
+            taskview::bind_current(task);
+        }
+        // Counted when it was published, for a host thread there will not be.
+        if let Some(hosts) = (*task).hosts.take() {
+            hosts.finished();
+        }
+        leave(ffi::SIGKILL_ as c_int, false);
+        // A zombie from here on, or freed; either way nobody's `current`.
+        taskview::set_current(if before == task { std::ptr::null_mut() } else { before });
+    }
 }
 
 /// `pthread_exit`, with nothing of Rust's alive. See the module comment.

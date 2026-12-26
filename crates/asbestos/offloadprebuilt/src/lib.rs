@@ -100,11 +100,10 @@ pub type SpecFn = unsafe extern "C" fn(*mut cpu_state, *mut tlb);
 
 /// One registration. The strings are only ever read to report a hit.
 struct Target {
-    /// `None` for a null, or a copy made at registration and never freed, as
-    /// the entry is not. It was the caller's own string until 2026-12-25, on a
-    /// condition `iul.h` did not state.
-    binary: Option<&'static CStr>,
-    symbol: Option<&'static CStr>,
+    /// `None` for a null, or an owned copy held by the table entry (never leaked
+    /// if `TABLE.push` rejects an entry when full).
+    binary: Option<Box<CStr>>,
+    symbol: Option<Box<CStr>>,
     guest_addr: u64,
     spec_fn: SpecFn,
     hits: AtomicU64,
@@ -136,7 +135,7 @@ pub unsafe extern "C" fn native_offload_add_prebuilt(
     };
     let [binary, symbol] = [binary, symbol].map(|p| {
         // SAFETY: the caller's contract, and not null.
-        (!p.is_null()).then(|| &*Box::leak(Box::<CStr>::from(unsafe { CStr::from_ptr(p) })))
+        (!p.is_null()).then(|| Box::<CStr>::from(unsafe { CStr::from_ptr(p) }))
     });
     let target = Target {
         binary,
@@ -168,8 +167,10 @@ pub fn native_offload_prebuilt_lookup(pc: u64) -> Option<SpecFn> {
 
 /// The first-hit line, out of line so the lookup stays small.
 fn report(t: &Target, pc: u64) {
-    let name = |n: Option<&'static CStr>| n.map_or("?".into(), CStr::to_string_lossy);
-    eprintln!("[offload:prebuilt] first hit: {}:{} @ {pc:x}", name(t.binary), name(t.symbol));
+    fn name(n: Option<&CStr>) -> std::borrow::Cow<'_, str> {
+        n.map_or("?".into(), CStr::to_string_lossy)
+    }
+    eprintln!("[offload:prebuilt] first hit: {}:{} @ {pc:x}", name(t.binary.as_deref()), name(t.symbol.as_deref()));
 }
 
 /// Whether anything is registered, running the shipped registrations first.

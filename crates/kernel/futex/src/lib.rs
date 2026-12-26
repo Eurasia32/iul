@@ -22,29 +22,26 @@
 //! wait in this kernel is built on: a signal, or the `SIGKILL` that group exit
 //! delivers, ends it — so the two flags the C polled for do not need polling.
 //!
-//! ## One lock, and how a waiter knows the wakeup was for it
+//! ## One lock, and a condition per thread
 //!
-//! `FUTEX_WAKE` wakes **n** waiters and a condition variable wakes all of them,
-//! so the waker *chooses*: it gives the ones it picked an outcome, under the
-//! lock, and broadcasts. A waiter that wakes and finds it has **no outcome**
-//! goes back to sleep, having cost one recheck. (It removed them from the queue
-//! until 2026-11-11; an outcome is what lets `futex_waitv` learn which of its
-//! words woke it and a PI waiter learn it was handed the lock. See `model`.)
+//! `FUTEX_WAKE` wakes **n** waiters, and which ones is the waker's to say: it
+//! gives those it picked an outcome, under the lock, and notifies the condition
+//! each of them is parked on. A thread that wakes and finds it has **no
+//! outcome** goes back to sleep. (Waiters were removed from the queue until
+//! 2026-11-11; an outcome is what lets `futex_waitv` learn which of its words
+//! woke it and a PI waiter learn it was handed the lock. See `model`.)
 //!
 //! That is one lock for every futex in the process, which sounds worse than the
 //! C's 4096 hash buckets and is not: those were all under one global
-//! `futex_lock`, so they bought lookup and no concurrency whatsoever. What this
-//! changes is the *waiting*, and against a design where every blocked thread
-//! wakes ten times a second regardless, a broadcast per wake is strictly less
-//! work.
+//! `futex_lock`, so they bought lookup and no concurrency whatsoever.
 //!
-//! Sharding it is the obvious next step and is deliberately **not** taken here,
-//! because `FUTEX_REQUEUE` moves a waiter to another address while it is
-//! parked. With one condition that is a field assignment; with a condition per
-//! shard the waiter is left parked on the shard it no longer belongs to, and
-//! fixing that needs a per-waiter wakeup — which is what the pipe was. If a
-//! measurement ever shows the broadcast costing more than the pipe did, the
-//! answer is a `Waiter` behind an `Arc` with its own state, not a shard.
+//! There was one *condition* too until 2026-12-25, so each wake ran every
+//! parked thread in the process: with 256 of them parked on other words, two
+//! threads handing a value back and forth took eighty times as long. A
+//! condition per shard of the table is not the answer to that, because
+//! `FUTEX_REQUEUE` moves a waiter to another address while it is parked and
+//! would leave it on the condition of the shard it came from. The thread's own
+//! moves with it.
 //!
 //! ## What is not here
 //!
@@ -83,8 +80,10 @@ pub enum Backing {
     Unmapped,
     /// A private (copy-on-write) page.
     Private,
-    /// A genuinely shared page, at this host address.
+    /// A genuinely shared page of anonymous memory, at this host address.
     Shared(u64),
+    /// A genuinely shared page of a file, at this byte of it.
+    SharedFile { dev: u64, ino: u64, offset: u64 },
 }
 
 /// What this crate needs of an address space, which it deliberately knows
@@ -117,7 +116,7 @@ pub trait Space {
     /// `old`. What the PI operations need.
     fn cmpxchg_word(&self, addr: u64, old: u32, new: u32) -> Option<Result<(), u32>>;
 
-    /// Where a guest address *is*. A host address only for a page that is
+    /// Where a guest address *is*. An answer only for a page that is
     /// genuinely shared -- a private mapping is copy-on-write, so its host
     /// address moves the first time the word is written, and a futex word is
     /// written by definition.
@@ -138,9 +137,9 @@ pub struct Word {
 
 /// The identity of the futex at `w`.
 ///
-/// A private futex is the address space and the guest address; a shared one
-/// is the host address the two spaces have in common, with the space left at
-/// zero so a private and a shared futex at the same number are never confused.
+/// A private futex is the address space and the guest address; a shared one is
+/// what the two spaces have in common, the byte of the file or the host
+/// address.
 ///
 /// A shared address on a private page falls back to the private key, which is
 /// Linux's rule: `get_futex_key` uses the mm key unless the mapping is
@@ -151,15 +150,13 @@ pub struct Word {
 fn key_of(space: &impl Space, w: Word) -> Result<Key, c_int> {
     if !w.private {
         match space.backing(w.addr) {
-            Backing::Shared(host) => return Ok(Key { space: 0, addr: host }),
+            Backing::Shared(host) => return Ok(Key::Host(host)),
+            Backing::SharedFile { dev, ino, offset } => return Ok(Key::File { dev, ino, offset }),
             Backing::Unmapped => return Err(EFAULT),
             Backing::Private => {}
         }
     }
-    Ok(Key {
-        space: space.id(),
-        addr: w.addr,
-    })
+    Ok(Key::Private { space: space.id(), addr: w.addr })
 }
 
 /// The word at `w`, as a [`PiWord`] for the queue to read and swap under its
@@ -178,7 +175,7 @@ impl<S: Space> PiWord for GuestWord<'_, S> {
 /// Park until woken, `deadline` passes, or a signal. 0, or a negative errno.
 ///
 /// The word is read at a *guest* address, through `space`, rather than derived
-/// from the key: a shared futex's key holds the host address instead.
+/// from the key: a shared futex's key holds something else.
 ///
 /// A guest thread, because the wait is `wait_for`, which reads `current`.
 pub fn wait(space: &impl Space, w: Word, val: u32, bitset: u32, deadline: Option<Instant>) -> c_int {
@@ -228,7 +225,7 @@ pub fn wake(space: &impl Space, w: Word, max: u32, bitset: u32) -> Result<u32, c
     let n = table().wake(key, max, bitset);
     // A no-op unless IUL_FUTEX_WATCH names this address. The key goes with it
     // because "woke nobody" has two causes and they are not the same bug.
-    space.woke(w.addr, n.as_ref().map_or(0, |&n| n as c_int), w.private, key.space as u64);
+    space.woke(w.addr, n.as_ref().map_or(0, |&n| n as c_int), w.private, key.space() as u64);
     n
 }
 
@@ -333,5 +330,5 @@ pub fn owner_exited(tid: u32) {
 pub fn waiters(space: usize, addr: u64) -> usize {
     // The diagnostic only ever asks about a thread of the caller's own group,
     // so the private key is the one it wants.
-    table().waiters_on(Key { space, addr })
+    table().waiters_on(Key::Private { space, addr })
 }

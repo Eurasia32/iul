@@ -269,6 +269,16 @@ impl Gen<'_> {
         self.emit(g as usize as u64);
     }
 
+    /// `Xd = value`, for an instruction whose result is known when it is compiled.
+    /// Into register 31, which is `XZR` for every one of them, it is nothing.
+    pub fn constant(&mut self, rd: u32, value: u64) {
+        if rd != 31 {
+            self.gadget(gadgets::gadget_mov_const);
+            self.emit(rd as u64);
+            self.emit(value);
+        }
+    }
+
     /// End the block with an interrupt, pointing the guest's pc at the
     /// instruction that caused it so a signal handler sees the right address.
     pub fn interrupt(&mut self, which: c_int) {
@@ -277,6 +287,16 @@ impl Gen<'_> {
         self.emit(pc);
         self.gadget(gadgets::gadget_interrupt);
         self.emit(which as u64);
+    }
+
+    /// End the block by leaving the interpreter, at whatever address the decoder
+    /// has reached. The dispatch loop goes on from there, and looks at what has
+    /// been invalidated first.
+    pub fn exit(&mut self) -> c_int {
+        let ip = self.ip();
+        self.gadget(gadgets::gadget_exit);
+        self.emit(ip);
+        BLOCK_ENDS
     }
 
     /// An instruction this decoder does not know. Ends the block.

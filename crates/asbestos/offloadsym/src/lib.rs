@@ -92,11 +92,10 @@ pub type Handler = unsafe extern "C" fn(*mut ffi::nsym_ctx, *mut c_void) -> c_in
 /// symbol's address depends on where its binary maps, so a registration made
 /// before the load is bound afterwards by [`native_offload_bind_symbol`].
 struct Target {
-    /// `""` for none. A copy made at registration and never freed, as the
-    /// entry is not. It was the caller's own string until 2026-12-25, on a
-    /// condition `iul.h` did not state.
-    binary: &'static str,
-    symbol: &'static str,
+    /// `""` for none. Owned by the table entry (never leaked if `TABLE.push`
+    /// rejects an entry when full).
+    binary: Box<str>,
+    symbol: Box<str>,
     handler: Handler,
     user: usize,
     addr: AtomicU64,
@@ -108,15 +107,15 @@ struct Target {
 /// and a registration `Mutex` written out here by hand.
 static TABLE: AppendOnly<Target, MAX> = AppendOnly::new();
 
-/// A registered symbol's C string as a `&str`, or `""`.
+/// A C string as a `&str`, returning `None` if null or not valid UTF-8.
 ///
 /// # Safety
 /// `p` is null or a NUL-terminated string that outlives the call.
-unsafe fn name<'a>(p: *const c_char) -> &'a str {
+unsafe fn opt_name<'a>(p: *const c_char) -> Result<Option<&'a str>, ()> {
     if p.is_null() {
-        return "";
+        return Ok(None);
     }
-    unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
+    unsafe { CStr::from_ptr(p) }.to_str().map(Some).map_err(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +161,22 @@ pub unsafe extern "C" fn nsym_read(
     buf: *mut c_void,
     len: usize,
 ) -> bool {
-    unsafe { chunked(ctx, gaddr, buf.cast::<u8>(), len, true) }
+    // SAFETY: the caller's contract: `ctx` is the running guest's, `buf` is `len` writable bytes.
+    let tlb = unsafe { emu_tlb::access::Tlb::new((*ctx).tlb) };
+    let buf = buf.cast::<u8>();
+    let mut done = 0usize;
+    while done < len {
+        let chunk = (len - done).min(4096);
+        let Some(at) = guest_address_at(gaddr, done) else {
+            return false;
+        };
+        let here = unsafe { std::slice::from_raw_parts_mut(buf.add(done), chunk) };
+        if !tlb.read(at, here) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
 }
 
 /// `buf` into guest memory. False on a fault.
@@ -176,43 +190,27 @@ pub unsafe extern "C" fn nsym_write(
     buf: *const c_void,
     len: usize,
 ) -> bool {
-    unsafe { chunked(ctx, gaddr, buf as *mut u8, len, false) }
-}
-
-/// Add a byte offset to a guest address without wrapping into a different page.
-fn guest_address_at(base: u64, offset: usize) -> Option<u64> {
-    base.checked_add(offset as u64)
-}
-
-/// One page at a time, because that is the largest the TLB will answer for in
-/// one go.
-///
-/// # Safety
-/// As the two above.
-unsafe fn chunked(
-    ctx: *mut ffi::nsym_ctx,
-    gaddr: u64,
-    buf: *mut u8,
-    len: usize,
-    read: bool,
-) -> bool {
-    // SAFETY: the caller's contract: `ctx` is the running guest's.
+    // SAFETY: the caller's contract: `ctx` is the running guest's, `buf` is `len` readable bytes.
     let tlb = unsafe { emu_tlb::access::Tlb::new((*ctx).tlb) };
+    let buf = buf.cast::<u8>();
     let mut done = 0usize;
     while done < len {
         let chunk = (len - done).min(4096);
         let Some(at) = guest_address_at(gaddr, done) else {
             return false;
         };
-        // SAFETY: `buf` is `len` bytes, the caller's contract.
-        let here = unsafe { std::slice::from_raw_parts_mut(buf.add(done), chunk) };
-        let ok = if read { tlb.read(at, here) } else { tlb.write(at, here) };
-        if !ok {
+        let here = unsafe { std::slice::from_raw_parts(buf.add(done), chunk) };
+        if !tlb.write(at, here) {
             return false;
         }
         done += chunk;
     }
     true
+}
+
+/// Add a byte offset to a guest address without wrapping into a different page.
+fn guest_address_at(base: u64, offset: usize) -> Option<u64> {
+    base.checked_add(offset as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +231,13 @@ pub unsafe extern "C" fn native_offload_add_symbol(
     user: *mut c_void,
 ) -> c_int {
     // SAFETY: the caller's contract.
-    add(unsafe { name(binary) }, unsafe { name(symbol) }, 0, handler, user)
+    let (Ok(binary), Ok(Some(symbol))) = (unsafe { opt_name(binary) }, unsafe { opt_name(symbol) }) else {
+        return -1;
+    };
+    if symbol.is_empty() {
+        return -1;
+    }
+    add(binary.unwrap_or(""), symbol, 0, handler, user)
 }
 
 /// The same, with the entry address already known — which it is when the guest
@@ -250,7 +254,14 @@ pub unsafe extern "C" fn native_offload_add_symbol_hinted(
     user: *mut c_void,
 ) -> c_int {
     // SAFETY: as above.
-    add(unsafe { name(binary) }, unsafe { name(symbol) }, addr_hint, handler, user)
+    let (Ok(binary), Ok(symbol)) = (unsafe { opt_name(binary) }, unsafe { opt_name(symbol) }) else {
+        return -1;
+    };
+    let symbol = symbol.unwrap_or("");
+    if addr_hint == 0 && symbol.is_empty() {
+        return -1;
+    }
+    add(binary.unwrap_or(""), symbol, addr_hint, handler, user)
 }
 
 fn add(
@@ -263,10 +274,9 @@ fn add(
     let Some(handler) = handler else {
         return -1;
     };
-    let keep = |s: &str| &*Box::leak(Box::<str>::from(s));
     let target = Target {
-        binary: keep(binary),
-        symbol: keep(symbol),
+        binary: Box::<str>::from(binary),
+        symbol: Box::<str>::from(symbol),
         handler,
         user: user as usize,
         addr: AtomicU64::new(addr),
@@ -286,7 +296,7 @@ fn add(
 /// embedder that looked read whatever was in the register.
 ///
 /// # Safety
-/// `binary` is null or NUL-terminated, and `symbol` is NUL-terminated.
+/// `binary` is null or NUL-terminated, and `symbol` is null or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_bind_symbol(
     binary: *const c_char,
@@ -298,12 +308,18 @@ pub unsafe extern "C" fn native_offload_bind_symbol(
         return 0;
     }
     // SAFETY: the caller's contract.
-    let (want_binary, want) = unsafe { (name(binary), name(symbol)) };
+    let (Ok(want_binary), Ok(Some(want))) = (unsafe { opt_name(binary) }, unsafe { opt_name(symbol) }) else {
+        return 0;
+    };
+    if want.is_empty() {
+        return 0;
+    }
+    let want_binary = want_binary.unwrap_or("");
     let either = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
     let mut bound = 0;
     for t in TABLE.iter() {
-        if t.symbol == want
-            && either(t.binary, want_binary)
+        if &*t.symbol == want
+            && either(&t.binary, want_binary)
             && t.addr.compare_exchange(0, addr, Ordering::Release, Ordering::Relaxed).is_ok()
         {
             bound += 1;
@@ -370,7 +386,7 @@ pub unsafe fn native_offload_sym_dispatch(
         if t.hits.fetch_add(1, Ordering::Relaxed) == 0 && util_iulenv::env().offload_stats {
             eprintln!(
                 "[offload:sym] first hit: {}:{} @ {pc:x}",
-                match t.binary {
+                match &*t.binary {
                     "" => "?",
                     b => b,
                 },
@@ -442,6 +458,16 @@ mod tests {
 
         assert_eq!(dispatch(0x4000), Some((42, 0x9000)), "and goes back to the link register");
         assert_eq!(dispatch(0x5000), None);
+
+        // Null or empty symbol names are refused rather than collapsing to "".
+        assert_eq!(
+            unsafe { native_offload_add_symbol(std::ptr::null(), std::ptr::null(), Some(answers_42), std::ptr::null_mut()) },
+            -1
+        );
+        assert_eq!(
+            unsafe { native_offload_bind_symbol(std::ptr::null(), std::ptr::null(), 0x6000) },
+            0
+        );
     }
 
     #[test]

@@ -74,7 +74,7 @@ fn handlers() {
         register("until-asked", until_asked);
         register("floods", floods);
         // SAFETY: NUL-terminated.
-        assert_eq!(unsafe { offloadexec::native_offload_set_abort_handler(c"until-asked".as_ptr(), ask) }, 0);
+        assert_eq!(unsafe { offloadexec::native_offload_set_abort_handler(c"until-asked".as_ptr(), Some(ask)) }, 0);
         std::fs::create_dir_all(root().join("dir")).unwrap();
     });
 }

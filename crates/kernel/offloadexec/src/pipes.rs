@@ -78,7 +78,10 @@ fn forward(pipe_rd: OwnedFd, sink: Sink, running: Sender<Infallible>, left: Arc<
 enum Room {
     /// A pipe of the guest's, which is told not to wait.
     Pipe,
-    /// A FIFO or a socket of the host's, which is asked first, and then given so many
+    /// A datagram socket of the host's, asked first and always sent whole so message
+    /// boundaries are never split.
+    Datagram,
+    /// A FIFO or stream socket of the host's, which is asked first, and then given so many
     /// bytes at the most.
     Host(usize),
     /// A file, or a terminal, whose reader is the application. Or the guest, of a pty: one
@@ -100,7 +103,7 @@ impl Room {
         let whole = |fd| rustix::net::sockopt::socket_type(fd).is_ok_and(|t| t != rustix::net::SocketType::STREAM);
         let kind = fd.host().and_then(|h| rustix::fs::fstat(h).ok()).map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode));
         match kind {
-            Some(rustix::fs::FileType::Socket) if fd.host().is_some_and(whole) => Room::Host(usize::MAX),
+            Some(rustix::fs::FileType::Socket) if fd.host().is_some_and(whole) => Room::Datagram,
             Some(rustix::fs::FileType::Fifo | rustix::fs::FileType::Socket) => Room::Host(HOST_ROOM),
             _ => Room::Ample,
         }
@@ -111,6 +114,15 @@ impl Room {
         use guest_errno::isize_::EAGAIN;
         match self {
             Room::Pipe => pipecalls::vmsplice_write(fd, bytes, true).unwrap_or(EAGAIN),
+            Room::Datagram => {
+                use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                let Some(host) = fd.host() else { return EAGAIN };
+                let mut asked = [PollFd::new(&host, PollFlags::OUT)];
+                match poll(&mut asked, Some(&Timespec::default())) {
+                    Ok(1..) => ops.write(fd, bytes),
+                    _ => EAGAIN,
+                }
+            }
             Room::Host(most) => {
                 use rustix::event::{PollFd, PollFlags, Timespec, poll};
                 let Some(host) = fd.host() else { return EAGAIN };
@@ -129,9 +141,10 @@ impl Room {
 fn write_all(sink: &Sink, room: Room, mut bytes: &[u8], left: &AtomicBool) -> bool {
     use guest_errno::isize_::{EAGAIN, EINTR};
     let Sink::Guest(fd) = sink;
-    // The guest's own flags, as its `write` asks them: a file that it opened to read may be
-    // open for more on the host.
-    if fd.flags() & ffi::O_ACCMODE_ == ffi::O_RDONLY_ {
+    // The guest's own flags, as its `write` asks them: a file that it opened to read
+    // or with O_PATH may be open for more on the host.
+    let flags = fd.flags();
+    if flags & ffi::O_PATH_ != 0 || flags & ffi::O_ACCMODE_ == ffi::O_RDONLY_ {
         return false;
     }
     let Some(ops) = fd.ops.filter(|ops| ops.caps().write) else {
@@ -150,8 +163,9 @@ fn write_all(sink: &Sink, room: Room, mut bytes: &[u8], left: &AtomicBool) -> bo
             // No room, or the guest made its stdout non-blocking, which the program
             // here has no way to know: its own is not. A pipe with a little room
             // answers this to a write that needs more, so less is offered before
-            // there is nothing for it but to wait.
-            EAGAIN if n > 1 => most = n / 2,
+            // there is nothing for it but to wait. Never split host datagrams or
+            // poll-gated host descriptors.
+            EAGAIN if matches!(room, Room::Pipe | Room::Ample) && n > 1 => most = n / 2,
             EAGAIN if left.load(Ordering::Relaxed) => return false,
             // A reader that is only slow is not kept waiting, and one that has
             // stopped reading costs twenty looks a second.

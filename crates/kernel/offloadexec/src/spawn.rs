@@ -48,9 +48,10 @@ pub(super) fn exec_posix_spawn(
     ));
 
     let stdio = Stdio::take();
-    // A dup of the host descriptor behind the guest's stdin, or none -- a
-    // guest pipe or a pty -- which is `/dev/null` to the child.
-    let stdin = stdio.stdin.as_ref().and_then(|fd| fd.host()).and_then(|h| h.try_clone_to_owned().ok());
+    // A dup of the readable host descriptor behind the guest's stdin, or none --
+    // a guest pipe, pty, O_PATH, or write-only descriptor -- which is `/dev/null`
+    // to the child.
+    let stdin = stdio.stdin_host().and_then(|h| h.try_clone_to_owned().ok());
     command.stdin(stdin.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
 
     // Output goes through a pipe and is written through the guest's own
@@ -79,6 +80,11 @@ pub(super) fn exec_posix_spawn(
     // touched, which is why the spawn path needs none of `cwd.rs`.
     command.current_dir(OsStr::from_bytes(cwd.to_bytes()));
 
+    // Do not spawn a host process if the guest task is already dying.
+    if dying().is_some() {
+        return EINTR;
+    }
+
     // The write ends belong to the child once it is spawned, and `Command`
     // closes this side's copies when it drops -- on a failed spawn too, which
     // is what ends the two threads then.
@@ -103,9 +109,11 @@ pub(super) fn exec_posix_spawn(
 
     // The program is running, so what this process was ends now, and not before:
     // a program that could not be started leaves it as it is.
+    let mut ran = false;
     let killed = match begin_new_exec(guest_file) {
         Err(status) => Some(status),
         Ok(()) => {
+            ran = true;
             // One store, where it was a pid and then a flag in a deliberate order
             // that plain writes did not deliver. See `task::native_pid`.
             taskview::set_current_native_proxy_pid(Some(native_pid));
@@ -140,7 +148,7 @@ pub(super) fn exec_posix_spawn(
     };
 
     for ended in [out_ended, err_ended].into_iter().flatten() {
-        ended.wait(|| libc::WIFSIGNALED(status) || taskview::current_must_leave().is_some());
+        ended.wait(|| libc::WIFSIGNALED(status) || dying().is_some());
     }
 
     let exit_code = if libc::WIFEXITED(status) {
@@ -163,6 +171,8 @@ pub(super) fn exec_posix_spawn(
         1 << 8
     };
 
-    register_new_files(argv);
-    exit_with(killed.unwrap_or(exit_code))
+    if ran {
+        register_new_files(argv);
+    }
+    exit_with(killed.or_else(dying).unwrap_or(exit_code))
 }

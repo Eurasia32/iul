@@ -124,7 +124,7 @@ pub fn fakefs_rs_symlink(mount: &ffi::mount,
     let fd = match openat(
         root,
         rel,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o666),
     ) {
         Ok(fd) => fd,

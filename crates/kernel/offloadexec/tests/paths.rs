@@ -93,6 +93,7 @@ fn tree() -> &'static std::path::Path {
             drop(guest_file("/fake/real"));
             assert_eq!(fs_generic::symlink_at(c"/fake/real", PWD, c"/fake/link"), 0);
             assert_eq!(fs_generic::mknod_at(PWD, c"/fake/null", (ffi::S_IFCHR | 0o666) as u16, 1 << 8 | 3), 0);
+            assert_eq!(fs_generic::mknod_at(PWD, c"/fake/blk", (ffi::S_IFBLK | 0o660) as u16, 8 << 8), 0);
             drop(guest_file("/tmpfs/x"));
         })
         .recv()
@@ -137,6 +138,8 @@ fn an_argument_is_the_file_the_guest_means() {
         ("/", "/", "/link", at("in.txt")),
         ("/", "/", "/fake/link", in_fake("real")),
         ("/", "/", "/fake/dir/new", in_fake("dir/new")),
+        ("/", "/", "/fake/no_such_dir/x", in_fake("no_such_dir/x")),
+        ("/", "/", "fake/no_such_dir/x", in_fake("no_such_dir/x")),
         ("/", "/", "/fake/null", "/dev/null".into()),
         // A name nothing has, which is not the host's file of that name.
         ("/", "/", "/none/such/x", at("none/such/x")),
@@ -158,6 +161,7 @@ fn an_argument_is_the_file_the_guest_means() {
         ("/", "/", "x://../../../../outside", at("outside")),
         ("/", "/", "file:///in.txt", format!("file://{}", at("in.txt"))),
         ("/", "/", "file:/../../outside", format!("file:{}", at("outside"))),
+        ("/", "/", "file:nonexistent/../../../../outside", format!("file:{}", at("outside"))),
         ("/", "/dir", "file:x", "file:x".into()),
         ("/", "/", "FILE:///in.txt", format!("FILE://{}", at("in.txt"))),
         ("/", "/", "file:-d/../in.txt", format!("file:{}", at("in.txt"))),
@@ -196,12 +200,17 @@ fn a_file_the_host_does_not_have_is_not_offloaded() {
     for (cwd, arg) in [
         ("/", "/tmpfs/x"),
         ("/", "tmpfs/x"),
+        ("/", "/tmpfs/no_such_dir/x"),
+        ("/", "tmpfs/no_such_dir/x"),
         ("/tmpfs", "/in.txt"),
+        ("/", "/fake/blk"),
         // Links to what the guest does not have and the host does.
         ("/", "/out"),
         ("/", "out"),
         ("/", "/outdir/new"),
         ("/", "outdir/new"),
+        ("/", "/outdir/sub/new"),
+        ("/", "outdir/sub/new"),
         ("/dir", "../out"),
         ("/", "file:///out"),
         ("/", "file:///%2e%2e/outside"),
@@ -226,13 +235,13 @@ fn a_file_the_host_does_not_have_is_not_offloaded() {
 #[test]
 fn what_a_program_makes_is_there_for_the_guest() {
     tree();
-    let run = exec(&["make", "by-name", "./by-dot", "../beside", "/fake/dir/by-path"], || enter("/", "/fake/dir"));
+    let run = exec(&["make", "by-name", ".by-dotfile", "./by-dot", "../beside", "/fake/dir/by-path"], || enter("/", "/fake/dir"));
     assert_eq!(run.status(), Some(0));
     let found = process(|| {
-        ["/fake/dir/by-name", "/fake/dir/by-dot", "/fake/beside", "/fake/dir/by-path"].map(|path| {
+        ["/fake/dir/by-name", "/fake/dir/.by-dotfile", "/fake/dir/by-dot", "/fake/beside", "/fake/dir/by-path"].map(|path| {
             let mut st = ffi::statbuf::default();
             fs_generic::generic_statat(PWD, &c(path), &mut st, false)
         })
     });
-    assert_eq!(found.recv().unwrap(), [0; 4]);
+    assert_eq!(found.recv().unwrap(), [0; 5]);
 }

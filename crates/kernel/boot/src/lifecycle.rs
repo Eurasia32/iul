@@ -65,6 +65,7 @@ pub(super) fn construct_task(parent: *mut ffi::task) -> Result<taskcalls::Unstar
         t.signals.get_mut().clear();
         // Nor that init's own thread is on its way out, with others behind it.
         t.exiting.set(false);
+        t.signal_mirror.init_held(0);
 
         // `None` to inherit nothing: this is a process with no parent as far
         // as its group is concerned, even when become_new_init_child passes

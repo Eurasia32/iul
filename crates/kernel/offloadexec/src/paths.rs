@@ -109,7 +109,7 @@ pub(super) fn argument(arg: &[u8]) -> Option<Vec<u8>> {
     if let Some((lead, path)) = in_file_url(arg) {
         return in_url(lead, path);
     }
-    let given = file(arg)?;
+    let given = file(arg, false)?;
     // What an option holds is the program's own to say. But `-l` after a `--`, and to many
     // programs after the first argument that is none, is a file; and if it is a link to
     // somewhere else, what the program makes of it cannot be told from here.
@@ -128,45 +128,49 @@ fn in_url(lead: &[u8], path: &[u8]) -> Option<Vec<u8>> {
     if lead.len() == b"file:/".len() || !plain(path) {
         return None;
     }
-    let host = file(path).filter(|host| plain(host))?;
+    let host = file(path, true).filter(|host| plain(host))?;
     Some([lead, &host].concat())
 }
 
 /// [`argument`], of a path.
-fn file(arg: &[u8]) -> Option<Vec<u8>> {
-    // What the host makes of it as it is, and whether it stops at the first name in it,
-    // as it does in most text with a slash.
-    let typed = if arg.starts_with(b"/") {
+fn file(arg: &[u8], in_url_path: bool) -> Option<Vec<u8>> {
+    let here = if arg.starts_with(b"/") {
         None
     } else {
-        let here = Place::of(b".").ok()?.host()?;
-        let first = arg.split(|&b| b == b'/').find(|part| !matches!(*part, b"" | b"."));
-        let stops = first.is_some_and(|name| arg.len() > name.len() && here.join(OsStr::from_bytes(name)).symlink_metadata().is_err());
-        if stops {
-            return Some(arg.to_vec());
-        }
-        Some(under(&here, arg))
+        Some(Place::of(b".").ok()?.host()?)
     };
+    let typed = here.as_deref().map(|here| under(here, arg));
     let host = match Place::of(arg) {
         Ok(place) => {
             let host = device(arg).unwrap_or_else(|| place.host())?;
-            if !climbs(arg) && typed.is_some_and(|typed| same(&typed, &host)) {
+            if !climbs(arg) && typed.as_deref().is_some_and(|typed| same(typed, &host)) {
                 return Some(arg.to_vec());
             }
             host
         }
         // It names nothing, or nothing that is for this guest to see. The same nothing
-        // under the guest's root; or, if the host has something there, a link that leads
-        // out of it or a file the guest may not read, no answer.
+        // under the guest's mount; or, if the host has something there, a link that leads
+        // out of it or a mount with no host directory, no answer.
         Err(_) => {
-            if !climbs(arg) && typed.is_some_and(|typed| !reaches(&typed)) {
-                return Some(arg.to_vec());
+            // Non-path text with a slash (e.g. `https://...`, `s/../X/`): when neither the
+            // guest nor the host has anything at its first component, leave it untouched.
+            // Disabled for `file:` URLs whose path component is always a path and may
+            // otherwise carry lexical `..` segments that a URL parser folds past the root.
+            if !in_url_path && let Some(here) = here.as_deref() {
+                let first = arg.split(|&b| b == b'/').find(|part| !matches!(*part, b"" | b"."));
+                let stops = first.is_some_and(|name| {
+                    name != b".."
+                        && arg.len() > name.len()
+                        && !guest_exists(name)
+                        && here.join(OsStr::from_bytes(name)).symlink_metadata().is_err()
+                });
+                if stops {
+                    return Some(arg.to_vec());
+                }
             }
-            let root = host_root()?;
-            let host = under(&root, &lexically(arg)?);
-            let leaves = |dir: PathBuf| root.canonicalize().map_or(true, |root| !dir.starts_with(root));
-            if host.symlink_metadata().is_ok() || host.parent()?.canonicalize().is_ok_and(leaves) {
-                return None;
+            let host = unresolved_host(&lexically(arg)?)?;
+            if !climbs(arg) && typed.as_deref().is_some_and(|typed| same_unresolved(typed, &host)) {
+                return Some(arg.to_vec());
             }
             host
         }
@@ -177,6 +181,73 @@ fn file(arg: &[u8]) -> Option<Vec<u8>> {
         host.push(b'/');
     }
     Some(host)
+}
+
+/// Resolve a lexically normalized guest path that `Place::of` could not walk by
+/// anchoring it at the deepest existing guest ancestor mount and checking that no
+/// existing host ancestor along the path escapes that mount's host root.
+fn unresolved_host(lexical: &[u8]) -> Option<PathBuf> {
+    let mut split = lexical.len();
+    let (base, base_canon, tail) = loop {
+        let prefix = if split == 0 { b"/" as &[u8] } else { &lexical[..split] };
+        if let Ok(place) = Place::of(prefix) {
+            let base = place.host()?;
+            if let Ok(base_canon) = base.canonicalize() {
+                break (base, base_canon, &lexical[split..]);
+            }
+        }
+        if split == 0 {
+            return None;
+        }
+        split = lexical[..split].iter().rposition(|&b| b == b'/').unwrap_or(0);
+    };
+    let host = under(&base, tail);
+    if host.symlink_metadata().is_ok() {
+        return None;
+    }
+    let mut cur = host.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.symlink_metadata().is_ok() {
+            let canon = ancestor.canonicalize().ok()?;
+            if !canon.starts_with(&base_canon) {
+                return None;
+            }
+            break;
+        }
+        cur = ancestor.parent();
+    }
+    Some(host)
+}
+
+/// Canonicalize the deepest existing ancestor of a nonexistent host path and pair it
+/// with the remaining nonexistent suffix. Returns `None` if `path` exists or its deepest
+/// existing ancestor is a dangling symlink.
+fn canonical_unresolved(path: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    if path.symlink_metadata().is_ok() {
+        return None;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while cur.symlink_metadata().is_err() {
+        suffix.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+    let canon = cur.canonicalize().ok()?;
+    Some((canon, suffix))
+}
+
+fn same_unresolved(a: &Path, b: &Path) -> bool {
+    canonical_unresolved(a).is_some_and(|a| canonical_unresolved(b) == Some(a))
+}
+
+/// Whether `name` exists in the guest's working directory (including mount points,
+/// bind mounts, translate hooks, and symlinks without following the final link).
+fn guest_exists(name: &[u8]) -> bool {
+    let Ok(c) = CString::new(name) else {
+        return false;
+    };
+    let mut st = ffi::statbuf::default();
+    fs_generic::generic_statat(ffi::At::Pwd, &c, &mut st, false) == 0
 }
 
 /// The path in a `file:` URL, which names a file of the host's as a path does, and what
@@ -192,14 +263,6 @@ pub(super) fn in_file_url(arg: &[u8]) -> Option<(&[u8], &[u8])> {
 
 fn climbs(path: &[u8]) -> bool {
     path.split(|&b| b == b'/').any(|part| part == b"..")
-}
-
-/// Whether the host would find or could make something at `path`.
-fn reaches(path: &Path) -> bool {
-    match path.symlink_metadata() {
-        Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir),
-    }
 }
 
 /// Whether two host paths lead to one file, or to one place where there is none yet.
@@ -219,8 +282,13 @@ fn same(a: &Path, b: &Path) -> bool {
 fn device(path: &[u8]) -> Option<Option<PathBuf>> {
     let mut st = ffi::statbuf::default();
     let path = CString::new(path).ok()?;
-    if fs_generic::generic_statat(ffi::At::Pwd, &path, &mut st, true) < 0 || st.mode & ffi::S_IFMT != ffi::S_IFCHR {
+    if fs_generic::generic_statat(ffi::At::Pwd, &path, &mut st, true) < 0 {
         return None;
+    }
+    match st.mode & ffi::S_IFMT {
+        ffi::S_IFBLK => return Some(None),
+        ffi::S_IFCHR => {}
+        _ => return None,
     }
     let mem = |minor: u32| st.rdev == u64::from(ffi::MEM_MAJOR << 8 | minor);
     let host = [

@@ -26,7 +26,7 @@ pub fn root() -> &'static Path {
         let dir = dir.join("root");
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
-        exitcalls::set_exit_hook(exited);
+        exitcalls::set_exit_hook(Some(exited));
         let source = CString::new(dir.to_str().unwrap()).unwrap();
         // SAFETY: `realfs` is a static table and `source` a NUL-terminated path.
         assert_eq!(unsafe { kernel_boot::mount_root(&realfs::realfs, source.as_ptr()) }, 0);
@@ -163,5 +163,5 @@ pub unsafe fn args(argc: c_int, argv: *mut *mut c_char) -> Vec<String> {
 pub fn register(name: &str, handler: offloadreg::HandlerFn) {
     let name = CString::new(name).unwrap();
     // SAFETY: NUL-terminated.
-    assert_eq!(unsafe { offloadexec::native_offload_add_handler(name.as_ptr(), handler) }, 0);
+    assert_eq!(unsafe { offloadexec::native_offload_add_handler(name.as_ptr(), Some(handler)) }, 0);
 }

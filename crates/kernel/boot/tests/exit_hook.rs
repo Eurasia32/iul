@@ -104,7 +104,7 @@ fn boot(source: &CString) -> Sender<()> {
 fn the_exit_hook_may_call_the_engine_and_outlives_init() {
     let root = std::env::temp_dir().join(format!("iul-exit-hook-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    exitcalls::set_exit_hook(exited);
+    exitcalls::set_exit_hook(Some(exited));
     assert_eq!(kernel_boot::become_new_init_child(), guest_errno::c_int_::ESRCH, "before there is an init");
     let end_init = boot(&CString::new(root.to_str().unwrap()).unwrap());
 

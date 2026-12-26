@@ -91,10 +91,13 @@ fn dylib_path() -> Option<&'static Path> {
 }
 
 /// # Safety
-/// `iul.h`'s contract: `spec` is a NUL-terminated `name` or `name=path`.
+/// `iul.h`'s contract: `spec` is null or a NUL-terminated `name` or `name=path`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_add(spec: *const c_char) -> c_int {
-    // SAFETY: the caller's contract.
+    if spec.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller's contract, and not null.
     add(unsafe { std::ffi::CStr::from_ptr(spec) })
 }
 
@@ -116,14 +119,17 @@ pub fn add(spec: &std::ffi::CStr) -> c_int {
 }
 
 /// # Safety
-/// `guest_name` is a NUL-terminated string.
+/// `guest_name` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_add_handler(
     guest_name: *const c_char,
-    handler: offloadreg::HandlerFn,
+    handler: Option<offloadreg::HandlerFn>,
 ) -> c_int {
+    let (false, Some(handler)) = (guest_name.is_null(), handler) else {
+        return -1;
+    };
     arm_signal_forwarding();
-    // SAFETY: the caller's contract.
+    // SAFETY: the caller's contract, and not null.
     offloadreg::offload_add_handler(unsafe { std::ffi::CStr::from_ptr(guest_name) }, handler)
 }
 
@@ -132,9 +138,12 @@ pub unsafe extern "C" fn native_offload_add_handler(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_set_abort_handler(
     guest_name: *const c_char,
-    abort_fn: offloadreg::AbortFn,
+    abort_fn: Option<offloadreg::AbortFn>,
 ) -> c_int {
-    // SAFETY: the caller's contract.
+    if guest_name.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller's contract, and not null.
     offloadreg::offload_set_abort_handler(unsafe { std::ffi::CStr::from_ptr(guest_name) }, abort_fn)
 }
 
@@ -234,9 +243,15 @@ struct Stdio {
 impl Stdio {
     fn take() -> Stdio {
         let get = |n| {
-            taskview::with_current_fdtable(|table| table.lookup_retain(n))
-                .flatten()
-                
+            taskview::with_current_fdtable(|table| {
+                // Descriptors marked FD_CLOEXEC close across execve and must not
+                // be retained for the native program or forwarding threads.
+                if table.cloexec(n).unwrap_or(false) {
+                    return None;
+                }
+                table.lookup_retain(n)
+            })
+            .flatten()
         };
         Stdio {
             stdin: get(0),
@@ -245,14 +260,21 @@ impl Stdio {
         }
     }
 
-    /// The host descriptor behind one of the three, or -1 for one with none
-    /// -- a guest pipe or a pty -- which the callers read as "nothing to
-    /// give the child". It was 0 for those until 2026-09-29, which is the
-    /// emulator's own stdin.
-    fn real_fd(fd: &Option<fs_fdobj::Owned>) -> c_int {
-        fd.as_ref()
-            .and_then(|fd| fd.host())
-            .map_or(-1, |h| std::os::fd::AsRawFd::as_raw_fd(&h))
+    /// The host descriptor behind stdin if opened for reading (not O_PATH / O_WRONLY).
+    fn stdin_host(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        let fd = self.stdin.as_ref()?;
+        let flags = fd.flags();
+        if flags & ffi::O_PATH_ != 0 || flags & ffi::O_ACCMODE_ == ffi::O_WRONLY_ {
+            return None;
+        }
+        fd.host()
+    }
+
+    /// The host descriptor behind stdin, or -1 for one with none (a guest pipe,
+    /// pty, O_PATH, or write-only descriptor), which the callers read as
+    /// "nothing to give the child".
+    fn stdin_real_fd(&self) -> c_int {
+        self.stdin_host().map_or(-1, |h| std::os::fd::AsRawFd::as_raw_fd(&h))
     }
 }
 
@@ -305,7 +327,7 @@ fn exec_handler(
     printk(&format!("native_offload: [builtin] {name} (pid {})", taskview::current_pid()));
 
     let stdio = Stdio::take();
-    let handler_stdin = Stdio::real_fd(&stdio.stdin);
+    let handler_stdin = stdio.stdin_real_fd();
     // The forwarding threads write through the guest's fd_ops, so the output
     // reaches a tty driver rather than a host descriptor. Before the exec is
     // one, since the host may refuse either of them.
@@ -316,6 +338,7 @@ fn exec_handler(
     let (out_wr, out_ended) = out.unzip();
     let (err_wr, err_ended) = err.unzip();
 
+    let mut ran = false;
     let status = begin_new_exec(guest_file).map_or_else(|status| status, |()| {
         // Publish which offload this task is running, so a signal can find the
         // abort callback while the handler is in flight, and only then. The
@@ -324,6 +347,7 @@ fn exec_handler(
         if let Some(status) = killed() {
             return status;
         }
+        ran = true;
         let ret = handler(
             argv.len() as c_int,
             ptrs.as_mut_ptr(),
@@ -346,7 +370,9 @@ fn exec_handler(
     let status = dying().unwrap_or(status);
     drop(stdio);
 
-    register_new_files(argv);
+    if ran {
+        register_new_files(argv);
+    }
     exit_with(status)
 }
 
