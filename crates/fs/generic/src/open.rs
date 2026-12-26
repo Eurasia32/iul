@@ -226,10 +226,19 @@ fn open_inner(
     // The mount's failure is its reference's to release, which `?` does by
     // dropping `mount` here; on the success path it is handed to the fd below.
     let nofollow = if own_link { ffi::O_NOFOLLOW_ as c_int } else { 0 };
+    // A file is emptied through its descriptor, which has to be one that can: a
+    // read-only open is that for the guest alone, whose flags are stored below. By
+    // name until 2026-12-26, and the name may have been given to another file since
+    // the caller was found to have write permission for this one. Only a file: a FIFO
+    // opened for both does not wait for its writer.
+    let for_the_truncation = truncating
+        && flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
+        && mount.stat(&path).is_ok_and(|st| is(st.mode, S_IFREG));
+    let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
     let fd = mount.fs().open(
         mount.get(),
         path.as_cstr(),
-        (flags | nofollow) & !(ffi::O_TRUNC_ as c_int),
+        (flags | nofollow | access) & !(ffi::O_TRUNC_ as c_int),
         mode,
     )?;
     // Unpublished until every refusal below has been asked, so a refusal drops
@@ -388,14 +397,11 @@ fn open_inner(
     let fd = fd.into_owned();
 
     // And only now the truncation the caller asked for, through the same
-    // attribute an `ftruncate` sets. By name for a read-only open, which Linux
-    // truncates all the same: its host descriptor is not one that can.
+    // attribute an `ftruncate` sets.
     if truncating {
-        let size = ffi::Attr::Size(0);
-        let err = match fd.mount().and_then(|m| Some((m, m.fs?))) {
-            Some((mount, fs)) => match super::killpriv::remove_privs(&fd) {
-                0 if writing => fs.fsetattr(&fd, size),
-                0 => fs.setattr(mount, path.as_cstr(), size),
+        let err = match fd.mount().and_then(|m| m.fs) {
+            Some(fs) => match super::killpriv::remove_privs(&fd) {
+                0 => fs.fsetattr(&fd, ffi::Attr::Size(0)),
                 e => e,
             },
             None => errno::EPERM,
