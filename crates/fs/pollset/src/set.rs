@@ -210,10 +210,8 @@ impl<M: Members> PollSet<M> {
     /// entries it made ready.
     pub fn scan(&mut self, mut callback: impl FnMut(c_int, u64) -> c_int) -> c_int {
         self.gather();
-        if self.active > 0 {
-            // Zero timeout: this is the level check, not the wait.
-            unsafe { libc::poll(self.host.as_mut_ptr(), self.active as libc::nfds_t, 0) };
-        }
+        // The level check, not the wait. It has the use of the first spare entry.
+        pollnow::poll_now(&mut self.host, self.active);
         let mut ready = 0;
         for member in &self.members {
             let mut types = -1;

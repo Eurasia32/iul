@@ -404,17 +404,13 @@ pub(crate) fn recv_urgent(fd: BorrowedFd<'_>) -> HostResult<u8> {
 
 /// Whether something is waiting to be received, without waiting for it.
 pub(crate) fn readable_now(fd: BorrowedFd<'_>) -> bool {
-    let mut p = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
-    rustix::event::poll(&mut p, Some(&rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 })).is_ok_and(|n| n > 0)
+    pollnow::ready_now(fd, libc::POLLIN) != 0
 }
 
 /// Whether nothing will arrive after what is waiting: the peer has finished
 /// sending, or the connection is gone.
 pub(crate) fn at_end(fd: BorrowedFd<'_>) -> bool {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let mut p = [PollFd::new(&fd, PollFlags::IN)];
-    let _ = poll(&mut p, Some(&Timespec { tv_sec: 0, tv_nsec: 0 }));
-    p[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
+    pollnow::ready_now(fd, libc::POLLIN) & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// One control message as the host delivered it: Darwin's level and type,

@@ -5,7 +5,7 @@
 //! can wait on, so a set that wants `POLLPRI` of a socket has one among what it
 //! sleeps on.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr;
 
@@ -14,14 +14,15 @@ use std::ptr;
 /// `NOTE_OOB` alone also fires for input, being the read filter underneath.
 /// `NOTE_LOWAT` with more than a socket holds leaves that out until its buffer
 /// is full.
-pub fn urgent_filter(host_fd: c_int, flags: u16, udata: *mut c_void) -> libc::kevent {
-    libc::kevent {
-        ident: host_fd as usize,
+pub fn urgent_filter(host_fd: c_int, flags: u16, udata: u64) -> libc::kevent64_s {
+    libc::kevent64_s {
+        ident: host_fd as u64,
         filter: libc::EVFILT_EXCEPT,
         flags,
         fflags: libc::NOTE_OOB | libc::NOTE_LOWAT,
-        data: c_int::MAX as isize,
+        data: i64::from(c_int::MAX),
         udata,
+        ext: [0; 2],
     }
 }
 
@@ -42,11 +43,11 @@ impl UrgentWatch {
             changes.try_reserve(1).ok()?;
             // With a receipt each, so that one the host refuses does not end
             // the rest.
-            changes.push(urgent_filter(fd, libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT, ptr::null_mut()));
+            changes.push(urgent_filter(fd, libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT, 0));
         }
         let (changes, n) = (changes.as_mut_ptr(), changes.len() as c_int);
         // SAFETY: `n` changes, which the receipts replace.
-        let done = unsafe { libc::kevent(kq.as_raw_fd(), changes, n, changes, n, ptr::null()) };
+        let done = unsafe { libc::kevent64(kq.as_raw_fd(), changes, n, changes, n, libc::KEVENT_FLAG_NONE, ptr::null()) };
         (done >= 0).then_some(UrgentWatch(kq))
     }
 
@@ -56,12 +57,12 @@ impl UrgentWatch {
 
     /// Take what it reports, so that it is quiet until there is more.
     pub(crate) fn drain(&self) {
-        let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        let mut events = [urgent_filter(-1, 0, ptr::null_mut()); 16];
+        let mut events = [urgent_filter(-1, 0, 0); 16];
         loop {
             let room = events.len() as c_int;
+            let flags = libc::KEVENT_FLAG_IMMEDIATE;
             // SAFETY: no changes, and room for as many events as it says.
-            let n = unsafe { libc::kevent(self.fd(), ptr::null(), 0, events.as_mut_ptr(), room, &now) };
+            let n = unsafe { libc::kevent64(self.fd(), ptr::null(), 0, events.as_mut_ptr(), room, flags, ptr::null()) };
             if n < room {
                 return;
             }

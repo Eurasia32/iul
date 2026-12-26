@@ -357,6 +357,46 @@ fn main() {
         });
     }
 
+    // What an event loop asks before it sleeps, of a descriptor that is the host's, and one
+    // turn of it: a byte there, a byte back, each waited for. Until 2026-12-26 a question
+    // with nothing to answer took 20 us, which the host spent on putting the thread aside.
+    let mut sock = [0i32; 2];
+    unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sock.as_mut_ptr()) };
+    let mut idle = libc::pollfd { fd: sock[0], events: libc::POLLIN, revents: 0 };
+    bench("poll an idle socket, 0 ms", 5000, || {
+        unsafe { libc::poll(&mut idle, 1, 0) };
+    });
+    let ep = unsafe { libc::epoll_create1(0) };
+    let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 0 };
+    unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, sock[0], &mut event) };
+    bench("epoll_wait on an idle socket, 0 ms", 5000, || {
+        unsafe { libc::epoll_wait(ep, &mut event, 1, 0) };
+    });
+    let far = sock[1];
+    let echo = std::thread::spawn(move || {
+        let mut b = [0u8; 1];
+        while unsafe { libc::read(far, b.as_mut_ptr().cast(), 1) } == 1 {
+            unsafe { libc::write(far, b.as_ptr().cast(), 1) };
+        }
+    });
+    let turn = |wait: &mut dyn FnMut()| {
+        let mut b = [0u8; 1];
+        unsafe { libc::write(sock[0], b.as_ptr().cast(), 1) };
+        wait();
+        unsafe { libc::read(sock[0], b.as_mut_ptr().cast(), 1) };
+    };
+    bench("a byte there and back, by epoll_wait", 5000, || {
+        turn(&mut || _ = unsafe { libc::epoll_wait(ep, &mut event, 1, -1) });
+    });
+    bench("a byte there and back, by poll", 5000, || {
+        turn(&mut || _ = unsafe { libc::poll(&mut idle, 1, -1) });
+    });
+    unsafe { libc::shutdown(sock[0], libc::SHUT_WR) };
+    echo.join().unwrap();
+    for fd in [ep, sock[0], sock[1]] {
+        unsafe { libc::close(fd) };
+    }
+
     for p in &pipes {
         unsafe {
             libc::close(p[0]);

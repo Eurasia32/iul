@@ -13,5 +13,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 util-errno = { path = "../../util/errno" }
+util-pollnow = { path = "../../util/pollnow" }
 libc.workspace = true
 rustix.workspace = true
