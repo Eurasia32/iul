@@ -2,7 +2,7 @@
 
 use std::ffi::{CStr, c_int};
 
-use crate::{io_err, root, rx_err};
+use crate::{EIO, io_err, root, rx_err};
 use crate::{
     EINVAL, ENOENT, EROFS, EXDEV, ffi, fix_path,
     is_under_readonly_bind_mount, leaves_its_mount, mount_db, record_write, translate,
@@ -36,6 +36,10 @@ pub fn fakefs_rs_link(mount: &ffi::mount,
 
     let db = mount_db(mount);
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     let err = realfs::realfs_link(mount, src, dst);
     if err < 0 {
         tx.rollback();
@@ -50,7 +54,10 @@ pub fn fakefs_rs_link(mount: &ffi::mount,
         tx.rollback();
         return ENOENT;
     }
-    tx.commit();
+    if !tx.commit() {
+        realfs::realfs_unlink(mount, dst);
+        return EIO;
+    }
     0
 }
 
