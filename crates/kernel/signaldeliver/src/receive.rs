@@ -641,9 +641,13 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
 /// `addr`, which is what the program has for a stack. "Not mapped" is for an address with
 /// nothing above it either, which takes one above the stack.
 fn no_frame(addr: u64) -> Result<i64, Errno> {
-    let above = addr >> 48 != 0 || {
+    // Match Linux `arm64_notify_segfault`: untag TBI bits (sign-extending bit 55)
+    // before classifying `SEGV_MAPERR` vs `SEGV_ACCERR`, while reporting the
+    // original address in `si_addr`.
+    let untagged = ((addr as i64) << 8 >> 8) as u64;
+    let above = untagged >> 48 != 0 || {
         let held = pagetable::memlock::ReadGuard::current();
-        held.is_none_or(|held| !pagetable::memlock::Held::mapped_from(&held, addr >> ffi::PAGE_BITS))
+        held.is_none_or(|held| !pagetable::memlock::Held::mapped_from(&held, untagged >> ffi::PAGE_BITS))
     };
     let mut info = ffi::siginfo_ {
         code: if above { ffi::SEGV_MAPERR_ } else { ffi::SEGV_ACCERR_ } as c_int,

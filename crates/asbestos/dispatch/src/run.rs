@@ -320,6 +320,7 @@ impl<'a> Run<'a> {
         unsafe {
             (*self.frame).cpu.segfault_addr = 0;
             (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = false;
         }
     }
 
