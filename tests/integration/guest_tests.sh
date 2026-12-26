@@ -1142,6 +1142,8 @@ run "clone3's extensible argument struct" "$IUL" -r "$ROOTFS" /tmp/clone3_abi
 run "pidfds: PIDFD_THREAD, PIDFD_NONBLOCK, pidfd_getfd, PIDFD_GET_INFO" "$IUL" -r "$ROOTFS" /tmp/pidfd_semantics
 run "kcmp, sched_setattr, unshare, seccomp and the LSM list" "$IUL" -r "$ROOTFS" /tmp/procsec_semantics
 run "a multithreaded process exits promptly" "$IUL" -r "$ROOTFS" /tmp/exit_latency
+# A thread that never leaves the interpreter cannot be killed.
+run "a loop of nothing but branches or returns ends when it is killed" "$IUL" -r "$ROOTFS" /tmp/unstoppable
 run "mprotect over a mixed range" "$IUL" -r "$ROOTFS" /tmp/mprotect_runs
 run "mseal, guard pages, fork dispositions and process_madvise" "$IUL" -r "$ROOTFS" /tmp/mm_seal_guard
 run "mprotect does not cost per page" "$IUL" -r "$ROOTFS" /tmp/mprotect_scaling
