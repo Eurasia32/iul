@@ -193,8 +193,13 @@ pub(super) fn exclusive(g: &mut Gen, insn: u32) -> c_int {
 
     if l != 0 {
         g.addr_imm(rn, 0);
-        g.gadget(gadget_ldxr);
-        g.emit(rt as u64 | ((size as u64) << 8));
+        g.gadget(match size {
+            0 => gadget_ldxrb,
+            1 => gadget_ldxrh,
+            2 => gadget_ldxr32,
+            _ => gadget_ldxr64,
+        });
+        g.emit(rt as u64);
         if o0 != 0 {
             g.barrier();
         }

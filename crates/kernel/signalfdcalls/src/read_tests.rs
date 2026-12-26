@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// A test's queue, as [`read`] takes one.
 fn qu<'a>(sh: &'a SigHand, q: &'a mut Signals) -> Queue<'a> {
     // SAFETY: the test owns `q` for the call, and `sh` is the lock it uses.
-    unsafe { Queue::new(sh, q, Box::leak(Box::default())) }
+    unsafe { Queue::new(sh, q, Box::leak(Box::default()), Box::leak(Box::default())) }
 }
 
 const RECORD: usize = 128;
@@ -141,7 +141,7 @@ fn a_blocking_read_waits_for_a_signal() {
             let ptr = ptr;
             std::thread::sleep(Duration::from_millis(30));
             {
-                let mut guard = unsafe { sh.lock_queue(ptr.0 as *mut Signals, Box::leak(Box::default())) };
+                let mut guard = unsafe { sh.lock_queue(ptr.0 as *mut Signals, Box::leak(Box::default()), Box::leak(Box::default())) };
                 guard.queue_mut().arrive(10, queued(10), true);
             }
             sh.notify();
@@ -175,7 +175,7 @@ fn a_retarget_during_the_wait_is_seen() {
             let ptr = ptr;
             std::thread::sleep(Duration::from_millis(30));
             {
-                let mut guard = unsafe { sh.lock_queue(ptr.0 as *mut Signals, Box::leak(Box::default())) };
+                let mut guard = unsafe { sh.lock_queue(ptr.0 as *mut Signals, Box::leak(Box::default()), Box::leak(Box::default())) };
                 // A signal the descriptor does *not* watch yet...
                 guard.queue_mut().arrive(11, queued(11), true);
                 // ...and then it does.
@@ -217,7 +217,7 @@ fn a_wakeup_with_a_matching_signal_returns_the_signal() {
             let ptr = ptr;
             std::thread::sleep(Duration::from_millis(20));
             {
-                let mut guard = unsafe { sh.lock_queue(ptr.0 as *mut Signals, Box::leak(Box::default())) };
+                let mut guard = unsafe { sh.lock_queue(ptr.0 as *mut Signals, Box::leak(Box::default()), Box::leak(Box::default())) };
                 // One the descriptor wants and one it does not, at once.
                 guard.queue_mut().arrive(10, queued(10), true);
                 guard.queue_mut().arrive(15, queued(15), true);

@@ -54,15 +54,6 @@ pub(crate) fn gen_end(st: &crate::State) -> Option<std::ptr::NonNull<ffi::fiber_
     Some(block)
 }
 
-/// End the block by leaving the interpreter, at whatever address the decoder
-/// stopped on.
-pub(crate) fn gen_exit(b: &mut crate::Builder) {
-    let mut g = b.decoder();
-    let ip = g.ip();
-    g.gadget(gadget_exit);
-    g.emit(ip);
-}
-
 /// Emit a block that is one gadget: run a host implementation of a whole guest
 /// function and resume at the guest's link register.
 ///

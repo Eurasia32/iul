@@ -102,3 +102,105 @@ fn an_interior_node_is_five_hundred_and_twelve_null_pointers() {
     );
     assert_eq!(size_of::<Option<Box<Leaf>>>(), size_of::<*mut ()>());
 }
+
+/// Reservations never overlap, and a guard page closed and opened again does
+/// not leave the list longer: a guest that does it for ever would otherwise
+/// make every fault in a reservation a longer search.
+#[test]
+fn reservations_stay_disjoint_and_join_up_again() {
+    use crate::memlock::{Held, WriteGuard};
+    let mem: *mut ffi::mem = Box::into_raw(Box::new(ffi::mem::default()));
+    unsafe { mem_init(mem) };
+    // SAFETY: just made, and this thread holds neither side of its lock.
+    let mut held = unsafe { WriteGuard::new(mem) };
+    let list = |held: &WriteGuard<'_>| {
+        let mut all: Vec<_> = held.space().reservations.iter().map(|r| (r.start, r.pages, r.flags & ffi::P_RWX)).collect();
+        all.sort_unstable();
+        all
+    };
+    let rw = ffi::P_READ | ffi::P_WRITE;
+    held.map_lazy(0x10_0000, 0x1000, rw).unwrap();
+    held.set_flags(0x10_0800, 1, ffi::P_NOACCESS as i32).unwrap();
+    assert_eq!(list(&held), [(0x10_0000, 0x800, rw), (0x10_0800, 1, 0), (0x10_0801, 0x7ff, rw)]);
+    // Closed already: nothing changes.
+    held.set_flags(0x10_0800, 1, ffi::P_NOACCESS as i32).unwrap();
+    assert_eq!(list(&held).len(), 3);
+    // Reserved again as it was, over the closed page and over pages either
+    // side of it.
+    held.map_lazy(0x10_07ff, 3, rw).unwrap();
+    assert_eq!(list(&held), [(0x10_0000, 0x1000, rw)], "one range again");
+    // Over the end of it, and over a page something has committed.
+    held.map_nothing(0x10_0fff, 1, rw).unwrap();
+    held.map_lazy(0x10_0f00, 0x1000, ffi::P_NOACCESS).unwrap();
+    assert_eq!(list(&held), [(0x10_0000, 0xf00, rw), (0x10_0f00, 0x1000, 0)]);
+    assert!(held.pt(0x10_0fff).is_none(), "the committed page went with what it was in");
+    held.unmap_always(0, ffi::MEM_PAGES);
+    assert_eq!(list(&held), []);
+    drop(held);
+    unsafe { mem_destroy(mem) };
+}
+
+/// The host is told of the first store to a page given back to it, and of
+/// nothing else: what was given back stops counting against the process, and
+/// only what is used again may count again.
+#[test]
+fn a_page_given_back_is_taken_back_by_the_store_that_uses_it() {
+    use crate::memlock::{Held, ReadGuard, WriteGuard, host_page_size};
+    let new = || {
+        let mem: *mut ffi::mem = Box::into_raw(Box::new(ffi::mem::default()));
+        unsafe { mem_init(mem) };
+        mem
+    };
+    let mem = new();
+    // SAFETY: just made, live to the end, and this thread holds neither side.
+    let (read, write) = (|| unsafe { ReadGuard::new(mem) }, || unsafe { WriteGuard::new(mem) });
+    // Guest pages in a host page: 4 on Apple silicon.
+    let per = (host_page_size() / ffi::PAGE_SIZE as usize) as u64;
+    let first = 0x1000;
+    let access = |page: u64, kind: u32| assert!(!read().resolve(page << 12, kind as c_int).is_null());
+    let given = || (0..3).map(|i| read().pt(first + i * per).unwrap().is_given_back()).collect::<Vec<_>>();
+    // SAFETY: as above; the read lock is what a translation is made under.
+    let a_load_may_store = |page: u64| {
+        let _held = read();
+        !unsafe { (crate::fault::TRANSLATOR.translate_write_nofault)(&raw mut (*mem).mmu, page << 12) }.is_null()
+    };
+
+    write().map_nothing(first, 3 * per, ffi::P_READ | ffi::P_WRITE).unwrap();
+    (0..3 * per).for_each(|i| access(first + i, ffi::MEM_WRITE));
+    assert_eq!(given(), [false; 3]);
+    let changes = || unsafe { (*mem).mmu.changes.load(std::sync::atomic::Ordering::Acquire) };
+    let before = changes();
+    assert_eq!(read().discard(first, 3 * per), Ok(None));
+    assert_eq!(given(), [true; 3]);
+    assert!(changes() > before, "a thread kept a translation it could store through");
+
+    access(first, ffi::MEM_READ);
+    assert!(!a_load_may_store(first), "a load handed out a way to store unnoticed");
+    assert_eq!(given(), [true; 3], "a load uses nothing");
+    access(first + per, ffi::MEM_WRITE);
+    assert_eq!(given(), [true, false, true]);
+    assert!(a_load_may_store(first + per));
+
+    // Shared by a fork and then this space's alone again: the store goes to
+    // the page as it stands, which is still a page given back.
+    let child = new();
+    // SAFETY: as `mem`'s.
+    write().copy_on_write_into(&mut unsafe { WriteGuard::new(child) }, first, 3 * per);
+    unsafe {
+        mem_destroy(child);
+        drop(Box::from_raw(child));
+    }
+    access(first, ffi::MEM_WRITE);
+    assert_eq!(given(), [false, false, true]);
+
+    // Less than a host page of it discarded: zeroed, which is a use of it.
+    if per > 1 {
+        assert_eq!(read().discard(first + 2 * per, 1), Ok(None));
+        assert_eq!(given(), [false; 3]);
+    }
+    // SAFETY: nothing holds its lock.
+    unsafe {
+        mem_destroy(mem);
+        drop(Box::from_raw(mem));
+    }
+}

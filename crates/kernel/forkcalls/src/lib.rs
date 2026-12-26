@@ -338,6 +338,7 @@ fn do_clone(
     // stored where the caller said, before the child runs -- so a caller that
     // reads it the moment clone returns finds it there. A descriptor that
     // cannot be made unwinds the child, as on Linux.
+    let mut installed = None;
     if flags & clone::PIDFD != 0 {
         let fd = pidfdcalls::pidfd_open_for_clone(pid, flags & clone::THREAD != 0);
         if fd < 0 {
@@ -355,6 +356,7 @@ fn do_clone(
         // the word between, and Linux's put_user would lose the store the
         // same way.
         let _ = usercopy::GuestMem.write(pidfd, &fd.to_le_bytes());
+        installed = Some(fd);
     }
 
     // Linux's `ptrace_init_task` and `ptrace_event_pid`: a tracee whose
@@ -362,7 +364,21 @@ fn do_clone(
     // before it runs, and stops at the event once the new task is running.
     let event = auto_attach(task.as_ptr(), flags);
 
-    task.start();
+    if let Err(task) = task.start() {
+        // The host has no thread for it. Every step above goes back: the
+        // descriptor here, what `copy_task` and `publish` did with `given`,
+        // and with the task its pid, its place in the tree, its tracer and its
+        // count among the group's host threads. Nobody waits on the `vfork`
+        // handoff; both its handles go. The numbers already stored where
+        // CLONE_PIDFD and CLONE_PARENT_SETTID asked stay there, as a failure
+        // that late leaves them on Linux.
+        if let Some(fd) = installed {
+            let _ = fs_fdobj::f_close(fd);
+        }
+        // SAFETY: as above.
+        unsafe { given.undo(&task) };
+        return EAGAIN;
+    }
 
     if let Some(event) = event {
         signaldeliver::receive::ptrace_fork_event_stop(event, pid);
