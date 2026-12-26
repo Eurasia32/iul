@@ -173,6 +173,11 @@ impl Owner {
         let given = |id: u32| (id != u32::MAX).then_some(id);
         Owner { uid: given(uid), gid: given(gid) }
     }
+
+    /// `chown(-1, -1)`, which changes when the file changed and may take its set-id bits.
+    pub fn is_nobody(self) -> bool {
+        self == Owner::default()
+    }
 }
 
 #[cfg(test)]

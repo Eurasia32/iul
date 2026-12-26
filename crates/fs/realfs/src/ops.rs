@@ -415,10 +415,18 @@ pub(crate) fn realfs_truncate(mount: &ffi::mount,
 /// in a database precisely because iOS gives an app no real ownership to set —
 /// so a passthrough mount cannot enforce it and reporting failure would break
 /// every archive extraction that restores ownership. Any other error is real.
-fn chown_result(res: Result<()>) -> c_int {
+///
+/// A host user may give a file of theirs to another group they are in and to no other
+/// user, and a call that asks for both is refused for both. The group is then changed
+/// without the user, as it was while they were two calls.
+fn host_chown(to: ffi::Owner, chown: impl Fn(Option<Uid>, Option<Gid>) -> Result<()>) -> c_int {
+    let (uid, gid) = (to.uid.map(Uid::from_raw), to.gid.map(Gid::from_raw));
+    let mut res = chown(uid, gid);
+    if res == Err(errno::EPERM) && uid.is_some() && gid.is_some() {
+        res = chown(None, gid);
+    }
     match res {
-        Ok(_) => 0,
-        Err(errno::EPERM) => 0,
+        Ok(()) | Err(errno::EPERM) => 0,
         Err(e) => e,
     }
 }
@@ -460,13 +468,7 @@ pub fn realfs_setattr(mount: &ffi::mount,
     // flag serves both directions.
     const NOFOLLOW: AtFlags = AtFlags::SYMLINK_NOFOLLOW;
     match attr {
-        ffi::Attr::Owner(to) => chown_result(rx(fs::chownat(
-            root,
-            at_path(path),
-            to.uid.map(Uid::from_raw),
-            to.gid.map(Gid::from_raw),
-            NOFOLLOW,
-        ))),
+        ffi::Attr::Owner(to) => host_chown(to, |uid, gid| rx(fs::chownat(root, at_path(path), uid, gid, NOFOLLOW))),
         ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| {
             rx(fs::chmodat(root, at_path(path), m, AtFlags::empty()))
         })),
@@ -483,9 +485,7 @@ pub fn realfs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         Err(e) => return e,
     };
     match attr {
-        ffi::Attr::Owner(to) => {
-            chown_result(rx(fs::fchown(host, to.uid.map(Uid::from_raw), to.gid.map(Gid::from_raw))))
-        }
+        ffi::Attr::Owner(to) => host_chown(to, |uid, gid| rx(fs::fchown(host, uid, gid))),
         ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m)))),
         ffi::Attr::Size(size) => status(
             u64::try_from(size)

@@ -69,47 +69,42 @@ pub fn setattr(
     }
 }
 
+/// `mode` without the set-id bits that a change to the file takes away, or `None` if there
+/// are none: Linux's `setattr_should_drop_suidgid`.
+///
+/// Set-user-ID goes, and set-group-ID with group execute. Without it that is the mark of
+/// mandatory locking, as the exec path has it too, and goes only for a caller who could not
+/// have set it: one outside the file's group.
+fn without_set_id(mode: u32, may_set_gid: bool) -> Option<u32> {
+    let mut kill = mode & S_ISUID;
+    if mode & S_IXGRP != 0 || !may_set_gid {
+        kill |= mode & S_ISGID;
+    }
+    (kill != 0).then_some(mode & !kill)
+}
+
 /// The mode a node must be reduced to after its ownership changes, or `None`
-/// if nothing has to change.
+/// if nothing has to change: `chown_common`, of anything but a directory.
 ///
-/// Linux's `chown_common` asks for the set-id bits to be killed on any
-/// non-directory, and `should_remove_suid` spells out the asymmetry:
-///
-/// > suid always must be killed. sgid without any exec bits is just a mandatory
-/// > locking mark; leave it alone. If some exec bits are set, it's a real sgid,
-/// > kill it.
-///
-/// The same `S_IXGRP` distinction the exec path needs, for the same reason: a
-/// setgid bit without it is not a setgid binary.
-pub fn mode_after_chown(mode: u32) -> Option<u32> {
+/// `in_group` is of the group the file had. Until 2026-12-26 it was not asked, and the
+/// owner of an `02644` file of a group they are not in kept the bit through a `chown`.
+pub fn mode_after_chown(mode: u32, fsetid: bool, in_group: bool) -> Option<u32> {
     if mode & S_IFMT == S_IFDIR {
         return None;
     }
-    let mut out = mode;
-    out &= !S_ISUID;
-    if mode & S_IXGRP != 0 {
-        out &= !S_ISGID;
-    }
-    if out == mode { None } else { Some(out) }
+    without_set_id(mode, fsetid || in_group)
 }
+
 /// The mode a regular file must be reduced to before a write or a
-/// truncation by this caller, or `None` if nothing has to change: Linux's
-/// `setattr_should_drop_suidgid`, which `file_remove_privs` asks.
-///
-/// Set-user-ID goes, and set-group-ID with group execute; set-group-ID
-/// without it goes only for a caller outside the file's group. `CAP_FSETID`
-/// keeps all of them. Measured by `killpriv_probe`: root without
+/// truncation by this caller, or `None` if nothing has to change:
+/// `file_remove_privs`. `CAP_FSETID` keeps all of them. Measured by `killpriv_probe`: root without
 /// `CAP_FSETID` writing a `2747` file of its own group leaves it alone, the
 /// owner outside group 2000 writing the same file gets `0747`.
 pub fn mode_after_write(mode: u32, fsetid: bool, in_group: bool) -> Option<u32> {
     if mode & S_IFMT != S_IFREG || fsetid {
         return None;
     }
-    let mut kill = mode & S_ISUID;
-    if mode & S_ISGID != 0 && (mode & S_IXGRP != 0 || !in_group) {
-        kill |= S_ISGID;
-    }
-    (kill != 0).then_some(mode & !kill)
+    without_set_id(mode, in_group)
 }
 
 /* `creds_mode_after_chown` was here: `mode_after_chown` with its `Option`
@@ -202,6 +197,7 @@ mod setattr_tests {
 
     #[test]
     fn chown_kills_the_set_id_bits() {
+        let mode_after_chown = |mode| super::mode_after_chown(mode, false, true);
         // suid always.
         assert_eq!(mode_after_chown(0o4755), Some(0o0755));
         // sgid only when a group-execute bit says it is a real setgid binary.
@@ -214,5 +210,10 @@ mod setattr_tests {
         // Directories keep theirs: S_ISGID on a directory is inheritance, not
         // privilege, and killing it would change how files inside are created.
         assert_eq!(mode_after_chown(S_IFDIR | 0o2775), None);
+        // Measured on Linux 7.4: the mark goes for the owner of a file whose group they are
+        // not in.
+        assert_eq!(super::mode_after_chown(0o2644, false, false), Some(0o0644));
+        assert_eq!(super::mode_after_chown(0o2644, true, false), None);
+        assert_eq!(super::mode_after_chown(0o6755, true, true), Some(0o0755), "no capability keeps these");
     }
 }

@@ -91,6 +91,13 @@ pub fn mode_after_write(stat: &ffi::statbuf) -> Option<u32> {
     with_current_creds(|c| c.mode_after_write(stat.gid, stat.mode)).flatten()
 }
 
+/// The mode a change of owner by this caller leaves `stat` with, or `None` if it has no
+/// set-id bit to lose: `kernel_creds::mode_after_chown`.
+pub fn mode_after_chown(stat: &ffi::statbuf) -> Option<u32> {
+    with_current_creds(|c| c.mode_after_chown(stat.gid, stat.mode))
+        .unwrap_or_else(|| kernel_creds::mode_after_chown(stat.mode, true, true))
+}
+
 /// May this caller make this change to this node?
 ///
 /// There was no check of any kind, which with set-id exec working was a local
@@ -110,7 +117,7 @@ pub fn setattr_check(stat: &ffi::statbuf, attr: ffi::Attr) -> Result<ffi::Attr, 
         // makes one change of it all, so `chown(-1, -1)` of somebody else's set-user-ID
         // program is EPERM, where of any other file it is allowed.
         ffi::Attr::Owner(to) => {
-            let kills = stat.mode & ffi::S_IFMT != ffi::S_IFDIR && kernel_creds::mode_after_chown(stat.mode).is_some();
+            let kills = mode_after_chown(stat).is_some();
             [to.uid.map(Change::Uid), to.gid.map(Change::Gid), kills.then_some(Change::Mode)]
         }
         ffi::Attr::Mode(_) => [Some(Change::Mode), None, None],
