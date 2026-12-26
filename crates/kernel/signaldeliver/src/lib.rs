@@ -334,14 +334,17 @@ fn blockable(sig: c_int) -> bool {
 /// Atomically resets `SIG_IGN` or a blocked mask back to unblocked `SIG_DFL`
 /// and queues `info` under one `sighand` lock acquisition, and clears init's
 /// `unkillable` flag when no user handler is installed.
-pub fn force_deliver_signal(sig: c_int, info: SigInfo) {
+///
+/// Whether there is none, so that the signal is the end of the process unless a tracer
+/// takes it.
+pub fn force_deliver_signal(sig: c_int, info: SigInfo) -> bool {
     if current().is_null() {
-        return;
+        return false;
     }
     let Some((arrival, unhandled)) = taskview::with_current_queue(|queue| {
         queue.force_deliver(sig, info, blockable(sig))
     }) else {
-        return;
+        return false;
     };
     if unhandled && matches!(sig, 4 | 5 | 7 | 8 | 11 | 31) {
         taskview::with_current_group(|g| g.set_unkillable(false));
@@ -350,6 +353,7 @@ pub fn force_deliver_signal(sig: c_int, info: SigInfo) {
         signalfdcalls::signalfd_notify(sig);
     }
     Target::Me.poke();
+    unhandled
 }
 
 /// The emulator's own faults and the exit path: a `SIGSEGV` for an address the
