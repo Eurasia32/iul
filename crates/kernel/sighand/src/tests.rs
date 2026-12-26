@@ -137,6 +137,31 @@ fn the_reported_masks_are_bit_n_minus_one() {
 }
 
 /// Signals above 32 were not looked at at all.
+/// A fault's signal gets through whatever the process has said of it, and the answer says
+/// whether anything of the process's will see it.
+#[test]
+fn a_forced_signal_says_whether_it_is_handled() {
+    const SIGILL: c_int = 4;
+    for (what, disposition, blocked, unhandled) in [
+        ("default", handler(SIG_DFL), false, true),
+        ("ignored", handler(SIG_IGN), false, true),
+        ("handled", handler(0x1000), false, false),
+        ("handled and blocked", handler(0x1000), true, true),
+    ] {
+        let sh = SigHand::new();
+        let mut signals = Signals::default();
+        let queue = qu(&sh, &raw mut signals);
+        {
+            let mut guard = queue.lock();
+            guard.table_mut().set(SIGILL, disposition);
+            guard.queue_mut().set_blocked(if blocked { kernel_sigqueue::mask_of(SIGILL) } else { 0 });
+        }
+        let (arrival, said) = queue.force_deliver(SIGILL, Default::default(), true);
+        assert!(arrival.queued, "{what}");
+        assert_eq!(said, unhandled, "{what}");
+    }
+}
+
 #[test]
 fn a_realtime_signal_is_reported() {
     let sh = SigHand::new();
@@ -483,29 +508,4 @@ fn init_discards_what_it_has_not_caught() {
         guard.queue_mut().set_blocked(kernel_sigqueue::mask_of(15));
     }
     assert!(qu(&sh, &raw mut q).send_shared(15, info_for(15), true, init));
-}
-
-/// A fault's signal gets through whatever the process has said of it, and the answer says
-/// whether anything of the process's will see it.
-#[test]
-fn a_forced_signal_says_whether_it_is_handled() {
-    const SIGILL: c_int = 4;
-    for (what, disposition, blocked, unhandled) in [
-        ("default", handler(SIG_DFL), false, true),
-        ("ignored", handler(SIG_IGN), false, true),
-        ("handled", handler(0x1000), false, false),
-        ("handled and blocked", handler(0x1000), true, true),
-    ] {
-        let sh = SigHand::new();
-        let mut signals = Signals::default();
-        let queue = qu(&sh, &raw mut signals);
-        {
-            let mut guard = queue.lock();
-            guard.table_mut().set(SIGILL, disposition);
-            guard.queue_mut().set_blocked(if blocked { kernel_sigqueue::mask_of(SIGILL) } else { 0 });
-        }
-        let (arrival, said) = queue.force_deliver(SIGILL, Default::default(), true);
-        assert!(arrival.queued, "{what}");
-        assert_eq!(said, unhandled, "{what}");
-    }
 }
