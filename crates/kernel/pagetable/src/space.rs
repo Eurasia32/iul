@@ -115,11 +115,6 @@ impl<'a> Space<'a> {
         ffi::ending_after(self.reservations, page).first().copied().filter(|r| r.start <= page)
     }
 
-    /// Whether any reservation touches the range.
-    pub(crate) fn overlaps_reservation(self, start: u64, pages: u64) -> bool {
-        ffi::ending_after(self.reservations, start).first().is_some_and(|r| r.overlaps(start, pages))
-    }
-
     /// Is every page in the range unmapped and unreserved? Of a range that runs off the end
     /// of the address space, or wraps, the part before the end is asked about: neither can
     /// hold a mapping.

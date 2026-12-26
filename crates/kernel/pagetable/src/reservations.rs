@@ -7,7 +7,7 @@ use taskview::ffi;
 
 use crate::P_META;
 use crate::space::{Space, SpaceMut};
-use crate::tree::{self, LEAF_PAGES, below, index};
+use crate::tree::{self, LEAF_PAGES, below};
 
 // ---------------------------------------------------------------------------
 // Reservations
@@ -162,41 +162,53 @@ impl SpaceMut<'_> {
 /// The search reads the tree and the reservations and answers the new hint
 /// rather than storing it; [`SpaceMut::find_hole`] stores it.
 impl Space<'_> {
-    /// Scan **upward** above 4 GB, for an allocation too large to fit below.
+    /// The first room above 4 GB, for what is too large to fit below, or is not to be there.
     ///
-    /// A subtree with no page-table nodes can still be covered by a lazy
-    /// reservation — JSC's 512 GB gigacage, V8's heap cage — which creates no
-    /// nodes. So a reserved subtree counts as occupied: without that this
-    /// hands back a hole that the reservation check then rejects, and the
-    /// `mmap` answers `ENOMEM` with plenty of free address space above the
-    /// reservation.
+    /// Above 512 GB first, which leaves alone the addresses that Go's arenas ask for. At a
+    /// multiple of its own size, up to a gigabyte, so that a program that wants a cage
+    /// aligned gives less of it back.
+    ///
+    /// It took a whole 512 GB for each until 2026-12-26, and one that had ever been used was
+    /// not used again, as the tree keeps its nodes: after 511 the answer was `ENOMEM`.
     fn find_hole_high(&self, size: u64) -> u64 {
-        let max = ffi::USER_ADDR_MAX_PAGE;
-        let l0_size = 1u64 << below(0);
-        let mut page = 0x100000u64; // 4 GB
-        let mut hole_start = page;
-        let mut hole_size = 0u64;
-
-        while page < max {
-            let base = page & !(l0_size - 1);
-            let end = (base + l0_size).min(max);
-            let mapped = self
-                .root
-                .is_some_and(|l0| l0.children[index(page, 0)].is_some());
-            if mapped || self.overlaps_reservation(base, l0_size) {
-                hole_size = 0;
-            } else {
-                if hole_size == 0 {
-                    hole_start = base.max(page);
-                }
-                hole_size = end - hole_start;
-                if hole_size >= size {
-                    return hole_start;
+        const GIGABYTE: u64 = 0x40000;
+        let align = size.next_power_of_two().min(GIGABYTE);
+        let first_fit = |from: u64, to: u64| {
+            let mut at = from;
+            loop {
+                at = at.next_multiple_of(align);
+                let end = at.checked_add(size).filter(|&end| end <= to)?;
+                match self.last_taken(at, end) {
+                    None => return Some(at),
+                    Some(last) => at = self.first_free(last + 1),
                 }
             }
-            page = end;
+        };
+        let (low, max) = (4 * GIGABYTE, ffi::USER_ADDR_MAX_PAGE);
+        first_fit(1 << below(0), max).or_else(|| first_fit(low, max)).unwrap_or(ffi::BAD_PAGE)
+    }
+
+    /// The last page of `[from, to)` that is mapped or reserved; of a reservation the end,
+    /// which may be further on.
+    fn last_taken(&self, from: u64, to: u64) -> Option<u64> {
+        tree::last_mapped(self.root, from, to).max(self.last_reservation(from, to).map(|r| r.end() - 1))
+    }
+
+    /// The first page from `page` on that is neither mapped nor reserved.
+    fn first_free(&self, mut page: u64) -> u64 {
+        loop {
+            page = tree::first_free(self.root, page);
+            match self.find_reservation(page) {
+                Some(r) => page = r.end(),
+                None => return page,
+            }
         }
-        ffi::BAD_PAGE
+    }
+
+    /// The last reservation that has a part in `[from, to)`.
+    fn last_reservation(&self, from: u64, to: u64) -> Option<ffi::Reservation> {
+        let before = self.reservations.partition_point(|r| r.start < to);
+        self.reservations[..before].last().copied().filter(|r| r.end() > from)
     }
 
     /// Somewhere to put `size` pages, and the new `mmap_hint` when the low
@@ -213,7 +225,7 @@ impl Space<'_> {
         let bad = ffi::BAD_PAGE;
         if prefer_high {
             let result = self.find_hole_high(size);
-            if result != bad && !self.overlaps_reservation(result, size) {
+            if result != bad {
                 return (result, None);
             }
             // Fall through to the low search as a last resort.
@@ -229,7 +241,9 @@ impl Space<'_> {
 
         // Twice: once from the hint, and once from the top if the hint was
         // below it. A candidate that overlaps a reservation is retried below
-        // that reservation, up to ten times.
+        // that reservation, which is lower each time. Ten times until 2026-12-26: a
+        // reservation in more pieces than that, after a dozen `mprotect`s, sent every
+        // `mmap` above 4 GB.
         for round in 0..2 {
             if round == 1 {
                 if start >= hole_start {
@@ -237,12 +251,9 @@ impl Space<'_> {
                 }
                 start = hole_start;
             }
-            for _ in 0..10 {
-                let Some(result) = tree::find_hole_below(self.root, start, size, hole_end) else {
-                    break;
-                };
+            while let Some(result) = tree::find_hole_below(self.root, start, size, hole_end) {
                 // Skip below the reservation that got in the way, or take it.
-                match self.reservations.iter().find(|r| r.overlaps(result, size)) {
+                match self.last_reservation(result, result + size) {
                     None => return (result, Some(result.saturating_sub(1))),
                     Some(r) => start = r.start.saturating_sub(1),
                 }
@@ -250,12 +261,6 @@ impl Space<'_> {
         }
 
         // The low 4 GB is exhausted; try above it.
-        if !prefer_high {
-            let result = self.find_hole_high(size);
-            if result != bad && !self.overlaps_reservation(result, size) {
-                return (result, None);
-            }
-        }
-        (bad, None)
+        (if prefer_high { bad } else { self.find_hole_high(size) }, None)
     }
 }

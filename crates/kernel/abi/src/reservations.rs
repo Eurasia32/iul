@@ -88,6 +88,9 @@ impl Reservations {
 
     /// Take `[start, start + pages)` out of what is reserved. Cannot fail.
     pub fn remove(&mut self, start: page_t, pages: pages_t) {
+        if pages == 0 {
+            return;
+        }
         let end = start + pages;
         let mut from = self.0.partition_point(|r| r.end() <= start);
         if let Some(r) = self.0.get_mut(from).filter(|r| r.start < start) {
@@ -157,7 +160,7 @@ mod tests {
         let (mut list, mut table) = (Reservations::default(), [None::<u32>; 24]);
         for _ in 0..20_000 {
             let start = below(24);
-            let pages = 1 + below(24 - start);
+            let pages = below(25 - start);
             let flags = below(3);
             let (at, n) = (u64::from(start), u64::from(pages));
             let range = start as usize..(start + pages) as usize;
@@ -172,7 +175,7 @@ mod tests {
                 }
                 _ => {
                     list.remove(at, n);
-                    list.add([one(at, n, flags)].into_iter()).unwrap();
+                    list.add([one(at, n, flags)].into_iter().filter(|r| r.pages != 0)).unwrap();
                     table[range].fill(Some(flags));
                 }
             }

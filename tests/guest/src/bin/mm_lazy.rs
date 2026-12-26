@@ -311,6 +311,51 @@ fn untouched(h: &mut Harness) {
     }
 }
 
+/// Room is found beside a reservation that `mprotect` has cut into pieces, however often.
+fn room(h: &mut Harness) {
+    h.group("room-beside-a-reservation-in-pieces");
+    let at = map(0, 512 * MB, RW, LAZY);
+    for i in 0..64 {
+        check!(h, protect(at + 2 * i * MB, MB, libc::PROT_READ) == 0, "mprotect of piece {i}");
+    }
+    let mut refused = 0;
+    for _ in 0..1000 {
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), PAGE, RW, ANON, -1, 0) };
+        if p == libc::MAP_FAILED {
+            refused += 1;
+        } else {
+            unmap(p as usize, PAGE);
+        }
+    }
+    check!(h, refused == 0, "{refused} of 1000 one-page mappings were refused: {}", sys::errno());
+    unmap(at, 512 * MB);
+
+    // And for something large, one after another.
+    let mut refused = 0;
+    for _ in 0..1000 {
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), 128 * MB, libc::PROT_NONE, ANON, -1, 0) };
+        if p == libc::MAP_FAILED {
+            refused += 1;
+        } else {
+            protect(p as usize, PAGE, RW);
+            store(p as usize, 1);
+            unmap(p as usize, 128 * MB);
+        }
+    }
+    check!(h, refused == 0, "{refused} of 1000 mappings of 128 MB were refused: {}", sys::errno());
+
+    // A move of what is not there leaves the destination as it was.
+    let (gone, to) = (free_range(MB), map(0, MB, RW, ANON));
+    store(to, 0x5a);
+    let r = unsafe { libc::mremap(gone as *mut libc::c_void, MB, MB, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, to) };
+    check!(h, r == libc::MAP_FAILED && sys::errno() == libc::EFAULT, "mremap of nothing: {r:?} {}", sys::errno());
+    let sig = ends(|| {
+        load(to);
+    });
+    check!(h, sig == 0 && load(to) == 0x5a, "where it would have gone: signal {sig}");
+    unmap(to, MB);
+}
+
 /// A stack grows into what is free below it, and not into another mapping.
 fn below_the_stack(h: &mut Harness) {
     h.group("a-reservation-below-the-stack");
@@ -402,6 +447,7 @@ fn main() {
     untouched(&mut h);
     holes(&mut h);
     below_the_stack(&mut h);
+    room(&mut h);
     execute_only(&mut h);
     vdso(&mut h);
     std::process::exit(h.finish());

@@ -130,7 +130,13 @@ fn walk(held: &pagetable::memlock::ReadGuard<'_>) -> Vec<Raw> {
             // The bits Linux keeps on the vma: a change in any of them is a
             // vma boundary there, so a line boundary here. Not P_GUARD, which
             // Linux keeps in the page tables and does not split a vma for.
-            const VMA: u32 = ffi::P_RWX | ffi::P_SEALED | ffi::P_LOCKED | ffi::P_DONTFORK | ffi::P_WIPEONFORK;
+            const VMA: u32 = ffi::P_RWX
+                | ffi::P_SHARED
+                | ffi::P_GROWSDOWN
+                | ffi::P_SEALED
+                | ffi::P_LOCKED
+                | ffi::P_DONTFORK
+                | ffi::P_WIPEONFORK;
             // The region continues if the data is the same, or both are
             // anonymous.
             let same = match (data, first) {
@@ -381,10 +387,23 @@ mod tests {
             m.map_lazy(0x10_0000, 0x1_0000, RW).unwrap();
             m.map_nothing(0x10_1000, 0x40, RW).unwrap();
             m.set_flags(0x10_8000, 0x8000, ffi::P_NOACCESS as i32).unwrap();
+            // Mappings of their own, though what is next to them is as readable.
+            m.map_lazy(0x20_0000, 0x1000, RW).unwrap();
+            m.map_nothing(0x20_0800, 0x10, RW | ffi::P_SHARED).unwrap();
+            m.map_nothing(0x20_1000, 0x10, RW | ffi::P_GROWSDOWN).unwrap();
         });
         assert_eq!(
             found,
-            [(0x1000, 0x1040, None), (0x1100, 0x1140, None), (0x10_0000, 0x10_8000, None), (0x10_8000, 0x11_0000, None)]
+            [
+                (0x1000, 0x1040, None),
+                (0x1100, 0x1140, None),
+                (0x10_0000, 0x10_8000, None),
+                (0x10_8000, 0x11_0000, None),
+                (0x20_0000, 0x20_0800, None),
+                (0x20_0800, 0x20_0810, None),
+                (0x20_0810, 0x20_1000, None),
+                (0x20_1000, 0x20_1010, None)
+            ]
         );
     }
 }
