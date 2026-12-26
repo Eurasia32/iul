@@ -36,27 +36,23 @@
 //! `DCZID_EL0`'s block size drives `memset`. `tests/guest/src/bin/sysreg_probe.rs`
 //! compares every one of them against a real CPU.
 
+use crate::ffi::cpu_state;
 use crate::gadgets::*;
-use crate::{BLOCK_ENDS, DECODED, Gen};
+use crate::{BLOCK_ENDS, DECODED, Gadget, Gen, slot};
 use std::ffi::c_int;
+use std::mem::offset_of;
 
-/// The registers `gadget_mrs_sysreg` in `math.S` reads when the instruction
-/// runs, as its code stream spells them. A contract with its branch chain, so
-/// written here rather than derived.
-mod id {
-    pub const FPCR: u64 = 0;
-    pub const FPSR: u64 = 1;
-    pub const CNTVCT_EL0: u64 = 2;
-    pub const CNTFRQ_EL0: u64 = 3;
-}
+/// `TPIDR_EL0`.
+const TLS: u64 = offset_of!(cpu_state, tls_ptr) as u64;
 
 /// What a readable `MRS` reads.
-#[derive(Debug, PartialEq)]
 enum Read {
     /// A value fixed for the life of the process, emitted into the block.
     Const(u64),
-    /// One of [`id`], read when the instruction runs.
-    Live(u64),
+    /// A word of the CPU's state, a place like a register's.
+    Word(u64),
+    /// Read when the instruction runs, by this gadget.
+    Live(Gadget),
 }
 
 /// Cache Type Register.
@@ -116,12 +112,13 @@ fn feature_register(insn: u32) -> Option<u64> {
 /// answer — which is an illegal instruction, and is what a guest gets for
 /// asking about a feature that is not modelled.
 fn readable(insn: u32) -> Option<Read> {
-    use Read::{Const, Live};
+    use Read::{Const, Live, Word};
     Some(match sysreg_fields(insn) {
         (3, 3, 0, 0, 1) => Const(CTR_EL0),
         (3, 3, 0, 0, 7) => Const(DCZID_EL0),
-        (3, 3, 4, 4, 0) => Live(id::FPCR),
-        (3, 3, 4, 4, 1) => Live(id::FPSR),
+        (3, 3, 4, 2, 0) => Word(offset_of!(cpu_state, nzcv) as u64),
+        (3, 3, 4, 4, 0) => Word(offset_of!(cpu_state, fpcr) as u64),
+        (3, 3, 4, 4, 1) => Live(gadget_mrs_fpsr),
         // RNDR and RNDRRS are not here: FEAT_RNG is not advertised
         // (ID_AA64ISAR0's RNDR field is 0, no HWCAP2_RNG), and on a CPU
         // without it a read is an illegal instruction -- which is what a real
@@ -129,8 +126,8 @@ fn readable(insn: u32) -> Option<Read> {
         // "no random number" until 2026-10-18.
         // ID_AA64ZFR0_EL1: no SVE.
         (3, 0, 0, 4, 4) => Const(0),
-        (3, 3, 14, 0, 2) => Live(id::CNTVCT_EL0),
-        (3, 3, 14, 0, 0) => Live(id::CNTFRQ_EL0),
+        (3, 3, 14, 0, 2) => Live(gadget_mrs_cntvct),
+        (3, 3, 14, 0, 0) => Live(gadget_mrs_cntfrq),
         // The three Linux traps and emulates for EL0. They had no arm at all
         // until 2026-09-02, so a guest reading one died — and a library
         // identifying the core to pick a `memcpy` variant does read them.
@@ -246,44 +243,49 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
         return DECODED;
     }
 
-    let rt = (insn & 0x1f) as u64;
+    let rt = insn & 0x1f;
 
-    // The registers with a gadget of their own, because each is a field of
-    // `struct cpu_state` rather than a value to look up.
-    let direct: &[(u32, Gadget)] = &[
-        (0xd53b_4200, gadget_mrs_nzcv),
-        (0xd51b_4200, gadget_msr_nzcv),
-        (0xd51b_4400, gadget_msr_fpcr),
-        (0xd51b_4420, gadget_msr_fpsr),
+    let written: Option<Gadget> = match insn & 0xffff_ffe0 {
+        0xd51b_4200 => Some(gadget_msr_nzcv),
+        0xd51b_4400 => Some(gadget_msr_fpcr),
+        0xd51b_4420 => Some(gadget_msr_fpsr),
         // `MSR DAIF` masks interrupts, which there are none of here. The Go
         // runtime writes it for async preemption control, so it has to decode.
-        (0xd51b_4220, gadget_msr_daif),
-        (0xd51b_d040, gadget_msr_tpidr),
-        (0xd53b_d040, gadget_mrs_tpidr),
-    ];
-    for &(pattern, gadget) in direct {
-        if insn & 0xffff_ffe0 == pattern {
-            g.gadget(gadget);
-            g.emit(rt);
+        0xd51b_4220 => return DECODED,
+        // `TPIDR_EL0` is a field like a register is.
+        0xd51b_d040 => {
+            g.op(gadget_move_64, slot::source(rt), 0, TLS, 0);
             return DECODED;
         }
+        0xd53b_d040 => {
+            g.op(gadget_move_64, TLS, 0, slot::dest(rt), 0);
+            return DECODED;
+        }
+        _ => None,
+    };
+    if let Some(gadget) = written {
+        g.gadget(gadget);
+        g.emit(slot::source(rt));
+        return DECODED;
     }
 
-    // Everything else readable goes through one gadget with a register id.
     if insn & 0xfff0_0000 == 0xd530_0000 {
         if let Some(value) = feature_register(insn) {
-            g.constant(rt as u32, value);
+            g.constant(rt, value);
             return DECODED;
         }
         match readable(insn) {
             Some(Read::Const(value)) => {
-                g.constant(rt as u32, value);
+                g.constant(rt, value);
                 return DECODED;
             }
-            Some(Read::Live(which)) => {
-                g.gadget(gadget_mrs_sysreg);
-                g.emit(rt);
-                g.emit(which);
+            Some(Read::Word(place)) => {
+                g.op(gadget_move_32, place, 0, slot::dest(rt), 0);
+                return DECODED;
+            }
+            Some(Read::Live(gadget)) => {
+                g.gadget(gadget);
+                g.emit(slot::dest(rt));
                 return DECODED;
             }
             None => {}
@@ -291,7 +293,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
         // And the rest of the ID block reads as zero rather than trapping; see
         // `reads_as_zero`.
         if reads_as_zero(insn) {
-            g.constant(rt as u32, 0);
+            g.constant(rt, 0);
             return DECODED;
         }
     }
@@ -299,8 +301,6 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
     g.interrupt(crate::int::UNDEFINED);
     BLOCK_ENDS
 }
-
-use crate::Gadget;
 
 #[cfg(test)]
 mod tests {
@@ -312,11 +312,11 @@ mod tests {
     #[test]
     fn the_registers_linux_emulates_for_el0_are_answered() {
         // MRS Xt, MIDR_EL1 is 0xd5380000 | Rt.
-        assert_eq!(readable(0xd538_0000), Some(Read::Const(MIDR_EL1)));
+        assert!(matches!(readable(0xd538_0000), Some(Read::Const(MIDR_EL1))));
         // MPIDR_EL1: op2 = 5.
-        assert_eq!(readable(0xd538_00a0), Some(Read::Const(MPIDR_EL1)));
+        assert!(matches!(readable(0xd538_00a0), Some(Read::Const(MPIDR_EL1))));
         // TPIDRRO_EL0: op0=3, op1=3, CRn=13, CRm=0, op2=3.
-        assert_eq!(readable(0xd53b_d060), Some(Read::Const(0)));
+        assert!(matches!(readable(0xd53b_d060), Some(Read::Const(0))));
     }
 
     /// `TPIDR_EL0` and `TPIDRRO_EL0` are one `op2` apart, and one is writable
@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(sysreg_fields(0xd53b_d060), (3, 3, 13, 0, 3), "TPIDRRO_EL0");
         // The writable one is not in `readable`: it has its own gadget pair,
         // and the read-only one has no MSR arm at all.
-        assert_eq!(readable(0xd53b_d040), None);
+        assert!(readable(0xd53b_d040).is_none());
     }
 
     /// A register nothing models is an illegal instruction, not a zero. A
@@ -337,20 +337,9 @@ mod tests {
     #[test]
     fn an_unmodelled_register_is_refused() {
         // ID_AA64MMFR0_EL1: op0=3, op1=0, CRn=0, CRm=7, op2=0.
-        assert_eq!(readable(0xd538_0700), None);
+        assert!(readable(0xd538_0700).is_none());
         // An op1 no EL0-readable register uses.
-        assert_eq!(readable(0xd534_0000), None);
-    }
-
-    /// Every id is distinct, because they index a branch chain in the gadget
-    /// and two names on one number would be one register answering for both.
-    #[test]
-    fn the_register_ids_are_distinct() {
-        let all = [id::FPCR, id::FPSR, id::CNTVCT_EL0, id::CNTFRQ_EL0];
-        let mut seen: Vec<u64> = all.to_vec();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), all.len());
+        assert!(readable(0xd534_0000).is_none());
     }
 
     /// The barrier space has six allocated `op2` values and three were

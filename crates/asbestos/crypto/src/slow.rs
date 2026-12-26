@@ -13,7 +13,7 @@
 //! The operand layouts are the decoder's, unchanged: `rd | rn << 8 | rm << 16`,
 //! with a fourth field at bit 24 where an instruction has one.
 
-use crate::{crc32, pmull, sha3, sha512, sm};
+use crate::{crc32, sha3, sha512, sm};
 use emu_abi::{SLOW_OK, arm64_vreg, cpu_state, tlb};
 use std::ffi::c_int;
 
@@ -120,23 +120,6 @@ slow! {
         f[d] = from_words(sm::sm4e(words(&f[d]), words(&f[n])));
     }
 
-    /// `PMULL{2}`: operand `rd | rn << 8 | rm << 16 | q << 24 | size << 26`.
-    /// `size` 0 is eight byte products and 3 is one 64-bit product; 1 and 2,
-    /// which no encoding produces, do nothing, as they did in C.
-    fn slow_pmull(f, arg) {
-        let (d, n, m) = (field(arg, 0), field(arg, 8), field(arg, 16));
-        let high = (arg >> 24) & 1 != 0;
-        match (arg >> 26) & 3 {
-            0 => f[d] = arm64_vreg::from_bytes(pmull::mul8x8(f[n].bytes(), f[m].bytes(), high)),
-            3 => {
-                let i = usize::from(high);
-                let p = pmull::mul64(f[n].d[i], f[m].d[i]);
-                f[d].d = [p as u64, (p >> 64) as u64];
-            }
-            _ => {}
-        }
-    }
-
     /// `TBL`: an index past the end of the table gives zero.
     fn slow_tbl(f, arg) {
         f[field(arg, 0)] = arm64_vreg::from_bytes(table_lookup(f, arg, false));
@@ -187,7 +170,7 @@ fn table_lookup(f: &File, arg: u64, keep: bool) -> [u8; 16] {
     let len = (arg >> 24) as usize & 3;
     let q = (arg >> 28) & 1 != 0;
     let table: [[u8; 16]; 4] = std::array::from_fn(|k| f[(n + k) % 32].bytes());
-    // SAFETY: `neon` is on for every target, as `pmull` checks at compile time.
+    // SAFETY: `neon` is on for every target, as the build's `-march` floor has it.
     let mut out = unsafe { lookup(table, len, f[m].bytes(), f[d].bytes(), keep) };
     if !q {
         out[8..].fill(0);

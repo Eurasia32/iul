@@ -17,6 +17,7 @@ resolver = "3"
 members = [
     "crates/iul",
     "crates/asbestos/jitstate",
+    "crates/asbestos/vector",
     "crates/kernel/offloadtest",
     "crates/kernel/offloadtestprebuilt",
     "crates/tools/cpuoffsets",
@@ -257,14 +258,14 @@ opt-level = 3
 [profile.release.package.emu-tlb]
 opt-level = 3
 
-# `asbestos-gen` is the obvious next candidate and is deliberately **not** here.
-# It is the instruction decoder -- five thousand lines of table-driven matching,
-# run once per guest instruction compiled -- so `opt-level = "z"` should cost it,
-# and the instrument is exec churn rather than `compute_bench`, which measures
-# already-compiled code. Tried on 2026-09-03 and the answer was noise: thirteen
-# interleaved runs of 1500 `execve`s a side, on a machine whose own numbers
-# drifted from 1831 ms to 3364 ms for the *same* binary during the run. Nothing
-# was added, because the rule above is that a measurement says to.
+# The instruction decoder, which runs once for every guest instruction compiled: about
+# a fifth of what starting a process costs. It was measured by exec churn on
+# 2026-09-03, and the answer was noise. Compiling the text of libpython on its own is
+# not: 65.0 ns an instruction at `z`, 54.6 at `s`, 49.8 at 2 and 50.0 at 3, the best of
+# twenty-one runs each on a Neoverse, and 63.8, 55, 50 and 50.1 for busybox's. It costs
+# 20 KB of a linked program.
+[profile.release.package.asbestos-gen]
+opt-level = 2
 
 # And the same two in **dev**, which is a different argument. The guest suite
 # runs `build/iul`, and `tools/build-all.sh` with no `--release` is a debug build:

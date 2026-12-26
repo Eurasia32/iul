@@ -1,4 +1,4 @@
-//! Generate `cpu-offsets.h` and assemble the six gadget files.
+//! Generate `cpu-offsets.h` and `vector.S`, and assemble the gadgets.
 //!
 //! The whole of what meson's `libish_emu` target did, in a build script, so
 //! that `cargo build` alone produces a working `iul`. Since 2026-09-11 it is
@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// The gadget set. Named for the **host** they run on, not the guest they
 /// implement: same-architecture dispatch is the point of this engine, and
 /// `gadgets-aarch64` is the only set that exists.
-const GADGETS: &[&str] = &["entry", "memory", "control", "integer", "math", "crypto", "features"];
+const GADGETS: &[&str] = &["entry", "memory", "control", "integer", "system", "features"];
 
 fn main() {
     // The host, checked here rather than left to fail as an unrecognised
@@ -66,6 +66,12 @@ fn main() {
         println!("cargo:rerun-if-changed={}", f.display());
         build.file(f);
     }
+    // The vector instructions that are a gadget each, by the macros of `vector.h`. In
+    // `OUT_DIR`, so its includes are found by the paths above.
+    let vector = out.join("vector.S");
+    std::fs::write(&vector, asbestos_vector::assembly()).expect("writing vector.S");
+    build.file(vector);
+    println!("cargo:rerun-if-changed={}", dir.join("vector.h").display());
     println!("cargo:rerun-if-changed={}", dir.join("gadgets.h").display());
     println!(
         "cargo:rerun-if-changed={}",

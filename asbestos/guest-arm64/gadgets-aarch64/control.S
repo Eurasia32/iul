@@ -5,7 +5,7 @@
  * place it can go. A slot holds the guest address with bit 63 set until the
  * block cache chains it, and the target block's code from then on.
  *
- * How the operands are packed, here and in math.S (crates/asbestos/gen's `ops`):
+ * How the operands are packed, here and in integer.S / vector.h (crates/asbestos/gen's `ops`):
  *
  *   bits  0-31  where the first source is, a byte offset from _cpu, so that
  *               `ldr x, [_cpu, w8, uxtw]` reads it
