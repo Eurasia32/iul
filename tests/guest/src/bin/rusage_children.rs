@@ -48,14 +48,26 @@ fn times_children() -> i64 {
     t.tms_cutime as i64 + t.tms_cstime as i64
 }
 
+fn process_cpu_ms() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+        (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+    } else {
+        0
+    }
+}
+
 /// A child that certainly uses CPU, reaped.
 fn burn_a_child(ms: u64) {
     // SAFETY: the child only computes and calls _exit, both async-signal-safe.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        let start = Instant::now();
+        let wall_start = Instant::now();
+        let cpu_start = process_cpu_ms();
         let mut x = 0u64;
-        while start.elapsed().as_millis() < ms as u128 {
+        while process_cpu_ms().saturating_sub(cpu_start) < ms
+            && wall_start.elapsed().as_millis() < (ms as u128).saturating_mul(10).max(5_000)
+        {
             for i in 0..10_000u64 {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(i);
             }
@@ -144,6 +156,30 @@ fn main() {
     check!(h, cu3 + cs3 >= cu2 + cs2 + one,
         "which is also added to RUSAGE_CHILDREN: {}us + {}us <= {}us",
         cu2 + cs2, one, cu3 + cs3);
+
+    h.group("grandchildren");
+    // A child that only waits for one of its own: `sh -c 'a; b'` under `time`.
+    // What it reaped is part of what it is reaped with, in wait4's rusage and
+    // in the accumulator both.
+    let ticks3 = times_children();
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        burn_a_child(300);
+        unsafe { libc::_exit(0) };
+    }
+    let mut r5: libc::rusage = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::wait4(pid, &mut status, 0, &mut r5) };
+    check!(h, got == pid, "wait4 reaped the child: {got}");
+    let used = micros(r5.ru_utime) + micros(r5.ru_stime);
+    // A third of what the grandchild ran for: a loaded machine gives it less
+    // than the wall clock, and the idle child on its own is a few hundred
+    // microseconds.
+    check!(h, used > 100_000, "wait4's rusage includes the grandchild's 300ms: {used}us");
+    let (cu4, cs4) = children();
+    check!(h, cu4 + cs4 >= cu3 + cs3 + used,
+        "and so does RUSAGE_CHILDREN: {}us + {used}us <= {}us", cu3 + cs3, cu4 + cs4);
+    let ticks4 = times_children();
+    check!(h, ticks4 - ticks3 >= 10, "and times()'s cutime: {ticks3} -> {ticks4}");
 
     std::process::exit(h.finish());
 }

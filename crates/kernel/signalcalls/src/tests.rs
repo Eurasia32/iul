@@ -7,7 +7,7 @@ use kernel_sigqueue::Signals;
 fn qu<'a>(sh: &'a SigHand, q: &'a mut Signals) -> Queue<'a> {
     // SAFETY: the test owns `q` for the call, and `sh` is the lock the test
     // uses for it.
-    unsafe { Queue::new(sh, q, Box::leak(Box::default())) }
+    unsafe { Queue::new(sh, q, Box::leak(Box::default()), Box::leak(Box::default())) }
 }
 
 /// One page of "guest" memory, as a [`usercopy::GuestIo`].
@@ -638,7 +638,7 @@ fn a_signal_that_arrives_during_the_wait_is_taken() {
             let ptr = ptr;
             std::thread::sleep(Duration::from_millis(30));
             {
-                let mut guard = unsafe { sh.lock_queue(ptr.0 as *mut Signals, Box::leak(Box::default())) };
+                let mut guard = unsafe { sh.lock_queue(ptr.0 as *mut Signals, Box::leak(Box::default()), Box::leak(Box::default())) };
                 guard.queue_mut().arrive(
                     10,
                     Default::default(),

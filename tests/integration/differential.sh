@@ -275,7 +275,7 @@ not_comparable() {
         # the sweep compared two empty results and called it agreement -- which
         # is true and says nothing, at the cost of running them.
         poll_bench|epoll_bench|compute_bench|syscall_bench|tty_bench|tlb_hit_bench) return 0 ;;
-        atomic_bench|crypto_bench|feature_bench|mprotect_bench|ordering_bench) return 0 ;;
+        atomic_bench|crypto_bench|feature_bench|gadget_bench|mprotect_bench|ordering_bench) return 0 ;;
         # Race hammers that report survival and counts, not checks.
         dir_read_race|proc_read_race|signalfd_close_race|sock_state_race) return 0 ;;
         # A fuzzer whose *output* is the comparison: diff the two sides' lines
