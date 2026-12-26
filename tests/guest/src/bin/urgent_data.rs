@@ -204,6 +204,20 @@ fn t_behind_input(h: &mut Harness) {
     }
 }
 
+fn wait_fionread(fd: i32, want: i32) {
+    let end = Instant::now() + Duration::from_millis(WAIT_MS as u64);
+    loop {
+        let mut n: i32 = 0;
+        if unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut n) } == 0 && n >= want {
+            return;
+        }
+        if Instant::now() >= end {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Nobody takes it: reading past where it was is the end of it.
 fn t_read_past(h: &mut Harness) {
     h.group("reading past it");
@@ -214,7 +228,7 @@ fn t_read_past(h: &mut Harness) {
         let got = w.wait(WAIT_MS);
         check!(h, got == PRI, "{ask:?}: {got:#x}");
         send(tx, b"cd", 0);
-        std::thread::sleep(Duration::from_millis(50));
+        wait_fionread(rx, 4);
         let input = recv(rx, 0);
         check!(h, input.as_deref() == Ok("ab"), "{ask:?}: a read stops at the mark: {input:?}");
         let fresh = Waiter::new(ask, rx, PRI);
@@ -258,7 +272,10 @@ fn t_peek(h: &mut Harness) {
     w.wait(WAIT_MS);
     let first = recv(rx, libc::MSG_OOB | libc::MSG_PEEK);
     send(tx, b"2", libc::MSG_OOB);
-    std::thread::sleep(Duration::from_millis(50));
+    let end = Instant::now() + Duration::from_millis(WAIT_MS as u64);
+    while recv(rx, libc::MSG_OOB | libc::MSG_PEEK).as_deref() != Ok("2") && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let second = recv(rx, libc::MSG_OOB);
     check!(h, first.as_deref() == Ok("1") && second.as_deref() == Ok("2"), "a new one replaces it: {first:?} {second:?}");
     close((tx, rx));
@@ -349,10 +366,10 @@ fn t_mark(h: &mut Harness) {
     check!(h, at_mark(rx) == (0, 1), "a look at the byte does not move it: {:?}", at_mark(rx));
     let byte = recv(rx, libc::MSG_OOB);
     check!(h, byte.as_deref() == Ok("!"), "the byte: {byte:?}");
-    println!("  taken, at the mark: {:?}", at_mark(rx));
+    check!(h, at_mark(rx) == (0, 1), "taken, at the mark: {:?}", at_mark(rx));
     send(tx, b"cd", 0);
-    std::thread::sleep(Duration::from_millis(50));
-    println!("  and with input past it: {:?}", at_mark(rx));
+    wait_fionread(rx, 2);
+    check!(h, at_mark(rx) == (0, 1), "and with input past it: {:?}", at_mark(rx));
     recv(rx, 0).ok();
     check!(h, at_mark(rx) == (0, 0), "past it: {:?}", at_mark(rx));
     close((tx, rx));

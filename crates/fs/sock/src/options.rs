@@ -131,7 +131,15 @@ pub fn sys_setsockopt(
     }
 
     host::setsockopt(sock.real()?, sockabi::level_to_real(level), opt.real, &value[..value_len as usize])
-        .map_err(rx_err)
+        .map_err(rx_err)?;
+    if level == guest::SOL_SOCKET
+        && option == guest::SO_OOBINLINE
+        && sock.is_tcp()
+        && value[..value_len as usize].iter().any(|&b| b != 0)
+    {
+        sock.state().urgent.on_oobinline();
+    }
+    Ok(())
 }
 
 /// `IP_PKTINFO` or `IPV6_RECVPKTINFO` on an IPv6 socket, which are answered

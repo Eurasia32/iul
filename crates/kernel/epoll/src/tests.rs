@@ -116,11 +116,7 @@ mod reverse_edge {
     impl Members for Closing {
         type Member = Closing;
 
-<<<<<<< HEAD
         fn poll(member: &Closing, _wanted: u32) -> c_int {
-=======
-        fn poll(member: &Closing) -> c_int {
->>>>>>> main
             member.elsewhere.lock().unwrap().take();
             READ as c_int
         }

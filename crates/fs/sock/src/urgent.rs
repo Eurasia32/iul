@@ -20,6 +20,8 @@ use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use rustix::io::Errno as HostErrno;
+
 use crate::host::{self, HostResult};
 
 #[derive(Default)]
@@ -61,26 +63,46 @@ impl Urgent {
         // Asked first, since the receive may be what ends it.
         let at_mark = host::at_mark(real).unwrap_or(false);
         let byte = host::recv_urgent(real)?;
-        state.at_mark |= at_mark;
-        self.used.store(true, Ordering::Relaxed);
+        state.at_mark = at_mark;
+        self.used.store(true, Ordering::Release);
         Ok(byte)
+    }
+
+    fn sync_used(&self, state: &State) {
+        let used = state.at_mark || !matches!(state.byte, Byte::Hosts);
+        self.used.store(used, Ordering::Release);
     }
 
     /// Whether there is a byte nobody has taken: Linux's `POLLPRI`.
     pub(crate) fn pending(&self, real: BorrowedFd<'_>) -> bool {
         let mut state = self.state();
         match state.byte {
-            Byte::Held(_) => true,
+            Byte::Held(_) => {
+                if host::oobinline(real) {
+                    state.byte = Byte::Hosts;
+                    self.sync_used(&state);
+                    host::has_mark(real)
+                } else {
+                    true
+                }
+            }
             Byte::Hosts => host::has_mark(real),
             Byte::Taken if !host::has_mark(real) => {
                 state.byte = Byte::Hosts;
+                self.sync_used(&state);
                 false
             }
             // The mark of the byte that was taken, or a new one's: only taking
-            // it tells.
+            // it tells. Under `SO_OOBINLINE`, the host never delivers out of
+            // band, so fall back to the host's mark.
             Byte::Taken => match self.out(&mut state, real) {
                 Ok(byte) => {
                     state.byte = Byte::Held(byte);
+                    true
+                }
+                Err(HostErrno::INVAL) if host::oobinline(real) => {
+                    state.byte = Byte::Hosts;
+                    self.sync_used(&state);
                     true
                 }
                 Err(_) => false,
@@ -92,29 +114,74 @@ impl Urgent {
     pub(crate) fn take(&self, real: BorrowedFd<'_>, peek: bool) -> HostResult<u8> {
         let mut state = self.state();
         // The host's first: a second urgent byte replaces one nobody took.
-        let byte = match (self.out(&mut state, real), &state.byte) {
-            (Ok(byte), _) | (Err(_), &Byte::Held(byte)) => byte,
-            (Err(e), _) => return Err(e),
+        let byte = match self.out(&mut state, real) {
+            Ok(byte) => byte,
+            Err(HostErrno::INVAL) => {
+                if host::oobinline(real) {
+                    state.byte = Byte::Hosts;
+                    self.sync_used(&state);
+                    return Err(HostErrno::INVAL);
+                }
+                match state.byte {
+                    Byte::Held(byte) => byte,
+                    _ => return Err(HostErrno::INVAL),
+                }
+            }
+            Err(e) => return Err(e),
         };
         state.byte = if peek { Byte::Held(byte) } else { Byte::Taken };
+        self.used.store(true, Ordering::Release);
         Ok(byte)
     }
 
     /// Input has been received. Past the mark there is no urgent byte any more.
     pub(crate) fn read_on(&self, real: BorrowedFd<'_>) {
-        if !self.used.load(Ordering::Relaxed) {
+        if !self.used.load(Ordering::Acquire) {
             return;
         }
         let mut state = self.state();
         state.at_mark = false;
-        if matches!(state.byte, Byte::Held(_)) && !host::has_mark(real) {
+        if !matches!(state.byte, Byte::Hosts) && !host::has_mark(real) {
             state.byte = Byte::Hosts;
         }
+        self.sync_used(&state);
+    }
+
+    /// `SO_OOBINLINE` was enabled: future urgent bytes stay in the ordinary
+    /// stream and cannot be probed out-of-band.
+    pub(crate) fn on_oobinline(&self) {
+        if !self.used.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state();
+        state.byte = Byte::Hosts;
+        self.sync_used(&state);
+    }
+
+    /// The receive side was shut down: discard any cached urgent byte and mark.
+    pub(crate) fn reset(&self) {
+        let mut state = self.state();
+        state.byte = Byte::Hosts;
+        state.at_mark = false;
+        self.used.store(false, Ordering::Release);
     }
 
     /// `SIOCATMARK`: whether the next byte of input is the one after the mark.
     pub(crate) fn at_mark(&self, real: BorrowedFd<'_>) -> HostResult<bool> {
-        Ok(self.state().at_mark || host::at_mark(real)?)
+        if host::at_mark(real)? {
+            return Ok(true);
+        }
+        if !self.used.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut state = self.state();
+        if state.at_mark && host::has_mark(real) {
+            // A newer mark arrived ahead of the read position, superseding the
+            // one whose byte was taken here.
+            state.at_mark = false;
+            self.sync_used(&state);
+        }
+        Ok(state.at_mark)
     }
 }
 
@@ -259,5 +326,33 @@ mod tests {
         p.tx.write_all(b"cd").unwrap();
         assert_eq!(p.read(8), b"cd");
         assert!(!p.at_mark());
+    }
+
+    #[test]
+    fn new_mark_ahead_clears_stale_at_mark() {
+        let mut p = Pair::new();
+        p.send(b"ab!");
+        assert_eq!(p.read(8), b"ab");
+        assert!(p.at_mark());
+        assert_eq!(p.take(), Ok(b'!'));
+        assert!(p.at_mark(), "still at taken mark before more input");
+        // Another urgent byte arrives behind new input; the old mark is gone.
+        p.send(b"xy?");
+        assert!(!p.at_mark(), "new mark is ahead, not here");
+        assert_eq!(p.take(), Ok(b'?'));
+        assert!(!p.at_mark(), "taking ahead does not inherit stale at_mark");
+    }
+
+    #[test]
+    fn oobinline_after_peek_and_take() {
+        let p = Pair::new();
+        p.send(b"ab!");
+        assert_eq!(p.urgent.take(p.rx.as_fd(), true), Ok(b'!'));
+        assert!(p.pending());
+        host::setsockopt_int(p.rx.as_fd(), libc::SOL_SOCKET, libc::SO_OOBINLINE, 1).unwrap();
+        // Even without calling `on_oobinline`, `take` must honor SO_OOBINLINE.
+        assert_eq!(p.take(), Err(Errno::INVAL));
+        p.urgent.reset();
+        assert!(!p.urgent.used.load(Ordering::Acquire));
     }
 }

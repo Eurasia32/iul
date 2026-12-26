@@ -406,6 +406,11 @@ pub(crate) fn at_mark(fd: BorrowedFd<'_>) -> HostResult<bool> {
     Ok(at != 0)
 }
 
+/// Whether `SO_OOBINLINE` is enabled on the socket.
+pub(crate) fn oobinline(fd: BorrowedFd<'_>) -> bool {
+    getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_OOBINLINE).is_ok_and(|v| v != 0)
+}
+
 /// The urgent byte, **taken**: a host `MSG_PEEK` is no gentler. Never waits.
 pub(crate) fn recv_urgent(fd: BorrowedFd<'_>) -> HostResult<u8> {
     let mut byte = [0u8; 1];
