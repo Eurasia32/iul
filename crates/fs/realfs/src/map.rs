@@ -8,7 +8,7 @@
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::raw::c_int;
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use pollnow::ready_now;
 use rustix::fs::OFlags;
 
 use crate::errno;
@@ -195,13 +195,6 @@ pub fn realfs_poll_events(fd: &ffi::fd) -> c_int {
     events as c_int
 }
 
-/// Ask the host once, without waiting: `(ready, revents)`.
-fn poll_now(host: BorrowedFd<'_>, events: libc::c_short) -> (bool, libc::c_short) {
-    let mut p = [PollFd::from_borrowed_fd(host, PollFlags::from_bits_retain(events as _))];
-    let ready = matches!(poll(&mut p, Some(&Timespec::default())), Ok(n) if n > 0);
-    (ready, p[0].revents().bits() as libc::c_short)
-}
-
 /// What the host said about a descriptor, corrected for what a guest expects.
 ///
 /// Answers -1 when the host reported `POLLNVAL`, which Darwin uses for almost
@@ -256,10 +249,7 @@ pub fn realfs_poll_fixup(fd: &ffi::fd, revents: c_int) -> c_int {
                 // The local socket is still writable after SHUT_WR, which
                 // distinguishes the half-close and matches Linux's RDHUP-only
                 // result. A full close loses POLLOUT and keeps HUP.
-                let writable = fd.host().map(|host| poll_now(host, libc::POLLOUT));
-                if let Some((true, got)) = writable
-                    && got & libc::POLLOUT != 0
-                {
+                if fd.host().is_some_and(|host| ready_now(host, libc::POLLOUT) & libc::POLLOUT != 0) {
                     return (revents as c_int & !(libc::POLLHUP as c_int)) | POLL_RDHUP;
                 }
             }
@@ -293,8 +283,8 @@ pub fn realfs_poll(fd: &ffi::fd) -> c_int {
     let Some(host) = fd.host() else {
         return 0;
     };
-    let (ready, revents) = poll_now(host, realfs_poll_events(fd) as libc::c_short);
-    if !ready {
+    let revents = ready_now(host, realfs_poll_events(fd) as libc::c_short);
+    if revents == 0 {
         return 0;
     }
 
@@ -309,8 +299,8 @@ pub fn realfs_poll(fd: &ffi::fd) -> c_int {
     // back invalid. Not atomic, which cannot be helped.
     let mut events = 0;
     for bit in [libc::POLLIN, libc::POLLOUT, libc::POLLPRI] {
-        let (ready, got) = poll_now(host, bit);
-        if ready && got & libc::POLLNVAL == 0 {
+        let got = ready_now(host, bit);
+        if got & libc::POLLNVAL == 0 {
             events |= got;
         }
     }
