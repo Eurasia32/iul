@@ -42,7 +42,7 @@ use std::sync::{Mutex, MutexGuard, RwLock};
 mod table;
 
 use table::trim_host_path;
-pub use table::{Mount, Table};
+pub use table::{Mount, PathInfo, Table};
 
 /// What the C called `MAX_PATH`. A path longer than this cannot be normalised,
 /// and truncation is refused rather than absorbed — a path cut short can match
@@ -245,6 +245,68 @@ pub fn bindmount_is_one_for(owner: usize, a: &CStr, b: &CStr) -> bool {
     }
 }
 
+/// Single-lock snapshot of mount-point, read-only, and host translation state
+/// for `path` on `owner`, avoiding TOCTOU races between point checks and host
+/// operations.
+pub fn bindmount_inspect_for(owner: usize, path: &CStr, limit: usize) -> PathInfo {
+    if table_is_empty() {
+        return PathInfo::default();
+    }
+    let Some(normalized) = bindpath::normalize_bytes(path.to_bytes(), MAX_PATH) else {
+        return PathInfo::default();
+    };
+    let mut info = with_table(|table| table.inspect_for(owner, &normalized));
+    if info.host_path.as_ref().is_some_and(|h| h.len() + 1 > limit) {
+        info.host_path = None;
+    }
+    info
+}
+
+/// Single-lock snapshot for a pair of paths on `owner` (`rename`), returning
+/// `(src_info, dst_info, same_mount)`.
+pub fn bindmount_inspect_pair_for(
+    owner: usize,
+    a: &CStr,
+    b: &CStr,
+    limit: usize,
+) -> (PathInfo, PathInfo, bool) {
+    if table_is_empty() {
+        return (PathInfo::default(), PathInfo::default(), true);
+    }
+    let na = bindpath::normalize_bytes(a.to_bytes(), MAX_PATH);
+    let nb = bindpath::normalize_bytes(b.to_bytes(), MAX_PATH);
+    let (mut ia, mut ib, same) = with_table(|table| match (&na, &nb) {
+        (Some(a), Some(b)) => (
+            table.inspect_for(owner, a),
+            table.inspect_for(owner, b),
+            table.is_one_mount_for(owner, a, b),
+        ),
+        (Some(a), None) => (
+            table.inspect_for(owner, a),
+            PathInfo::default(),
+            !table.is_under_any_for(owner, a),
+        ),
+        (None, Some(b)) => (
+            PathInfo::default(),
+            table.inspect_for(owner, b),
+            !table.is_under_any_for(owner, b),
+        ),
+        (None, None) => (PathInfo::default(), PathInfo::default(), true),
+    });
+    if ia.host_path.as_ref().is_some_and(|h| h.len() + 1 > limit) {
+        ia.host_path = None;
+    }
+    if ib.host_path.as_ref().is_some_and(|h| h.len() + 1 > limit) {
+        ib.host_path = None;
+    }
+    (ia, ib, same)
+}
+
+/// Whether a custom embedder translate hook is currently installed.
+pub fn bindmount_has_translate_hook() -> bool {
+    TRANSLATE_HOOK_INSTALLED.load(Ordering::Acquire)
+}
+
 fn normalized_query_bytes(path: &CStr, f: impl FnOnce(&Table, &[u8]) -> bool) -> bool {
     // Nothing registered, so nothing can match, and normalizing the path to
     // find that out is the whole cost of asking.
@@ -279,15 +341,15 @@ pub fn bindmount_register_for(
     };
     let host = trim_host_path(host);
     match with_table(|table| {
-        table.insert_for(
+        table.insert_for(table::Mount {
             owner,
-            rel,
-            guest,
-            host,
+            path: rel,
+            guest_path: guest,
+            host_path: host,
             read_only,
             guest_case_insensitive,
             host_case_insensitive,
-        )
+        })
     }) {
         Ok(changed) => c_int::from(changed),
         Err(errno) => errno,

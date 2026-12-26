@@ -8,9 +8,13 @@ use super::*;
 /// The add and the read-back are one operation: what this thread contributed
 /// and what the group has now are the pair the parent is credited with.
 ///
-/// On the thread that is exiting.
-pub(super) fn record_own_times(status: c_int) -> (grouprusage::Timeval, grouprusage::Timeval) {
+/// On the thread that is exiting -- or, when the task never `ran`, on one whose
+/// time is not the task's, and then there is none to record.
+pub(super) fn record_own_times(status: c_int, ran: bool) -> (grouprusage::Timeval, grouprusage::Timeval) {
     taskview::with_current_task(|t| t.exit_code.store(status as u32, Ordering::Relaxed));
+    if !ran {
+        return Default::default();
+    }
     let rusage = hostrusage::rusage_get_thread();
     // The calling task's group, through the accessor that tests it for null,
     // where this dereferenced `(*task).group` without one. A task with no

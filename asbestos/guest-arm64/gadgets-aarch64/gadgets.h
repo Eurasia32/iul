@@ -2,8 +2,9 @@
 #include "cpu-offsets.h"
 
 // === DEBUG ISOLATION SWITCHES ===
-// Uncomment to disable specific JIT optimizations for debugging:
-// #define ENABLE_WRITE_WATCHPOINT  1    // Check every store against watched pages (arm via IUL_WATCH_PAGE/IUL_WATCH_PAGE2; ~4 insns per store when compiled in)
+// Check every store against watched pages, for about four instructions a store. Enable
+// via TMPFS_RS_CLANG_ARGS='-DENABLE_WRITE_WATCHPOINT=1' (so both the gadgets and
+// asbestos-diag's build.rs see it; arm via IUL_WATCH_PAGE/IUL_WATCH_PAGE2)
 // =================================
 
 // The interrupt numbers, from the one header that defines them. They were
@@ -120,7 +121,7 @@ miss_\id:
 .endm
 
 .macro store_prep bits, id
-#ifdef ENABLE_WRITE_WATCHPOINT
+#if defined(ENABLE_WRITE_WATCHPOINT) && ENABLE_WRITE_WATCHPOINT
     adrp x8, NAME(g_watch_pages)@PAGE
     add x8, x8, NAME(g_watch_pages)@PAGEOFF
     ldp x8, x9, [x8]                  // watched pages 1 and 2, 0 for none

@@ -573,7 +573,7 @@ fault:
     mov w0, #INT_GPF
     b fiber_exit
 
-#ifdef ENABLE_WRITE_WATCHPOINT
+#if defined(ENABLE_WRITE_WATCHPOINT) && ENABLE_WRITE_WATCHPOINT
 /* A store to a page that is watched: x7 the address, _pc where the block is. */
 watched_store:
     save_c
