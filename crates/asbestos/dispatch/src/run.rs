@@ -776,8 +776,12 @@ mod tests {
         with_run(0, |run, _| {
             // SAFETY: the quantum's frame, with no gadget running.
             let asked = unsafe { (*run.frame).invalidate_gen };
-            assert!(!asked.is_null());
-            assert!(std::ptr::eq(asked, &run.asbestos.invalidate_gen));
+            if branches_go_direct() {
+                assert!(!asked.is_null());
+                assert!(std::ptr::eq(asked, &run.asbestos.invalidate_gen));
+            } else {
+                assert!(asked.is_null());
+            }
         });
     }
 
