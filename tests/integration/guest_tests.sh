@@ -843,6 +843,7 @@ run "memory ordering litmus" "$IUL" -r "$ROOTFS" /tmp/ordering_litmus
 run "DIT and the persistence cache operations" "$IUL" -r "$ROOTFS" /tmp/dit_dcpop
 run "RNDR is an illegal instruction without FEAT_RNG" "$IUL" -r "$ROOTFS" /tmp/rndr_undefined
 run "a pc or address above the address space faults there" "$IUL" -r "$ROOTFS" /tmp/bad_pc_addr
+run "code that a SIGSEGV handler puts there" "$IUL" -r "$ROOTFS" /tmp/lazy_code
 run "the shebang line and the end of the kernel's buffer" "$IUL" -r "$ROOTFS" /tmp/shebang_abi
 
 # A terminal that reports itself writable has to accept a write. tty_poll set

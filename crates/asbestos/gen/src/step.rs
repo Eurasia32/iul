@@ -10,7 +10,7 @@
 //! of it. Deleted rather than moved, the way `cpu_single_step` was.
 
 use crate::classify::{Class, classify};
-use crate::{BLOCK_ENDS, DECODED, ffi};
+use crate::{DECODED, ffi};
 use std::ffi::c_int;
 
 /// Compile one instruction into the block.
@@ -32,9 +32,11 @@ pub unsafe fn gen_step(b: &mut crate::Builder, tlb: *mut ffi::tlb) -> c_int {
 
     let Some(insn) = g.peek() else {
         // The instruction is not readable, which is a block that ran off the
-        // end of a mapping. The guest gets the fault at that address.
-        g.interrupt(ffi::INT_GPF as c_int);
-        return BLOCK_ENDS;
+        // end of a mapping. The guest gets the fault at that address, and from the
+        // dispatch loop: this block is thrown away with *its* page, and not when
+        // there is something to read on the next. Until 2026-12-26 the fault was
+        // compiled into it.
+        return g.exit();
     };
     g.consume(1);
     g.set_last_insn(insn);

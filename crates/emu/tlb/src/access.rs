@@ -137,7 +137,7 @@ impl Tlb<'_> {
     /// the old host page readable through its lingering refcount, so a stale
     /// pointer does not fault — it silently reads the wrong bytes.
     #[inline]
-    fn cached(self, addr: u64, writable: bool) -> Option<*mut u8> {
+    pub(crate) fn cached(self, addr: u64, writable: bool) -> Option<*mut u8> {
         // SAFETY: `new`'s contract; only this thread writes the entries, and
         // not during this call.
         let entry = unsafe { &(*self.raw()).entries[index(addr)] };
@@ -213,20 +213,6 @@ impl Tlb<'_> {
         self.write_ptr(addr)
     }
 
-    /// A pointer to write an exclusive of `size` bytes at `addr` through, or
-    /// `None` with the fault recorded.
-    ///
-    /// ARMv8-A requires natural alignment (`addr % size == 0`) for Load/Store
-    /// Exclusive instructions even when `FEAT_LSE2` is present, which also
-    /// satisfies Rust's alignment precondition for `AtomicU*::from_ptr`.
-    fn exclusive_ptr(self, addr: u64, size: usize) -> Option<*mut u8> {
-        if addr & (size as u64 - 1) != 0 {
-            self.note_alignment_fault(addr);
-            return None;
-        }
-        self.write_ptr(addr)
-    }
-
     /// Guest memory into `out`, which is at most a page. False on a fault.
     ///
     /// Both pages are translated before anything is copied, so a fault on the
@@ -249,6 +235,44 @@ impl Tlb<'_> {
             tail.copy_from_slice(std::slice::from_raw_parts(b, tail.len()));
         }
         true
+    }
+
+    /// A host pointer to read `addr` through without resolving a fault or
+    /// upgrading `mem->lock`.
+    fn read_ptr_nofault(self, addr: u64) -> Option<*mut u8> {
+        if let Some(p) = self.cached(addr, false) {
+            return Some(p);
+        }
+        // SAFETY: `new`'s contract; `translate_read_nofault` only reads the
+        // page table under the caller's already-held read lock.
+        let p = unsafe { (crate::translator().translate_read_nofault)((*self.raw()).mmu, addr) };
+        (!p.is_null()).then(|| p.cast())
+    }
+
+    /// `N` bytes of guest memory without resolving faults or upgrading
+    /// `mem->lock`. Used by the block compiler while holding `asbestos.cache()`.
+    #[inline]
+    pub fn read_array_nofault<const N: usize>(self, addr: u64) -> Option<[u8; N]> {
+        assert!(N <= PAGE_SIZE as usize, "an access of more than a page");
+        if first_part(addr) >= N {
+            let p = self.read_ptr_nofault(addr)?;
+            // SAFETY: a translated host address with `N` bytes left in its page.
+            return Some(unsafe { p.cast::<[u8; N]>().read_unaligned() });
+        }
+        let mut out = [0u8; N];
+        let (head, tail) = out.split_at_mut(first_part(addr).min(N));
+        let a = self.read_ptr_nofault(addr)?;
+        let b = if tail.is_empty() {
+            a
+        } else {
+            self.read_ptr_nofault(page_base(addr) + PAGE_SIZE)?
+        };
+        // SAFETY: translated host addresses with `head` / `tail` bytes in each page.
+        unsafe {
+            head.copy_from_slice(std::slice::from_raw_parts(a, head.len()));
+            tail.copy_from_slice(std::slice::from_raw_parts(b, tail.len()));
+        }
+        Some(out)
     }
 
     /// `N` bytes of guest memory, or `None` on a fault.
@@ -293,13 +317,14 @@ impl Tlb<'_> {
     /// `LDXP`'s load: two `T`s at `addr` and `addr + size_of::<T>()`, or `None`
     /// on a fault, which is recorded.
     ///
-    /// The exclusive pair load is the only caller, so natural pair alignment
-    /// (`2 * stride`) is enforced here: ARMv8-A requires natural alignment for
-    /// `LDXP` even with `FEAT_LSE2`, which also keeps both halves inside one
-    /// page. A plain `ldp` may straddle anything and takes the inline path.
+    /// The exclusive pair load is the only caller, so the granule rule is here:
+    /// the load half is what faults first at an unaligned address, and it did
+    /// not until 2026-09-02 -- `xpage_probe` reported `SIGSEGV` where the CPU
+    /// gives `SIGBUS`. A plain `ldp` may straddle anything and takes the inline
+    /// path instead. Inside one granule both halves are in one page.
     fn load_pair<T: Copy>(self, addr: u64) -> Option<(T, T)> {
         let stride = size_of::<T>();
-        if addr & ((2 * stride) as u64 - 1) != 0 {
+        if !atomic_aligned(addr, 2 * stride) {
             self.note_alignment_fault(addr);
             return None;
         }
@@ -341,13 +366,6 @@ impl Tlb<'_> {
             return Some(unsafe { Self::unaligned_granule_cas(ptr, expected, desired, size) });
         }
         // SAFETY: `ptr` is writable and naturally aligned to `width`.
-        Some(unsafe { Self::cas_at(ptr, expected, desired, size) })
-    }
-
-    /// Naturally aligned compare-and-swap for `STXR` and 32-bit `STXP`.
-    fn exclusive_cas(self, addr: u64, expected: u64, desired: u64, size: u32) -> Option<(u64, bool)> {
-        let ptr = self.exclusive_ptr(addr, 1 << size)?;
-        // SAFETY: `exclusive_ptr` enforces natural alignment to `1 << size`.
         Some(unsafe { Self::cas_at(ptr, expected, desired, size) })
     }
 
@@ -472,14 +490,14 @@ impl Tlb<'_> {
     /// lock-free algorithm built on `LDXP`/`STXP` — libpas's versioned fields
     /// reach it through `__atomic_compare_exchange_16`'s out-of-line fallback.
     ///
-    /// `size` 2 is a 32-bit pair, which is **one 64-bit compare-exchange** and
-    /// needs no 128-bit primitive and no alignment rule beyond the hardware's
-    /// own; 3 is a 64-bit pair, which needs both.
+    /// `size` 2 is a 32-bit pair (a 64-bit compare-exchange, falling back to
+    /// `unaligned_granule_cas` when unaligned inside a 16-byte granule); 3 is a
+    /// 64-bit pair, which always requires 16-byte alignment and a 128-bit CAS.
     fn stxp_cas(self, addr: u64, exp: [u64; 2], new: [u64; 2], size: u32) -> Option<bool> {
         match size {
             2 => {
                 let word = |p: [u64; 2]| p[0] as u32 as u64 | ((p[1] as u32 as u64) << 32);
-                self.exclusive_cas(addr, word(exp), word(new), 3).map(|(_, swapped)| swapped)
+                self.atomic_cas(addr, word(exp), word(new), 3).map(|(_, swapped)| swapped)
             }
             3 => self.atomic_cas128(addr, exp, new).map(|(_, swapped)| swapped),
             _ => None,
@@ -497,7 +515,7 @@ impl Tlb<'_> {
     /// program's retry loop went round on an address that could never succeed.
     /// `tests/guest/src/bin/fault_pc.rs` has the case.
     fn exclusive_probe(self, addr: u64, bytes: usize) -> bool {
-        self.exclusive_ptr(addr, bytes).is_some()
+        self.atomic_ptr(addr, bytes).is_some()
     }
 }
 
@@ -515,11 +533,16 @@ fn crosses(addr: u64, size: usize) -> bool {
 /// Measured against the CPU rather than read from the manual — see
 /// `tests/guest/src/bin/xpage_probe.rs`, where a 32-bit `ldadd` at offset 1
 /// works and a 64-bit one at offset 9 does not.
+///
+/// The exclusives have the same rule. On a Neoverse with `uscat`, `LDXR`,
+/// `LDAXR`, `STXR` and a 32-bit `LDXP` were tried at all sixteen offsets on
+/// 2026-12-26: each works wherever its bytes stay inside the block, and is
+/// `SIGBUS` elsewhere. `exclusive_bounds` asks the same.
 const ATOMIC_GRANULE: u64 = 16;
 
 /// May an atomic of `size` bytes at `addr` be done as one operation?
 fn atomic_aligned(addr: u64, size: usize) -> bool {
-    addr / ATOMIC_GRANULE == (addr + size as u64 - 1) / ATOMIC_GRANULE
+    size > 0 && (addr & (ATOMIC_GRANULE - 1)) + size as u64 <= ATOMIC_GRANULE
 }
 
 /// Compute the new value for an RMW operation at width `1 << size`.
@@ -591,16 +614,15 @@ pub unsafe extern "C" fn c_exclusive_probe(tlb: *mut ffi::tlb, addr: u64, bytes:
 /// `STXR`'s store half, as a compare-and-swap against the value `LDXR` saw.
 ///
 /// 0 when it stored, 1 when it lost the race, -1 on a fault. **1 is not an
-/// error**: it is what the guest is told, and its loop retries. Requires
-/// natural alignment (`addr % size == 0`), as ARMv8-A requires for exclusives
-/// even with `FEAT_LSE2`.
+/// error**: it is what the guest is told, and its loop retries. The alignment
+/// rule is [`atomic_aligned`], the one the other atomics have.
 ///
 /// # Safety
 /// `tlb` as [`Tlb::new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn c_stxr_cas(tlb: *mut ffi::tlb, addr: u64, expected: u64, desired: u64, size: u32) -> c_int {
     // SAFETY: the caller's contract.
-    match unsafe { Tlb::new(tlb) }.exclusive_cas(addr, expected, desired, size & 3) {
+    match unsafe { Tlb::new(tlb) }.atomic_cas(addr, expected, desired, size & 3) {
         Some((_, true)) => 0,
         Some((_, false)) => 1,
         None => -1,

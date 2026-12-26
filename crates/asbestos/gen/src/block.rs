@@ -31,7 +31,7 @@ pub(crate) fn gen_end(st: &crate::State) -> Option<std::ptr::NonNull<ffi::fiber_
         used: 0,
         jump_ip: [std::ptr::null_mut(); 2],
         old_jump_ip: [0; 2],
-        hash_next: std::ptr::null_mut(),
+        node: u32::MAX,
         is_jetsam: false.into(),
         code: [],
     };

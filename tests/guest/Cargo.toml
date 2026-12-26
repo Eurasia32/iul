@@ -110,6 +110,10 @@ name = "crypto_bench"
 path = "src/bin/crypto_bench.rs"
 
 [[bin]]
+name = "lazy_code"
+path = "src/bin/lazy_code.rs"
+
+[[bin]]
 name = "bad_pc_addr"
 path = "src/bin/bad_pc_addr.rs"
 
