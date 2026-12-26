@@ -54,77 +54,83 @@ impl End {
 
         // Room appeared, so a blocked writer can go and a poller on the write
         // end can be told. Both, not either: the waiter is on this object's
-        // condition and the poller is on the other description's list.
+        // condition and the poller is on the other description's list -- and
+        // the poller only once the lock is dropped; see [`Pipe::notify`].
         g.owner().notify(WRITABLE);
+        drop(g);
         self.pipe
             .notify(&self.pipe.write_watchers, POLL_WRITE as u32);
         give as isize
     }
 
-    /// Writes `buf`. Returns the byte count, or a negative errno. `EPIPE` also
-    /// means the caller owes the guest a `SIGPIPE`.
-    pub fn write(&self, buf: &[u8], nonblock: bool) -> isize {
+    /// Writes, returning the byte count or a negative errno.
+    ///
+    /// **A blocking write is whole**: it returns once every byte is in, however
+    /// much larger than the pipe that is, and short only if a signal or the
+    /// last reader leaving ends it part-way. It used to wait for room once and
+    /// return what fitted, which POSIX allows only a *non-blocking* write to
+    /// do, and a program that does not loop lost the rest.
+    ///
+    /// A non-blocking one puts in what fits, if it is longer than `PIPE_BUF`.
+    pub fn write(&self, buf: &[u8], nonblock: bool) -> Written {
+        self.put(buf, nonblock, Mode::Write)
+    }
+
+    /// `vmsplice` into the pipe: waits for room once and moves what fits, as
+    /// plain bytes whatever mode the write end is in. Linux's
+    /// `vmsplice_to_pipe`, which queues pages of the caller's without the
+    /// packet flag.
+    pub fn splice_in(&self, buf: &[u8], nonblock: bool) -> Written {
+        self.put(buf, nonblock, Mode::Splice)
+    }
+
+    fn put(&self, buf: &[u8], nonblock: bool, mode: Mode) -> Written {
         if !self.writing {
-            return EBADF; // see read()
+            return Written::from(EBADF); // see read()
         }
+        // A zero-length write answers 0 before a reader is looked for, so with
+        // none left there is no EPIPE and no SIGPIPE; and in packet mode it does
+        // not queue an empty record.
         if buf.is_empty() {
-            // Linux writes nothing and reports 0 even in packet mode, where a
-            // zero-length record would otherwise be a real record -- and before
-            // it looks for a reader, so there is no `EPIPE` and no `SIGPIPE`.
-            return 0;
+            return Written::from(0);
         }
-        let mut g = self.pipe.inner.lock();
-        if g.readers == 0 {
-            return EPIPE;
-        }
-
-        // How much has to fit before anything may go in. A write of at most
-        // PIPE_BUF is **atomic**: it waits for room for all of it rather than
-        // putting part of it in, so two writers cannot interleave a record.
-        // In packet mode every write is one record and so is atomic whatever
-        // its size, up to the capacity. Read once: the mode is the write
-        // end's and F_SETFL can change it, and a write that decided it was a
-        // packet queues one.
-        let packet = g.packet_mode;
-        let atomic = buf.len() <= PIPE_BUF || packet;
+        let mut done = 0;
         loop {
-            if g.readers == 0 {
-                return EPIPE;
-            }
-            let room = g.room();
-            if atomic {
-                if room >= buf.len() {
-                    break;
+            let ended = {
+                let mut g = self.pipe.inner.lock();
+                loop {
+                    if g.readers == 0 {
+                        // Raised however much went in: Linux's `pipe_write`
+                        // sends `SIGPIPE` and then answers the count if there
+                        // is one.
+                        return Written { count: count_or(done, EPIPE), broken: true };
+                    }
+                    let packet = mode == Mode::Write && g.packet_mode;
+                    let n = g.fits(&buf[done..], packet, nonblock && buf.len() > PIPE_BUF);
+                    if n > 0 {
+                        g.push(&buf[done..done + n], packet);
+                        done += n;
+                        g.owner().notify(READABLE);
+                        break None;
+                    }
+                    if nonblock {
+                        break Some(EAGAIN);
+                    }
+                    if g.wait(WRITABLE, None) == Woke::Interrupted {
+                        break Some(EINTR);
+                    }
                 }
-                // A record larger than the pipe can never fit. Linux waits for
-                // ever in blocking mode; here it would be a deadlock with no
-                // way out, so packet mode refuses it -- a record above the
-                // capacity is a request the pipe cannot ever satisfy.
-                if packet && buf.len() > g.capacity {
-                    return EAGAIN;
-                }
-            } else if room > 0 {
-                break;
+            };
+            if let Some(err) = ended {
+                return Written::from(count_or(done, err));
             }
-            if nonblock {
-                return EAGAIN;
-            }
-            if g.wait(WRITABLE, None) == Woke::Interrupted {
-                return EINTR;
+            // With the lock dropped, and after each piece rather than at the
+            // end: a poller is what makes the room the next piece waits for.
+            self.pipe.notify(&self.pipe.read_watchers, POLL_READ as u32);
+            if done == buf.len() || mode == Mode::Splice {
+                return Written::from(done as isize);
             }
         }
-
-        let room = g.room();
-        let put = if atomic {
-            buf.len()
-        } else {
-            buf.len().min(room)
-        };
-        g.push(&buf[..put], packet);
-
-        g.owner().notify(READABLE);
-        self.pipe.notify(&self.pipe.read_watchers, POLL_READ as u32);
-        put as isize
     }
 
     /// What `poll` should report for this end.
@@ -154,6 +160,11 @@ impl End {
     /// real kernel and says a broken write end reports `OUT|ERR` and a drained
     /// hung-up read end reports `HUP` alone.
     ///
+    /// Room is **room for `PIPE_BUF`**, which is what `!pipe_full` promises
+    /// there: a free slot is a page. A write of up to `PIPE_BUF` is all or
+    /// nothing, so saying `POLLOUT` for less had a non-blocking writer try,
+    /// get `EAGAIN` and be told to try again for as long as nobody read.
+    ///
     /// `pipe_probe`'s two measurements are consistent with this and did not
     /// distinguish it: its hung-up read end still had four unread bytes in it,
     /// so `POLLIN` was right there for a reason that had nothing to do with the
@@ -163,7 +174,7 @@ impl End {
         let g = self.pipe.inner.lock();
         let mut events = 0;
         if self.writing {
-            if g.room() > 0 {
+            if g.room() >= PIPE_BUF {
                 events |= POLL_WRITE;
             }
             if g.readers == 0 {
@@ -222,6 +233,9 @@ impl End {
         g.capacity = size;
         if grew {
             g.owner().notify(WRITABLE);
+        }
+        drop(g);
+        if grew {
             self.pipe
                 .notify(&self.pipe.write_watchers, POLL_WRITE as u32);
         }
@@ -357,26 +371,49 @@ impl End {
         [(self.reading, &self.pipe.read_watchers), (self.writing, &self.pipe.write_watchers)]
     }
 
-    /// This description has gone.
+    /// This description has gone. The last one on its side is news for the
+    /// other: readers waiting for data get end-of-file instead, writers
+    /// `EPIPE`, and pollers of either hear about the hangup.
     pub(super) fn close(&self) {
-        let mut g = self.pipe.inner.lock();
-        if self.writing {
-            g.writers = g.writers.saturating_sub(1);
-            if g.writers == 0 {
-                // Readers waiting for data will get end-of-file instead, and
-                // pollers need to hear about the hangup.
+        let (mut no_writers, mut no_readers) = (false, false);
+        {
+            let mut g = self.pipe.inner.lock();
+            if self.writing {
+                g.writers = g.writers.saturating_sub(1);
+                no_writers = g.writers == 0;
+            }
+            if self.reading {
+                g.readers = g.readers.saturating_sub(1);
+                no_readers = g.readers == 0;
+            }
+            if no_writers {
                 g.owner().notify(READABLE);
-                self.pipe
-                    .notify(&self.pipe.read_watchers, (POLL_READ | POLL_HUP) as u32);
+            }
+            if no_readers {
+                g.owner().notify(WRITABLE);
             }
         }
-        if self.reading {
-            g.readers = g.readers.saturating_sub(1);
-            if g.readers == 0 {
-                g.owner().notify(WRITABLE);
-                self.pipe
-                    .notify(&self.pipe.write_watchers, (POLL_WRITE | POLL_ERR) as u32);
-            }
+        if no_writers {
+            self.pipe
+                .notify(&self.pipe.read_watchers, (POLL_READ | POLL_HUP) as u32);
+        }
+        if no_readers {
+            self.pipe
+                .notify(&self.pipe.write_watchers, (POLL_WRITE | POLL_ERR) as u32);
         }
     }
+}
+
+/// What [`End::put`] is doing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `write(2)`: all of it, in records if the write end is in packet mode.
+    Write,
+    /// `vmsplice(2)`: one piece, plain.
+    Splice,
+}
+
+/// Bytes that went in are the answer, and the errno only when none did.
+fn count_or(done: usize, err: isize) -> isize {
+    if done > 0 { done as isize } else { err }
 }

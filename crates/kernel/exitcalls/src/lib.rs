@@ -570,6 +570,19 @@ fn release_guest_memory() {
     // same general_lock, so exactly one of the two releases it.
     drop(taskcalls::take_current_mm());
 
+    // SEM_UNDO: what this process held is given back. The whole reason the
+    // System V family is still used for locking is that a process which dies
+    // holding a semaphore does not leave it held -- and no third party can
+    // tell that case from a process that is merely slow. Every thread lets go
+    // of the list, and the last to hold it applies it.
+    //
+    // Here, which is where Linux's do_exit has exit_sem. Before the
+    // descriptors go, because the end of a pipe is how others learn that this
+    // process is gone. And before the namespaces do, below: the list is kept
+    // in the IPC namespace, so until 2026-12-25, when this was asked for as the
+    // parent was told, a process in one of its own left everything held.
+    taskview::with_current_task(sysvsem::leave_undo_list);
+
     let dying = {
         // `pids_lock` is what stops `/proc/<pid>/fd` resurrecting either
         // between the read and the retain; the `swap` is what stops the
@@ -590,7 +603,7 @@ fn release_guest_memory() {
     // The initial namespaces are always alive, so swapping to them drops
     // nothing that matters later; the descriptors and working directory that
     // pointed into the old namespace are already gone above.
-    taskview::with_current_task(|t| t.set_nsproxy(taskview::nsproxy::NsProxy::initial()));
+    taskview::with_current_task(|t| t.set_nsproxy(taskview::nsproxy::NsProxy::left()));
 }
 
 // ---------------------------------------------------------------------------

@@ -102,7 +102,11 @@ fn open_inner(
             if err < 0 {
                 return Err(Errno::from_negative_or_eio(err));
             }
-            if buf[0] != b'/' || fd.unnamed.is_some() {
+            let nameless = buf[0] != b'/'
+                || fd.unnamed.is_some()
+                || (fd.ops.is_some_and(|ops| ops.reopens_nameless())
+                    && !path_leads_to(fd, &buf));
+            if nameless {
                 return reopen(fd, flags);
             }
         }
@@ -414,6 +418,9 @@ fn open_inner(
     }
     // The driver has had its look; see the note where the flags are stored.
     fd.set_flags(fd.flags() & !ffi::O_NOCTTY_);
+    if !path_only {
+        fd_touched(&fd, inotify::IN_OPEN);
+    }
     // Published here, after every refusal; from now on a failure closes
     // through `fd_finalize`, which gives back the write access above.
     let fd = fd.into_owned();
@@ -536,20 +543,82 @@ pub unsafe extern "C" fn generic_open(
 /// pipe, which is `/dev/stdin` -- opens that file again, as Linux's
 /// `proc_fd_link` does: a new description, with the access this call asks
 /// for. A pipe can be; a socket or an anonymous inode is ENXIO, the driver's
-/// default. Checked against the file's own mode, as any open is.
+/// default. So can a file that has lost its name, where the driver keeps it in
+/// a way that gives it a second position (`FdOps::reopens_nameless`). Checked
+/// against the file's own mode, as any open is.
+/// Whether the path in `buf` currently resolves to the same `(dev, inode)` as `fd`.
+fn path_leads_to(fd: &ffi::fd, buf: &[u8]) -> bool {
+    let Ok(path) = CStr::from_bytes_until_nul(buf) else {
+        return false;
+    };
+    let mut there = ffi::statbuf::default();
+    crate::generic_statat(ffi::At::Pwd, path, &mut there, false) == 0
+        && fs_fdobj::fd_fstat(fd).is_ok_and(|own| (own.dev, own.inode) == (there.dev, there.inode))
+}
+
 fn reopen(file: &ffi::fd, flags: c_int) -> Result<fs_fdobj::Owned, Errno> {
-    if flags & ffi::O_DIRECTORY_ as c_int != 0 {
+    let path_only = flags & ffi::O_PATH_ as c_int != 0;
+    let st = fs_fdobj::fd_fstat(file).map_err(Errno::from_negative_or_eio)?;
+    let is_dir = is(st.mode, S_IFDIR);
+    if flags & ffi::O_DIRECTORY_ as c_int != 0 && !is_dir {
         return Err(Errno::ENOTDIR);
     }
-    let st = fs_fdobj::fd_fstat(file).map_err(Errno::from_negative_or_eio)?;
-    let accmode = match flags as u32 & ffi::O_ACCMODE_ {
-        a if a == ffi::O_WRONLY_ => 2,
-        a if a == ffi::O_RDWR_ => 6,
-        _ => 4,
-    };
-    fs_perm::access_check(&st, accmode).map_err(Errno::from_negative_or_eio)?;
+    let writing = !path_only && (flags as u32 & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0);
+    let truncating = !path_only && (flags & ffi::O_TRUNC_ as c_int != 0);
+    if is_dir && (writing || truncating) {
+        return Err(Errno::EISDIR);
+    }
+    if (writing || truncating) && is(st.mode, S_IFREG) && file.mount().is_some_and(|m| m.read_only()) {
+        return Err(Errno::EROFS);
+    }
+    if !path_only {
+        let accmode = match flags as u32 & ffi::O_ACCMODE_ {
+            a if a == ffi::O_WRONLY_ => 2,
+            a if a == ffi::O_RDWR_ => 6,
+            _ => 4,
+        };
+        // Emptying it is writing to it, whatever it is then opened for.
+        let accmode = if truncating { accmode | 2 } else { accmode };
+        fs_perm::access_check(&st, accmode).map_err(Errno::from_negative_or_eio)?;
+    }
     let ops = file.ops.ok_or(Errno::ENXIO)?;
     let new = ops.reopen(file, flags).map_err(Errno::from_negative_or_eio)?;
     new.set_flags(fs_fdobj::status::at_open(flags as u32));
+    // A file and not a pipe: `O_TRUNC` says nothing about one of those.
+    // Acquire write access for `O_RDONLY | O_TRUNC` so a running executable
+    // cannot be truncated via `/proc/self/fd/<n>` bypassing `ETXTBSY`.
+    if truncating && is(st.mode, S_IFREG) {
+        let temp_write = !writing;
+        if temp_write
+            && let Some(inode) = new.inode()
+        {
+            let err = fs_inode::inode_get_write_access(inode);
+            if err < 0 {
+                return Err(Errno::from_negative_or_eio(err));
+            }
+        }
+        let fs = new.mount().and_then(|m| m.fs);
+        let err = match fs {
+            Some(fs) => match super::killpriv::remove_privs(&new) {
+                0 => fs.fsetattr(&new, ffi::Attr::Size(0)),
+                e => e,
+            },
+            None => guest_errno::c_int_::EPERM,
+        };
+        if temp_write
+            && let Some(inode) = new.inode()
+        {
+            fs_inode::inode_put_write_access(inode);
+        }
+        if err < 0 {
+            return Err(Errno::from_negative_or_eio(err));
+        }
+        fd_touched(&new, inotify::IN_OPEN);
+        fd_touched(&new, inotify::IN_MODIFY);
+        return Ok(new);
+    }
+    if !path_only {
+        fd_touched(&new, inotify::IN_OPEN);
+    }
     Ok(new)
 }

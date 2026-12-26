@@ -232,9 +232,7 @@ fn survey(held: &impl Held, first: u64, pages: u64, prot: c_int) -> Stop {
         let eacces = (prot & P_EXEC != 0
             && (mmflags::deny_write_exec(mm_flags, x.flags, prot as u32)
                 || fd.is_some_and(|fd| fd.mount().is_some_and(ffi::mount::noexec))))
-            || (prot & P_WRITE != 0
-                && x.data().is_some_and(|d| d.shared())
-                && fd.is_some_and(|fd| !mm::shared_may_write(fd)));
+            || (prot & P_WRITE != 0 && x.data().is_some_and(|d| !d.may_write()));
         if eacces {
             return Stop { at: x.start, refused: Some(Errno::EACCES) };
         }

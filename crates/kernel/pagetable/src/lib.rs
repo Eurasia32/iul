@@ -63,7 +63,7 @@ pub use eof::file_shrunk;
 pub mod fault;
 
 mod entry;
-pub use entry::{Data, FilePlace, PtEntry, mapping_live_count};
+pub use entry::{Data, FilePlace, PtEntry, Sharing, mapping_live_count};
 
 mod hooks;
 mod hostmap;
