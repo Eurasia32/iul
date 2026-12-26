@@ -588,6 +588,7 @@ dependencies = [
  "libc",
  "rustix",
  "util-errno",
+ "util-pollnow",
 ]
 
 [[package]]
@@ -625,6 +626,7 @@ dependencies = [
  "util-errno",
  "util-hostsig",
  "util-logchan",
+ "util-pollnow",
  "util-strace",
  "util-timeabi",
 ]
@@ -2542,6 +2544,7 @@ dependencies = [
  "rustix",
  "util-errno",
  "util-fchdir",
+ "util-pollnow",
 ]
 
 [[package]]
@@ -2819,6 +2822,14 @@ dependencies = [
 [[package]]
 name = "util-plain"
 version = "0.1.2"
+
+[[package]]
+name = "util-pollnow"
+version = "0.1.2"
+dependencies = [
+ "libc",
+ "rustix",
+]
 
 [[package]]
 name = "util-signpost"
