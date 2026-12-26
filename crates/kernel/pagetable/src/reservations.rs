@@ -51,6 +51,8 @@ impl Space<'_> {
     }
 }
 
+/// No TLB has a translation of a page that is only reserved, so none of this moves the
+/// change generation.
 impl SpaceMut<'_> {
     /// An address range promised but not yet backed -- V8's heap cage,
     /// reserved `PROT_NONE` and committed a chunk at a time.

@@ -465,20 +465,20 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
             return std::ptr::null_mut();
         }
 
-        // Any compiled blocks for this page are about to be wrong.
-        held.invalidate(page);
-
-        // W^X: the page holds compiled guest code. Unprotect it and bump the
-        // change generation, so every thread's cached writable TLB entry for
-        // it goes stale -- stores keep coming back through here while blocks
-        // exist. The invalidate happened first, so a compile racing with this
-        // store either finished inserting (and its block was just
-        // invalidated) or is still reading bytes (and will see the bump, or
-        // the cleared flag, and discard its possibly-torn block).
-        if entry.flags() & ffi::P_CODE != 0 {
-            entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
-            ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
-            held.changed();
+        // W^X: the page holds compiled guest code, and its blocks are about to be
+        // wrong. Throw them away, unprotect it and bump the change generation, so
+        // every thread's cached writable TLB entry for it goes stale -- stores keep
+        // coming back through here while blocks exist. It waits for a compile that has
+        // started, whose block is then one of them.
+        //
+        // The flag as it is now, and once for both: a page that was marked in
+        // between would lose the mark and keep its blocks.
+        if entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 {
+            held.page_written(page, || {
+                entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
+                ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
+                held.changed();
+            });
             // Order the bump before the caller's store: a compiling thread that
             // observes the torn bytes must also observe the bump when it
             // verifies.
@@ -509,6 +509,30 @@ unsafe fn translate(mmu: *mut ffi::mmu, addr: u64, kind: c_int) -> *mut c_void {
     unsafe { mem_ptr(mem_of(mmu), addr, kind).cast() }
 }
 
+/// A TLB read that never resolves a fault or upgrades `mem->lock`.
+/// Used by the block compiler while holding `asbestos.cache()` so lock order
+/// `mem->lock -> asbestos.cache()` is never inverted.
+unsafe fn translate_read_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
+    // SAFETY: as `translate`.
+    let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
+    let space = held.space();
+    let Some(entry) = space.pt(addr >> ffi::PAGE_BITS) else {
+        return std::ptr::null_mut();
+    };
+    let flags = entry.flags();
+    if flags & (ffi::P_GUARD | ffi::P_NOACCESS) != 0 {
+        return std::ptr::null_mut();
+    }
+    if flags & ffi::P_ANONYMOUS == 0 && entry.past_eof_or_zapped() {
+        return std::ptr::null_mut();
+    }
+    entry
+        .host()
+        .unwrap()
+        .wrapping_add((addr & PAGE_MASK) as usize)
+        .cast()
+}
+
 /// A TLB fill for a *store*, which must not fault and must not change anything.
 ///
 /// W^X: never stamp a writable entry for a page holding compiled code. Stores
@@ -531,6 +555,7 @@ unsafe fn translate_write_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void 
 /// What `emu_tlb` dispatches a miss through, installed by `mem_init`.
 pub(crate) const TRANSLATOR: emu_tlb::Translator = emu_tlb::Translator {
     translate,
+    translate_read_nofault,
     translate_write_nofault,
 };
 
