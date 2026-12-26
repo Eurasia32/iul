@@ -78,6 +78,20 @@ pub unsafe fn set_pstate(cpu: *mut ffi::cpu_state, pstate: u64) {
     }
 }
 
+/// The guest's `FPCR`, from a signal frame or a tracer: the bits it can set and
+/// no others, as `gadget_msr_fpcr` keeps for an `MSR`.
+///
+/// [`fp_sync_to_host`] puts the word in the host's register, where a bit of a
+/// feature the guest is not told about is not always ignored. See
+/// [`ffi::FPCR_GUEST_BITS`].
+///
+/// # Safety
+/// `cpu` is live and not running.
+#[inline]
+pub unsafe fn set_fpcr(cpu: *mut ffi::cpu_state, fpcr: u32) {
+    unsafe { (*cpu).fpcr = fpcr & ffi::FPCR_GUEST_BITS };
+}
+
 /// Tell the host's floating-point control and status registers what the
 /// guest's say.
 ///
@@ -118,6 +132,32 @@ pub fn fp_sync_to_host(cpu: &ffi::cpu_state) {
     }
 }
 
+/// Sync `cpu`'s masked `fpcr`/`fpsr` to the host registers and read `fpcr` back
+/// into `cpu.fpcr`, matching `gadget_msr_fpcr`: bits the host does not support
+/// are cleared, while software-emulated `FZ16` (`0x80000`) is preserved.
+///
+/// # Safety
+/// `cpu` is live and belongs to the calling host thread.
+#[inline]
+pub unsafe fn fp_sync_and_readback(cpu: *mut ffi::cpu_state) {
+    // SAFETY: caller guarantees `cpu` is live on this thread.
+    unsafe {
+        let masked = ((*cpu).fpcr & ffi::FPCR_GUEST_BITS) as u64;
+        let fpsr = (*cpu).fpsr as u64;
+        let readback: u64;
+        core::arch::asm!(
+            "msr fpcr, {fpcr}",
+            "mrs {out}, fpcr",
+            "msr fpsr, {fpsr}",
+            fpcr = in(reg) masked,
+            out = out(reg) readback,
+            fpsr = in(reg) fpsr,
+            options(nomem, nostack),
+        );
+        (*cpu).fpcr = (readback as u32 & ffi::FPCR_GUEST_BITS) | ((masked as u32) & 0x80000);
+    }
+}
+
 /// What an `execve` does: the default rounding mode, in `cpu_state` *and* in
 /// the hardware.
 ///
@@ -154,5 +194,17 @@ mod tests {
         unsafe { set_nzcv(&raw mut cpu, 0x4000_0000) };
         assert_eq!(cpu.nzcv, 0x4000_0000);
         assert_eq!((cpu.nf, cpu.zf, cpu.cf, cpu.vf), (0, 1, 0, 0));
+    }
+
+    /// `FIZ`, `AH`, `NEP` and `EBF` are features the guest is not told about,
+    /// and a rounding mode and flush-to-zero are what it may ask for.
+    #[test]
+    fn an_fpcr_from_outside_keeps_the_guests_bits_only() {
+        let mut cpu = ffi::cpu_state::default();
+        unsafe { set_fpcr(&raw mut cpu, u32::MAX) };
+        assert_eq!(cpu.fpcr, ffi::FPCR_GUEST_BITS);
+        assert_eq!(cpu.fpcr & 0x2007, 0);
+        unsafe { set_fpcr(&raw mut cpu, 0x01c0_2007) };
+        assert_eq!(cpu.fpcr, 0x01c0_0000);
     }
 }

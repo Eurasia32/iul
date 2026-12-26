@@ -334,9 +334,31 @@ impl Signals {
         (self.own.mask() | self.shared_seen(shared)) & !self.blocked != 0
     }
 
+    /// Whether a delivery pass would find anything to do: Linux's
+    /// `TIF_SIGPENDING`, and a mask to put back.
+    ///
+    /// **False means a pass would leave everything as it is**, but for one
+    /// thing: [`Signals::recalc`] could still turn `shared_hint` on, for a
+    /// signal of the process's that another thread was chosen for. This thread
+    /// then took it if it came back to the guest twice before the other did.
+    /// Linux recomputes the flag only where something changed, and so does
+    /// this; what the chosen thread cannot take it hands on itself, when it
+    /// blocks the signal, stops waiting for it, or exits.
+    pub fn wants_a_pass(&self) -> bool {
+        self.own.mask() & !self.blocked != 0
+            || self.shared_hint
+            || self.newly_blocked != 0
+            || self.saved_mask.is_some()
+    }
+
     /// Whether this thread would take `sig` if it were sent to the group.
     pub fn wants(&self, sig: c_int) -> bool {
-        self.blocked & !self.waiting & mask_of(sig) == 0
+        self.held() & mask_of(sig) == 0
+    }
+
+    /// What this thread would leave where it is: blocked, and not waited for.
+    pub fn held(&self) -> u64 {
+        self.blocked & !self.waiting
     }
 
     /// Record an arriving signal of this thread's own.

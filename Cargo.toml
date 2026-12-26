@@ -270,7 +270,7 @@ opt-level = 3
 # And the same two in **dev**, which is a different argument. The guest suite
 # runs `build/iul`, and `tools/build-all.sh` with no `--release` is a debug build:
 # a per-page or per-entry loop at `opt-level = 0` is slow enough to change what
-# that suite measures. `tlb_flush` clears 8192 entries on every syscall return
+# that suite measures. `tlb_flush` cleared 8192 entries on every syscall return
 # whose mapping generation moved, and moving it from C to unoptimised Rust took
 # a one-page `mprotect` from 12.9 us to 23.0 -- 1.6x -- while the release build
 # did not move at all. Neither crate has logic worth single-stepping; both are

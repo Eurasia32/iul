@@ -379,3 +379,89 @@ fn the_shared_set_coalesces_as_a_threads_own_does() {
     shared.retain(|i| sig_of(i) != SIGINT);
     assert_eq!(shared.mask(), mask_of(SIGRT1));
 }
+
+/// A thread chosen for a signal because it was waiting for it, which gives up
+/// waiting: the signal is somebody else's now.
+#[test]
+fn a_wait_that_ends_without_its_signal_reports_it_for_retargeting() {
+    let mut signals = Signals::default();
+    let mut shared = Pending::default();
+    signals.set_blocked(mask_of(SIGCHLD));
+    assert_eq!(signals.recalc(&shared), 0);
+    signals.set_waiting(mask_of(SIGCHLD));
+    shared.push(SIGCHLD, info(SIGCHLD, 1));
+    assert!(signals.chosen_for(SIGCHLD, true));
+    signals.set_waiting(0);
+    assert!(signals.wants_a_pass());
+    assert_eq!(signals.recalc(&shared), mask_of(SIGCHLD));
+    assert_eq!(signals.recalc(&shared), 0, "once");
+
+    // One that got its signal has nothing to hand on.
+    signals.set_waiting(mask_of(SIGCHLD));
+    assert!(signals.dequeue_either(mask_of(SIGCHLD), &mut shared).is_some());
+    signals.set_waiting(0);
+    assert_eq!(signals.recalc(&shared), 0);
+}
+
+/// Whenever a pass is said not to be wanted, one changes nothing the thread or
+/// its guest could see. Every sequence of four of the things that can happen
+/// to a queue.
+#[test]
+fn a_pass_nobody_wants_would_do_nothing() {
+    const STEPS: [fn(&mut Signals, &mut Pending); 11] = [
+        |q, _| q.set_blocked(mask_of(SIGINT) | mask_of(SIGCHLD)),
+        |q, _| q.set_blocked(mask_of(SIGINT)),
+        |q, _| q.set_blocked(0),
+        |q, _| {
+            q.arrive(SIGINT, info(SIGINT, 0), true);
+        },
+        |q, _| {
+            q.arrive(9, info(9, 0), false);
+        },
+        |q, s| {
+            // Chosen, and not.
+            s.push(SIGCHLD, info(SIGCHLD, 0));
+            q.chosen_for(SIGCHLD, true);
+        },
+        |_, s| {
+            s.push(SIGINT, info(SIGINT, 0));
+        },
+        |q, _| {
+            q.save_mask();
+            q.set_blocked(mask_of(SIGCHLD));
+        },
+        |q, _| q.set_waiting(mask_of(SIGCHLD)),
+        |q, _| q.set_waiting(0),
+        |q, s| {
+            // A pass, as `deliver_pending` makes one of signals that are
+            // ignored. The mask it goes by is the one the guest had for the
+            // call and will have after it.
+            let mut blocked = q.blocked();
+            if let Some(saved) = q.take_saved_mask() {
+                blocked &= saved;
+                q.set_blocked(saved);
+            }
+            while q.take_next(!blocked, s).is_some() {}
+            q.recalc(s);
+        },
+    ];
+    let mut quiet = 0;
+    for n in 0..STEPS.len().pow(4) {
+        let (mut q, mut s) = (Signals::default(), Pending::default());
+        let mut left = n;
+        for _ in 0..4 {
+            STEPS[left % STEPS.len()](&mut q, &mut s);
+            left /= STEPS.len();
+        }
+        if q.wants_a_pass() {
+            continue;
+        }
+        quiet += 1;
+        let before = (q.blocked(), q.pending(), s.mask(), s.len());
+        assert!(q.take_saved_mask().is_none(), "sequence {n}: a mask to put back");
+        assert!(q.take_next(!q.blocked(), &mut s).is_none(), "sequence {n}: a signal to take");
+        assert_eq!(q.recalc(&s), 0, "sequence {n}: a signal to hand on");
+        assert_eq!((q.blocked(), q.pending(), s.mask(), s.len()), before, "sequence {n}");
+    }
+    assert!(quiet > 100, "only {quiet} sequences ended quietly");
+}

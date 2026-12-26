@@ -38,19 +38,18 @@
     b 2f
 1:  ldr x12, [_cpu, #CPU_sp]
 2:
+    add _addr, x12, x10
+    // For writeback_addr, which gives the base register the whole of it. Saved
+    // before the tag goes: it was saved after until 2026-12-25, so a pre-indexed
+    // access through a tagged pointer untagged the pointer.
+    str _addr, [_cpu, #LOCAL_indexed_addr]
     // The address, with its top byte dropped: a data access ignores it (TBI),
     // so a tagged pointer reaches its target. Bits 55:48 are kept, and the
     // page table refuses them, as a real kernel faults on them. Every address
     // computation below masks the same way; they masked to 48 bits until
     // 2026-10-18, so a load from 0x0001_xxxx read the page at 0x0000_xxxx
     // (tests/guest bad_pc_addr).
-    add _addr, x12, x10
     and _addr, _addr, #0x00ffffffffffffff
-
-    // Save guest address for writeback_addr (read_prep will clobber _addr
-    // with a host pointer, but pre-indexed LDP/STP need the guest address)
-    str _addr, [_cpu, #LOCAL_value_addr]
-
     gret
 
 // Fast path: calculate address from base reg + immediate, no SP, no writeback save.
@@ -65,11 +64,10 @@
 //
 // It is kept rather than deleted because it is not superseded. What it saves
 // against `calc_addr_imm` above is a compare-and-branch for the SP case and
-// the `str _addr, [_cpu, #LOCAL_value_addr]` -- and the only consumer of that
-// store is `writeback_addr`, for a *pre-indexed* access. The cross-page path
-// in entry.S saves its own copy. So the condition the comment calls a property
-// of the consumer is decidable at the decode site: `rn != 31` and no
-// `writeback_addr` follows.
+// the `str _addr, [_cpu, #LOCAL_indexed_addr]` -- and the only consumer of that
+// store is `writeback_addr`, for a *pre-indexed* access. So the condition the
+// comment calls a property of the consumer is decidable at the decode site:
+// `rn != 31` and no `writeback_addr` follows.
 //
 // **Wiring it up was declined on 2026-09-06, on a measurement.**
 // `tests/guest/src/bin/mem_bench.rs`'s `resident` case is the tightest thing
@@ -1365,8 +1363,9 @@
     gret
 
 /*
- * IC IVAU and the interleaved SIMD accesses (LD2-4/ST2-4) are `slow_call`s
- * into `emu_tlb::access` since 2026-10-17.
+ * The interleaved SIMD accesses (LD2-4/ST2-4) are `slow_call`s into
+ * `emu_tlb::access` since 2026-10-17, and IC IVAU one into
+ * `asbestos_blockcache`.
  */
 
 /*
@@ -1401,15 +1400,15 @@
  * Writeback address to base register (for pre-indexed)
  * Code stream: [gadget addr][rn]
  *
- * Uses the guest address saved in LOCAL_value_addr by calc_addr_imm,
- * NOT _addr which has been transformed to a host pointer by read_prep.
+ * Uses the address saved in LOCAL_indexed_addr by calc_addr_imm, tag and
+ * all, NOT _addr which has been transformed to a host pointer by read_prep.
  */
 .gadget writeback_addr
     ldr x8, [_pc]
     add _pc, _pc, #8
 
     and x9, x8, #0x1f       // rn
-    ldr x10, [_cpu, #LOCAL_value_addr]  // guest address from calc_addr_imm
+    ldr x10, [_cpu, #LOCAL_indexed_addr]
 
     // Store guest address to register
     add x11, _cpu, #CPU_x0
@@ -1431,13 +1430,16 @@
 
     and x9, x8, #0x1f       // rn
 
-    // Load base register (or SP if rn == 31)
+    // Load base register (or SP if rn == 31), and drop its top byte as every
+    // other address computation does. This one did not until 2026-12-25, so a
+    // post-indexed access through a tagged pointer faulted.
     add x11, _cpu, #CPU_x0
     cmp x9, #31
     b.eq 1f
     ldr _addr, [x11, x9, lsl #3]
-    gret
+    b 2f
 1:  ldr _addr, [_cpu, #CPU_sp]
+2:  and _addr, _addr, #0x00ffffffffffffff
     gret
 
 /*
@@ -1468,26 +1470,34 @@
     gret
     read_bullshit 128, ldp64_1
 
-// LDP Wn, Wm, [addr] - 32-bit load pair (inline TLB)
-.gadget ldp32
+// LDP Wn, Wm, [addr] and LDPSW Xn, Xm, [addr]: a pair of words (inline TLB).
+// They differ in the load alone, which is why the load is the parameter: LDPSW
+// was decoded as the first until 2026-12-25, and a negative word widened to a
+// positive doubleword.
+.macro make_ldp32 name, load, width
+.gadget \name
     ldr x22, [_pc]
     add _pc, _pc, #8
     mov x24, _addr
-    read_prep 64, ldp32_1       // 8 bytes total (2x4): cross-page if offset > 0xff8
-    ldr w23, [_addr]            // val1 (32-bit, zero-extended to x23)
-    ldr w25, [_addr, #4]        // val2 (32-bit, zero-extended to x25)
+    read_prep 64, \name\()_1     // 8 bytes total (2x4): cross-page if offset > 0xff8
+    \load \width\()23, [_addr]
+    \load \width\()25, [_addr, #4]
     and x8, x22, #0x1f          // rt
     ubfx x9, x22, #8, #5        // rt2
     add x10, _cpu, #CPU_x0
     cmp x8, #31
     b.eq 1f
-    str x23, [x10, x8, lsl #3]  // store zero-extended 64-bit
+    str x23, [x10, x8, lsl #3]
 1:  cmp x9, #31
     b.eq 2f
     str x25, [x10, x9, lsl #3]
 2:  mov _addr, x24
     gret
-    read_bullshit 64, ldp32_1
+    read_bullshit 64, \name\()_1
+.endm
+
+make_ldp32 ldp32, ldr, w        // zero-extends
+make_ldp32 ldpsw, ldrsw, x      // sign-extends
 
 // STP Xn, Xm, [addr] - 64-bit store pair (inline TLB)
 .gadget stp64
@@ -2172,8 +2182,10 @@
     gret
     read_bullshit 128, ldp64_imm_1
 
-// Fused LDP Wt, Wt2, [Xn, #imm] - 32-bit load pair with signed offset
-.gadget ldp32_imm
+// Fused LDP Wt, Wt2, [Xn, #imm] and LDPSW Xt, Xt2, [Xn, #imm]: a pair of words
+// with a signed offset, sharing everything but the load. See make_ldp32.
+.macro make_ldp32_imm name, load, width
+.gadget \name
     ldr x22, [_pc]
     add _pc, _pc, #8
     ubfx x9, x22, #16, #5
@@ -2187,21 +2199,25 @@
 2:  add _addr, x12, x10
     and _addr, _addr, #0x00ffffffffffffff
     mov x24, _addr
-    read_prep 64, ldp32_imm_1       // 8 bytes (2x4)
-    ldr w23, [_addr]                // val1 (zero-extended)
-    ldr w25, [_addr, #4]            // val2 (zero-extended)
+    read_prep 64, \name\()_1       // 8 bytes (2x4)
+    \load \width\()23, [_addr]
+    \load \width\()25, [_addr, #4]
     and x8, x22, #0x1f
     ubfx x9, x22, #8, #5
     add x10, _cpu, #CPU_x0
     cmp x8, #31
     b.eq 3f
-    str x23, [x10, x8, lsl #3]     // store zero-extended 64-bit
+    str x23, [x10, x8, lsl #3]
 3:  cmp x9, #31
     b.eq 4f
     str x25, [x10, x9, lsl #3]
 4:  mov _addr, x24
     gret
-    read_bullshit 64, ldp32_imm_1
+    read_bullshit 64, \name\()_1
+.endm
+
+make_ldp32_imm ldp32_imm, ldr, w
+make_ldp32_imm ldpsw_imm, ldrsw, x
 
 // Fused STP Xt, Xt2, [Xn, #imm] - 64-bit store pair with signed offset
 .gadget stp64_imm
@@ -2953,56 +2969,53 @@ ld4r_store_64:
     write_bullshit 64, st1_single_d_1
 
 /*
- * LDXR — Load exclusive with exclusive monitor save
- * Code stream: [gadget addr][rt | (size << 8)]
- * Expects _addr = guest address (from calc_addr_imm)
- * Loads value, saves addr+value to cpu excl_addr/excl_val, stores to Rt
+ * LDXR -- load exclusive, arming the monitor with the address and the value.
+ * Code stream: [gadget addr][rt]
+ * Expects _addr = guest address (from calc_addr_imm).
+ *
+ * One gadget per width, because the width decides two things besides the load:
+ * how near the end of a page the access may start, and whether it is naturally
+ * aligned. ARMv8-A requires natural alignment for load-exclusive instructions
+ * even when FEAT_LSE2 is present; an unaligned access raises an alignment fault
+ * (`SIGBUS`), which also rules out any page crossing so `read_prep`'s
+ * cross-page arm is never taken here.
  */
-.gadget ldxr
-    ldr x22, [_pc]
+.macro make_ldxr name, bits, load, width
+.gadget \name
+    ldr x22, [_pc]              // rt
     add _pc, _pc, #8
-
-    and x23, x22, #0x1f        // rt
-    ubfx x11, x22, #8, #2      // size (0=8b, 1=16b, 2=32b, 3=64b)
-
-    // Inline TLB read - use read_prep for size 32 (we'll handle actual size in load)
+.if \bits > 8
+    tst _addr, #(\bits / 8 - 1)
+    b.ne ldxr_misaligned
+.endif
     mov x24, _addr
-    read_prep 32, ldxr_1
+    read_prep \bits, \name\()_1
+    \load \width\()0, [_addr]
+    mov _addr, x24              // the guest address again
 
-    // Load based on size
-    cmp x11, #3
-    b.eq ldxr_load64
-    cmp x11, #2
-    b.eq ldxr_load32
-    cmp x11, #1
-    b.eq ldxr_load16
-    // size 0: 8-bit
-    ldrb w0, [_addr]
-    b ldxr_done
-ldxr_load16:
-    ldrh w0, [_addr]
-    b ldxr_done
-ldxr_load32:
-    ldr w0, [_addr]
-    b ldxr_done
-ldxr_load64:
-    ldr x0, [_addr]
-
-ldxr_done:
-    mov _addr, x24              // restore _addr
-
-    // Save to exclusive monitor
     str _addr, [_cpu, #CPU_excl_addr]
-    str _tmp, [_cpu, #CPU_excl_val]    // _tmp = x0 = loaded value
+    str _tmp, [_cpu, #CPU_excl_val]
 
-    // Store to Rt (unless Rt == 31 / XZR)
-    cmp x23, #31
+    cmp x22, #31                // XZR: the monitor is armed all the same
     b.eq 1f
     add x9, _cpu, #CPU_x0
-    str _tmp, [x9, x23, lsl #3]
+    str _tmp, [x9, x22, lsl #3]
 1:  gret
+    read_bullshit \bits, \name\()_1
+.endm
 
-    read_bullshit 32, ldxr_1
+make_ldxr ldxrb, 8, ldrb, w
+make_ldxr ldxrh, 16, ldrh, w
+make_ldxr ldxr32, 32, ldr, w
+make_ldxr ldxr64, 64, ldr, x
+
+// SIGBUS at the address the instruction named, which the miss handler has not
+// been asked about: `segfault_was_align` is what says so to the fault handler.
+ldxr_misaligned:
+    str _addr, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
+    mov w8, #1
+    strb w8, [_cpu, #CPU_segfault_was_align]
+    segfault_exit 0
 
 /*
  * LDXP, STXP and CASP are `slow_call`s into `emu_tlb::access` since
