@@ -91,7 +91,8 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
     if insn & 0xbfa0_0000 == 0x0c80_0000 {
         return simd_access::simd_structs(g, insn, true);
     }
-    if insn & 0xbf80_0000 == 0x0d00_0000 {
+    // Bits 20:16 name the post-index register, and are zero without one.
+    if insn & 0xbf9f_0000 == 0x0d00_0000 {
         return simd_access::simd_single(g, insn, false);
     }
     if insn & 0xbf80_0000 == 0x0d80_0000 {
