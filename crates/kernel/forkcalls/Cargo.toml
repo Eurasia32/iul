@@ -52,14 +52,4 @@ fs-mounttable = { path = "../../fs/mounttable" }
 # `PR_FUTEX_HASH`'s default size, set on each new thread.
 kernel-futexcalls = { path = "../futexcalls" }
 
-# `tests/` boots the kernel, which is above this crate and links the whole
-# engine. A dev-dependency may point back.
 [dev-dependencies]
-iul = { path = "../../iul" }
-kernel-boot = { path = "../boot" }
-kernel-taskcalls = { path = "../../kernel/taskcalls", features = ["test-hooks"] }
-realfs = { path = "../../fs/realfs" }
-asbestos-gadgets = { path = "../../asbestos/gadgets" }
-kernel-pidfd = { path = "../pidfd" }
-kernel-exitcalls = { path = "../exitcalls" }
-kernel-waitcalls = { path = "../waitcalls" }

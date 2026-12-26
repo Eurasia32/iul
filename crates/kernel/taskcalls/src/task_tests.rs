@@ -92,6 +92,36 @@ fn a_thread_locals_destructor_runs_through_pthread_exit() {
     assert_eq!(RAN.load(Ordering::SeqCst), 2, "and on a normal return too");
 }
 
+/// There are as many places as the limit, and one comes back however its thread
+/// ends. Two threads at most, one after the other: see [`THREADS_MAX`].
+#[test]
+fn a_guest_thread_has_a_place_until_it_ends() {
+    let limit = set_thread_limit(2);
+    let (a, b) = (Place::take(), Place::take());
+    assert!(a.is_some() && b.is_some());
+    assert!(Place::take().is_none(), "a third of two");
+    drop(a);
+    assert!(Place::take().is_some(), "and refusing it kept none");
+
+    extern "C" fn guest(place: *mut c_void) -> *mut c_void {
+        // SAFETY: the box made below, given to this thread.
+        unsafe { Box::from_raw(place.cast::<Place>()) }.hold();
+        // SAFETY: no Rust frame below this has anything to drop.
+        unsafe { libc::pthread_exit(std::ptr::null_mut()) }
+    }
+    for _ in 0..2 {
+        let place = Box::new(Place::take().expect("the thread before gave its place back"));
+        // SAFETY: a thread that is joined, with a box that becomes its own.
+        unsafe {
+            let mut t: libc::pthread_t = std::mem::zeroed();
+            assert_eq!(libc::pthread_create(&mut t, std::ptr::null(), guest, Box::into_raw(place).cast()), 0);
+            assert_eq!(libc::pthread_join(t, std::ptr::null_mut()), 0);
+        }
+    }
+    drop(b);
+    set_thread_limit(limit);
+}
+
 // `a_negative_errno_survives_the_round_trip_through_a_pointer` was here until
 // 2026-09-14. It asserted `(p as usize) > usize::MAX - 0xfff` -- which was
 // itself a sixth rendering of the predicate, and the one that disagreed with

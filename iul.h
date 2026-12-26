@@ -340,8 +340,8 @@ int current_pid(void);
 
 /* Run the task on a thread of its own. It does not return to you.
  *
- * If the host will not make another thread -- a process may have only so many
- * -- the process ends instead as if killed by SIGKILL: the exit hook is called
+ * If there is no thread for it -- the host will not make another, or the guest
+ * has 4096 -- the process ends instead as if killed by SIGKILL: the exit hook is called
  * with its pid and status 9 on *this* thread, before task_start returns, so do
  * not hold a lock across this call that the hook takes. Its pty, descriptors
  * and memory are given back as at any exit. It aborted the application until

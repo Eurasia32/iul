@@ -6,7 +6,8 @@
 //! - A range with a hole in it is `ENOMEM`, and every mapped page of it has
 //!   been discarded all the same; a VMA that refuses (a locked one, `EINVAL`)
 //!   stops the walk there.
-//! - After a `fork`, one side's discard is its own.
+//! - After a `fork`, one side's discard is its own, and it is a discard
+//!   whatever the other side is doing with the pages.
 //! - The pages beside the range keep their bytes, including those a larger
 //!   host page puts in the same page, and including while another thread is
 //!   writing them.
@@ -15,6 +16,7 @@
 
 use guest_tests::{Harness, check, check_fails, sys};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const PAGE: usize = 4096;
 const RW: i32 = libc::PROT_READ | libc::PROT_WRITE;
@@ -136,6 +138,43 @@ fn after_fork(h: &mut Harness) {
     unmap(p, 8);
     unsafe { libc::close(go[0]) };
     unsafe { libc::close(go[1]) };
+}
+
+/// A discard while a child that shares the pages is on its way out, which is
+/// what a shell's `$(...)` or a `make` is to an allocator in another thread.
+/// The child lets go of them one after another while the parent goes over the
+/// same pages, so for each there is a moment that it is shared before and the
+/// parent's alone after.
+fn beside_an_exiting_child(h: &mut Harness) {
+    h.group("beside-an-exiting-child");
+    const PAGES: usize = 1024;
+    let shared = unsafe { libc::mmap(std::ptr::null_mut(), PAGE, RW, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0) };
+    assert_ne!(shared, libc::MAP_FAILED, "mmap: {}", sys::errno());
+    let gone = unsafe { &*shared.cast::<AtomicU64>() };
+    let p = map(PAGES);
+    let until = Instant::now() + Duration::from_secs(2);
+    let (mut rounds, mut kept) = (0u32, 0);
+    while kept == 0 && Instant::now() < until {
+        (0..PAGES).for_each(|i| unsafe { std::ptr::write_volatile((p + i * PAGE) as *mut u8, 0xdd) });
+        gone.store(0, Ordering::Relaxed);
+        let pid = child(|| {
+            gone.store(1, Ordering::Release);
+            true
+        });
+        while gone.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        // From the store to the pages being let go of is the child's way out,
+        // which is not the same length twice.
+        (0..rounds % 16 * 500).for_each(|_| std::hint::spin_loop());
+        dontneed(p, PAGES);
+        kept = (0..PAGES).filter(|&i| first(p, i) != 0).count();
+        passed(pid);
+        rounds += 1;
+    }
+    check!(h, kept == 0, "round {rounds}: {kept} of {PAGES} discarded pages kept what they held");
+    unmap(p, PAGES);
+    unmap(shared as usize, 1);
 }
 
 /// The line of `/proc/self/maps` that `at` is in, into `out`. Allocates
@@ -260,6 +299,7 @@ fn main() {
     protections(&mut h);
     holes(&mut h);
     after_fork(&mut h);
+    beside_an_exiting_child(&mut h);
     heap(&mut h);
     neighbours(&mut h);
     populate(&mut h);

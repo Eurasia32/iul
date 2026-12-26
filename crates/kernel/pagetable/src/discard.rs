@@ -49,6 +49,20 @@
 //! of 248 MB as it exits -- 60 000 of them, each waiting for every JIT thread
 //! to leave its quantum, was a stall of seconds on a phone. That range is a
 //! file nobody has written: it is looked at under the read lock and left.
+//!
+//! # Each page is asked once
+//!
+//! Whether a page is this space's alone is also up to the others who have it:
+//! one that exits, calls `execve` or stores to its own copy lets go of the page
+//! under *its* lock, whatever this space holds. So [`decide`] asks about each
+//! page once, and what it answered is what is done. Asked again on the way, a
+//! page could be shared when the ones to zero were picked and single when the
+//! ones to replace were, and be neither: 9 in 2000 discards of 4 MB beside a
+//! child that was exiting left pages as they were, until 2026-12-25.
+//!
+//! Either answer is right for a page that changes sides meanwhile. One that was
+//! shared is replaced although nobody else has it any more, which costs a page;
+//! one that was single stays so, because only this space could share it again.
 
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
@@ -81,6 +95,9 @@ enum Need {
     Revert,
 }
 
+/// The answer can change under either side of this space's lock, from `Fresh` to
+/// `Zero` and from `Nothing` to any other; see the module comment. [`decide`]
+/// is the caller.
 fn need(entry: &PtEntry) -> Need {
     let flags = entry.flags();
     let Some(data) = entry.data() else {
@@ -102,6 +119,17 @@ fn need(entry: &PtEntry) -> Need {
     } else {
         Need::Fresh
     }
+}
+
+/// What the pages of a range need, for those that need something. A range of a
+/// file nobody has written allocates nothing.
+fn decide(space: Space<'_>, start: u64, pages: u64) -> Vec<(u64, Need)> {
+    space.mapped(start, pages).map(|(page, entry)| (page, need(entry))).filter(|&(_, need)| need != Need::Nothing).collect()
+}
+
+/// The pages of [`decide`]'s answer that need `what`.
+fn those(decided: &[(u64, Need)], what: Need) -> impl Iterator<Item = u64> + Clone {
+    decided.iter().filter(move |&&(_, need)| need == what).map(|&(page, _)| page)
 }
 
 /// Pages to zero, next to each other in one mapping.
@@ -174,15 +202,13 @@ pub(crate) fn take_back_from_host(at: *mut u8, len: usize) {
     unsafe { libc::madvise(at.cast(), len, libc::MADV_FREE_REUSE) };
 }
 
-/// Every [`Run`] of the pages `pick` takes, in order, until `f` fails.
+/// Every [`Run`] of some pages, in order, until `f` fails.
 fn runs<'a>(
-    space: Space<'a>,
-    (start, pages): (u64, u64),
-    pick: impl Fn(&PtEntry) -> bool,
+    entries: impl Iterator<Item = &'a PtEntry>,
     mut f: impl FnMut(Run<'a>) -> Result<(), Errno>,
 ) -> Result<(), Errno> {
     let mut run: Option<Run<'a>> = None;
-    for (_, entry) in space.mapped(start, pages).filter(|(_, entry)| pick(entry)) {
+    for entry in entries {
         let data = entry.data().expect("a mapped page has a mapping");
         let closed = entry.flags() & ffi::P_RWX == 0;
         match &mut run {
@@ -200,26 +226,25 @@ fn runs<'a>(
     run.map_or(Ok(()), f)
 }
 
-fn alone(entry: &PtEntry) -> bool {
-    need(entry) == Need::Zero
-}
-
-/// Zero the pages of a range `pick` takes, under whichever side of the lock
-/// `invalidate` and `changed` are methods of.
+/// Zero `pages`, under whichever side of the lock `invalidate` and `changed`
+/// are methods of.
+///
+/// The pages and not a question about them, since it goes over them twice: one
+/// that is zeroed is one whose blocks went.
 ///
 /// Compiled blocks of a page go before its bytes do, in the order `mem_ptr`
 /// has for a store and for its reason: a compile racing with this has either
 /// inserted its block, which is invalidated, or will find the mark gone.
 fn zero(
     space: Space<'_>,
-    range: (u64, u64),
-    pick: impl Fn(&PtEntry) -> bool,
+    pages: impl Iterator<Item = u64> + Clone,
     give_back: bool,
     invalidate: impl Fn(u64),
     changed: impl Fn(),
 ) -> Result<(), Errno> {
+    let entries = pages.filter_map(move |page| Some((page, space.pt(page)?)));
     let mut code = false;
-    for (page, entry) in space.mapped(range.0, range.1).filter(|(_, entry)| pick(entry)) {
+    for (page, entry) in entries.clone() {
         invalidate(page);
         code |= entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel) & ffi::P_CODE != 0;
     }
@@ -229,7 +254,7 @@ fn zero(
         changed();
         fence(Ordering::SeqCst);
     }
-    runs(space, range, pick, |run| run.zero(give_back))
+    runs(entries.map(|(_, entry)| entry), |run| run.zero(give_back))
 }
 
 /// `MADV_REMOVE` of shared anonymous memory: the pages of the object are
@@ -241,7 +266,15 @@ pub(crate) fn zero_shared(held: &ReadHeld, start: u64, pages: u64) -> Result<(),
             && entry.flags() & ffi::P_ANONYMOUS != 0
             && entry.data().is_some_and(|data| data.opened())
     };
-    zero(held.space(), (start, pages), shared, false, |page| held.invalidate(page), || held.changed())
+    let mut found = held.space().mapped(start, pages).filter(|(_, entry)| shared(entry)).map(|(page, _)| page);
+    loop {
+        // A piece at a time, so that the list of a large object is not one.
+        let some: Vec<u64> = found.by_ref().take(CHUNK as usize).collect();
+        if some.is_empty() {
+            return Ok(());
+        }
+        zero(held.space(), some.iter().copied(), false, |page| held.invalidate(page), || held.changed())?;
+    }
 }
 
 /// Discard the first [`CHUNK`] of what is mapped in the range, and answer where
@@ -253,24 +286,21 @@ pub(crate) fn chunk(held: &mut ReadHeld, start: u64, pages: u64) -> Result<Optio
         return Ok(None);
     };
     let pages = CHUNK.min(end - start);
-    let (mut in_place, mut exclusive) = (false, false);
-    for (_, entry) in held.space().mapped(start, pages) {
-        match need(entry) {
-            Need::Nothing => {}
-            Need::Zero => in_place = true,
-            Need::Fresh | Need::Revert => exclusive = true,
-        }
-    }
-    if in_place && !exclusive {
-        runs(held.space(), (start, pages), alone, |run| {
+    let decided = decide(held.space(), start, pages);
+    let mut exclusive = decided.iter().any(|&(_, need)| need != Need::Zero);
+    if !exclusive {
+        let space = held.space();
+        runs(those(&decided, Need::Zero).filter_map(|page| space.pt(page)), |run| {
             exclusive |= run.host_pages().is_some();
             Ok(())
         })?;
     }
     if exclusive {
         held.upgraded(|space| space.discard(start, pages))?;
-    } else if in_place {
-        zero(held.space(), (start, pages), alone, false, |page| held.invalidate(page), || held.changed())?;
+    } else {
+        // Decided under the lock that is still held.
+        let pages = those(&decided, Need::Zero);
+        zero(held.space(), pages, false, |page| held.invalidate(page), || held.changed())?;
     }
     Ok((start + pages < end).then_some(start + pages))
 }
@@ -283,27 +313,30 @@ struct Fresh {
 }
 
 impl SpaceMut<'_> {
-    /// Discard a range, all of it, whatever its pages need. What each needs is
-    /// asked again here: the lock was down on the way.
+    /// Discard a range, all of it, whatever its pages need. That is decided
+    /// here, and not with the caller: the lock was down on the way.
     fn discard(&mut self, start: u64, pages: u64) -> Result<(), Errno> {
-        zero(self.space(), (start, pages), alone, true, |page| self.invalidate(page), || self.changed())?;
-        let mut copies = Vec::new();
-        let mut fresh: Vec<Fresh> = Vec::new();
-        for (page, entry) in self.space().mapped(start, pages) {
-            match need(entry) {
-                Need::Nothing | Need::Zero => {}
-                Need::Revert => copies.push(page),
-                Need::Fresh => {
-                    let flags = entry.flags() & !(ffi::P_COW | ffi::P_CODE);
-                    match fresh.last_mut() {
-                        Some(f) if f.start + f.pages == page && f.flags == flags => f.pages += 1,
-                        _ => fresh.push(Fresh { start: page, pages: 1, flags }),
-                    }
-                }
-            }
-        }
-        for page in copies {
+        let decided = decide(self.space(), start, pages);
+        self.carry_out(&decided)
+    }
+
+    /// Do what [`decide`] said, under the write lock it was said under.
+    fn carry_out(&mut self, decided: &[(u64, Need)]) -> Result<(), Errno> {
+        let alone = those(decided, Need::Zero);
+        zero(self.space(), alone, true, |page| self.invalidate(page), || self.changed())?;
+        for page in those(decided, Need::Revert) {
             self.revert_copy(page);
+        }
+        let mut fresh: Vec<Fresh> = Vec::new();
+        for page in those(decided, Need::Fresh) {
+            let Some(entry) = self.space().pt(page) else {
+                continue;
+            };
+            let flags = entry.flags() & !(ffi::P_COW | ffi::P_CODE);
+            match fresh.last_mut() {
+                Some(f) if f.start + f.pages == page && f.flags == flags => f.pages += 1,
+                _ => fresh.push(Fresh { start: page, pages: 1, flags }),
+            }
         }
         for f in fresh {
             // Slots for less than a host page of them, which `map_nothing`
@@ -318,5 +351,78 @@ impl SpaceMut<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memlock::{Held, ReadGuard, WriteGuard};
+    use std::ffi::c_int;
+
+    const RW: u32 = ffi::P_READ | ffi::P_WRITE;
+
+    fn space() -> *mut ffi::mem {
+        let mem: *mut ffi::mem = Box::into_raw(Box::new(ffi::mem::default()));
+        // SAFETY: just made.
+        unsafe { crate::mem_init(mem) };
+        mem
+    }
+
+    /// The other side of a fork lets go of its pages after they were found
+    /// shared and before anything was done about it, which its own lock lets it
+    /// do at any moment. They read zero all the same, and nothing compiled from
+    /// them is left.
+    #[test]
+    fn a_page_found_shared_is_discarded_whoever_has_it_by_then() {
+        const FIRST: u64 = 0x1000;
+        const PAGES: u64 = 64;
+        let (parent, child) = (space(), space());
+        // SAFETY: both live until the end, and no guard is held across another
+        // of the same space.
+        let write = |mem| unsafe { WriteGuard::new(mem) };
+        let word = |page: u64, kind: u32| {
+            // SAFETY: as `write`.
+            let host = unsafe { ReadGuard::new(parent) }.resolve(page << ffi::PAGE_BITS, kind as c_int);
+            assert!(!host.is_null(), "page {page:#x}");
+            host.cast::<u64>()
+        };
+        write(parent).map_nothing(FIRST, PAGES, RW).unwrap();
+        for page in FIRST..FIRST + PAGES {
+            // SAFETY: a mapped page, and this thread is the only one here.
+            unsafe { word(page, ffi::MEM_WRITE).write(0xdead) };
+        }
+        // All but the last sixteen are shared.
+        write(parent).copy_on_write_into(&mut write(child), FIRST, PAGES - 16);
+        // SAFETY: the parent's, live as it is.
+        let jit = unsafe { asbestos_blockcache::Asbestos::of((*parent).mmu.asbestos) }.unwrap();
+        for page in [FIRST, FIRST + PAGES - 1] {
+            let addr = page << ffi::PAGE_BITS;
+            let header = ffi::fiber_block { addr, end_addr: addr + 3, ..Default::default() };
+            let block = ffi::fiber_block::alloc(header, &[0; 8]).unwrap();
+            // SAFETY: a block nothing else has.
+            unsafe { jit.cache().insert(block.as_ptr()) };
+        }
+
+        let mut held = write(parent);
+        let decided = decide(held.space(), FIRST, PAGES);
+        assert_eq!(those(&decided, Need::Fresh).count() as u64, PAGES - 16);
+        write(child).unmap_always(FIRST, PAGES);
+        assert!(held.pt(FIRST).unwrap().only_owner(), "the parent's alone now");
+        held.space_mut().carry_out(&decided).unwrap();
+        drop(held);
+
+        for page in FIRST..FIRST + PAGES {
+            // SAFETY: as above.
+            assert_eq!(unsafe { word(page, ffi::MEM_READ).read() }, 0, "page {page:#x} kept what it held");
+        }
+        assert!(!jit.page_has_blocks(FIRST) && !jit.page_has_blocks(FIRST + PAGES - 1), "a block outlived its page");
+        for mem in [child, parent] {
+            // SAFETY: nothing holds either's lock.
+            unsafe {
+                crate::mem_destroy(mem);
+                drop(Box::from_raw(mem));
+            }
+        }
     }
 }
