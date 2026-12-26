@@ -224,6 +224,12 @@ mod tests {
     /// after all four have been checked.
     const NOT_REPR_C: &[(&str, &str)] = &[
         (
+            "KnownName",
+            "What `crates/fs/fdobj` remembers of an open file's name, behind an \
+             `Arc` on its inode. It is here because `inode_data` is; no C, \
+             assembly or guest reads one.",
+        ),
+        (
             "Reservation",
             "A value in `mem`'s `Vec`, and nothing else: it was the \
              `malloc`ed node of an intrusive list, `mem_reservation`, until \

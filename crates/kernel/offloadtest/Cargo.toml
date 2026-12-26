@@ -11,5 +11,4 @@ crate-type = ["rlib"]
 
 [dependencies]
 asbestos-offloadsym = { path = "../../asbestos/offloadsym" }
-kernel-taskview = { path = "../taskview" }
 libc = "0.2"

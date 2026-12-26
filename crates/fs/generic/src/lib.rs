@@ -250,6 +250,10 @@ fn last_name(mount: &Mount, st: &ffi::statbuf) -> (inotify::File, bool) {
 
 /// `path` was made, or made another name (`linked`) of a file that had one.
 fn notify_made(mount: &ffi::mount, path: &PathBuf, linked: bool) {
+    if linked {
+        // Whether or not anybody watches: a file with one name is asked for it once.
+        inotify::names_moved();
+    }
     if !inotify::wanted(inotify::IN_CREATE | inotify::IN_ATTRIB) {
         return;
     }
@@ -273,7 +277,7 @@ fn notify_touched(mount: &Mount, path: &PathBuf, mask: c_uint) {
     if inotify::wanted(mask)
         && let Ok(st) = mount.stat(path)
     {
-        let at = name_on(mount.get(), path.bytes());
+        let at = if inotify::wanted_by_name(mask) { name_on(mount.get(), path.bytes()) } else { inotify::Name::NONE };
         inotify::report(&inotify::Change::Touched { at, file: file_on(mount.get(), &st), mask });
     }
 }

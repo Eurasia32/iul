@@ -29,6 +29,9 @@ pub fn generic_renameat(
             .fs()
             .rename(
 mount.get(), src.path.as_cstr(), dst.path.as_cstr(), flags);
+    if err >= 0 {
+        inotify::names_moved();
+    }
     if err >= 0 && inotify::wanted(inotify::IN_IGNORED) {
         let from = name_on(mount.get(), src.path.bytes());
         let to = name_on(mount.get(), dst.path.bytes());
@@ -476,6 +479,7 @@ pub fn generic_rmdirat(at: ffi::At<'_>, name: &CStr) -> c_int {
     let err = mount.fs().rmdir(
 mount.get(), path.as_cstr());
     if err >= 0 {
+        inotify::names_moved();
         notify_removed(&mount, &path, watched);
     }
     err

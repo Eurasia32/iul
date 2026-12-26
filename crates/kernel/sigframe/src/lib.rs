@@ -41,7 +41,7 @@
 //! `sigcontext.__reserved` is not a struct, it is a **chain**: a run of
 //! `{magic: u32, size: u32}` headers, each `size` covering its own header,
 //! terminated by one with both fields zero. Linux's `parse_user_sigframe`
-//! walks it. The C here read `fpsimd_context` from offset 0 and checked only
+//! walks it, and refuses the frame for one it does not know. The C here read `fpsimd_context` from offset 0 and checked only
 //! its magic, which works while the only writer of the frame is the same code
 //! that reads it back — and stops working for a guest that builds its own, or
 //! the moment a second record is written before the FPSIMD one.
@@ -245,25 +245,31 @@ pub fn encode(out: &mut [u8], info: &[u8], stack: Stack, sigmask: u64, regs: &Re
 /// What a frame said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
+    /// The registers. The floating-point ones are zeroes in a frame that is not valid.
     pub regs: Regs,
     pub stack: Stack,
-    pub sigmask: u64,
-    /// Whether an FPSIMD record was present. Its absence is legal — Linux
-    /// treats it as "leave the FP state alone" — and is not the same as one
-    /// full of zeroes, which would wipe the guest's registers.
-    pub have_fpsimd: bool,
+    /// `None` if it was not there to be read.
+    pub sigmask: Option<u64>,
+    /// Whether this is a frame. If not, Linux has the general registers from it all the
+    /// same, and then sends `SIGSEGV`, for the address that `sp` now is.
+    pub valid: bool,
 }
+
+/// Bits of `pstate` a program does not run with: the exception level, AArch32, and the
+/// four masks of interrupts and debug exceptions. Linux's `valid_native_regs`.
+const PSTATE_NOT_USER: u64 = 0b11_1101_1111;
 
 /// Parse a frame out of guest memory.
 ///
-/// Returns `None` if the buffer is too short. Everything else in it is
-/// untrusted: a guest may hand `rt_sigreturn` any bytes it likes, so a record
-/// with an absurd size, a chain that does not terminate, or a magic nobody
-/// recognises has to be survivable rather than fatal.
-pub fn decode(frame: &[u8]) -> Option<Frame> {
-    if frame.len() < FRAME_SIZE {
-        return None;
-    }
+/// All of it is untrusted: a guest may hand `rt_sigreturn` any bytes it likes, and one that
+/// calls it without a frame hands it whatever its stack had. Until 2026-12-26 a chain that
+/// made no sense ended there, and the guest went on at whatever `pc` was in it.
+///
+/// `there` is how many bytes of it could be read, and what could not is zeroes: Linux reads
+/// word by word, and only as far as the records go. A frame that a program has made may end
+/// where a mapping does.
+pub fn decode(frame: &[u8; FRAME_SIZE], there: usize) -> Frame {
+    let there = there.min(FRAME_SIZE);
     let uc = UC_OFFSET;
     let sc = uc + UC_MCONTEXT;
 
@@ -285,68 +291,91 @@ pub fn decode(frame: &[u8]) -> Option<Frame> {
         flags: get_u32(frame, uc + UC_STACK + STACK_FLAGS) as i32,
         size: get_u64(frame, uc + UC_STACK + STACK_SIZE),
     };
-    let sigmask = get_u64(frame, uc + UC_SIGMASK);
+    let sigmask = (there >= uc + UC_SIGMASK + 8).then(|| get_u64(frame, uc + UC_SIGMASK));
 
-    let mut have_fpsimd = false;
-    let reserved = &frame[sc + SC_RESERVED..sc + SC_RESERVED + SC_RESERVED_LEN];
-    for (magic, body) in Records::new(reserved) {
-        if magic == FPSIMD_MAGIC && body.len() >= FPSIMD_SIZE - RECORD_HEADER {
-            // `body` starts after the {magic, size} header, so fpsr is at 0.
-            regs.fpsr = get_u32(body, 0);
-            regs.fpcr = get_u32(body, 4);
-            for (i, vreg) in regs.vregs.iter_mut().enumerate() {
-                let at = FPSIMD_VREGS - RECORD_HEADER + i * 16;
-                let mut b = [0u8; 16];
-                b.copy_from_slice(&body[at..at + 16]);
-                *vreg = u128::from_le_bytes(b);
-            }
-            have_fpsimd = true;
+    let records = frame[..there].get(sc + SC_RESERVED..).unwrap_or_default();
+    let fpsimd = if regs.pstate & PSTATE_NOT_USER == 0 { fpsimd_record(records) } else { None };
+    if let Some(record) = fpsimd {
+        regs.fpsr = get_u32(record, RECORD_HEADER);
+        regs.fpcr = get_u32(record, RECORD_HEADER + 4);
+        for (vreg, bytes) in regs.vregs.iter_mut().zip(record[FPSIMD_VREGS..].as_chunks::<16>().0) {
+            *vreg = u128::from_le_bytes(*bytes);
         }
     }
 
-    Some(Frame {
-        regs,
-        stack,
-        sigmask,
-        have_fpsimd,
-    })
+    Frame { regs, stack, sigmask, valid: fpsimd.is_some() }
 }
 
-/// Walks the `{magic, size}` chain in a reserved area.
+/// Whether reading more bytes beyond `there` could still change the outcome of
+/// [`decode`]. Allows a page-by-page reader to stop as soon as the fixed header
+/// and extension chain reach `{0, 0}` or fail validation, avoiding touching
+/// pages (such as lazy reservations or stack growth regions) beyond the frame.
+pub fn needs_more(frame: &[u8; FRAME_SIZE], there: usize) -> bool {
+    let there = there.min(FRAME_SIZE);
+    if there >= FRAME_SIZE {
+        return false;
+    }
+    let rec_start = UC_OFFSET + UC_MCONTEXT + SC_RESERVED;
+    if there < rec_start + RECORD_HEADER {
+        return true;
+    }
+    let pstate = get_u64(frame, UC_OFFSET + UC_MCONTEXT + SC_PSTATE);
+    if pstate & PSTATE_NOT_USER != 0 {
+        return false;
+    }
+    let mut fpsimd = false;
+    let mut rest = &frame[rec_start..there];
+    loop {
+        if rest.len() < RECORD_HEADER {
+            return true;
+        }
+        let (magic, size) = (get_u32(rest, 0), get_u32(rest, 4) as usize);
+        match magic {
+            0 if size == 0 => return false,
+            FPSIMD_MAGIC if !fpsimd && size == FPSIMD_SIZE => fpsimd = true,
+            ESR_MAGIC => {}
+            _ => return false,
+        }
+        if size < RECORD_HEADER || !size.is_multiple_of(16) {
+            return false;
+        }
+        match rest.get(size..) {
+            Some(next) => rest = next,
+            None => return true,
+        }
+    }
+}
+
+/// The FPSIMD record of the `{magic, size}` chain in a reserved area, or `None` for a chain
+/// that Linux's `parse_user_sigframe` refuses, or that has none. `sigreturn_probe` asks
+/// about each of these.
 ///
-/// Yields `(magic, body)` for each well-formed record and stops at the
-/// terminator, at anything that does not fit, or at a size that would not
-/// advance — a record claiming a size below its own header would otherwise
-/// loop for ever on input the guest chose.
-struct Records<'a> {
-    buf: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Records<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Records { buf, at: 0 }
-    }
-}
-
-impl<'a> Iterator for Records<'a> {
-    type Item = (u32, &'a [u8]);
-
-    fn next(&mut self) -> Option<(u32, &'a [u8])> {
-        if self.at + RECORD_HEADER > self.buf.len() {
+/// The records a kernel makes for a CPU with more than this one has are not known here, as
+/// they are not to Linux on such a CPU. An `EXTRA` record, which says that the chain goes on
+/// behind this one, is refused as well, and Linux takes one that says so of the bytes right
+/// after it. Only those other records make a frame that long, so there is none here.
+fn fpsimd_record(records: &[u8]) -> Option<&[u8; FPSIMD_SIZE]> {
+    let mut fpsimd = None;
+    let mut rest = records;
+    loop {
+        // Nothing is where the end should be.
+        if rest.len() < RECORD_HEADER {
             return None;
         }
-        let magic = get_u32(self.buf, self.at);
-        let size = get_u32(self.buf, self.at + 4) as usize;
-        if magic == 0 && size == 0 {
-            return None; // the terminator
+        let (magic, size) = (get_u32(rest, 0), get_u32(rest, 4) as usize);
+        match magic {
+            0 if size == 0 => return fpsimd,
+            FPSIMD_MAGIC if fpsimd.is_none() && size == FPSIMD_SIZE => {
+                fpsimd = Some(rest.first_chunk()?);
+            }
+            ESR_MAGIC => {}
+            _ => return None,
         }
-        if size < RECORD_HEADER || self.at + size > self.buf.len() {
+        // Each begins where sixteen bytes do, and goes on to the next.
+        if size < RECORD_HEADER || !size.is_multiple_of(16) {
             return None;
         }
-        let body = &self.buf[self.at + RECORD_HEADER..self.at + size];
-        self.at += size;
-        Some((magic, body))
+        rest = rest.get(size..)?;
     }
 }
 

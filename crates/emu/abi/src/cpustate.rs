@@ -85,6 +85,23 @@ impl arm64_vreg {
     }
 }
 
+/// The bits of `FPCR` a guest can set: every field of the CPU it is told about.
+///
+/// The rest are RES0. Some of them are not RES0 on the host: `FIZ`, `AH` and
+/// `NEP` (bits 0 to 2, FEAT_AFP) and `EBF` (bit 13, FEAT_EBF16) switch on
+/// behaviour on a CPU that has them, and `asbestos_features::caps` advertises
+/// neither. Whatever writes the guest's value to the host register masks with
+/// this first, so that a guest sees the same register on every host.
+pub const FPCR_GUEST_BITS: u32 = (1 << 26) // AHP
+    | (1 << 25) // DN
+    | (1 << 24) // FZ
+    | (0b11 << 22) // RMode
+    | (0b11 << 20) // Stride, which AArch64 ignores and keeps
+    | (1 << 19) // FZ16
+    | (0b111 << 16) // Len, as Stride
+    | (1 << 15) // IDE
+    | (0b11111 << 8); // IXE, UFE, OFE, DZE, IOE
+
 /// The guest CPU.
 ///
 /// **Not `Copy` since 2026-10-16**, because `_poked` is an atomic another
@@ -280,6 +297,16 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a CPU with neither FEAT_AFP nor FEAT_EBF16 reads back after writing
+    /// all ones: `fp_probe` on the macos-15 CI host.
+    #[test]
+    fn the_guest_fpcr_is_the_one_of_the_advertised_cpu() {
+        assert_eq!(FPCR_GUEST_BITS, 0x07ff_9f00);
+        for (bit, name) in [(0, "FIZ"), (1, "AH"), (2, "NEP"), (13, "EBF")] {
+            assert_eq!(FPCR_GUEST_BITS >> bit & 1, 0, "{name}");
+        }
+    }
 
     #[test]
     fn cpu_state_default_has_zero_register_state() {
