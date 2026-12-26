@@ -54,11 +54,6 @@ fn cache_slot(ip: u64) -> usize {
     ((ip ^ (ip >> 12)) & (ffi::FIBER_CACHE_SIZE as u64 - 1)) as usize
 }
 
-/// A generation no block cache is ever filled at, for a thread whose indirect
-/// branches must all come through the loop. `invalidate_gen` would have to count
-/// to it.
-static NEVER: AtomicU32 = AtomicU32::new(u32::MAX);
-
 /// Whether an indirect branch may go straight to its block, or something wants
 /// the dispatch loop to see every one: a handler for a guest function, which is
 /// asked each time the function is called, and the switches and traces that are
@@ -118,7 +113,11 @@ impl<'a> Run<'a> {
     /// all live until the `Run` is left.
     unsafe fn new(cpu: *mut Cpu, tlb: *mut Tlb, asbestos: &'a Asbestos, frame: *mut Frame) -> Run<'a> {
         locks::wrlock::read_lock(&asbestos.jetsam_lock);
-        let gen_ = if branches_go_direct() { &asbestos.invalidate_gen } else { &NEVER };
+        let gen_: *const AtomicU32 = if branches_go_direct() {
+            &asbestos.invalidate_gen
+        } else {
+            std::ptr::null()
+        };
         // SAFETY: the caller's contract; no gadget is running on the frame yet.
         unsafe { (*frame).invalidate_gen = gen_ };
         Run {
@@ -140,7 +139,7 @@ impl<'a> Run<'a> {
     /// return into blocks that had been freed.
     #[inline]
     fn block_cache_stale(&self) -> bool {
-        let now = self.asbestos.invalidate_gen.load(Ordering::Relaxed);
+        let now = self.asbestos.invalidate_gen.load(Ordering::Acquire);
         // SAFETY: `new`'s contract.
         unsafe { (*self.tlb).block_cache_gen != now || !self.ret_cache_is_of(now) }
     }
@@ -156,7 +155,7 @@ impl<'a> Run<'a> {
     /// Throw away what describes blocks that may be gone: the per-thread cache, or the
     /// frame's return targets, which hold pointers into block code, or both.
     fn drop_stale_blocks(&self) {
-        let now = self.asbestos.invalidate_gen.load(Ordering::Relaxed);
+        let now = self.asbestos.invalidate_gen.load(Ordering::Acquire);
         // SAFETY: `new`'s contract.
         unsafe {
             if (*self.tlb).block_cache_gen != now {
@@ -315,6 +314,7 @@ impl<'a> Run<'a> {
         unsafe {
             (*self.frame).cpu.segfault_addr = pc;
             (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = false;
         }
     }
 
@@ -382,17 +382,23 @@ impl<'a> Run<'a> {
         unsafe {
             (*self.frame).cpu.segfault_addr = addr;
             (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = false;
             (*self.frame).cpu.pc = pc;
         }
         self.leave(INT_GPF)
     }
 
-    /// The same for a pc between two instructions, which is `SIGBUS`: one was read across
-    /// them until 2026-12-26, and run.
+    /// Leave with `INT_GPF` marked as an alignment fault (`SIGBUS` /
+    /// `BUS_ADRALN`) for an AArch64 `pc` not on a 4-byte instruction boundary.
     fn leave_on_misaligned_pc(self, pc: u64) -> c_int {
         // SAFETY: `new`'s contract.
-        unsafe { (*self.frame).cpu.segfault_was_align = true };
-        self.leave_on_bad_pc(pc, pc)
+        unsafe {
+            (*self.frame).cpu.segfault_addr = pc;
+            (*self.frame).cpu.segfault_was_write = false;
+            (*self.frame).cpu.segfault_was_align = true;
+            (*self.frame).cpu.pc = pc;
+        }
+        self.leave(INT_GPF)
     }
 
     fn count(&self, counter: &AtomicU64) {
@@ -610,8 +616,10 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
             return run.leave(INT_PREBUILT_RET);
         }
 
-        // An instruction is four bytes, and where four of them begin.
-        if !ip.is_multiple_of(4) {
+        // AArch64 instructions are 4-byte aligned; executing at `pc & 3 != 0`
+        // (e.g. via `rt_sigreturn`, `br`, or `ret`) raises a PC alignment fault
+        // (`SIGBUS` / `BUS_ADRALN` at `ip`).
+        if ip & 3 != 0 {
             return run.leave_on_misaligned_pc(ip);
         }
 
@@ -884,15 +892,19 @@ mod tests {
     }
 
     /// The gadgets compare with the address space's own count, unless something
-    /// wants every branch in the loop -- and then with one that never matches.
+    /// wants every branch in the loop -- and then `invalidate_gen` is null so
+    /// `indirect_branch` always misses into the dispatch loop.
     #[test]
     fn an_indirect_branch_asks_about_this_address_space() {
         with_run(emu_tlb::next_generation(), |run, _| {
             // SAFETY: the quantum's frame, with no gadget running.
             let asked = unsafe { (*run.frame).invalidate_gen };
-            assert!(std::ptr::eq(asked, &run.asbestos.invalidate_gen));
-            // SAFETY: as above.
-            assert_ne!(unsafe { (*run.tlb).block_cache_gen }, NEVER.load(Ordering::Relaxed));
+            if branches_go_direct() {
+                assert!(!asked.is_null());
+                assert!(std::ptr::eq(asked, &run.asbestos.invalidate_gen));
+            } else {
+                assert!(asked.is_null());
+            }
         });
     }
 

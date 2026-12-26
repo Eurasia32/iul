@@ -189,6 +189,11 @@ impl Eof {
         Some(Eof { fd, file_offset, id, known: AtomicU64::new(0) })
     }
 
+    /// The host file, by device and inode number.
+    pub(crate) fn id(&self) -> (u64, u64) {
+        self.id
+    }
+
     /// The mark for a private copy of the page `offset` bytes into this
     /// mapping. The copy keeps this mapping alive, and so the file's entry.
     pub(crate) fn copy(&self, offset: usize) -> Arc<Zap> {
