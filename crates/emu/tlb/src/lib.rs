@@ -175,7 +175,7 @@ unsafe fn generation(mmu: *mut ffi::mmu) -> u64 {
 /// `tlb` and `mmu` are live and this is the thread that owns `tlb`.
 pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
     unsafe {
-        if (*tlb).mmu == mmu && (*tlb).mem_changes as u64 == generation(mmu) {
+        if (*tlb).mmu == mmu && (*tlb).mem_changes == generation(mmu) as u32 {
             return;
         }
         // A new address space is flushed whole: its generations count from

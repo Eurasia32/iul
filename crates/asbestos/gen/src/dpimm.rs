@@ -140,12 +140,10 @@ fn adr(g: &mut Gen, insn: u32) -> c_int {
         }
     }
 
-    g.gadget(gadget_adr);
     // All 64 bits: `ADRP` at a low pc with a negative offset is a register
     // value above 2^48, and masking it (as this once did, to pack it next to
     // `rd`) is a different answer from a real CPU.
-    g.emit(rd as u64);
-    g.emit(target);
+    g.constant(rd, target);
     DECODED
 }
 
@@ -338,14 +336,21 @@ fn move_wide(g: &mut Gen, insn: u32) -> c_int {
         return g.undefined();
     }
 
-    let gadget = match opc {
-        0 => gadget_movn,
-        2 => gadget_movz,
-        3 => gadget_movk,
+    // A write to a `W` register clears the top half of the `X` one.
+    let width = if sf != 0 { u64::MAX } else { 0xffff_ffff };
+    let set = (imm16 as u64) << (16 * hw);
+    match opc {
+        0 => g.constant(rd, !set & width),
+        2 => g.constant(rd, set),
+        3 if rd == 31 => {}
+        3 => {
+            g.gadget(gadget_movk);
+            g.emit(rd as u64);
+            g.emit(!(0xffff << (16 * hw)) & width);
+            g.emit(set);
+        }
         _ => return g.undefined(), // opc 1 is unallocated
-    };
-    g.gadget(gadget);
-    g.emit(rd as u64 | ((hw as u64) << 8) | ((imm16 as u64) << 16) | ((sf as u64) << 32));
+    }
     DECODED
 }
 
@@ -569,11 +574,37 @@ mod tests {
     /// is unallocated, and treating it as a shift writes past the register.
     #[test]
     fn a_32_bit_move_wide_has_only_two_slots() {
-        let bad = |sf: u32, hw: u32| sf == 0 && hw >= 2;
-        assert!(!bad(1, 3), "a 64-bit destination has four");
-        assert!(!bad(0, 1));
-        assert!(bad(0, 2));
-        assert!(bad(0, 3));
+        let mut d = Decoder::new();
+        for opc in [0u32, 2, 3] {
+            for hw in 0..4u32 {
+                let mov = |sf: u32| 0x1280_0000 | (sf << 31) | (opc << 29) | (hw << 21);
+                assert!(d.decodes(decode, mov(1)), "a 64-bit destination has four");
+                assert_eq!(d.decodes(decode, mov(0)), hw < 2, "opc {opc} hw {hw}");
+            }
+        }
+    }
+
+    /// What a move leaves is worked out here, so this is the whole of `MOVZ` and
+    /// `MOVN` and both operands of `MOVK`.
+    #[test]
+    fn a_move_wide_is_a_constant_at_its_own_width() {
+        let words = |insn: u32| {
+            let mut b = crate::Builder::start(0);
+            decode(&mut b.decoder(), insn);
+            b.code().get(1..).map(<[u64]>::to_vec).unwrap_or_default()
+        };
+        let mov = |sf: u32, opc: u32, hw: u32, rd: u32| {
+            0x1280_0000 | (sf << 31) | (opc << 29) | (hw << 21) | (0x1234 << 5) | rd
+        };
+        assert_eq!(words(mov(1, 2, 3, 7)), [7, 0x1234_0000_0000_0000], "movz x7, lsl #48");
+        assert_eq!(words(mov(0, 2, 1, 7)), [7, 0x1234_0000], "movz w7, lsl #16");
+        assert_eq!(words(mov(1, 0, 0, 7)), [7, 0xffff_ffff_ffff_edcb], "movn x7");
+        assert_eq!(words(mov(0, 0, 1, 7)), [7, 0xedcb_ffff], "movn w7, lsl #16");
+        assert_eq!(words(mov(1, 3, 2, 7)), [7, 0xffff_0000_ffff_ffff, 0x1234_0000_0000], "movk x7, lsl #32");
+        assert_eq!(words(mov(0, 3, 0, 7)), [7, 0xffff_0000, 0x1234], "movk w7");
+        for opc in [0u32, 2, 3] {
+            assert!(words(mov(1, opc, 0, 31)).is_empty(), "into xzr it is nothing");
+        }
     }
 
     /// `N` selects the width for a bitfield and must agree with `sf`, and a

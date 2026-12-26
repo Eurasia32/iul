@@ -216,12 +216,14 @@ fn open_inner(
     // Refuse write-intent opens of existing regular files on a read-only mount
     // before touching the underlying filesystem, so realfs does not report
     // host-mode EACCES over EROFS or record a write event.
-    if !creating && !path_only && wants_write && mount.get().read_only() {
-        if let Ok(st) = mount.stat(&path)
-            && is(st.mode, S_IFREG)
-        {
-            return Err(Errno::EROFS);
-        }
+    if !creating
+        && !path_only
+        && wants_write
+        && mount.get().read_only()
+        && let Ok(st) = mount.stat(&path)
+        && is(st.mode, S_IFREG)
+    {
+        return Err(Errno::EROFS);
     }
     // The mount's failure is its reference's to release, which `?` does by
     // dropping `mount` here; on the success path it is handed to the fd below.
