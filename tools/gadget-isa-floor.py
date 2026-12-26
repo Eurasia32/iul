@@ -100,15 +100,41 @@ def rust_string_literals(src: str) -> list[tuple[int, str]]:
                         nxt = src[i + 1]
                         if nxt == "n":
                             buf.append("\n")
+                            i += 2
                         elif nxt == "t":
                             buf.append("\t")
+                            i += 2
                         elif nxt == "r":
                             buf.append("\r")
+                            i += 2
+                        elif nxt == "0":
+                            buf.append("\0")
+                            i += 2
+                        elif nxt == "x" and i + 3 < n:
+                            try:
+                                buf.append(chr(int(src[i + 2 : i + 4], 16)))
+                                i += 4
+                            except ValueError:
+                                buf.append(nxt)
+                                i += 2
+                        elif nxt == "u" and i + 2 < n and src[i + 2] == "{":
+                            end_brace = src.find("}", i + 3)
+                            if end_brace != -1:
+                                hex_str = src[i + 3 : end_brace].replace("_", "")
+                                try:
+                                    buf.append(chr(int(hex_str, 16)))
+                                    i = end_brace + 1
+                                    continue
+                                except (ValueError, OverflowError):
+                                    pass
+                            buf.append(nxt)
+                            i += 2
                         elif nxt == "\n":
                             line += 1
+                            i += 2
                         else:
                             buf.append(nxt)
-                        i += 2
+                            i += 2
                     else:
                         i += 1
                 elif c == '"':
@@ -193,6 +219,14 @@ def main() -> int:
         for f in findings:
             print(f, file=sys.stderr)
         return 1
+
+    # Self-check escape decoding so escaped directives (e.g. `\x2einst` or
+    # `\u{2e}arch_extension`) can never silently bypass this gate.
+    for sample in (r'"\x2einst 0xd503201f"', r'"\u{2e}arch_extension crc"'):
+        probe: list[str] = []
+        for lno, lit in rust_string_literals(sample):
+            check_text_lines(pathlib.Path("<self-check>"), lno, lit, probe, allow_vector_preamble=True)
+        assert probe, f"self-check failed to catch escaped directive in {sample}"
 
     print(f"gadget-isa-floor: {asm_count} .S files + {len(vector_files)} vector .rs files clean (floor: armv8-a+crypto)")
     return 0
