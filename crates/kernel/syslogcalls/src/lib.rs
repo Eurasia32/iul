@@ -8,7 +8,7 @@
 //! its own arguments that nothing is wrong with a number that means nothing,
 //! which is the same shape as `fadvise64` in `crates/kernel/fdattr`.
 //!
-//! Three rules were missing, and one of them lost the answer entirely:
+//! Four rules were missing, and one of them lost the answer entirely:
 //!
 //! - **`SYSLOG_ACTION_READ_CLEAR` returned 0.** It read into the caller's buffer
 //!   and then fell through to the clear arm, whose `return 0` it inherited — so
@@ -23,6 +23,9 @@
 //!   reached the copy, which answered `EFAULT` when the log had bytes and 0 when
 //!   it did not — so the same call had two different wrong answers depending on
 //!   how much the emulator had printed.
+//! - **`SYSLOG_ACTION_READ` did not wait.** It is what `klogd` sits in, and 0 for
+//!   an empty log had it ask again at once, for ever. Linux's `syslog_print`
+//!   sleeps until there is a line or a signal.
 //!
 //! # This log's own arrangement, which is not Linux's
 //!
@@ -44,7 +47,11 @@
 //! this one and `sys_syslog` takes only this one. `tools/lock-order.py` reads
 //! only C and cannot see that, which is why it is here.
 
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use guest_errno::Errno;
+use util_guestlock::{GuestLock, Woke};
 use logline::klog;
 use strace::strace;
 use usercopy::GuestMem;
@@ -139,9 +146,34 @@ fn read_out(
     Ok(out.len() as i32)
 }
 
+/// Wait until the log holds something to consume.
+///
+/// By looking, ten times a second. Waking the sleeper from `klog::append` would
+/// take a lock that every line printed anywhere takes too, with whatever locks
+/// the printer has, for a call that one daemon makes.
+fn wait_for_a_line() -> Result<(), Errno> {
+    static SLEEPERS: LazyLock<GuestLock<()>> = LazyLock::new(|| GuestLock::new((), 1));
+    let mut asleep = SLEEPERS.lock();
+    while klog::len() == 0 {
+        if asleep.wait(0, Some(Duration::from_millis(100))) == Woke::Interrupted {
+            return Err(Errno::EINTR);
+        }
+    }
+    Ok(())
+}
+
 fn do_syslog(mem: &GuestMem, action: Action, buf_addr: u64, len: i32) -> Result<i32, Errno> {
     match action {
-        Action::Read => read_out(mem, buf_addr, len, false, false, false),
+        // Nothing is asked for, so nothing is waited for.
+        Action::Read if len == 0 => Ok(0),
+        Action::Read => loop {
+            wait_for_a_line()?;
+            match read_out(mem, buf_addr, len, false, false, false) {
+                // Another reader had it.
+                Ok(0) => {}
+                answer => return answer,
+            }
+        },
         Action::ReadAll => read_out(mem, buf_addr, len, true, true, false),
         // The count is the answer. Falling through to the clear arm's
         // `return 0` is what made `dmesg -c` print nothing.

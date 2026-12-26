@@ -454,7 +454,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         //
         // The flag as it is now, and once for both: a page that was marked in
         // between would lose the mark and keep its blocks.
-        if entry.flags() & ffi::P_CODE != 0 {
+        if entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 {
             held.page_written(page, || {
                 entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
                 ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
@@ -490,6 +490,30 @@ unsafe fn translate(mmu: *mut ffi::mmu, addr: u64, kind: c_int) -> *mut c_void {
     unsafe { mem_ptr(mem_of(mmu), addr, kind).cast() }
 }
 
+/// A TLB read that never resolves a fault or upgrades `mem->lock`.
+/// Used by the block compiler while holding `asbestos.cache()` so lock order
+/// `mem->lock -> asbestos.cache()` is never inverted.
+unsafe fn translate_read_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
+    // SAFETY: as `translate`.
+    let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
+    let space = held.space();
+    let Some(entry) = space.pt(addr >> ffi::PAGE_BITS) else {
+        return std::ptr::null_mut();
+    };
+    let flags = entry.flags();
+    if flags & (ffi::P_GUARD | ffi::P_NOACCESS) != 0 {
+        return std::ptr::null_mut();
+    }
+    if flags & ffi::P_ANONYMOUS == 0 && entry.past_eof_or_zapped() {
+        return std::ptr::null_mut();
+    }
+    entry
+        .host()
+        .unwrap()
+        .wrapping_add((addr & PAGE_MASK) as usize)
+        .cast()
+}
+
 /// A TLB fill for a *store*, which must not fault and must not change anything.
 ///
 /// W^X: never stamp a writable entry for a page holding compiled code. Stores
@@ -512,6 +536,7 @@ unsafe fn translate_write_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void 
 /// What `emu_tlb` dispatches a miss through, installed by `mem_init`.
 pub(crate) const TRANSLATOR: emu_tlb::Translator = emu_tlb::Translator {
     translate,
+    translate_read_nofault,
     translate_write_nofault,
 };
 

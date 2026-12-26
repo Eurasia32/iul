@@ -49,8 +49,14 @@ fn only_what_a_tlb_could_have_moves_the_generation() {
     assert_eq!(mark(0x1001), (1, true), "one can");
     assert_eq!(mark(0x1001), (0, false), "marked already");
     assert_eq!(mark(0x1002), (-1, false), "not mapped");
-    assert!(unsafe { pagetable::mmu_code_page_intact(mmu, 0x1000) });
+    assert!({
+        let _held = unsafe { memlock::ReadGuard::new(mem) };
+        unsafe { pagetable::mmu_code_page_intact(mmu, 0x1000) }
+    });
 
     assert!(with(&mut |held| held.unmap_always(0x1000, 2)), "these were there");
-    unsafe { pagetable::mem_destroy(mem) };
+    unsafe {
+        pagetable::mem_destroy(mem);
+        drop(Box::from_raw(mem));
+    }
 }

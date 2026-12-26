@@ -24,7 +24,6 @@ kernel-grouprusage = { path = "../../kernel/grouprusage" }
 kernel-itimer = { path = "../../kernel/itimer" }
 kernel-sigqueue = { path = "../../kernel/sigqueue" }
 kernel-pidfd = { path = "../pidfd" }
-fs-mount = { path = "../../fs/mount" }
 kernel-groupstop = { path = "../../kernel/groupstop" }
 kernel-rlimit = { path = "../../kernel/rlimit" }
 util-timer = { path = "../../util/timer" }

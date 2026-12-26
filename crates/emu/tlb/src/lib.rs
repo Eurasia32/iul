@@ -72,6 +72,13 @@ pub struct Translator {
     /// # Safety
     /// `mmu` is live, and this thread holds its address space's read lock.
     pub translate: unsafe fn(mmu: *mut ffi::mmu, page: u64, kind: c_int) -> *mut c_void,
+    /// As `translate` for `MEM_READ`, but null instead of resolving a fault or
+    /// upgrading `mem->lock`: the block compiler uses it while holding
+    /// `asbestos.cache()` so lock order is never inverted.
+    ///
+    /// # Safety
+    /// As `translate`.
+    pub translate_read_nofault: unsafe fn(mmu: *mut ffi::mmu, page: u64) -> *mut c_void,
     /// As `translate` for `MEM_WRITE`, but null instead of resolving a fault:
     /// a read miss uses it to fill write permission speculatively.
     ///
@@ -209,6 +216,8 @@ pub fn space_changed(changes: &std::sync::atomic::AtomicU64) {
 /// `tlb` and `mmu` are live and this is the thread that owns `tlb`.
 pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
     unsafe {
+        debug_assert_ne!((*mmu).space, 0, "an address space has a non-zero identity");
+        debug_assert_ne!(generation(mmu), 0, "an address space has a non-zero generation");
         if (*tlb).mmu == mmu && (*tlb).mem_changes == generation(mmu) {
             return;
         }
@@ -328,12 +337,14 @@ fn map_table() -> *mut ffi::tlb {
 /// # Safety
 /// `tlb` came from [`tlb_new`] and nothing holds it any more.
 pub unsafe fn tlb_free(tlb: *mut ffi::tlb) {
+    let Some(non_null) = std::ptr::NonNull::new(tlb) else {
+        return;
+    };
     LIVE.fetch_sub(1, Ordering::Relaxed);
-    // SAFETY: the caller's contract.
+    // SAFETY: the caller's contract, and non-null above.
     unsafe { leave_the_space(&mut *tlb) };
-    let left = std::ptr::NonNull::new(tlb).map(Spare);
     if let Some(place) = SPARE.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find(|s| s.is_none()) {
-        *place = left;
+        *place = Some(Spare(non_null));
         return;
     }
     // SAFETY: the caller's contract.

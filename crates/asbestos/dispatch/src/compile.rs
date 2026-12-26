@@ -144,14 +144,20 @@ where
         // bound, which this was not under until 2026-12-26: a tail page that is
         // stored to during every compile is newly marked by every one.
         let end = block.end_page();
-        if end != page && pages.mark(end) > 0 && attempt < MAX_ATTEMPTS {
+        let end_marked = if end != page { pages.mark(end) } else { 0 };
+        if end_marked < 0 {
+            free(block);
+            return None;
+        }
+        if end_marked > 0 && attempt < MAX_ATTEMPTS {
             free(block);
             continue;
         }
 
         // The read of the sequence below must not be hoisted above the compile.
         fence(Ordering::SeqCst);
-        let held = pages.generation() == before
+        let held = end_marked == 0
+            && pages.generation() == before
             && pages.intact(page)
             && (end == page || pages.intact(end));
         if held {
@@ -161,9 +167,9 @@ where
             counters.giveups.fetch_add(1, Relaxed);
             // Pathological churn; accept, as before W^X. But a page with a block is a
             // marked one, or the next store to it would not look for the block.
-            pages.mark(page);
-            if end != page {
-                pages.mark(end);
+            if pages.mark(page) < 0 || (end != page && pages.mark(end) < 0) {
+                free(block);
+                return None;
             }
             return Some(block);
         }
@@ -479,5 +485,14 @@ mod tests {
         assert!(compile_protected(&pages, 7, &c.as_ref(), compile, |_| {}).is_some());
         assert_eq!(c.giveups(), 1);
         assert!(pages.intact(7) && pages.intact(8));
+    }
+
+    #[test]
+    fn an_unmapped_tail_page_refuses_the_block() {
+        let c = Counted::new();
+        let pages = Fake { unmapped: vec![8], ..Fake::default() };
+        let freed = Cell::new(0);
+        assert!(compile_protected(&pages, 7, &c.as_ref(), || Some(Blk(8)), |_| freed.set(freed.get() + 1)).is_none());
+        assert_eq!(freed.get(), 1);
     }
 }

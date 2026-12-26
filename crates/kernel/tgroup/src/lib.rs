@@ -182,7 +182,9 @@ pub fn tgroup_new(like: Option<&ffi::tgroup>, leader: *mut ffi::task) -> std::pt
         // An embedder registers the meaning of this and expects it to follow
         // the process tree: `execve` does not reset it and `fork` does not
         // clear it.
-        fs_context: template.map_or(0, |t| t.fs_context),
+        fs_context: std::sync::atomic::AtomicU64::new(
+            template.map_or(0, |t| t.fs_context.load(std::sync::atomic::Ordering::Relaxed)),
+        ),
         // No threads yet: a new process starts with the one thread that is
         // about to run in it, and the caller counts that.
         hosts: kernel_hostthreads::HostThreads::new(),

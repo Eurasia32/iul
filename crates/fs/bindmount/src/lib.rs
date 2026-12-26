@@ -159,28 +159,6 @@ pub fn bindmount_set_rootfs_data_path(path: Option<&CStr>) {
     with_table(|table| table.set_rootfs_data(path));
 }
 
-/// Where a full guest path goes on the host (for embedder-facing APIs without
-/// an owning fakefs handle).
-pub fn bindmount_translate(path: &CStr, fs_context: u64, limit: usize) -> Option<(CString, bool)> {
-    let hook_installed = TRANSLATE_HOOK_INSTALLED.load(Ordering::Acquire);
-    if !hook_installed && table_is_empty() {
-        return None;
-    }
-    let hook = hook_installed
-        .then(|| *TRANSLATE_HOOK.read().unwrap_or_else(|e| e.into_inner()))
-        .flatten();
-    let normalized = bindpath::normalize_bytes(path.to_bytes(), MAX_PATH)?;
-    if let Some(hook) = hook {
-        let as_c = CString::new(normalized.as_slice()).ok()?;
-        // SAFETY: `as_c` is NUL-terminated and the buffer is `size` bytes.
-        if let Some(host) = from_hook(limit, |out, size| unsafe { hook(as_c.as_ptr(), fs_context, out, size) }) {
-            return Some((host, true));
-        }
-    }
-    let host = with_table(|table| table.translate_guest(&normalized))?;
-    Some((fitted_bytes(&host, limit)?, false))
-}
-
 /// Where a fakefs-relative path on `owner` goes on the host, of at most `limit`
 /// bytes with its NUL, and whether the embedder's hook was what answered.
 pub fn bindmount_translate_for(owner: usize, path: &CStr, fs_context: u64, limit: usize) -> Option<(CString, bool)> {
@@ -217,7 +195,7 @@ pub fn bindmount_resolve(host: &CStr, limit: usize) -> Option<CString> {
     }
     let hook = (*REVERSE_HOOK.read().unwrap_or_else(|e| e.into_inner()))?;
     let as_c = CString::new(host).ok()?;
-    // SAFETY: as in `bindmount_translate`.
+    // SAFETY: as in `bindmount_translate_for`.
     from_hook(limit, |out, size| unsafe { hook(as_c.as_ptr(), out, size) })
 }
 

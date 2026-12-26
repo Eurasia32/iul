@@ -52,6 +52,24 @@ impl Chdir {
     }
 }
 
+/// Change to `dir` for longer than one host call, and answer where the process
+/// was, for [`put_back`]. The lock is held for the change and not until it is
+/// undone, so a [`Chdir`] in between starts from `dir` and goes back to it.
+pub fn change(dir: impl AsFd) -> io::Result<OwnedFd> {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let here = File::open(".")?.into();
+    rustix::process::fchdir(dir)?;
+    Ok(here)
+}
+
+/// Undo [`change`]. Waits for a [`Chdir`] that is out: it goes back to where it
+/// started, which would leave the process there for good.
+pub fn put_back(here: OwnedFd) {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // As `Chdir`'s: nothing to report to.
+    let _ = rustix::process::fchdir(here);
+}
+
 impl Drop for Chdir {
     fn drop(&mut self) {
         // Nothing to report to: a failure here means `.` was removed while we
@@ -125,6 +143,22 @@ mod tests {
             None // the "error" path, taken with the directory changed
         }
         assert!(body(root()).is_none());
+        assert_eq!(cwd(), before);
+    }
+
+    /// A native handler's directory is given back while a `mkfifo` has the
+    /// process in a third one: it ends where it began.
+    #[test]
+    fn a_longer_change_is_undone_after_a_shorter_one() {
+        let _serial = serial();
+        let before = cwd();
+        let here = change(File::open(std::env::temp_dir()).unwrap()).unwrap();
+        let at_the_root = Chdir::to(root()).unwrap();
+        let undone = std::thread::spawn(move || put_back(here));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(cwd(), PathBuf::from("/"), "it is not moved from under the call it was changed for");
+        drop(at_the_root);
+        undone.join().unwrap();
         assert_eq!(cwd(), before);
     }
 
