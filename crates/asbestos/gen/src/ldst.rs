@@ -302,13 +302,6 @@ impl Gen<'_, '_> {
     }
 }
 
-/// A load or a store of a general register at `Xn + offset`, for the ordered forms that
-/// have no gadget of their own. `opc` as in the encodings of the plain ones.
-pub(super) fn plain(g: &mut Gen, size: u32, opc: u32, rn: u32, rt: u32, offset: i64) {
-    let (access, _) = access(size, 0, opc);
-    g.access_at(access, Mode::Offset, slot::base(rn), offset, moved(0, opc != 0, rt));
-}
-
 /// Whether `(size, V, opc)` names a load or store that exists.
 ///
 /// The unsigned-immediate, unscaled, indexed, unprivileged and register-offset

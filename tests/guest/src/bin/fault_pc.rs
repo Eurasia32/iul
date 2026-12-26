@@ -59,20 +59,24 @@ fn misaligned(h: &mut Harness) {
         let map = |prot| libc::mmap(std::ptr::null_mut(), PAGE, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
         let code = map(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC).cast::<u32>();
         let data = map(libc::PROT_READ | libc::PROT_WRITE).cast::<u8>();
-        let old: Vec<u8> = (1..=64).collect();
+        let old: Vec<u8> = (0xc1..=0xff).chain(1..=2).collect();
         let new = 0xa8a7_a6a5_a4a3_a2a1u64;
-        // Each of x1, by x0.
-        for (name, insn, size, load) in [
-            ("ldar x", 0xc8df_fc01u32, 8usize, true),
-            ("ldar w", 0x88df_fc01, 4, true),
-            ("ldarh", 0x48df_fc01, 2, true),
-            ("ldaxr x", 0xc85f_fc01, 8, true),
-            ("ldaxr w", 0x885f_fc01, 4, true),
-            ("ldapur x", 0xd940_0001, 8, true),
-            ("stlr x", 0xc89f_fc01, 8, false),
-            ("stlr w", 0x889f_fc01, 4, false),
-            ("stlrh", 0x489f_fc01, 2, false),
-            ("stlur x", 0xd900_0001, 8, false),
+        // Each of x1, by x0. `sign_bits` is 0 for zero-extended loads and the
+        // destination width (32 or 64) for sign-extending loads.
+        for (name, insn, size, load, sign_bits) in [
+            ("ldar x", 0xc8df_fc01u32, 8usize, true, 0u32),
+            ("ldar w", 0x88df_fc01, 4, true, 0),
+            ("ldarh", 0x48df_fc01, 2, true, 0),
+            ("ldaxr x", 0xc85f_fc01, 8, true, 0),
+            ("ldaxr w", 0x885f_fc01, 4, true, 0),
+            ("ldapur x", 0xd940_0001, 8, true, 0),
+            ("ldapursh x", 0x5980_0001, 2, true, 64),
+            ("ldapursh w", 0x59c0_0001, 2, true, 32),
+            ("ldapursw x", 0x9980_0001, 4, true, 64),
+            ("stlr x", 0xc89f_fc01, 8, false, 0),
+            ("stlr w", 0x889f_fc01, 4, false, 0),
+            ("stlrh", 0x489f_fc01, 2, false, 0),
+            ("stlur x", 0xd900_0001, 8, false, 0),
         ] {
             // And what it left in x1.
             let words = [insn, 0xaa01_03e0, 0xd65f_03c0];
@@ -89,7 +93,12 @@ fn misaligned(h: &mut Harness) {
                 let mut x1 = new;
                 let fits = at % 16 + size <= 16;
                 if fits && load {
-                    x1 = (0..size).map(|i| u64::from(old[at + i]) << (8 * i)).sum();
+                    let raw: u64 = (0..size).map(|i| u64::from(old[at + i]) << (8 * i)).sum();
+                    x1 = match sign_bits {
+                        64 => ((raw << (64 - 8 * size)) as i64 >> (64 - 8 * size)) as u64,
+                        32 => (((raw << (32 - 8 * size)) as i32 >> (32 - 8 * size)) as u32) as u64,
+                        _ => raw,
+                    };
                 } else if fits {
                     memory[at..at + size].copy_from_slice(&new.to_le_bytes()[..size]);
                 }

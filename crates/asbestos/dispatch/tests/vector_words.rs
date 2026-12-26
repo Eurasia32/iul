@@ -34,6 +34,7 @@ fn a_gadget_has_the_instruction_it_is_looked_up_as() {
     for (shape, start, end) in regions {
         let entries: Vec<_> = all.iter().filter(|e| e.shape == shape).collect();
         let size = (end - start) / entries.len();
+        assert!(size > 0 && size % 4 == 0, "{shape:?}: unexpected gadget size {size}");
         assert_eq!(size * entries.len(), end - start, "{shape:?}: they are not all of a size");
         for (i, e) in entries.iter().enumerate() {
             // SAFETY: a gadget is code, which is mapped to be read, and this is one of

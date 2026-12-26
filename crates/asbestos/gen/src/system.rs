@@ -384,6 +384,24 @@ mod tests {
         }
     }
 
+    /// `DMB` maps `CRm & 3` to full (`0`/`3`), load (`1`), and store (`2`)
+    /// barrier gadgets across every domain.
+    #[test]
+    fn dmb_selects_barrier_by_crm_low_bits() {
+        let mut d = Decoder::new();
+        let dmb = |crm: u32| 0xd503_30bf | (crm << 8);
+        let expect = [
+            gadget_dmb as *const () as usize as u64,
+            gadget_dmb_ld as *const () as usize as u64,
+            gadget_dmb_st as *const () as usize as u64,
+            gadget_dmb as *const () as usize as u64,
+        ];
+        for crm in 0..16u32 {
+            assert!(d.decodes(decode, dmb(crm)), "DMB CRm {crm}");
+            assert_eq!(d.last_pair(), (expect[(crm & 3) as usize], 0), "DMB CRm {crm}");
+        }
+    }
+
     /// `ISB` ends the block. The instructions after it are fetched again, and a
     /// block that ran on through one had translated them already.
     #[test]

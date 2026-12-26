@@ -14,9 +14,8 @@
 //! has none of these features natively. The ones done in software are
 //! `slow_call`s into `asbestos_features::slow`.
 
-use crate::gadgets::gadgets;
-use crate::ldst::plain;
-use crate::{DECODED, Gen};
+use crate::gadgets::*;
+use crate::{DECODED, Gen, slot};
 use std::ffi::c_int;
 
 gadgets! {
@@ -66,8 +65,9 @@ pub(crate) fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
 /// `LDAPR`, `LDAPUR*` and `STLUR*`.
 ///
 /// Not every host has them, so `LDAPR` and `LDAPUR` are `LDAR`, which is the stronger of
-/// the two orderings, and `STLUR` is `STLR` (`atomics.rs`). The sign-extending ones are
-/// the plain access and `dmb ish` behind it.
+/// the two orderings, and `STLUR` is `STLR` (`atomics.rs`). The sign-extending forms
+/// load through `LDAR` too (keeping single-copy atomicity and 16-byte granule checks)
+/// and then sign-extend the destination register in place.
 ///
 /// A fault goes through the same load and store gadgets as any other access, so
 /// `fault_code_pc` is recorded by the shared exit.
@@ -95,10 +95,24 @@ fn lrcpc(g: &mut Gen, insn: u32) -> Option<c_int> {
         match opc {
             0 => g.store_release(size, rn, rt, offset),
             1 => g.load_acquire(size, rn, rt, offset),
-            // The sign-extending loads to 64 and to 32 bits.
+            // The sign-extending loads to 64 (`opc == 2`) and to 32 (`opc == 3`) bits.
             _ => {
-                plain(g, size, opc, rn, rt, i64::from(offset));
-                g.barrier();
+                g.load_acquire(size, rn, rt, offset);
+                if rt != 31 {
+                    let ext = match (size, opc) {
+                        (0, 2) => gadget_move_sxtb_64,
+                        (0, 3) => gadget_move_sxtb_32,
+                        (1, 2) => gadget_move_sxth_64,
+                        (1, 3) => gadget_move_sxth_32,
+                        (2, 2) => gadget_move_sxtw,
+                        _ => unreachable!("checked above"),
+                    };
+                    let reg = slot::dest(rt);
+                    // `ext` begins with a sign-extending load (`ldrsb`/`ldrsh`/`ldrsw`)
+                    // rather than `first`, so it must never skip its first instruction.
+                    g.left_in_value(None);
+                    g.op(ext, reg, 0, reg, 0);
+                }
             }
         }
         return Some(DECODED);

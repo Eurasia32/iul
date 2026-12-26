@@ -69,7 +69,8 @@ pub(super) fn atomic_rmw(g: &mut Gen, insn: u32) -> c_int {
     g.slow_atomic(
         emu_tlb::access::slow_atomic_rmw,
         rs as u64 | ((size as u64) << 8) | ((op as u64) << 16) | ((rt as u64) << 24),
-        insn & 1 << 23 != 0,
+        // `Rt == 31` (`ST*`) has no acquire semantics even if bit 23 is set.
+        insn & 1 << 23 != 0 && rt != 31,
         insn & 1 << 22 != 0,
     );
     DECODED

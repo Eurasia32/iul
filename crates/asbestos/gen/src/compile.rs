@@ -109,8 +109,13 @@ pub fn guest_pc_at_offset(ip: u64, page: &ffi::CodePage, offset: usize) -> Optio
         }
         let more = crate::step::gen_step(&mut b);
         // `orig_ip` is this instruction's address, recorded by `Gen::begin`.
-        found = Some(b.orig_ip());
-        if more == crate::BLOCK_ENDS {
+        // At a page boundary `gen_step` advances past the page before emitting
+        // the fallthrough exit; ignore that synthetic step so `found` stays on
+        // the last real instruction of this page.
+        if b.orig_ip() >> ffi::PAGE_BITS == ip >> ffi::PAGE_BITS {
+            found = Some(b.orig_ip());
+        }
+        if more == crate::BLOCK_ENDS || b.code().len() > ffi::fiber_block::MAX_CODE - 256 {
             break;
         }
     }

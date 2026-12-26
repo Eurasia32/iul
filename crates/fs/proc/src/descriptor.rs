@@ -132,15 +132,15 @@ pub(crate) fn guarded(entry: &ffi::proc_entry) -> Result<(), c_int> {
     }
 }
 
-/// Scan a directory entry's children for `name`.
+/// The entry called `name` in a directory: asked for, or looked for among what
+/// the directory lists.
 pub(crate) fn find_child(dir: &mut ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    if let Some(lookup) = dir.meta.and_then(|m| m.lookup) {
+        return lookup(dir, name);
+    }
     let mut index: c_ulong = 0;
     loop {
-        let Some(mut next) = entry::proc_dir_read(dir, &mut index) else {
-            // What a listing does not show can still be named: a thread's
-            // `/proc/<tid>`, as on Linux.
-            return root::lookup_hidden_pid(dir, name);
-        };
+        let mut next = entry::proc_dir_read(dir, &mut index)?;
 
         let mut buf = [0u8; MAX_NAME + 1];
         // The truncation is against this slice's length now, so the comment

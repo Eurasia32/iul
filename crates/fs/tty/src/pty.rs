@@ -8,7 +8,6 @@
 use crate::tty::{self, Kind, Tty};
 use std::ffi::c_int;
 use std::sync::Arc;
-use ttyreg::{ATTR_GID, ATTR_MODE, ATTR_UID};
 
 /// The mode a slave's node in `/dev/pts` gets. `grantpt` is a no-op here
 /// because the node is made with the right owner in the first place.
@@ -158,12 +157,15 @@ pub const TIOCGPTN: c_int = 0x80045430u32 as c_int;
 pub const TIOCPKT: c_int = 0x5420;
 pub const TIOCGPKT: c_int = 0x80045438u32 as c_int;
 
-/// The ownership and mode of a slave's node, for `/dev/pts`.
-pub fn set_attr(num: c_int, which: c_int, value: u32) -> bool {
-    match which {
-        ATTR_UID | ATTR_GID | ATTR_MODE => tty::pty_set_attr(num, which, value),
-        _ => false,
-    }
+/// The ownership and mode of a slave's node, for `/dev/pts`, updated
+/// atomically under the registry lock. Returns `false` if the pty is gone.
+pub fn update_attrs(
+    num: c_int,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    perms: Option<u32>,
+) -> bool {
+    tty::pty_update_attrs(num, uid, gid, perms)
 }
 
 pub fn attrs(num: c_int) -> Option<(u32, u32, u32)> {

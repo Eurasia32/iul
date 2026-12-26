@@ -63,7 +63,7 @@ side!(stlxp_ldaxp, "mov x9, #1",
     "ldaxp x15, x14, [x11]");
 
 // A full barrier, beside plain accesses.
-side!(swpal_ldr, "mov x9, #1", "swpal x9, xzr, [x10]", "ldr x15, [x11]");
+side!(swpal_ldr, "mov x9, #1", "swpal x9, x13, [x10]", "ldr x15, [x11]");
 side!(casal_ldr, "mov x9, #1", "mov x12, #0", "casal x12, x9, [x10]", "ldr x15, [x11]");
 side!(caspal_ldr, "mov x12, #0", "mov x13, #0", "mov x14, #1", "mov x15, #1", "caspal x12, x13, x14, x15, [x10]", "ldr x15, [x11]");
 side!(str_ldaddal_ldr, "mov x9, #1", "str x9, [x10]", "add x12, x10, #8", "ldaddal xzr, x13, [x12]", "ldr x15, [x11]");

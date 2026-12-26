@@ -378,6 +378,26 @@ pub trait FdOps: AsAny + Send + Sync + 'static {
         revents
     }
 
+    /// Whether [`FdOps::host_revents`] may hold back the host's "writable". Such
+    /// a driver tells the descriptor's watchers when it stops, and what waits on
+    /// the host for writing is to hear it once rather than for as long as it
+    /// goes on saying so.
+    fn holds_back_writable(&self, _fd: &fd) -> bool {
+        false
+    }
+
+    /// Whether an urgent byte can come to this descriptor. The host's `poll`
+    /// neither reports one nor wakes for it, so whoever wants `POLLPRI` asks
+    /// [`FdOps::urgent`] and waits another way.
+    fn carries_urgent(&self, _fd: &fd) -> bool {
+        false
+    }
+
+    /// Whether there is one that has not been taken. A host call, so for a
+    /// caller that wants `POLLPRI`.
+    fn urgent(&self, _fd: &fd) -> bool {
+        false
+    }
     /// Whether this driver is ready in both directions for ever, so that a
     /// poll set need not watch it.
     ///
@@ -474,6 +494,14 @@ pub trait FdOps: AsAny + Send + Sync + 'static {
     /// other anonymous inodes; a pipe reopens (`tests/guest` fdlink_probe).
     fn reopen(&self, _fd: &fd, _flags: c_int) -> Result<crate::FdOwned, c_int> {
         Err(ENXIO)
+    }
+
+    /// Whether [`FdOps::reopen`] gives another description of a file that has
+    /// lost its name -- unlinked, or never in a directory -- with a position of
+    /// its own and at the start. `/proc/<pid>/fd/<n>` then leads to the file;
+    /// without it to whatever has the name now.
+    fn reopens_nameless(&self) -> bool {
+        false
     }
 
     /// The lines this driver adds to `/proc/<pid>/fdinfo/<n>` after the four

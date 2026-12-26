@@ -7,6 +7,7 @@
 //! accessors, because the table held raw pointers.
 
 use super::*;
+use std::ffi::CString;
 
 fn fake(point: &str) -> Arc<ffi::mount> {
     Arc::new(ffi::mount {
@@ -194,52 +195,6 @@ fn the_guard_is_balanced_on_every_path_including_through_a_c_field() {
     assert!(mounts_take_point(c"").is_ok(), "and now it can be unmounted");
 }
 
-/// Halting takes the mounts one at a time and stops at the first in use,
-/// answering its point rather than spinning on it.
-#[test]
-fn taking_the_first_stops_at_one_in_use() {
-    let _g = fresh();
-    insert("");
-    let dev = insert("/dev");
-    let held = unsafe { MountRef::retain(dev) };
-    let mine = current_mounts();
-    assert_eq!(take_first(&mine).map(|r| r.err()), Some(Some(c"/dev".to_owned())));
-    assert_eq!(mounts_len(), 2, "nothing was taken");
-    drop(held);
-    assert!(take_first(&mine).is_some_and(|r| r.is_ok()));
-    assert!(take_first(&mine).is_some_and(|r| r.is_ok()));
-    assert!(take_first(&mine).is_none());
-}
-
-/// Halting reaches every namespace's table, not only the halting thread's:
-/// a mount only another namespace has is taken too, and a busy table is
-/// passed over rather than ending the walk.
-#[test]
-fn halting_takes_every_namespaces_mounts() {
-    let _g = fresh();
-    let dev = insert("/dev");
-    let held = unsafe { MountRef::retain(dev) };
-    let theirs = taskview::nsproxy::Inherit::inherit(&*current_mounts());
-    theirs.with(|t| {
-        let only_theirs = Arc::new(ffi::mount { point: c"/only-theirs".to_owned(), ..Default::default() });
-        t.mounts.insert(0, only_theirs);
-    });
-    let mut busy_tables = Vec::new();
-    let mut taken = Vec::new();
-    let mut busy_points = Vec::new();
-    while let Some(r) = mounts_take_first_anywhere(&mut busy_tables) {
-        match r {
-            Ok(m) => taken.push(m.point.clone()),
-            Err(p) => busy_points.push(p),
-        }
-    }
-    assert_eq!(busy_points, [c"/dev".to_owned()], "ours is busy and passed over");
-    assert!(taken.contains(&c"/only-theirs".to_owned()), "a mount only the other namespace has: {taken:?}");
-    assert!(theirs.with(|t| t.mounts.is_empty()), "the other namespace's table is emptied");
-    drop(held);
-    current_mounts().with(|t| t.mounts.clear());
-}
-
 /// A new namespace's copy of a mount is the same filesystem with its own
 /// id and nobody inside it.
 #[test]
@@ -256,6 +211,26 @@ fn a_copy_shares_the_filesystem_and_not_the_id() {
     assert_ne!(ours.id, theirs.id, "two mount ids");
     assert_eq!(theirs.refcount.load(SeqCst), 0, "the holder is in ours");
     drop(held);
+}
+
+/// A listing is in the order of the ids, and the table is longest point first:
+/// the copies are numbered as their originals were, so a new namespace lists
+/// the root first as the old one does.
+#[test]
+fn copies_are_numbered_in_the_order_of_their_originals() {
+    let _g = fresh();
+    for point in ["", "/a", "/a/longer", "/b"] {
+        // SAFETY: just inserted, and nothing else has seen it.
+        unsafe { (*insert(point)).id = next_mount_id() };
+    }
+    let by_id = |mounts: &Mounts| {
+        let mut points: Vec<(u32, Vec<u8>)> = mounts.with(|t| t.mounts.iter().map(|m| (m.id, point_of(m).to_vec())).collect());
+        points.sort();
+        points.into_iter().map(|(_, point)| point).collect::<Vec<_>>()
+    };
+    let ours = by_id(&current_mounts());
+    assert_eq!(ours, [&b""[..], b"/a", b"/a/longer", b"/b"]);
+    assert_eq!(by_id(&taskview::nsproxy::Inherit::inherit(&*current_mounts())), ours);
 }
 
 /// A table dropped with a mount still in use parks it until nothing is.

@@ -94,16 +94,20 @@ fn pipe_fd_read(fd: &ffi::fd, buf: &mut [u8]) -> isize {
 }
 
 fn pipe_fd_write(fd: &ffi::fd, buf: &[u8]) -> isize {
-    let res = end_of(fd).map_or(pipe::EBADF, |end| end.write(buf, nonblocking(fd)));
-    // The one thing the crate cannot do for itself: a write to a pipe with no
-    // readers raises SIGPIPE as well as answering EPIPE, and which task to
-    // raise it in is `current`. `errno_map` used to do this from the host's
-    // EPIPE, and there is no host errno on this path any more. Through the
-    // same door as that one, so `RWF_NOSIGNAL` silences both.
-    if res == guest_errno::isize_::EPIPE {
+    written(end_of(fd).map_or(pipe::EBADF.into(), |end| end.write(buf, nonblocking(fd))))
+}
+
+/// The count, having raised the `SIGPIPE` that goes with writing to nobody.
+///
+/// The one thing the crate cannot do for itself, since which task to raise it
+/// in is `current`. `errno_map` used to do this from the host's `EPIPE`, and
+/// there is no host errno on this path any more. Through the same door as that
+/// one, so `RWF_NOSIGNAL` silences both.
+fn written(w: pipe::Written) -> isize {
+    if w.broken {
         kernel_errno::raise_sigpipe();
     }
-    res
+    w.count
 }
 
 fn pipe_fd_poll(fd: &ffi::fd) -> c_int {
@@ -156,10 +160,16 @@ fn pipe_fd_close(fd: &mut ffi::fd) -> c_int {
 // Creation
 // ---------------------------------------------------------------------------
 
-/// Give `end` a descriptor. On success the `struct fd` owns it; on failure it
-/// goes with the call.
-fn install(end: Box<pipe::End>, flags: c_int, writing: bool, inode: u64) -> c_int {
-    // Unpublished until `f_install` below takes it.
+/// A new pipe, which end is read and which is written, as `pipe2` makes one with
+/// `flags`. Neither has a number in a descriptor table yet.
+pub fn pair(flags: c_int) -> (ffi::FdOwned, ffi::FdOwned) {
+    let (rd, wr) = pipe::new(flags & ffi::O_DIRECT_ as c_int != 0);
+    let inode = fs_adhoc::adhoc_next_inode();
+    (describe(rd, flags, false, inode), describe(wr, flags, true, inode))
+}
+
+/// The description of `end`, which owns it.
+fn describe(end: Box<pipe::End>, flags: c_int, writing: bool, inode: u64) -> ffi::FdOwned {
     let mut fd = fs_adhoc::adhoc_new(pipe_fdops(), fs_adhoc::Kind::Pipe);
     {
         // One inode for both ends, as Linux's `get_pipe_inode` makes one
@@ -207,7 +217,7 @@ fn install(end: Box<pipe::End>, flags: c_int, writing: bool, inode: u64) -> c_in
         fd.stat.uid = uid;
         fd.stat.gid = gid;
         attach(&mut fd, end);
-        fs_fdobj::f_install(fd.into_owned(), flags)
+        fd.into_owned()
     }
 }
 
@@ -245,15 +255,13 @@ pub fn sys_pipe2(pipe_addr: u64, flags: c_int) -> Result<(), Errno> {
         return Err(Errno::EINVAL);
     }
 
-    let (rd, wr) = pipe::new(flags & ffi::O_DIRECT_ as c_int != 0);
-
-    let inode = fs_adhoc::adhoc_next_inode();
+    let (rd, wr) = pair(flags);
     let mut fp = [0i32; 2];
-    fp[0] = install(rd, flags, false, inode);
+    fp[0] = fs_fdobj::f_install(rd, flags);
     if fp[0] < 0 {
         return Err(Errno::from_negative_or_eio(fp[0]));
     }
-    fp[1] = install(wr, flags, true, inode);
+    fp[1] = fs_fdobj::f_install(wr, flags);
     if fp[1] < 0 {
         fs_fdobj::f_close(fp[0]);
         return Err(Errno::from_negative_or_eio(fp[1]));
@@ -302,14 +310,9 @@ pub fn pipe_fcntl_set_size(fd: &ffi::fd, size: u32, privileged: bool) -> c_int {
 ///
 /// `nonblock` is the call's `SPLICE_F_NONBLOCK` and nothing else: Linux's
 /// `vmsplice_to_pipe` waits in `wait_for_space` whatever the description's
-/// `O_NONBLOCK` says (measured by `rarecalls_probe`). One `End::write`, which
-/// waits for room once and then puts in what fits, is that function's shape.
+/// `O_NONBLOCK` says (measured by `rarecalls_probe`).
 pub fn vmsplice_write(fd: &ffi::fd, buf: &[u8], nonblock: bool) -> Option<isize> {
-    let res = end_of(fd)?.write(buf, nonblock);
-    if res == guest_errno::isize_::EPIPE {
-        kernel_errno::raise_sigpipe();
-    }
-    Some(res)
+    Some(written(end_of(fd)?.splice_in(buf, nonblock)))
 }
 
 /// `vmsplice`'s read out of this kernel's pipe, or `None` for a description

@@ -52,5 +52,8 @@ fn a_store_waits_for_the_block_that_is_being_compiled() {
     assert_eq!(reading().pt(PAGE).unwrap().flags() & ffi::P_CODE, 0);
 
     writing().unmap_always(PAGE, 1);
-    unsafe { pagetable::mem_destroy(mem) };
+    unsafe {
+        pagetable::mem_destroy(mem);
+        drop(Box::from_raw(mem));
+    }
 }

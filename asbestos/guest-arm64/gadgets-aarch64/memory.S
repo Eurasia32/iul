@@ -367,11 +367,11 @@ make_lane 64, ldr,  str,  x, 2d
  *
  * None of them can straddle two pages, so there is no `store_done`.
  */
-.macro in_a_granule bits
+.macro in_a_granule bits, fault=ldxr_misaligned
     and _addr, _addr, #0x00ffffffffffffff
     and x8, _addr, #15
     cmp x8, #(16 - \bits / 8)
-    b.hi ldxr_misaligned
+    b.hi \fault
 .endm
 .macro make_ordered bits, load, store, load_acquire, store_release, reg
 .gadget ldar\bits
@@ -414,7 +414,7 @@ unaligned_ldar\bits:
     gret
     load_slow \bits, unaligned_ldar\bits
 unaligned_stlr\bits:
-    in_a_granule \bits
+    in_a_granule \bits, stlr_misaligned
     dmb ish
     store_prep \bits, unaligned_stlr\bits
     \store \reg, [_host, _offset]
@@ -497,6 +497,12 @@ ldxr_misaligned:
     mov w8, #1
     strb w8, [_cpu, #CPU_segfault_was_align]
     b load_fault
+
+stlr_misaligned:
+    str _addr, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
+    mov w8, #1
+    strb w8, [_cpu, #CPU_segfault_was_align]
+    b store_fault
 
 /*
  * STXR -- store exclusive, as a compare-and-swap against what LDXR loaded.

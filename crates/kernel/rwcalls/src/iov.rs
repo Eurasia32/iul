@@ -25,7 +25,9 @@ pub(crate) struct Vector {
 ///
 /// - the count arrives as an unsigned 32-bit word, so `writev(fd, v, -1)` asked
 ///   for `0xffffffff` vectors, and the 68-gigabyte allocation that followed
-///   failed with `EFAULT` instead of the `EINVAL` Linux answers;
+///   failed with `EFAULT` instead of the `EINVAL` Linux answers. A word and not
+///   the register: `0x1_0000_0001` is one vector, which `io_probe` recorded.
+///   Linux 7.4 refuses it, and `uname` here says 7.0;
 /// - `iov_len` is 64 bits on this ABI and was assigned into a `uint_t`, so a
 ///   length of `0x1_0000_0000` became a length of zero and the call moved no
 ///   data while reporting success.

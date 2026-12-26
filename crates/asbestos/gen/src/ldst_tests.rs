@@ -155,6 +155,7 @@ fn a_value_goes_from_one_instruction_to_the_next() {
         (0xa940_1865, true, "ldp x5, x6, [x3]"),
         (0x3dc0_0060, true, "ldr q0, [x3]"),
         (0x9e67_0060, true, "fmov d0, x3"),
+        (0x9e62_0060, true, "scvtf d0, x3"),
         (0xd51b_d043, true, "msr tpidr_el0, x3"),
     ] {
         assert_eq!(entered(&[LDR, next]), [false, there], "{what}");
@@ -464,9 +465,26 @@ fn an_ordered_access_has_no_barrier_beside_it() {
         assert_eq!(words(decode, insn), want, "{insn:#010x}");
     }
     let barrier = at(gadget_dmb);
-    // ldadda, ldaddl, casa, casl, caspa, stlxr
-    for insn in [0xf8a0_0041u32, 0xf860_0041, 0xc8e0_7c41, 0xc8a0_fc41, 0x4860_7c42, 0xc800_fc41] {
+    // ldadda, ldaddl, casa, casl, caspa, stlxr, and staddal (Rt == 31 has no acquire)
+    for insn in [0xf8a0_0041u32, 0xf860_0041, 0xc8e0_7c41, 0xc8a0_fc41, 0x4860_7c42, 0xc800_fc41, 0xf8e0_005f] {
         assert!(!words(super::decode, insn).contains(&barrier), "{insn:#010x}");
+    }
+    // Sign-extending LDAPUR* uses load_acquire + sign-extend move, with no extra barrier.
+    for (insn, load_g, ext_g) in [
+        (0x5980_0041u32, gadget_ldar16 as crate::Gadget, gadget_move_sxth_64 as crate::Gadget),
+        (0x9980_0041u32, gadget_ldar32 as crate::Gadget, gadget_move_sxtw as crate::Gadget),
+    ] {
+        let emitted = words(ordered_feature, insn);
+        assert_eq!(
+            emitted,
+            vec![
+                at(load_g),
+                crate::slot::ops(at_x2, 0, x1, 0),
+                at(ext_g),
+                crate::slot::ops(x1, 0, x1, 0),
+            ],
+            "{insn:#010x}"
+        );
     }
     // ldaddal, swpal, casal, caspal: full barriers, which a loop on the host is not.
     let after = usize::from(cfg!(not(target_feature = "lse")));
@@ -477,7 +495,9 @@ fn an_ordered_access_has_no_barrier_beside_it() {
         assert!(after == 0 || place(barrier) > place(at(gadget_slow_call)), "{insn:#010x}");
     }
     // ldaxp and stlxp are made of loads and of a swap that is a loop on some hosts.
-    assert_eq!(words(super::decode, 0xc87f_8c41).iter().filter(|&&w| w == barrier).count(), 2);
+    for insn in [0xc87f_8c41u32, 0xc820_8c41] {
+        assert_eq!(words(super::decode, insn).iter().filter(|&&w| w == barrier).count(), 2, "{insn:#010x}");
+    }
 }
 
 fn ordered_feature(g: &mut crate::Gen<'_, '_>, insn: u32) -> std::ffi::c_int {

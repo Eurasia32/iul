@@ -1,9 +1,9 @@
-//! The guest's page table: a four-level radix tree over a 48-bit address
+//! The guest's page table: a five-level radix tree over a 48-bit address
 //! space, and every operation that changes what is mapped where.
 //!
-//! `L0[512] → L1[512] → L2[512] → L3[512]`, nine bits each — a 36-bit page
-//! number and a 12-bit offset. The first two levels are always index 0 for
-//! anything in the low 4 GB, which is where the stack and `mmap` live, so a
+//! `L0[512] → L1[512] → L2[64] → L3[64] → leaf[64]` — a 36-bit page number and a
+//! 12-bit offset; `tree` says why these sizes. The first level is always index 0
+//! for anything in the low 4 GB, which is where the stack and `mmap` live, so a
 //! walk stays in cache. **The 48-bit infrastructure is still there** for an
 //! explicit high-address hint: V8 asks for its CodeRange above 4 GB so that a
 //! heap pointer is non-canonical in its low 32 bits, and `pt_find_hole`
@@ -63,7 +63,7 @@ pub use eof::file_shrunk;
 pub mod fault;
 
 mod entry;
-pub use entry::{Data, FilePlace, PtEntry, mapping_live_count};
+pub use entry::{Data, FilePlace, PtEntry, Sharing, mapping_live_count};
 
 mod hooks;
 mod hostmap;
@@ -75,7 +75,7 @@ mod lifecycle;
 pub use lifecycle::{mem_destroy, mem_init};
 
 mod mmu;
-pub use mmu::mmu_mark_code_page;
+pub use mmu::{mmu_code_page_matches, mmu_mark_code_page};
 
 mod mapping;
 

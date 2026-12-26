@@ -13,6 +13,9 @@ crate-type = ["rlib"]
 [dependencies]
 util-timeabi = { path = "../../util/timeabi" }
 util-errno = { path = "../../util/errno" }
+util-pollnow = { path = "../../util/pollnow" }
+# The wait a guest signal cannot slip past.
+util-hostsig = { path = "../../util/hostsig" }
 # AF_NETLINK, which the host does not have: see crates/fs/netlink.
 fs-netlink = { path = "../netlink" }
 util-logchan = { path = "../../util/logchan" }
@@ -47,3 +50,5 @@ rwabi = { path = "../../kernel/rwabi" }
 util-strace = { path = "../../util/strace" }
 
 fs-sockrestart = { path = "../sockrestart" }
+fs-poll = { path = "../poll" }
+fs-pollset = { path = "../pollset" }

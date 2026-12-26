@@ -19,12 +19,13 @@ pub(crate) fn bucket(page: u64) -> usize {
     (page as usize) % PAGE_BUCKETS
 }
 
-/// The bits of an unchained exit that are the guest pc: the low 48, which is the guest's
-/// address width (`MEM_PAGES` is 2^36 pages of 2^12). The rest is [`Block::UNCHAINED`],
-/// which says that the word is an address. Chaining puts a pointer to the code of the
-/// block there instead, so the last gadget jumps straight to it. `control.S` masks with
-/// the same `0xffffffffffff` when it reads a pc back out of one.
-const EXIT_PC_MASK: u64 = (1 << 48) - 1;
+/// The bits of an unchained exit that are the guest pc: the low 56, keeping
+/// bits 55:48 intact so an unmapped high-bit target faults at its real address
+/// (matching `control.S`'s `0x00ffffffffffffff` mask in `unchained`). Bit 63 is
+/// [`Block::UNCHAINED`], which says that the word is an address. Chaining puts
+/// a pointer to the code of the block there instead, so the last gadget jumps
+/// straight to it.
+const EXIT_PC_MASK: u64 = (1 << 56) - 1;
 
 /// No node, and no element of a list.
 const NONE: u32 = u32::MAX;
@@ -297,7 +298,7 @@ impl Cache {
             self.nodes[next as usize].page.prev = node as u32;
         }
         self.nodes[node].page = Link { prev: NONE, next };
-        self.occupied[b].store(true, Ordering::Relaxed);
+        self.occupied[b].store(true, Ordering::Release);
     }
 
     /// Take a block off that list.
@@ -311,7 +312,7 @@ impl Cache {
         } else {
             let b = bucket(self.page(self.block(node)));
             self.by_page[b] = next;
-            self.occupied[b].store(next != NONE, Ordering::Relaxed);
+            self.occupied[b].store(next != NONE, Ordering::Release);
         }
     }
 
@@ -359,6 +360,7 @@ impl Cache {
             self.nodes[node] = new;
             node
         };
+        assert!(node < (NONE / 2) as usize, "block cache node index overflow");
         // SAFETY: the caller's contract; nothing else has the block yet.
         unsafe { (*block.as_ptr()).node = node as u32 };
         debug_assert_eq!(page_of(self.header(block).end_addr()), self.page(block), "a block is of one page");
@@ -461,13 +463,19 @@ impl Cache {
                 return;
             }
             for i in 0..2 {
+                if self.nodes[f as usize].exits[i].to != NONE {
+                    continue;
+                }
                 let Some((slot, unchained)) = Block::exit(from, i) else {
                     continue;
                 };
                 // A thread may be running through it, and reads what it finds there.
                 let slot = AtomicU64::from_ptr(slot);
                 let cur = slot.load(Ordering::Relaxed);
-                if cur != unchained || cur & EXIT_PC_MASK != (*to).addr {
+                if (cur & Block::UNCHAINED) == 0
+                    || cur != unchained
+                    || cur & EXIT_PC_MASK != (*to).addr
+                {
                     continue;
                 }
                 slot.store((*to).code.as_ptr() as usize as u64, Ordering::Release);
@@ -654,5 +662,33 @@ mod table_tests {
         c.disconnect(to);
         assert_eq!((c.chained_into(to), c.chained()), (0, 0));
         assert!(from.iter().all(|&b| word(b) == FAKE | 0x9000));
+    }
+
+    /// An exit that is already chained must not be overwritten even if a later
+    /// target's guest address happens to match the chained host code pointer.
+    #[test]
+    fn try_chain_never_overwrites_an_already_chained_exit() {
+        const FAKE: u64 = 1 << 63;
+        let mut c = Cache::new();
+        let a = block(0x1000, 0x1003);
+        let b = block(0x2000, 0x2003);
+        let b_code = unsafe { (*b).code.as_ptr() as usize as u64 };
+        // Collide c_blk's guest addr with b's host code address.
+        let c_blk = block(b_code & EXIT_PC_MASK, (b_code & EXIT_PC_MASK) + 3);
+        unsafe {
+            let slot = Block::code(a).add(1);
+            *slot = FAKE | 0x2000;
+            (*a).set_exit(0, 1, 0x2000);
+            let (ha, hb, hc) = (c.insert(a), c.insert(b), c.insert(c_blk));
+            c.try_chain(a, b);
+            assert_eq!(c.chained_into(hb), 1);
+            c.try_chain(a, c_blk);
+            assert_eq!(c.chained_into(hb), 1);
+            assert_eq!(c.chained_into(hc), 0);
+            c.retire(hb);
+            c.retire(ha);
+            c.retire(hc);
+            c.free_jetsam();
+        }
     }
 }

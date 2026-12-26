@@ -62,6 +62,9 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
     if insn & 0xbfe0_8c00 == 0x0e00_0000 {
         let op = (insn >> 12) & 1;
         let len = (insn >> 13) & 3;
+        if len == 0 {
+            return None;
+        }
         if rn as u32 + len > 31 {
             let f: SlowFn = if op != 0 { slow::slow_tbx } else { slow::slow_tbl };
             g.slow_call(f, rd | (rn << 8) | (rm << 16) | ((len as u64) << 24) | ((q as u64) << 28));

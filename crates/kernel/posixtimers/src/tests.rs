@@ -37,6 +37,23 @@ fn record(notification: &Notification) {
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = *notification;
 }
 
+/// Whether the signal last recorded is still waiting to be taken.
+static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pending(_notification: &Notification) -> bool {
+    PENDING.load(Ordering::SeqCst)
+}
+
+fn amend(notification: &Notification) -> bool {
+    let pending = PENDING.load(Ordering::SeqCst);
+    if pending {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = *notification;
+    }
+    pending
+}
+
+const RECORD: Notify = Notify { send: record, pending, amend };
+
 fn in_ms(ms: i64) -> Spec {
     Spec {
         value: Timespec {
@@ -97,7 +114,7 @@ fn a_timer_fires_and_reports_what_it_was_created_with() {
     let _serial = FIRING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     FIRED.store(0, Ordering::SeqCst);
     let timers = Timers::new();
-    let id = timers.create(CLOCK_MONOTONIC, Some(record), 14, 0xabcd, SOMEONE);
+    let id = timers.create(CLOCK_MONOTONIC, Some(RECORD), 14, 0xabcd, SOMEONE);
     let mut old = Spec::default();
     assert_eq!(timers.set(id, false, in_ms(20), &mut old), 0);
     for _ in 0..200 {
@@ -126,7 +143,7 @@ fn a_deleted_timer_never_fires_again() {
     let _serial = FIRING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     FIRED.store(0, Ordering::SeqCst);
     let timers = Timers::new();
-    let id = timers.create(CLOCK_MONOTONIC, Some(record), 14, 0, NOBODY);
+    let id = timers.create(CLOCK_MONOTONIC, Some(RECORD), 14, 0, NOBODY);
     let mut old = Spec::default();
     assert_eq!(timers.set(id, false, in_ms(60), &mut old), 0);
     assert_eq!(timers.delete(id), 0);
@@ -171,4 +188,58 @@ fn a_deadline_of_now_or_before_is_due_not_disarmed() {
         Timespec { sec: 1, nsec: 0 },
         "a second from now is a second"
     );
+}
+
+/// One signal in flight, and what was merged into it is its overrun. Driven by
+/// hand: what is asserted is the arithmetic, not the service's punctuality.
+#[test]
+fn expirations_while_a_signal_is_pending_are_its_overrun() {
+    use util_timer::Expire;
+    let _serial = FIRING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    FIRED.store(0, Ordering::SeqCst);
+    let armed = Armed {
+        notify: Some(RECORD),
+        notification: Notification { signal: 14, timer_id: 2, target: SOMEONE, overrun: 0, sig_value: 9 },
+        overrun: Mutex::default(),
+    };
+    let sent = || (FIRED.load(Ordering::SeqCst), LAST.lock().unwrap().overrun);
+    assert_eq!(armed.last_taken(), 0, "nothing has fired");
+
+    // The first signal, nobody taking it, and four more expirations.
+    armed.expired(1);
+    PENDING.store(true, Ordering::SeqCst);
+    assert_eq!(sent(), (1, 0));
+    armed.expired(1);
+    armed.expired(3);
+    assert_eq!(sent(), (1, 4), "no second signal; the first says four");
+    assert_eq!(armed.last_taken(), 0, "which nobody has taken yet");
+
+    // Taken: that is the overrun now, until the next one is.
+    PENDING.store(false, Ordering::SeqCst);
+    assert_eq!(armed.last_taken(), 4);
+    armed.expired(3);
+    PENDING.store(true, Ordering::SeqCst);
+    assert_eq!(sent(), (2, 2), "three at once are one signal and two overruns");
+    assert_eq!(armed.last_taken(), 4, "still of the last one taken");
+    PENDING.store(false, Ordering::SeqCst);
+    assert_eq!(armed.last_taken(), 2);
+
+    armed.expired(u64::MAX);
+    assert_eq!(armed.last_taken(), c_int::MAX, "and it stops at the top");
+
+    // Re-arming while a signal is pending must not overwrite its pending overrun.
+    let timers = Timers::new();
+    let id = timers.create(CLOCK_MONOTONIC, Some(RECORD), 14, 0, SOMEONE);
+    let armed = timers.with(id, |s| Arc::clone(&s.armed)).unwrap();
+    PENDING.store(false, Ordering::SeqCst);
+    armed.expired(1);
+    PENDING.store(true, Ordering::SeqCst);
+    armed.expired(5);
+    let mut old = Spec::default();
+    assert_eq!(timers.set(id, false, Spec::default(), &mut old), 0);
+    assert_eq!(timers.overrun(id), 0, "still pending; last_taken does not mutate queue");
+    assert_eq!(LAST.lock().unwrap().overrun, 5, "pending si_overrun preserved");
+    PENDING.store(false, Ordering::SeqCst);
+    assert_eq!(timers.overrun(id), 5, "taken signal reports preserved overrun");
+    timers.delete(id);
 }
