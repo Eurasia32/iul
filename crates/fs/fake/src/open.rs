@@ -67,7 +67,6 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
     let bind = translate(mount, path_c);
     let via_hook = matches!(bind, Some((_, true)));
     let db = mount_db(mount);
-    let mut created_host = false;
     let mut fd = match &bind {
         // A bind-mounted path is opened by its host path directly rather than
         // by walking the graft symlink, which the iOS sandbox may refuse.
@@ -97,28 +96,84 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
             fd.change_path = Some(path.to_owned());
             fd
         }
-        None if flags & oflags::CREAT != 0 && flags & oflags::EXCL != 0 => {
-            let fd = realfs::realfs_open_at(mount, path, flags, 0o666)?;
-            created_host = true;
-            fd
-        }
-        None if flags & oflags::CREAT != 0 && db.lookup_path(path_c.to_bytes()).is_some() => {
-            // Fast path: when a meta.db row already exists, try opening without
-            // O_CREAT first (1 syscall for normal existing files). If the host
-            // file is missing (ENOENT — stale meta.db row), create it with
-            // O_CREAT|O_EXCL so we know atomically to replace the stale row.
-            match realfs::realfs_open_at(mount, path, flags & !oflags::CREAT, 0o666) {
-                Ok(fd) => fd,
-                Err(Errno::ENOENT) => match realfs::realfs_open_at(mount, path, flags | oflags::EXCL, 0o666) {
-                    Ok(fd) => {
-                        created_host = true;
-                        fd
+        None if flags & oflags::CREAT != 0 => {
+            // Fast path for `O_CREAT` without `O_EXCL`: try opening an existing
+            // host file outside `db.write()` so common opens stay lock-free and
+            // opening an existing FIFO never blocks while holding the DB lock.
+            // Only when creating a new host file (`O_CREAT|O_EXCL` or `ENOENT`)
+            // do we take `db.write()` across a non-blocking `O_CREAT|O_EXCL`
+            // host open so host creation and `meta.db` publication are atomic
+            // with respect to concurrent openers and stale rows are replaced
+            // without clobbering another opener's newly published row.
+            let mut opened = None;
+            for attempt in 0..4 {
+                if flags & oflags::EXCL == 0 {
+                    match realfs::realfs_open_at(mount, path, flags & !oflags::CREAT, 0o666) {
+                        Ok(fd) => {
+                            opened = Some(fd);
+                            break;
+                        }
+                        Err(Errno::ENOENT) => {}
+                        Err(e) => return Err(e),
                     }
-                    Err(Errno::EEXIST) => realfs::realfs_open_at(mount, path, flags & !oflags::CREAT, 0o666)?,
-                    Err(e) => return Err(e),
-                },
-                Err(e) => return Err(e),
+                }
+                let mut tx = db.write();
+                if !tx.sound() {
+                    tx.rollback();
+                    return Err(Errno::EIO);
+                }
+                match realfs::realfs_open_at(mount, path, flags | oflags::EXCL, 0o666) {
+                    Ok(mut fd) => {
+                        let existing = tx.path_stat(path_c.to_bytes());
+                        if !tx.sound() {
+                            tx.rollback();
+                            drop(fd);
+                            realfs::realfs_unlink(mount, path);
+                            return Err(Errno::EIO);
+                        }
+                        let mut stale_inode = 0;
+                        if let Some((row, old_ino)) = existing {
+                            stale_inode = old_ino;
+                            if row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+                                tx.delete_tree(path_c.to_bytes());
+                            } else {
+                                tx.unlink(path_c.to_bytes());
+                            }
+                        }
+                        let inode = tx.path_create(
+                            path_c.to_bytes(),
+                            &new_row(mode as u32 | libc::S_IFREG as u32, 0),
+                        );
+                        if !tx.commit() {
+                            drop(fd);
+                            realfs::realfs_unlink(mount, path);
+                            return Err(Errno::EIO);
+                        }
+                        if stale_inode != 0 {
+                            fs_inode::inode_check_orphaned(mount, stale_inode);
+                        }
+                        fd.fake_inode = inode;
+                        fd.ops = fakefs_fdops_get();
+                        return Ok(fd);
+                    }
+                    Err(Errno::EEXIST) if flags & oflags::EXCL == 0 => {
+                        // Another creator won the race before `db.write()`.
+                        // Release the DB lock before retrying the non-creating
+                        // open (which may block on a FIFO) and reuse the
+                        // published row below.
+                        tx.rollback();
+                        if attempt == 3 {
+                            opened = Some(realfs::realfs_open_at(mount, path, flags & !oflags::CREAT, 0o666)?);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tx.rollback();
+                        return Err(e);
+                    }
+                }
             }
+            opened.expect("bounded loop returns or opens")
         }
         None => realfs::realfs_open_at(mount, path, flags, 0o666)?,
     };
@@ -142,12 +197,12 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
     // but the one that makes it. All of them took a write transaction until
     // 2026-12-25: a write lock on the database, and an empty lookup cache for
     // whatever resolved a path next.
-    let known = if created_host { None } else { db.lookup_path(path_c.to_bytes()) };
+    let known = db.lookup_path(path_c.to_bytes());
     if bind.is_none() && known.is_some_and(|(row, _)| row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32) {
         fd.opened_as = Some(path.to_owned());
     }
     let mut inode = known.map_or(0, |(_, inode)| inode);
-    if (inode == 0 && flags & oflags::CREAT != 0) || created_host {
+    if inode == 0 && flags & oflags::CREAT != 0 {
         // Looked up again with the write lock held: two threads that open the
         // same new name both get here, and one file has one row.
         let mut tx = db.write();
@@ -155,24 +210,15 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
             tx.rollback();
             return Err(Errno::EIO);
         }
-        let mut stale_inode = 0;
         let existing = tx.path_stat(path_c.to_bytes());
         if !tx.sound() {
             tx.rollback();
             return Err(Errno::EIO);
         }
-        if !created_host && let Some((_, existing_ino)) = existing {
+        if let Some((_, existing_ino)) = existing {
             inode = existing_ino;
             tx.rollback();
         } else {
-            if let Some((row, old_ino)) = existing {
-                stale_inode = old_ino;
-                if row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
-                    tx.delete_tree(path_c.to_bytes());
-                } else {
-                    tx.unlink(path_c.to_bytes());
-                }
-            }
             inode = tx.path_create(
                 path_c.to_bytes(),
                 &new_row(mode as u32 | libc::S_IFREG as u32, 0),
@@ -182,9 +228,6 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
             // here instead.
             if !tx.commit() {
                 return Err(Errno::EIO);
-            }
-            if stale_inode != 0 {
-                fs_inode::inode_check_orphaned(mount, stale_inode);
             }
         }
     }

@@ -8,7 +8,7 @@ use crate::{
 
 // ------------------------------------------------------------ creation
 
-use guest_errno::c_int_::{EEXIST, EPERM};
+use guest_errno::c_int_::{EEXIST, ENOENT, EPERM};
 
 /// A new row's owner: the **fs** ids, which is what Linux stamps a creation
 /// with — every creation path there is `inode->i_uid = current_fsuid()`.
@@ -258,10 +258,18 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
     let mut stale_ino = 0;
     if let Some((row, old_ino)) = stale {
         // A name is taken only if its host entry is still there; a stale
-        // meta.db row whose host file disappeared may be replaced cleanly.
-        if realfs::realfs_stat(mount, path).is_ok() {
-            tx.rollback();
-            return EEXIST;
+        // meta.db row whose host file disappeared (`ENOENT`) may be replaced
+        // cleanly. Propagate any other stat error without removing the row.
+        match realfs::realfs_stat(mount, path) {
+            Ok(_) => {
+                tx.rollback();
+                return EEXIST;
+            }
+            Err(e) if e != ENOENT => {
+                tx.rollback();
+                return e;
+            }
+            Err(_) => {}
         }
         stale_ino = old_ino;
         if row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
