@@ -168,7 +168,7 @@ pub fn epoll_add<M: Members>(
             }
         }
         listed.commit(&watcher, pack(added.description));
-        let ready = M::poll(fd) as u32;
+        let ready = M::poll(fd, events) as u32;
         let became_ready =
             ready & ((events & !CONTROL) | HUP | ERR) != 0 && core.notify(added.description, ready);
         if became_ready {
@@ -207,7 +207,7 @@ pub fn epoll_modify<M: Members>(
                 return Ok(error);
             }
         }
-        let ready = M::poll(fd) as u32;
+        let ready = M::poll(fd, events) as u32;
         let became_ready =
             ready & ((events & !CONTROL) | HUP | ERR) != 0 && core.notify(description, ready);
         if became_ready {
@@ -340,11 +340,11 @@ pub fn epoll_take_ready<M: Members>(
         let was_ready = core.is_ready();
         // A member that cannot be upgraded is closing: not ready, and its
         // `detach` is about to remove it.
-        let events = match core.take_ready(max_events, |member| {
+        let events = match core.take_ready(max_events, |member, wanted| {
             let Some(fd) = upgrade::<M>(member) else {
                 return 0;
             };
-            let ready = M::poll(&fd) as u32;
+            let ready = M::poll(&fd, wanted) as u32;
             asked.push(fd);
             ready
         }) {
