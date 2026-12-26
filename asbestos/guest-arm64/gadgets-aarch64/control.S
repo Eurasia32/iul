@@ -293,8 +293,11 @@ to_address:
  * RET
  * Code stream: [gadget][where x30 is]
  *
- * To the call this thread made from there, if it remembers one. A return is not
- * counted: whatever returns for ever also branches.
+ * To the call this thread made from there, if it remembers one. Counted, as every
+ * way into a block is: a return to itself was not until 2026-12-26, for want of
+ * a branch, and `bl f; L: ret; f: ret` went round at L for ever. Nothing stops a
+ * thread that does not come out, SIGKILL neither, and it holds the lock that the
+ * next `mmap` of its process waits for.
  *
  * x30 is loaded from where it always is, and not from where the operand says, which is
  * the same place. What is loaded here is where _pc goes, so with `first` each return
@@ -312,6 +315,8 @@ to_address:
     b.ne ret_elsewhere
     mov _pc, x11
     tbnz _pc, #63, ret_unchained
+    subs _left, _left, #1
+    b.eq out_of_blocks
     str _pc, [_cpu, #LOCAL_last_code]
     gret
 ret_unchained:
