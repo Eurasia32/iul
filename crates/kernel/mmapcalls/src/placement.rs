@@ -177,7 +177,11 @@ fn do_mmap(
         if (!is_prot_none || reserved) && !pagetable::anonbudget::anon_pages_would_fit(pages) {
             return Err(Errno::ENOMEM);
         }
-        guard.map_nothing(page, pages, prot as c_uint)?;
+        if flags & MMAP_SHARED == 0 {
+            guard.map_private(page, pages, prot as c_uint)?;
+        } else {
+            guard.map_nothing(page, pages, prot as c_uint)?;
+        }
     } else {
         let err = mmap_map_file(guard, fd_no, page, pages, offset, prot as c_uint, flags);
         if err < 0 {

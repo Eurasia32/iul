@@ -14,10 +14,17 @@ use crate::tree::{self, LEAF_PAGES, below, index};
 // ---------------------------------------------------------------------------
 
 /// Above how many pages private anonymous memory that is to be used is only promised, and
-/// made as it is touched: 16 MB. Of less, most is about to be used. V8 opens the 256 MB it
-/// reserves for code, all of it, and has a few there; each page had an entry until
-/// 2026-12-26, 65472 of the 74000 that node had when it started, copied for each `fork`.
-pub(crate) const MADE_AT_ONCE: u64 = 4096;
+/// made as it is touched: 4 MB. Of less, most is about to be used. A thread's stack is 8 MB,
+/// of which most threads use a few pages, and V8 opens the 256 MB it reserves for code. Each
+/// page of both had an entry until 2026-12-26, copied for each `fork`.
+///
+/// Memory that is filled costs the same on either side of this, from 1 MB to 64
+/// (`anon_bench`, macOS, 2026-12-26). Of 8 MB of which five pages are used, the `mmap`, the
+/// use and the `munmap` took 52 us made at once and 7 as it is touched.
+pub(crate) const MADE_AT_ONCE: u64 = 1024;
+
+/// How many pages a touch makes at the most: 16 MB.
+const LARGEST_STEP: u64 = 4096;
 
 /// How many pages a touch makes: a leaf of the page table, 256 KB, for one fault and one
 /// mapping of the host's.
@@ -104,9 +111,20 @@ impl SpaceMut<'_> {
         };
         let around = if r.flags & (ffi::P_NOACCESS | ffi::P_GUARD) != 0 { 1 } else { u64::from(r.at_once) };
         let first = page - page % around;
-        let (low, high) = (first.max(r.start), (first + around).min(r.end()));
-        let from = (low..page).rev().take_while(free).last().unwrap_or(page);
-        let end = (page..high).take_while(free).last().map_or(page, |p| p + 1);
+        let (mut low, mut high) = (first.max(r.start), (first + around).min(r.end()));
+        if around == u64::from(DENSE) {
+            // And as much again as has been made next to that: a program that fills a range
+            // has all of it in a few steps, where each took a leaf's worth, and one that
+            // uses a little of it pays for no more than twice that.
+            let made = |p: &u64| (r.start..r.end()).contains(p) && !free(p);
+            let most = (LARGEST_STEP / around) as usize;
+            let below = (1..).map_while(|n| first.checked_sub(n * around)).take(most).take_while(made).count() as u64;
+            let above = (1..).map(|n| first + n * around).take(most).take_while(made).count() as u64;
+            low = low.saturating_sub(above * around).max(r.start);
+            high = (high + below * around).min(r.end());
+        }
+        let from = space.mapped(low, page - low).last().map_or(low, |(p, _)| p + 1);
+        let end = space.mapped(page, high - page).next().map_or(high, |(p, _)| p);
         // A refusal of the host's leaves the page absent, which the caller's lookup
         // then reports.
         let _ = self.map_nothing(from, end - from, r.flags);

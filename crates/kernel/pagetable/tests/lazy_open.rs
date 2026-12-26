@@ -58,9 +58,9 @@ fn a_large_reservation_that_is_opened_is_made_as_it_is_touched() {
     assert!(!touch(start + 999, ffi::MEM_WRITE).is_null());
     assert!(!touch(start + pages - 500, ffi::MEM_WRITE).is_null());
 
-    // Less than sixteen megabytes is about to be used.
-    writing().set_flags(start + 0x2000, 4096, RWX as i32).unwrap();
-    assert_eq!(made(&reading(), start + 0x2000, 4096), [(start + 0x2000, 4096)]);
+    // Four megabytes are about to be used.
+    writing().set_flags(start + 0x2000, 1024, RWX as i32).unwrap();
+    assert_eq!(made(&reading(), start + 0x2000, 1024), [(start + 0x2000, 1024)]);
 
     // SAFETY: nothing else has it.
     unsafe { pagetable::mem_destroy(mem) };
