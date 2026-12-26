@@ -19,10 +19,9 @@
 //! # What the gadgets call, and what they do not
 //!
 //! The gadgets have inline fast paths for plain loads and stores. What reaches
-//! here is what they will not do inline: the atomics, the exclusive pair, the
-//! interleaved SIMD, `ic ivau`, and `ldp`/`stp`. Thirteen `c_load`/`c_store`
-//! functions sat beside these until 2026-09-02 and **nothing called any of
-//! them**.
+//! here is what they will not do inline: the atomics, the exclusive pair and the
+//! interleaved SIMD. Thirteen `c_load`/`c_store` functions sat beside these
+//! until 2026-09-02 and **nothing called any of them**.
 //!
 //! # A returned `-1` is a fault, and the caller raises it
 //!
@@ -214,6 +213,20 @@ impl Tlb<'_> {
         self.write_ptr(addr)
     }
 
+    /// A pointer to write an exclusive of `size` bytes at `addr` through, or
+    /// `None` with the fault recorded.
+    ///
+    /// ARMv8-A requires natural alignment (`addr % size == 0`) for Load/Store
+    /// Exclusive instructions even when `FEAT_LSE2` is present, which also
+    /// satisfies Rust's alignment precondition for `AtomicU*::from_ptr`.
+    fn exclusive_ptr(self, addr: u64, size: usize) -> Option<*mut u8> {
+        if addr & (size as u64 - 1) != 0 {
+            self.note_alignment_fault(addr);
+            return None;
+        }
+        self.write_ptr(addr)
+    }
+
     /// Guest memory into `out`, which is at most a page. False on a fault.
     ///
     /// Both pages are translated before anything is copied, so a fault on the
@@ -280,14 +293,13 @@ impl Tlb<'_> {
     /// `LDXP`'s load: two `T`s at `addr` and `addr + size_of::<T>()`, or `None`
     /// on a fault, which is recorded.
     ///
-    /// The exclusive pair load is the only caller, so the granule rule is here:
-    /// the load half is what faults first at an unaligned address, and it did
-    /// not until 2026-09-02 -- `xpage_probe` reported `SIGSEGV` where the CPU
-    /// gives `SIGBUS`. A plain `ldp` may straddle anything and takes the inline
-    /// path instead. Inside one granule both halves are in one page.
+    /// The exclusive pair load is the only caller, so natural pair alignment
+    /// (`2 * stride`) is enforced here: ARMv8-A requires natural alignment for
+    /// `LDXP` even with `FEAT_LSE2`, which also keeps both halves inside one
+    /// page. A plain `ldp` may straddle anything and takes the inline path.
     fn load_pair<T: Copy>(self, addr: u64) -> Option<(T, T)> {
         let stride = size_of::<T>();
-        if !atomic_aligned(addr, 2 * stride) {
+        if addr & ((2 * stride) as u64 - 1) != 0 {
             self.note_alignment_fault(addr);
             return None;
         }
@@ -300,7 +312,16 @@ impl Tlb<'_> {
     /// value, or `None` on a fault. `size` is the log2 of the width in bytes;
     /// `op` is [`mod@op`].
     fn atomic_rmw(self, addr: u64, value: u64, size: u32, op: u32) -> Option<u64> {
-        let ptr = self.atomic_ptr(addr, 1 << size)?;
+        let width = 1usize << size;
+        let ptr = self.atomic_ptr(addr, width)?;
+        if (ptr as usize) & (width - 1) != 0 {
+            // Intra-granule unaligned LSE2 atomic: perform via 16-byte aligned
+            // CAS128 on the enclosing granule so `AtomicU*::from_ptr` is never
+            // handed a misaligned pointer.
+            // SAFETY: `atomic_ptr` verified `ptr..ptr+width` lies within one
+            // 16-byte granule inside a writable translated page.
+            return unsafe { Self::unaligned_granule_rmw(ptr, value, size, op) };
+        }
         match size {
             0 => rmw!(u8, i8, AtomicU8, ptr, value, op),
             1 => rmw!(u16, i16, AtomicU16, ptr, value, op),
@@ -312,11 +333,30 @@ impl Tlb<'_> {
     /// A compare-and-swap of `1 << size` bytes: the value found, and whether
     /// it swapped. `None` on a fault.
     fn atomic_cas(self, addr: u64, expected: u64, desired: u64, size: u32) -> Option<(u64, bool)> {
-        let ptr = self.atomic_ptr(addr, 1 << size)?;
+        let width = 1usize << size;
+        let ptr = self.atomic_ptr(addr, width)?;
+        if (ptr as usize) & (width - 1) != 0 {
+            // SAFETY: `atomic_ptr` verified `ptr..ptr+width` lies within one
+            // 16-byte granule inside a writable translated page.
+            return Some(unsafe { Self::unaligned_granule_cas(ptr, expected, desired, size) });
+        }
+        // SAFETY: `ptr` is writable and naturally aligned to `width`.
+        Some(unsafe { Self::cas_at(ptr, expected, desired, size) })
+    }
+
+    /// Naturally aligned compare-and-swap for `STXR` and 32-bit `STXP`.
+    fn exclusive_cas(self, addr: u64, expected: u64, desired: u64, size: u32) -> Option<(u64, bool)> {
+        let ptr = self.exclusive_ptr(addr, 1 << size)?;
+        // SAFETY: `exclusive_ptr` enforces natural alignment to `1 << size`.
+        Some(unsafe { Self::cas_at(ptr, expected, desired, size) })
+    }
+
+    /// # Safety
+    /// `ptr` is a translated writable host pointer naturally aligned to
+    /// `1 << size` bytes.
+    unsafe fn cas_at(ptr: *mut u8, expected: u64, desired: u64, size: u32) -> (u64, bool) {
         macro_rules! cas {
             ($ty:ty, $atomic:ty) => {{
-                // SAFETY: a translated, granule-aligned host address with the
-                // width in its page; guest memory is shared, hence the atomic.
                 let a = unsafe { <$atomic>::from_ptr(ptr.cast::<$ty>()) };
                 match a.compare_exchange(expected as $ty, desired as $ty, Ordering::SeqCst, Ordering::SeqCst) {
                     Ok(v) => (v as u64, true),
@@ -324,12 +364,86 @@ impl Tlb<'_> {
                 }
             }};
         }
-        Some(match size {
+        match size {
             0 => cas!(u8, AtomicU8),
             1 => cas!(u16, AtomicU16),
             2 => cas!(u32, AtomicU32),
             _ => cas!(u64, AtomicU64),
-        })
+        }
+    }
+
+    /// Atomic RMW for an intra-granule unaligned LSE2 address using 16-byte
+    /// aligned `cas128` on the enclosing granule.
+    ///
+    /// # Safety
+    /// `ptr..ptr + (1 << size)` lies within a single 16-byte granule inside a
+    /// writable translated host page.
+    unsafe fn unaligned_granule_rmw(ptr: *mut u8, value: u64, size: u32, op: u32) -> Option<u64> {
+        let width = 1usize << size;
+        let base = ((ptr as usize) & !15) as *mut u8;
+        let shift = ((ptr as usize) & 15) * 8;
+        let mask: u128 = if width == 8 { u64::MAX as u128 } else { (1u128 << (width * 8)) - 1 };
+        // SAFETY: `base` is 16-byte aligned within the same writable page.
+        let mut lo = unsafe { AtomicU64::from_ptr(base.cast::<u64>()).load(Ordering::Relaxed) };
+        let mut hi = unsafe { AtomicU64::from_ptr(base.add(8).cast::<u64>()).load(Ordering::Relaxed) };
+        loop {
+            let cur_128 = u128::from(lo) | (u128::from(hi) << 64);
+            let old = ((cur_128 >> shift) & mask) as u64;
+            let next = compute_rmw(old, value, size, op)?;
+            let new_128 = (cur_128 & !(mask << shift)) | ((u128::from(next) & mask) << shift);
+            // SAFETY: `base` is 16-byte aligned and writable.
+            let (obs_lo, obs_hi, swapped) =
+                unsafe { crate::cas128::cas128(base, lo, hi, new_128 as u64, (new_128 >> 64) as u64) };
+            if swapped {
+                return Some(old);
+            }
+            lo = obs_lo;
+            hi = obs_hi;
+        }
+    }
+
+    /// Atomic CAS for an intra-granule unaligned LSE2 address using 16-byte
+    /// aligned `cas128` on the enclosing granule.
+    ///
+    /// # Safety
+    /// As [`Self::unaligned_granule_rmw`].
+    unsafe fn unaligned_granule_cas(ptr: *mut u8, expected: u64, desired: u64, size: u32) -> (u64, bool) {
+        let width = 1usize << size;
+        let base = ((ptr as usize) & !15) as *mut u8;
+        let shift = ((ptr as usize) & 15) * 8;
+        let mask: u128 = if width == 8 { u64::MAX as u128 } else { (1u128 << (width * 8)) - 1 };
+        let want = expected & (mask as u64);
+        let new_val = u128::from(desired) & mask;
+        // SAFETY: `base` is 16-byte aligned within the same writable page.
+        let mut lo = unsafe { AtomicU64::from_ptr(base.cast::<u64>()).load(Ordering::Relaxed) };
+        let mut hi = unsafe { AtomicU64::from_ptr(base.add(8).cast::<u64>()).load(Ordering::Relaxed) };
+        loop {
+            let cur_128 = u128::from(lo) | (u128::from(hi) << 64);
+            let old = ((cur_128 >> shift) & mask) as u64;
+            if old != want {
+                // Establish SeqCst visibility with a no-op CAS128 or return if
+                // already observed via a CAS attempt; re-verify once with
+                // cas128 when mismatching so ordering matches SeqCst.
+                let (obs_lo, obs_hi, _) = unsafe { crate::cas128::cas128(base, lo, hi, lo, hi) };
+                let obs_128 = u128::from(obs_lo) | (u128::from(obs_hi) << 64);
+                let obs_old = ((obs_128 >> shift) & mask) as u64;
+                if obs_old != want {
+                    return (obs_old, false);
+                }
+                lo = obs_lo;
+                hi = obs_hi;
+                continue;
+            }
+            let new_128 = (cur_128 & !(mask << shift)) | (new_val << shift);
+            // SAFETY: `base` is 16-byte aligned and writable.
+            let (obs_lo, obs_hi, swapped) =
+                unsafe { crate::cas128::cas128(base, lo, hi, new_128 as u64, (new_128 >> 64) as u64) };
+            if swapped {
+                return (old, true);
+            }
+            lo = obs_lo;
+            hi = obs_hi;
+        }
     }
 
     /// `CASP`: a sixteen-byte compare-and-swap, which **must be one atomic
@@ -340,6 +454,7 @@ impl Tlb<'_> {
     /// and is exactly that.
     fn atomic_cas128(self, addr: u64, exp: [u64; 2], des: [u64; 2]) -> Option<([u64; 2], bool)> {
         if !pair16_ok(addr) {
+            self.note_alignment_fault(addr);
             return None;
         }
         let ptr = self.write_ptr(addr)?;
@@ -364,7 +479,7 @@ impl Tlb<'_> {
         match size {
             2 => {
                 let word = |p: [u64; 2]| p[0] as u32 as u64 | ((p[1] as u32 as u64) << 32);
-                self.atomic_cas(addr, word(exp), word(new), 3).map(|(_, swapped)| swapped)
+                self.exclusive_cas(addr, word(exp), word(new), 3).map(|(_, swapped)| swapped)
             }
             3 => self.atomic_cas128(addr, exp, new).map(|(_, swapped)| swapped),
             _ => None,
@@ -382,7 +497,7 @@ impl Tlb<'_> {
     /// program's retry loop went round on an address that could never succeed.
     /// `tests/guest/src/bin/fault_pc.rs` has the case.
     fn exclusive_probe(self, addr: u64, bytes: usize) -> bool {
-        self.atomic_ptr(addr, bytes).is_some()
+        self.exclusive_ptr(addr, bytes).is_some()
     }
 }
 
@@ -405,6 +520,33 @@ const ATOMIC_GRANULE: u64 = 16;
 /// May an atomic of `size` bytes at `addr` be done as one operation?
 fn atomic_aligned(addr: u64, size: usize) -> bool {
     addr / ATOMIC_GRANULE == (addr + size as u64 - 1) / ATOMIC_GRANULE
+}
+
+/// Compute the new value for an RMW operation at width `1 << size`.
+fn compute_rmw(old: u64, value: u64, size: u32, op: u32) -> Option<u64> {
+    macro_rules! eval {
+        ($u:ty, $s:ty) => {{
+            let (o, v) = (old as $u, value as $u);
+            Some(match op {
+                op::ADD => o.wrapping_add(v),
+                op::CLR => o & !v,
+                op::EOR => o ^ v,
+                op::SET => o | v,
+                op::SWP => v,
+                op::UMAX => o.max(v),
+                op::UMIN => o.min(v),
+                op::SMAX => (o as $s).max(v as $s) as $u,
+                op::SMIN => (o as $s).min(v as $s) as $u,
+                _ => return None,
+            } as u64)
+        }};
+    }
+    match size {
+        0 => eval!(u8, i8),
+        1 => eval!(u16, i16),
+        2 => eval!(u32, i32),
+        _ => eval!(u64, i64),
+    }
 }
 
 /// How much of an access at `addr` lands in its own page.
@@ -449,15 +591,16 @@ pub unsafe extern "C" fn c_exclusive_probe(tlb: *mut ffi::tlb, addr: u64, bytes:
 /// `STXR`'s store half, as a compare-and-swap against the value `LDXR` saw.
 ///
 /// 0 when it stored, 1 when it lost the race, -1 on a fault. **1 is not an
-/// error**: it is what the guest is told, and its loop retries. The granule
-/// rule is the LSE forms', for the same reason.
+/// error**: it is what the guest is told, and its loop retries. Requires
+/// natural alignment (`addr % size == 0`), as ARMv8-A requires for exclusives
+/// even with `FEAT_LSE2`.
 ///
 /// # Safety
 /// `tlb` as [`Tlb::new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn c_stxr_cas(tlb: *mut ffi::tlb, addr: u64, expected: u64, desired: u64, size: u32) -> c_int {
     // SAFETY: the caller's contract.
-    match unsafe { Tlb::new(tlb) }.atomic_cas(addr, expected, desired, size & 3) {
+    match unsafe { Tlb::new(tlb) }.exclusive_cas(addr, expected, desired, size & 3) {
         Some((_, true)) => 0,
         Some((_, false)) => 1,
         None => -1,
@@ -651,19 +794,6 @@ slow! {
         SLOW_OK
     }
 
-    /// `ic ivau`: the guest asking for an instruction-cache line to be
-    /// invalidated, which is how it says it has written code. Operand: `Xt`.
-    fn slow_ic_ivau(cpu, tlb, _addr, arg) {
-        // The page's compiled blocks are invalidated by the *store* that wrote
-        // the code, through `mem_ptr`'s W^X path. What this has to do is make
-        // sure the store is visible, which reading the page through the TLB
-        // does -- and answer a fault by doing nothing, because `ic ivau` on an
-        // unmapped address is the guest's problem and not a fault this can
-        // report.
-        let _ = tlb.read_ptr(cpu.reg(arg));
-        SLOW_OK
-    }
-
     /// `LD2`/`LD3`/`LD4`: read interleaved elements and deal them out into
     /// consecutive vector registers. Operand: [`simd_operand`].
     fn slow_simd_load_interleaved(cpu, tlb, addr, arg) {
@@ -713,9 +843,10 @@ slow! {
 /// A sixteen-byte access must be aligned and must not straddle a page.
 ///
 /// Both are refusals rather than fallbacks. Real hardware raises an alignment
-/// fault for an unaligned `CASP` or `STXP`, and answering -1 is how the caller
-/// raises the same thing — while doing it anyway would be worse than slow: an
-/// unaligned 128-bit compare-exchange is **not lock-free**, it takes
+/// fault for an unaligned `CASP` or `STXP`, and so does the caller, which
+/// records one -- until 2026-12-25 it did not, and the guest had a `SIGSEGV` at
+/// whatever address the last miss left. Doing it anyway would be worse than
+/// slow: an unaligned 128-bit compare-exchange is **not lock-free**, it takes
 /// libatomic's global lock, so it would silently lose atomicity against a
 /// correctly aligned one from another thread.
 fn pair16_ok(addr: u64) -> bool {

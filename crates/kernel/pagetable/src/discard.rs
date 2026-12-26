@@ -159,7 +159,10 @@ impl Run<'_> {
 
     fn zero(&self, give_back: bool) -> Result<(), Errno> {
         let at = self.data.host().cast::<u8>().wrapping_add(self.offset);
-        if self.closed && protect_host_run(at as usize, self.len, libc::PROT_READ | libc::PROT_WRITE) < 0 {
+        if self.closed
+            && !self.data.in_shared_host_page()
+            && protect_host_run(at as usize, self.len, libc::PROT_READ | libc::PROT_WRITE) < 0
+        {
             return Err(Errno::EAGAIN);
         }
         // Written, so taken back -- but for what is to be given back below.

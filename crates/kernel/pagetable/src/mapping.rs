@@ -123,7 +123,19 @@ pub(crate) fn charged(flags: u32) -> bool {
 impl SpaceMut<'_> {
     /// Unmap whatever of the range is mapped. Cannot fail.
     pub fn unmap_always(&mut self, start: u64, pages: u64) {
+        if pages == 0 {
+            return;
+        }
         self.search_from(start + pages - 1, start);
+        self.clear_range(start, pages);
+    }
+
+    /// Clear existing mappings and reservations in `start..start + pages`
+    /// without advancing `mmap_hint` (used when replacing a range in place).
+    pub(crate) fn clear_range(&mut self, start: u64, pages: u64) {
+        if pages == 0 {
+            return;
+        }
         anonbudget::anon_pages_sub(self.space().promised(start, pages));
         self.reservations.remove(start, pages);
 
@@ -422,7 +434,13 @@ impl SpaceMut<'_> {
             // 64k) and answers ENOMEM well before physical memory is tight.
             // That was the primary npm segfault on iPhone 8. A cage that size is
             // made 256 KB at a time now, which is 512 regions if all of it is used.
-            if flags & ffi::P_RWX != 0 && reserved - page <= MADE_AT_ONCE && self.make_reserved(page, reserved) {
+            //
+            // A refusal of the host's leaves the pages reserved, and is the caller's to
+            // hear: a touch would have nobody to tell.
+            if flags & ffi::P_RWX != 0 && reserved - page <= MADE_AT_ONCE {
+                if !self.make_reserved(page, reserved) {
+                    return Err(Errno::ENOMEM);
+                }
                 continue;
             }
             page = reserved;

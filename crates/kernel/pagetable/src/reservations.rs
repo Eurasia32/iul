@@ -91,7 +91,7 @@ impl SpaceMut<'_> {
         // anything is taken away.
         self.reservations.room(2).map_err(NO_ROOM)?;
         if !self.space().is_hole(start, pages) {
-            self.unmap_always(start, pages);
+            self.clear_range(start, pages);
         }
         let flags = (flags | ffi::P_ANONYMOUS) & !ffi::P_GROWSDOWN;
         self.reservations.add([ffi::Reservation { start, pages, flags }].into_iter()).map_err(NO_ROOM)?;
@@ -282,6 +282,7 @@ impl Space<'_> {
             hint
         };
 
+        let from_top = start >= hole_start;
         // Twice: once from the hint, and once from the top if the hint was
         // below it. A candidate that overlaps a reservation is retried below
         // that reservation, which is lower each time. Ten times until 2026-12-26: a
@@ -289,7 +290,7 @@ impl Space<'_> {
         // `mmap` above 4 GB.
         for round in 0..2 {
             if round == 1 {
-                if start >= hole_start {
+                if from_top {
                     break;
                 }
                 start = hole_start;

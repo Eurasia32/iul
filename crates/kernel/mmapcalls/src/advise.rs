@@ -161,9 +161,11 @@ fn refusal(advice: c_uint, flags: u32) -> Option<Errno> {
         return Some(Errno::EPERM);
     }
     match advice {
-        // Locked memory may not be discarded; DONTNEED_LOCKED is the advice
-        // that exists to do it anyway.
-        MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL if flags & ffi::P_LOCKED != 0 => Some(Errno::EINVAL),
+        // Locked memory may not be discarded or hole-punched; DONTNEED_LOCKED
+        // is the advice that exists to discard it anyway.
+        MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL | MADV_REMOVE if flags & ffi::P_LOCKED != 0 => {
+            Some(Errno::EINVAL)
+        }
         // `madvise_free_single_vma`: anonymous memory only, and a shared
         // anonymous mapping is shmem.
         MADV_FREE | MADV_WIPEONFORK if !private_anon(flags) => Some(Errno::EINVAL),
@@ -228,21 +230,29 @@ fn meta(first: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
 /// `P_READ` is not asked: the stack and the brk carry write alone and are read
 /// constantly; `P_NOACCESS` is what says a page cannot be read.
 fn populate(first: u64, pages: u64, write: bool) -> Result<(), Errno> {
-    let held = mem_read();
+    let mut held = mem_read();
+    let kind = if write { ffi::MEM_WRITE } else { ffi::MEM_READ } as c_int;
+    let there: Vec<_> = held.extents(first, pages).map(|x| (x.start, x.end(), x.flags, x.entry.is_some())).collect();
     let mut expect = first;
-    for x in held.extents(first, pages) {
-        if x.start != expect {
+    for (start, end, flags, made) in there {
+        if start != expect {
             break;
         }
         // A reservation has the protection it was made with; it was taken to
         // be PROT_NONE until 2026-12-25.
-        if x.flags & ffi::P_NOACCESS != 0 || (write && x.flags & ffi::P_WRITE == 0) {
+        if flags & ffi::P_NOACCESS != 0 || (write && flags & ffi::P_WRITE == 0) {
             return Err(Errno::EINVAL);
         }
-        if x.flags & ffi::P_GUARD != 0 {
+        if flags & ffi::P_GUARD != 0 {
             return Err(Errno::EFAULT);
         }
-        expect = x.end();
+        // What is reserved is made, a touch at a time, which makes more than its page.
+        for page in (start..end).filter(|_| !made) {
+            if held.pt(page).is_none() && held.resolve(page << PAGE_BITS, kind).is_null() {
+                return Err(Errno::ENOMEM);
+            }
+        }
+        expect = end;
     }
     if expect == first + pages { Ok(()) } else { Err(Errno::ENOMEM) }
 }

@@ -63,6 +63,7 @@ pub(super) fn construct_task(parent: *mut ffi::task) -> Result<taskcalls::Unstar
         // Nor init's signal state: a new process starts with nothing
         // blocked, pending or waited for.
         t.signals.get_mut().clear();
+        t.signal_mirror.init_held(0);
 
         // `None` to inherit nothing: this is a process with no parent as far
         // as its group is concerned, even when become_new_init_child passes
