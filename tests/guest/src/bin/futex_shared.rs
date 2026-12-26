@@ -15,6 +15,15 @@
 //! Nothing here tested it. Every futex test in this tree is within one process,
 //! where the two keyings are indistinguishable.
 //!
+//! # Mapped twice
+//!
+//! `fork` hands both processes one mapping. Two programs that open the same
+//! file under `/dev/shm`, map the same memfd or attach the same System V
+//! segment make one **each**, at addresses that have nothing in common, and it
+//! is still one page and one futex: that is what `sem_open` is, between
+//! programs started separately. So the second half of this maps the page again
+//! rather than inheriting it.
+//!
 //! # Every wait has a timeout
 //!
 //! A lost wake is a hang, and a hang in a test is a suite that never finishes
@@ -69,7 +78,83 @@ fn secs(n: i64) -> libc::timespec {
     }
 }
 
+/// Map the first two pages of `fd` shared, wherever there is room.
+fn map_fd(fd: i32, offset: i64) -> *mut u32 {
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), 4096, prot, libc::MAP_SHARED, fd, offset) };
+    assert_ne!(p, libc::MAP_FAILED, "mmap(MAP_SHARED, {fd}, {offset}): {}", errno());
+    p.cast()
+}
+
+/// The parent waits on the word at `mine`; a child makes a mapping of its own
+/// with `theirs` and wakes through that.
+fn wake_through_another_mapping(h: &mut Harness, name: &str, mine: *mut u32, theirs: impl FnOnce() -> *mut u32) {
+    unsafe { std::ptr::write_volatile(mine, 0) };
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let q = theirs();
+        if q == mine {
+            unsafe { libc::_exit(9) };
+        }
+        unsafe { libc::usleep(200_000) };
+        unsafe { std::ptr::write_volatile(q, 1) };
+        let woke = futex(q, FUTEX_WAKE, 1, None);
+        unsafe { libc::_exit(if woke == 1 { 0 } else { 1 }) };
+    }
+    let r = futex(mine, FUTEX_WAIT, 0, Some(secs(3)));
+    let mut status = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    check!(h, r == 0, "{name}: a wake through another mapping of the page ends the wait: r={r}");
+    check!(h, libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "{name}: and the waker is told it woke one: exit {:#x}", status);
+}
+
+fn mapped_twice(h: &mut Harness, dir: &str) {
+    h.group("mapped-twice");
+    let path = guest_tests::cpath(&format!("{dir}/futex_shared.page"));
+    let open = || unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600) };
+    let fd = open();
+    check!(h, fd >= 0, "a file to map: {}", errno());
+    unsafe { libc::ftruncate(fd, 3 * 4096) };
+    // Not the file's first page, and not one a 16 KB host page starts with.
+    let mine = map_fd(fd, 4096);
+    wake_through_another_mapping(h, "a file opened again", mine, || map_fd(open(), 4096));
+
+    // The same offset into a page is another futex on another page: a wake
+    // there finds nobody.
+    let next = map_fd(fd, 2 * 4096);
+    let (word, other) = (mine as usize, next as usize);
+    unsafe { std::ptr::write_volatile(mine, 0) };
+    let t = std::thread::spawn(move || futex(word as *mut u32, FUTEX_WAIT, 0, Some(secs(1))));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let woke = futex(other as *mut u32, FUTEX_WAKE, 1, None);
+    check!(h, woke == 0, "a wake on the file's next page wakes {woke}");
+    let woke = futex(mine, FUTEX_WAKE, 1, None);
+    check!(h, woke == 1, "and on its own page {woke}");
+    t.join().ok();
+    unsafe { libc::munmap(mine.cast(), 4096) };
+    unsafe { libc::munmap(next.cast(), 4096) };
+    unsafe { libc::close(fd) };
+    unsafe { libc::unlink(path.as_ptr()) };
+
+    let fd = unsafe { libc::memfd_create(c"futex_shared".as_ptr(), 0) };
+    unsafe { libc::ftruncate(fd, 4096) };
+    let mine = map_fd(fd, 0);
+    wake_through_another_mapping(h, "a memfd", mine, || map_fd(fd, 0));
+    unsafe { libc::munmap(mine.cast(), 4096) };
+    unsafe { libc::close(fd) };
+
+    let id = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
+    check!(h, id >= 0, "shmget: {}", errno());
+    let attach = || unsafe { libc::shmat(id, std::ptr::null(), 0) }.cast::<u32>();
+    let mine = attach();
+    wake_through_another_mapping(h, "a System V segment", mine, attach);
+    unsafe { libc::shmdt(mine.cast()) };
+    unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) };
+}
+
 fn main() {
+    let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp".into());
     let mut h = Harness::new();
 
     h.group("the-page-itself");
@@ -184,5 +269,7 @@ fn main() {
     check!(h, r == 0, "a shared FUTEX_WAKE with no waiter wakes none: r={r}");
 
     unsafe { libc::munmap(p.cast(), 4096) };
+
+    mapped_twice(&mut h, &dir);
     std::process::exit(h.finish());
 }

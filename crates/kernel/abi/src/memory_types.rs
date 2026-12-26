@@ -19,7 +19,10 @@ pub struct Reservation {
 impl Reservation {
     /// Whether any of `pages` pages from `start` falls in this range.
     pub fn overlaps(&self, start: page_t, pages: pages_t) -> bool {
-        self.start < start + pages && self.start + self.pages > start
+        pages > 0
+            && self.pages > 0
+            && self.start < start.saturating_add(pages)
+            && self.start.saturating_add(self.pages) > start
     }
 }
 

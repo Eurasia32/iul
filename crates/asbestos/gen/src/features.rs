@@ -33,8 +33,6 @@ gadgets! {
     gadget_flagm_rmif,
     gadget_flagm_setf,
     gadget_flagm_xaflag,
-    gadget_mrs_const,
-    gadget_msr_fpcr_fz16,
     gadget_rdm_h,
     gadget_sb,
     gadget_rdm_s,
@@ -306,12 +304,6 @@ fn system(g: &mut Gen, insn: u32) -> Option<c_int> {
         // that run without the feature; here it is the speculation barrier.
         0xd503_30ff => gadget_sb,
         _ => {
-            // MSR FPCR, Xt, keeping FZ16 (see the gadget).
-            if insn & 0xffff_ffe0 == 0xd51b_4400 {
-                g.gadget(gadget_msr_fpcr_fz16);
-                g.emit(rt);
-                return Some(DECODED);
-            }
             // MSR DIT, #imm (`CRm` 0 or 1).
             if insn & 0xffff_feff == 0xd503_405f {
                 g.gadget(gadget_dit_set);
