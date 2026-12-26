@@ -510,7 +510,10 @@ impl Cache {
                 }
                 let atomic_slot = AtomicU64::from_ptr(slot);
                 let cur = atomic_slot.load(Ordering::Relaxed);
-                if cur != (*from).old_jump_ip[i] || (cur & chain::FAKE_IP_PC_MASK) != (*to).addr {
+                if (cur & (1u64 << 63)) == 0
+                    || cur != (*from).old_jump_ip[i]
+                    || (cur & chain::FAKE_IP_PC_MASK) != (*to).addr
+                {
                     continue;
                 }
                 atomic_slot.store((*to).code.as_ptr() as usize as u64, Ordering::Release);

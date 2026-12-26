@@ -13,11 +13,11 @@ use crate::ffi;
 
 type Block = ffi::fiber_block;
 
-/// The bits of an unchained slot that are the guest pc: the low 48, which is
-/// the guest's address width (`MEM_PAGES` is 2^36 pages of 2^12). The rest is
-/// the fake-ip marker. `control.S` masks with the same `0xffffffffffff` when it
-/// reads a pc back out of one.
-pub(crate) const FAKE_IP_PC_MASK: u64 = (1 << 48) - 1;
+/// The bits of an unchained slot that are the guest pc: the low 56, keeping
+/// bits 55:48 intact so an unmapped high-bit target faults at its real address
+/// (matching `control.S`'s `0x00ffffffffffffff` mask in `unchained` and
+/// `chain_to_address`). Bit 63 is the fake-ip marker.
+pub(crate) const FAKE_IP_PC_MASK: u64 = (1 << 56) - 1;
 
 /// Free a block **no index ever held**: the W^X compile protocol throws away
 /// the ones whose page changed underneath them, and those were never inserted,

@@ -49,6 +49,9 @@ impl SpaceMut<'_> {
         debug_assert!(
             (memory as usize).is_multiple_of(memlock::host_page_size()) || memory == vdso_data()
         );
+        // A guest page is at a multiple of its size in the host too, which is what
+        // lets a TLB entry be the page and the gadgets put the rest in it.
+        debug_assert!(offset.is_multiple_of(ffi::PAGE_SIZE as usize));
 
         let data = Data::new(memory, pages as usize * ffi::PAGE_SIZE as usize + offset);
         if pages > 0

@@ -48,9 +48,8 @@ pub(super) fn simd_structs(g: &mut Gen, insn: u32, post: bool) -> c_int {
     }
     let per_reg = if q != 0 { 16 } else { 8 };
 
-    g.addr_imm(rn, 0);
-
     if interleaved {
+        g.address(rn);
         let f: emu_tlb::access::SlowFn = if l != 0 {
             emu_tlb::access::slow_simd_load_interleaved
         } else {
@@ -58,20 +57,12 @@ pub(super) fn simd_structs(g: &mut Gen, insn: u32, post: bool) -> c_int {
         };
         g.slow_call(f, rt as u64 | ((regs as u64) << 8) | ((size as u64) << 16) | ((q as u64) << 24));
     } else {
+        let (access, log2) = access(if q != 0 { 0 } else { 3 }, 1, (q << 1) | l);
         for i in 0..regs {
             // The register numbers wrap at 32: `ld1 {v31.16b, v0.16b}` is a
             // legal pair.
             let vt = (rt + i) & 0x1f;
-            g.gadget(match (l != 0, q != 0) {
-                (true, true) => gadget_ldr_simd_q,
-                (true, false) => gadget_ldr_simd_d,
-                (false, true) => gadget_str_simd_q,
-                (false, false) => gadget_str_simd_d,
-            });
-            g.emit(vt as u64);
-            if i + 1 < regs {
-                g.addr_advance(per_reg);
-            }
+            g.access_at(access, Mode::Offset, slot::base(rn), (i as i64) << log2, moved(1, l != 0, vt));
         }
     }
 
@@ -85,11 +76,10 @@ pub(super) fn simd_structs(g: &mut Gen, insn: u32, post: bool) -> c_int {
 /// number of bytes moved when it is `XZR`.
 fn writeback(g: &mut Gen, rn: u32, rm: u32, bytes: u64) {
     if rm == 31 {
-        g.gadget(gadget_update_base);
-        g.emit(rn as u64 | (bytes << 8));
+        g.advance(rn, bytes);
     } else {
-        g.gadget(gadget_update_base_reg);
-        g.emit(rn as u64 | ((rm as u64) << 8));
+        let rn = slot::base(rn);
+        g.op(gadget_add_64, rn, slot::source(rm), rn, 0);
     }
 }
 
@@ -108,17 +98,23 @@ pub(super) fn simd_single(g: &mut Gen, insn: u32, post: bool) -> c_int {
     // `LDnR`: load one element and copy it to every lane, which is how a
     // scalar is broadcast before a vector operation.
     if (opcode == 6 || opcode == 7) && s == 0 && l == 1 {
-        let (regs, gadget): (u64, Gadget) = match (opcode, r) {
-            (6, 0) => (1, gadget_ld1r_vec),
-            (6, _) => (2, gadget_ld2r_vec),
-            (7, 0) => (3, gadget_ld3r_vec),
-            _ => (4, gadget_ld4r_vec),
+        let regs = match (opcode, r) {
+            (6, 0) => 1,
+            (6, _) => 2,
+            (7, 0) => 3,
+            _ => 4u32,
         };
-        g.addr_imm(rn, 0);
-        g.gadget(gadget);
-        g.emit(rt as u64 | ((size as u64) << 8) | ((q as u64) << 16));
+        let elem = 1u32 << size;
+        for i in 0..regs {
+            let vt = slot::vector((rt + i) % 32);
+            element(g, [gadget_ld1r_8, gadget_ld1r_16, gadget_ld1r_32, gadget_ld1r_64][size as usize], rn, i * elem, vt);
+            if q == 0 {
+                g.gadget(gadget_clear_upper);
+                g.emit(vt);
+            }
+        }
         if post {
-            writeback(g, rn, rm, (1u64 << size) * regs);
+            writeback(g, rn, rm, (elem * regs) as u64);
         }
         return DECODED;
     }
@@ -155,28 +151,28 @@ pub(super) fn simd_single(g: &mut Gen, insn: u32, post: bool) -> c_int {
     };
     let lane_offset = lane * elem;
 
-    g.addr_imm(rn, 0);
+    let gadget = match (l != 0, elem) {
+        (true, 1) => gadget_ld1_lane_8,
+        (true, 2) => gadget_ld1_lane_16,
+        (true, 4) => gadget_ld1_lane_32,
+        (true, _) => gadget_ld1_lane_64,
+        (false, 1) => gadget_st1_lane_8,
+        (false, 2) => gadget_st1_lane_16,
+        (false, 4) => gadget_st1_lane_32,
+        (false, _) => gadget_st1_lane_64,
+    };
     for i in 0..regs {
-        if i > 0 {
-            g.gadget(gadget_addr_add_imm);
-            g.emit(elem as u64);
-        }
-        let vr = (rt + i) % 32;
-        g.gadget(match (l != 0, elem) {
-            (true, 1) => gadget_ld1_single_b,
-            (true, 2) => gadget_ld1_single_h,
-            (true, 4) => gadget_ld1_single_s,
-            (true, _) => gadget_ld1_single_d,
-            (false, 1) => gadget_st1_single_b,
-            (false, 2) => gadget_st1_single_h,
-            (false, 4) => gadget_st1_single_s,
-            (false, _) => gadget_st1_single_d,
-        });
-        g.emit(vr as u64 | ((lane_offset as u64) << 8));
+        element(g, gadget, rn, i * elem, slot::vector((rt + i) % 32) + lane_offset as u64);
     }
 
     if post {
         writeback(g, rn, rm, (elem * regs) as u64);
     }
     DECODED
+}
+
+/// One element, `offset` bytes from `Xn`, and where it goes in the frame. The offset
+/// is itself in the operand word, where the others have a place in eights.
+fn element(g: &mut Gen, gadget: Gadget, rn: u32, offset: u32, place: u64) {
+    g.op(gadget, slot::base(rn), 8 * offset as u64, 0, place as u16);
 }

@@ -126,7 +126,8 @@ pub unsafe fn cpu_run_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_int {
     interrupt
 }
 
-/// Make a thread leave the JIT at its next block boundary.
+/// Make a thread leave the JIT soon: within a thousand blocks, or some tens of
+/// microseconds.
 ///
 /// # Safety
 /// `cpu` is live and its `poked_ptr` points at a live flag.

@@ -197,12 +197,13 @@ pub mod sm {
     use crate::tables::SM4_SBOX;
 
     pub fn sm3partw1(vd: [u32; 4], vn: [u32; 4], vm: [u32; 4]) -> [u32; 4] {
+        let p1 = |r: u32| r ^ r.rotate_left(15) ^ r.rotate_left(23);
         let t: [u32; 4] = std::array::from_fn(|i| vd[i] ^ vn[i]);
-        let r0 = t[0] ^ vm[1].rotate_left(15);
-        let r1 = t[1] ^ vm[2].rotate_left(15);
-        let r2 = t[2] ^ vm[3].rotate_left(15);
-        let r3 = t[3] ^ r0.rotate_left(15);
-        [r0, r1, r2, r3].map(|r| r ^ r.rotate_left(15) ^ r.rotate_left(23))
+        let first = p1(t[0] ^ vm[1].rotate_left(15));
+        // The last word is made of the first one finished: it is what comes after
+        // these three in the message. It was made of it before `p1` until 2026-12-26.
+        let last = p1(t[3] ^ first.rotate_left(15));
+        [first, p1(t[1] ^ vm[2].rotate_left(15)), p1(t[2] ^ vm[3].rotate_left(15)), last]
     }
 
     fn sbox_word(x: u32) -> u32 {
