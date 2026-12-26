@@ -109,12 +109,12 @@ fn exec_drops_the_callers_alternate_stack_with_the_handlers() {
 fn a_task_with_no_table_has_no_queue() {
     let mut q = Signals::default();
     let mut shared = kernel_sigqueue::Pending::default();
-    let flag = AtomicBool::new(false);
-    assert!(unsafe { Queue::from_raw(std::ptr::null_mut(), &raw mut q, &raw mut shared, &flag) }.is_none());
+    let mirror = SignalMirror::new();
+    assert!(unsafe { Queue::from_raw(std::ptr::null_mut(), &raw mut q, &raw mut shared, &mirror) }.is_none());
     let sh = SigHand::new();
     let hand = Arc::as_ptr(&sh) as *mut SigHand;
-    assert!(unsafe { Queue::from_raw(hand, std::ptr::null_mut(), &raw mut shared, &flag) }.is_none());
-    assert!(unsafe { Queue::from_raw(hand, &raw mut q, std::ptr::null_mut(), &flag) }.is_none(), "a task with no group");
+    assert!(unsafe { Queue::from_raw(hand, std::ptr::null_mut(), &raw mut shared, &mirror) }.is_none());
+    assert!(unsafe { Queue::from_raw(hand, &raw mut q, std::ptr::null_mut(), &mirror) }.is_none(), "a task with no group");
 }
 
 /// The bit convention, which the C got wrong in two ways at once.
@@ -310,6 +310,55 @@ fn deliver_ignores_the_disposition() {
     );
 }
 
+/// A fault's signal gets through whatever the process has said of it, and the
+/// answer says whether the signal is unhandled (`SIG_DFL`).
+#[test]
+fn a_forced_signal_says_whether_it_is_handled() {
+    const SIGILL: c_int = 4;
+    let bit = kernel_sigqueue::mask_of(SIGILL);
+    for (what, disposition, blocked, unhandled, expected_handler) in [
+        ("default", handler(SIG_DFL), false, true, SIG_DFL),
+        ("default and blocked", handler(SIG_DFL), true, true, SIG_DFL),
+        ("ignored", handler(SIG_IGN), false, true, SIG_DFL),
+        ("ignored and blocked", handler(SIG_IGN), true, true, SIG_DFL),
+        ("handled", handler(0x1000), false, false, 0x1000),
+        ("handled and blocked", handler(0x1000), true, true, SIG_DFL),
+    ] {
+        let sh = SigHand::new();
+        let mut signals = Signals::default();
+        let queue = qu(&sh, &raw mut signals);
+        {
+            let mut guard = queue.lock();
+            guard.table_mut().set(SIGILL, disposition);
+            guard.queue_mut().set_blocked(if blocked { bit } else { 0 });
+        }
+        let (arrival, said) = queue.force_deliver(SIGILL, info_for(SIGILL), true);
+        assert!(arrival.queued, "{what}");
+        assert_eq!(said, unhandled, "{what}");
+        let guard = queue.lock();
+        assert_eq!(guard.table().handler(SIGILL), expected_handler, "{what}: handler");
+        assert_eq!(guard.queue().blocked() & bit, 0, "{what}: unblocked");
+    }
+
+    // Already pending and blocked: standard signal coalesces (`queued == false`)
+    // while still resetting to unblocked `SIG_DFL` and reporting `unhandled == true`.
+    let sh = SigHand::new();
+    let mut signals = Signals::default();
+    let queue = qu(&sh, &raw mut signals);
+    {
+        let mut guard = queue.lock();
+        guard.table_mut().set(SIGILL, handler(0x1000));
+        guard.queue_mut().set_blocked(bit);
+        assert!(guard.queue_mut().arrive(SIGILL, info_for(SIGILL), true).queued);
+    }
+    let (arrival, said) = queue.force_deliver(SIGILL, info_for(SIGILL), true);
+    assert!(!arrival.queued, "standard signal coalesces when already pending");
+    assert!(said, "coalesced blocked fault signal is still unhandled");
+    let guard = queue.lock();
+    assert_eq!(guard.table().handler(SIGILL), SIG_DFL);
+    assert_eq!(guard.queue().blocked() & bit, 0);
+}
+
 #[test]
 fn sigkill_is_queued_however_it_is_set() {
     let sh = SigHand::new();
@@ -493,20 +542,33 @@ fn the_flag_is_what_the_queue_says_once_the_lock_is_free() {
     let sh = SigHand::new();
     let (mut q, mut shared) = (Signals::default(), kernel_sigqueue::Pending::default());
     // As a new task's: set, before anything has looked.
-    let flag = AtomicBool::new(true);
+    let mirror = SignalMirror::new();
     // SAFETY: this test's own, for its length.
-    let queue = unsafe { Queue::new(&sh, &raw mut q, &raw mut shared, &flag) };
-    let set = || flag.load(Ordering::Acquire);
+    let queue = unsafe { Queue::new(&sh, &raw mut q, &raw mut shared, &mirror) };
+    let set = || mirror.attention();
     let usr1 = kernel_sigqueue::mask_of(10);
 
     // Looking is enough to write it.
     assert!(!queue.deliverable());
     assert!(!set(), "an empty queue");
+    assert_eq!(mirror.held(), 0);
+    assert!(mirror.wants(10));
 
     queue.deliver(10, kernel_sigqueue::SigInfo::default(), true);
     assert!(set(), "a signal of its own");
     queue.lock().queue_mut().set_blocked(usr1);
     assert!(set(), "blocked since the last pass, so somebody may have to be told");
+    assert_eq!(mirror.held(), usr1);
+    assert!(!mirror.wants(10));
+    {
+        let mut guard = queue.lock();
+        guard.queue_mut().set_waiting(usr1);
+        guard.wait(Some(std::time::Duration::from_millis(1)));
+        assert_eq!(mirror.held(), 0, "waiting clears the signal from held while parked");
+        assert!(mirror.wants(10));
+        guard.queue_mut().set_waiting(0);
+    }
+    assert_eq!(mirror.held(), usr1);
     {
         let mut guard = queue.lock();
         let (own, shared) = guard.both_mut();
@@ -519,6 +581,7 @@ fn the_flag_is_what_the_queue_says_once_the_lock_is_free() {
     queue.restore_temporary_mask();
     queue.lock().queue_mut().set_blocked(0);
     assert!(set(), "unblocked");
+    assert_eq!(mirror.held(), 0);
 
     {
         let mut guard = queue.lock();

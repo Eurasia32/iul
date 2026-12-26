@@ -29,6 +29,19 @@ impl SpaceMut<'_> {
         offset: usize,
         flags: c_uint,
     ) -> Result<(), Errno> {
+        // SAFETY: caller's contract.
+        unsafe { self.map_inner(start, pages, memory, offset, flags, true) }
+    }
+
+    unsafe fn map_inner(
+        &mut self,
+        start: u64,
+        pages: u64,
+        memory: *mut c_void,
+        offset: usize,
+        flags: c_uint,
+        drop_reservations: bool,
+    ) -> Result<(), Errno> {
         if memory == libc::MAP_FAILED {
             return Err(Errno::from_negative_or_eio(kernel_errno::errno_map()));
         }
@@ -37,20 +50,24 @@ impl SpaceMut<'_> {
             (memory as usize).is_multiple_of(memlock::host_page_size()) || memory == vdso_data()
         );
 
-        // A `Box`, not `libc::calloc`, since 2026-09-12. The zeroes `calloc`
-        // produced were the null `fd`, the null `name` and `shared: false`, and
-        // [`Data::new`] names all three -- so a field added to `Data` now has to be
-        // given a value here rather than silently being zero.
-        //
-        // The `ENOMEM` that stood here is gone with it: `Box::new` of 48 bytes
-        // aborts rather than answering null, which is what `crates/fs/inode` and
-        // `crates/fs/mount` already do for their own small fixed allocations. The
-        // guest-visible `ENOMEM` for an `mmap` comes from the host `mmap` above,
-        // which still answers `errno_map()`.
         let data = Data::new(memory, pages as usize * ffi::PAGE_SIZE as usize + offset);
+        if pages > 0
+            && u32::try_from(
+                pages.saturating_sub(1).saturating_add((offset >> ffi::PAGE_BITS) as u64),
+            )
+            .is_err()
+        {
+            return Err(Errno::ENOMEM);
+        }
 
-        // What was promised here counts by its entries from now on, if they do.
-        anonbudget::anon_pages_sub(self.space().promised(start, pages));
+        if pages > 0 {
+            if drop_reservations {
+                self.remove_reservations(start, pages);
+            } else {
+                // What was promised here counts by its entries from now on, if they do.
+                anonbudget::anon_pages_sub(self.space().promised(start, pages));
+            }
+        }
         let mut replaced = false;
         for page in start..start + pages {
             // Replaced, and not given back to the address space, so the hole
@@ -123,9 +140,20 @@ pub(crate) fn charged(flags: u32) -> bool {
 impl SpaceMut<'_> {
     /// Unmap whatever of the range is mapped. Cannot fail.
     pub fn unmap_always(&mut self, start: u64, pages: u64) {
+        if pages == 0 {
+            return;
+        }
         self.search_from(start + pages - 1, start);
-        anonbudget::anon_pages_sub(self.space().promised(start, pages));
-        self.reservations.remove(start, pages);
+        self.clear_range(start, pages);
+    }
+
+    /// Clear existing mappings and reservations in `start..start + pages`
+    /// without advancing `mmap_hint` (used when replacing a range in place).
+    pub(crate) fn clear_range(&mut self, start: u64, pages: u64) {
+        if pages == 0 {
+            return;
+        }
+        self.remove_reservations(start, pages);
 
         let mut page = start;
         while page < start + pages {
@@ -179,6 +207,16 @@ impl SpaceMut<'_> {
     /// physical RAM and gets an iOS app killed by jetsam.
     ///
     pub fn map_nothing(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
+        self.map_nothing_inner(start, pages, flags, true)
+    }
+
+    /// Materialise pages inside an existing reservation without removing the
+    /// parent reservation entry.
+    pub(crate) fn map_nothing_in_reservation(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
+        self.map_nothing_inner(start, pages, flags, false)
+    }
+
+    fn map_nothing_inner(&mut self, start: u64, pages: u64, flags: c_uint, drop_reservations: bool) -> Result<(), Errno> {
         if pages == 0 {
             return Ok(());
         }
@@ -205,21 +243,11 @@ impl SpaceMut<'_> {
             return Err(Errno::ENOMEM);
         }
         let flags = flags | ffi::P_ANONYMOUS;
-        // **The one place an anonymous page is charged**, against the one place it
-        // is given back, which is `unmap_always`. It used to be the callers',
-        // and they did not all remember: `sys_mmap` charged, the ELF loader's five
-        // calls -- the bss, the vvar and vdso pages, the stack and its guard -- did
-        // not, and the unmap refunded for all of them. Every `execve` therefore
-        // took the total down, and a `mmap(64 MB, PROT_NONE)` took it down by
-        // 16384 more, which is what glibc reserves for each per-thread malloc
-        // arena. The total went negative, `sysinfo` and `/proc/meminfo` fell back
-        // to reporting half the machine, and the budget *rose*, because
-        // `anon_pages_try_add` compares against a number below zero.
+        // SAFETY: `memory` is the `size` bytes just mapped, handed over whole.
+        unsafe { self.map_inner(start, pages, memory, 0, flags, drop_reservations) }?;
         if charged(flags) {
             anonbudget::anon_pages_add(pages);
         }
-        // SAFETY: `memory` is the `size` bytes just mapped, handed over whole.
-        unsafe { self.map(start, pages, memory, 0, flags) }?;
         if !readable && let Some(data) = self.space().pt(start).and_then(|entry| entry.data()) {
             data.set_opened(false);
         }
@@ -291,9 +319,32 @@ impl SpaceMut<'_> {
     /// does not, because that is a second walk of the whole range and the
     /// walk is what an `mprotect` of V8's 32768-page cage costs.
     pub fn set_flags(&mut self, start: u64, pages: u64, flags: c_int) -> Result<(), Errno> {
+        let prot = flags as u32;
+        let mut delta: i64 = 0;
+        let mut expect = start;
+        for x in self.space().extents(start, pages) {
+            if x.start != expect {
+                break;
+            }
+            let new = prot | (x.flags & P_META);
+            if x.entry.is_some() {
+                if x.flags & ffi::P_ANONYMOUS != 0 {
+                    delta += (i64::from(charged(new)) - i64::from(charged(x.flags))) * (x.pages as i64);
+                }
+            } else {
+                delta += (i64::from(crate::reservations::counts(new))
+                    - i64::from(crate::reservations::counts(x.flags)))
+                    * (x.pages as i64);
+            }
+            expect = x.end();
+        }
+        if delta > 0 && !anonbudget::anon_pages_would_fit(delta as u64) {
+            return Err(Errno::ENOMEM);
+        }
+
         let mut charge: i64 = 0;
         let mut reached = start;
-        let mut result = self.change_protection(start, pages, flags as u32, &mut charge, &mut reached);
+        let mut result = self.change_protection(start, pages, prot, &mut charge, &mut reached);
         // And what is reserved, for all of it at once: a guard page in a writable
         // reservation nothing had touched was left writable until 2026-12-25.
         if reached > start {
@@ -422,7 +473,11 @@ impl SpaceMut<'_> {
             // 64k) and answers ENOMEM well before physical memory is tight.
             // That was the primary npm segfault on iPhone 8. A cage that size is
             // made 256 KB at a time now, which is 512 regions if all of it is used.
-            if flags & ffi::P_RWX != 0 && reserved - page <= MADE_AT_ONCE && self.make_reserved(page, reserved) {
+            if flags & ffi::P_RWX != 0
+                && reserved > page
+                && reserved - page <= MADE_AT_ONCE
+                && self.make_reserved(page, reserved)
+            {
                 continue;
             }
             page = reserved;
@@ -503,23 +558,26 @@ impl SpaceMut<'_> {
         reserved.try_reserve(there.clone().count()).map_err(|_| Errno::ENOMEM)?;
         reserved.extend(there.map(|r| ffi::Reservation { start: r.start - src + dst, ..r }));
         self.reservations.add(reserved.iter().copied()).map_err(|_| Errno::ENOMEM)?;
-        for i in 0..pages {
-            let Some(from) = self.space().pt(src + i) else {
-                continue; // a hole inside the range stays a hole
-            };
-            // Everything read out of `from` before `put` takes the tree
-            // mutably -- which the borrow checker insists on: the two entries are
-            // in one address space and may share a leaf.
-            let data = from.duplicate();
-            let (offset, flags) = (from.offset(), from.flags());
-            // P_CODE is not inherited: the destination pages have no compiled
-            // blocks yet and asbestos re-marks on the first compile. Copying it
-            // would leave pages marked as code that nothing has translated.
-            let was = self.put(dst + i, data, offset, flags & !ffi::P_CODE);
-            debug_assert!(was.is_none(), "the destination is a hole");
-            if charged(flags) {
-                anonbudget::anon_pages_add(1);
+        let mut page = src;
+        let end = src + pages;
+        while page < end {
+            if let Some(from) = self.space().pt(page) {
+                let i = page - src;
+                // Everything read out of `from` before `put` takes the tree
+                // mutably -- which the borrow checker insists on: the two entries are
+                // in one address space and may share a leaf.
+                let data = from.duplicate();
+                let (offset, flags) = (from.offset(), from.flags());
+                // P_CODE is not inherited: the destination pages have no compiled
+                // blocks yet and asbestos re-marks on the first compile. Copying it
+                // would leave pages marked as code that nothing has translated.
+                let was = self.put(dst + i, data, offset, flags & !ffi::P_CODE);
+                debug_assert!(was.is_none(), "the destination is a hole");
+                if charged(flags) {
+                    anonbudget::anon_pages_add(1);
+                }
             }
+            self.space().next_page(&mut page);
         }
         anonbudget::anon_pages_add(self.space().promised(dst, pages));
         self.changed();

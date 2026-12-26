@@ -82,7 +82,14 @@ fn a_clone_with_no_host_thread_is_eagain_and_leaves_nothing() {
     let page = mmapcalls::sys_mmap64(0, 4096, rw, ffi::MMAP_PRIVATE | ffi::MMAP_ANONYMOUS, -1, 0).unwrap() as u64;
 
     let before = kernel();
+    struct RestoreLimit(usize);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            taskcalls::set_thread_limit(self.0);
+        }
+    }
     let limit = taskcalls::set_thread_limit(0);
+    let _restore = RestoreLimit(limit);
     let fork = |flags: u32| forkcalls::sys_clone(flags, 0, page, 0, page);
     for (name, flags) in [
         ("fork", SIGCHLD),

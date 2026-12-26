@@ -188,17 +188,22 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
     }
     let ss = unsafe { &mut (*mc).__ss };
 
-    // Inside JIT code, a fault is the *guest's*. Redirect to the trampoline
+    // Inside a gadget, a fault is the *guest's*. Redirect to the trampoline
     // rather than `_setjmp`ing on every block entry, which is what this shape
     // buys: the recovery costs nothing until it happens.
+    //
+    // Only in a gadget. A Rust helper one of them called may hold a lock that
+    // leaving this way would never release, and it has something else in `x1`:
+    // this wrote through it until 2026-12-25, faulted again in the handler, and
+    // the emulator was gone without a word.
     // A thread with no slot is an embedder's own, not a guest thread, so a
     // fault in it is a real crash. `pthread_getspecific` is on POSIX's
     // async-signal-safe list, which is what a handler needs and what
     // `_tlv_get_addr` is not -- it allocates on first touch.
     let jit = jitstate::current();
-    let in_jit =
-        !jit.is_null() && unsafe { (*jit).in_jit.load(std::sync::atomic::Ordering::Relaxed) } != 0;
-    if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && in_jit {
+    // SAFETY: null, or this thread's slot.
+    let in_a_gadget = unsafe { jit.as_ref() }.is_some_and(|jit| jit.in_a_gadget(ss.__x[1], ss.__x[2]));
+    if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && in_a_gadget {
         // `_cpu` is x1: a pointer to the `struct cpu_state` that begins a
         // `struct fiber_frame`, so an offset into the frame is an offset from
         // it too.
@@ -217,7 +222,7 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
 
         // The host's ESR says which it was. Bit 6 (WnR): 0 read, 1 write.
         let esr = unsafe { (*mc).__es.__esr };
-        let was_write = i32::from(esr & 0x40 != 0);
+        let was_write = esr & 0x40 != 0;
 
         // SAFETY: `cpu` is the `struct cpu_state` the faulting gadget was
         // running with, and every offset is `offset_of!` on the generated
@@ -228,13 +233,20 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
                 .cast::<u64>()
                 .write(guest_addr);
             at(offset_of!(ffi::cpu_state, segfault_was_write))
-                .cast::<i32>()
+                .cast::<bool>()
                 .write(was_write);
-            // Back to the start of the block, to be re-executed.
-            at(offset_of!(ffi::cpu_state, pc))
-                .cast::<u64>()
-                .write((*jit).saved_pc.load(std::sync::atomic::Ordering::Relaxed));
-            // And the stack pointer `fiber_enter` saved, so `fiber_exit` pops
+            at(offset_of!(ffi::cpu_state, segfault_was_align))
+                .cast::<bool>()
+                .write(false);
+            // `pc` is left alone: it is the start of the block that faulted, which
+            // is where to go on from. The gadgets store it on every way into a
+            // block. This wrote back the pc `fiber_enter` was given until
+            // 2026-12-25, which is an earlier block's if any branch had been
+            // taken without going through the dispatch loop -- so the guest ran
+            // again, with the registers it had by then, from up to a thousand
+            // blocks before.
+            //
+            // The stack pointer `fiber_enter` saved, so `fiber_exit` pops
             // the callee-saved frame from where it actually is.
             ss.__sp = at(offset_of!(ffi::fiber_frame, jit_exit_sp))
                 .cast::<u64>()
@@ -296,15 +308,46 @@ mod tests {
             offset_of!(ffi::cpu_state, pc),
             offset_of!(ffi::cpu_state, segfault_addr),
             offset_of!(ffi::cpu_state, segfault_was_write),
+            offset_of!(ffi::cpu_state, segfault_was_align),
         ];
         let mut sorted = offs.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), offs.len(), "three fields, three offsets");
+        assert_eq!(sorted.len(), offs.len(), "four fields, four offsets");
         // `struct cpu_state` begins a `struct fiber_frame`, which is what makes
         // an offset from `_cpu` reach the frame's own fields.
         assert_eq!(offset_of!(ffi::fiber_frame, cpu), 0);
         assert!(offset_of!(ffi::fiber_frame, jit_exit_sp) > 0);
+    }
+
+    /// A fault in Rust while a block is running -- a TLB miss, a `slow_call` --
+    /// is the emulator's: it is reported, and nothing is written through what
+    /// happened to be in `x1`. Re-execs this test binary instead of calling
+    /// `fork()` in a multithreaded test harness.
+    #[test]
+    fn a_fault_in_a_helper_is_reported_and_not_recovered() {
+        const CHILD_ENV: &str = "IUL_CRASH_TEST_HELPER_FAULT";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let frame = 0u64;
+            // SAFETY: the handlers are this process's, and address 8 is the fault.
+            unsafe {
+                install_handlers();
+                let jit = &*jitstate::install();
+                jit.tlb.store(&raw const frame as usize + 24, Ordering::Relaxed);
+                jit.cpu.store(&raw const frame as usize, Ordering::Relaxed);
+                std::hint::black_box(std::ptr::read_volatile(std::hint::black_box(8) as *const u8));
+                libc::_exit(0);
+            }
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "crash::tests::a_fault_in_a_helper_is_reported_and_not_recovered", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn crash test child");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("=== HOST CRASH: signal "), "{said:?}");
+        assert_eq!(out.status.code(), Some(139), "{:?}: {said}", out.status);
     }
 
     /// The hex formatter, which runs where nothing may allocate.

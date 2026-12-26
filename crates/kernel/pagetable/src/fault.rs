@@ -96,6 +96,11 @@ fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
     if kind == ffi::MEM_WRITE as c_int && !writable(entry.flags()) {
         return std::ptr::null_mut();
     }
+    if kind == ffi::MEM_WRITE_PTRACE as c_int
+        && entry.flags() & (ffi::P_COW | ffi::P_GUARD | ffi::P_SHARED) != 0
+    {
+        return std::ptr::null_mut();
+    }
     entry
         .host()
         .unwrap()
@@ -165,27 +170,50 @@ const MAX_GROW: u64 = 256;
 /// have resolved the same fault.
 ///
 /// As [`growsdown_to`], on a guest thread.
-fn resolve_absent(held: &mut ReadHeld, page: u64) -> bool {
+pub(crate) fn reservation_allows(flags: u32, kind: c_int) -> bool {
+    let write = kind == ffi::MEM_WRITE as c_int || kind == ffi::MEM_WRITE_PTRACE as c_int;
+    let ptrace = kind == ffi::MEM_WRITE_PTRACE as c_int;
+    if flags & ffi::P_GUARD != 0 {
+        return false;
+    }
+    if flags & ffi::P_NOACCESS != 0 && !ptrace {
+        return false;
+    }
+    if write && !ptrace && flags & ffi::P_WRITE == 0 {
+        return false;
+    }
+    true
+}
+
+fn resolve_absent(held: &mut ReadHeld, page: u64, kind: c_int) -> bool {
     // Under the read lock: decide what kind of absence this is.
-    let reserved = held.space().find_reservation(page).is_some();
-    let grow_to = if reserved { None } else { growsdown_to(held.space(), page) };
-    if grow_to.is_none() && !reserved {
+    let reservation = held.space().find_reservation(page);
+    if let Some(r) = reservation {
+        if !reservation_allows(r.flags, kind) {
+            return false;
+        }
+    }
+    let grow_to = if reservation.is_some() { None } else { growsdown_to(held.space(), page) };
+    if grow_to.is_none() && reservation.is_none() {
         return false; // not the guest's page, and never was
     }
 
     held.upgraded(|space| {
         // Asked under this lock and not carried over: an `mprotect` may have come
         // between, and what it said is what holds.
-        let Some(above) = grow_to else {
-            return space.commit_reserved(page);
-        };
-        // Another thread may have mapped it while the lock was down. A
-        // host refusal leaves the page absent, which the caller's lookup
-        // then reports.
+        if space.space().find_reservation(page).is_some() {
+            return space.commit_reserved(page, kind);
+        }
+        if grow_to.is_none() {
+            return;
+        }
+        // Re-verify stack growth under the write lock in case the stack above
+        // was unmapped or replaced while the lock was dropped.
         let now = space.space();
         if now.pt(page).is_none() && now.find_reservation(page).is_none() {
-            // Up to what is there now, which may be more than there was.
-            let above = now.above(page).map_or(above, |(start, _)| start.min(above));
+            let Some(above) = growsdown_to(now, page) else {
+                return;
+            };
             let end = above.min(page + MAX_GROW);
             let count = end - page;
             // `P_READ` too, and the *same* flags the initial stack page
@@ -325,6 +353,11 @@ unsafe fn past_eof_or_zapped(mut held: ReadHeld, mem: *mut ffi::mem, addr: u64, 
 #[cold]
 #[inline(never)]
 fn forced_write_can_land(entry: &PtEntry) -> bool {
+    if entry.flags() & ffi::P_SHARED != 0 {
+        // Shared mappings refuse FOLL_FORCE writes below; do not open or mark
+        // their host pages writable before that refusal runs.
+        return false;
+    }
     if entry.flags() & ffi::P_ANONYMOUS == 0 || entry.data().is_none_or(|d| d.in_shared_host_page()) {
         // A file's page is read-only to the host and is copied first; a slot
         // is always writable.
@@ -333,8 +366,11 @@ fn forced_write_can_land(entry: &PtEntry) -> bool {
     let (Some(host), Some(data)) = (entry.host(), entry.data()) else {
         return false;
     };
+    if crate::mapping::protect_host_run(host as usize, PAGE_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+        return false;
+    }
     data.set_opened(true);
-    crate::mapping::protect_host_run(host as usize, PAGE_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE) == 0
+    true
 }
 
 /// The host address a guest access should use, resolving the fault if there is
@@ -351,7 +387,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
     let write = kind == ffi::MEM_WRITE as c_int || kind == ffi::MEM_WRITE_PTRACE as c_int;
     let ptrace = kind == ffi::MEM_WRITE_PTRACE as c_int;
 
-    if held.space().pt(page).is_none() && !resolve_absent(&mut held, page) {
+    if held.space().pt(page).is_none() && !resolve_absent(&mut held, page, kind) {
         return std::ptr::null_mut();
     }
 
@@ -388,16 +424,17 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // "no permission bits" rejected the stack and took the smoke suite
         // from 20 passed to 20 failed.
         //
-        // A ptrace write is exempt: a debugger may write a page the process
-        // itself cannot, which is what the branch below exists for.
-        if flags & ffi::P_NOACCESS != 0 && (!ptrace || !forced_write_can_land(entry)) {
-            return std::ptr::null_mut();
-        }
         // A guard page (`MADV_GUARD_INSTALL`) refuses every access, a
         // debugger's included: Linux's guard marker faults for
         // `access_remote_vm` too, which is why `process_vm_readv` of one is
-        // EFAULT there.
+        // EFAULT there. Checked before `P_NOACCESS` so a ptrace write never
+        // opens a host page behind a guarded `PROT_NONE` mapping.
         if flags & ffi::P_GUARD != 0 {
+            return std::ptr::null_mut();
+        }
+        // A ptrace write is exempt: a debugger may write a page the process
+        // itself cannot, which is what the branch below exists for.
+        if flags & ffi::P_NOACCESS != 0 && (!ptrace || !forced_write_can_land(entry)) {
             return std::ptr::null_mut();
         }
         // After the protection, which is Linux's order: a store to a

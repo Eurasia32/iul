@@ -161,9 +161,11 @@ fn refusal(advice: c_uint, flags: u32) -> Option<Errno> {
         return Some(Errno::EPERM);
     }
     match advice {
-        // Locked memory may not be discarded; DONTNEED_LOCKED is the advice
-        // that exists to do it anyway.
-        MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL if flags & ffi::P_LOCKED != 0 => Some(Errno::EINVAL),
+        // Locked memory may not be discarded or hole-punched; DONTNEED_LOCKED
+        // is the advice that exists to discard it anyway.
+        MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL | MADV_REMOVE if flags & ffi::P_LOCKED != 0 => {
+            Some(Errno::EINVAL)
+        }
         // `madvise_free_single_vma`: anonymous memory only, and a shared
         // anonymous mapping is shmem.
         MADV_FREE | MADV_WIPEONFORK if !private_anon(flags) => Some(Errno::EINVAL),
@@ -228,23 +230,24 @@ fn meta(first: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
 /// `P_READ` is not asked: the stack and the brk carry write alone and are read
 /// constantly; `P_NOACCESS` is what says a page cannot be read.
 fn populate(first: u64, pages: u64, write: bool) -> Result<(), Errno> {
-    let held = mem_read();
-    let mut expect = first;
-    for x in held.extents(first, pages) {
-        if x.start != expect {
-            break;
-        }
+    let mut held = mem_read();
+    let kind = if write { ffi::MEM_WRITE } else { ffi::MEM_READ } as c_int;
+    for page in first..first + pages {
         // A reservation has the protection it was made with; it was taken to
         // be PROT_NONE until 2026-12-25.
-        if x.flags & ffi::P_NOACCESS != 0 || (write && x.flags & ffi::P_WRITE == 0) {
+        let mapped = held.pt(page).map(|entry| entry.flags());
+        let flags = mapped.or_else(|| held.find_reservation(page).map(|r| r.flags)).ok_or(Errno::ENOMEM)?;
+        if flags & ffi::P_NOACCESS != 0 || (write && flags & ffi::P_WRITE == 0) {
             return Err(Errno::EINVAL);
         }
-        if x.flags & ffi::P_GUARD != 0 {
+        if flags & ffi::P_GUARD != 0 {
             return Err(Errno::EFAULT);
         }
-        expect = x.end();
+        if mapped.is_none() && held.resolve(page << PAGE_BITS, kind).is_null() {
+            return Err(Errno::ENOMEM);
+        }
     }
-    if expect == first + pages { Ok(()) } else { Err(Errno::ENOMEM) }
+    Ok(())
 }
 
 /// Drop the contents of a range, as `MADV_DONTNEED` does. What that is for
@@ -264,7 +267,6 @@ fn discard(first: u64, pages: u64) -> Result<(), Errno> {
     }
     Ok(())
 }
-
 /// `madvise` on **another** process's address space, for `process_madvise`:
 /// Linux allows only the advices that change no contents there (`COLD`,
 /// `PAGEOUT`, `WILLNEED`, `COLLAPSE`), and every one of those is a paging hint

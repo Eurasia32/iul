@@ -93,7 +93,7 @@ pub fn blank_task() -> ffi::task {
         signals: std::cell::UnsafeCell::new(kernel_sigqueue::Signals::default()),
         // Set, so that whatever is put in the queue before the task runs is
         // looked at once.
-        attention: std::sync::atomic::AtomicBool::new(true),
+        signal_mirror: kernel_sighand::SignalMirror::new(),
         pause: ffi::cond_t::default(),
         blocking: std::sync::atomic::AtomicBool::new(false),
         // Overwritten by `task_create_` with the uptime; 0 would date the
@@ -204,7 +204,7 @@ pub(super) unsafe fn forked_task(parent: &ffi::task) -> ffi::task {
             // parent's mask into it.
             signals: std::cell::UnsafeCell::new(kernel_sigqueue::Signals::default()),
             // As `blank_task`'s: what it inherits has not been looked at.
-            attention: std::sync::atomic::AtomicBool::new(true),
+            signal_mirror: kernel_sighand::SignalMirror::new(),
             pause: ffi::cond_t::default(),
             blocking: AtomicBool::new(false),
             // `task_create_`'s: the uptime now, not the parent's age.
@@ -477,8 +477,9 @@ pub unsafe fn task_create_at(parent: *mut ffi::task, want: Option<c_int>) -> Res
     // Whoever the count was taken from, so task_destroy gives it back to the
     // same user even if this task changes its uid in between. Read before the
     // box below, because it reads the *parent*.
-    let nproc_uid = parent.map_or(0, |p| p.creds().uid());
-    let parent = parent.map(|p| p.task());
+    let parent_handle = parent;
+    let nproc_uid = parent_handle.map_or(0, |p| p.creds().uid());
+    let parent = parent_handle.map(|p| p.task());
 
     let value = match parent {
         None => blank_task(),
@@ -535,10 +536,14 @@ pub unsafe fn task_create_at(parent: *mut ffi::task, want: Option<c_int>) -> Res
     *t.start_ticks.get_mut() = kernel_hoststats::get_uptime_ticks();
 
     // Its own signal state; what a child inherits of it is applied here.
-    if let Some(parent) = parent {
-        // SAFETY: the new queue is this task's and unpublished; the parent is
-        // live under `pids_lock`.
-        t.signals.get_mut().inherit(unsafe { &*parent.signals.get() });
+    // Lock the parent's signal queue under `pids_lock -> sighand->lock` so we
+    // never form `&Signals` concurrently with `&mut Signals` when `parent` is
+    // running on another thread (e.g. `become_new_init_child` cloning `init`).
+    if let Some(parent_handle) = parent_handle
+        && let Some(queue) = parent_handle.signal_queue()
+    {
+        t.signals.get_mut().inherit(queue.lock().queue());
+        t.signal_mirror.init_held(t.signals.get_mut().held());
     }
     t.ptrace = Some(Box::new(ptrace));
     install_parked_hook();

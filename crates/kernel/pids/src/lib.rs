@@ -826,7 +826,7 @@ impl<'a> Task<'a> {
         // its group, which outlives it under this lock; both are written under
         // `hand`'s lock, which `Queue` takes.
         self.sighand()
-            .map(|hand| unsafe { kernel_sighand::Queue::new(hand, self.task.signals.get(), shared, &self.task.attention) })
+            .map(|hand| unsafe { kernel_sighand::Queue::new(hand, self.task.signals.get(), shared, &self.task.signal_mirror) })
     }
 
     /// The address space, as a pointer: retaining it needs `general_lock`,

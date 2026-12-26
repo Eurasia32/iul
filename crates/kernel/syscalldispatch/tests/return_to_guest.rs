@@ -68,16 +68,20 @@ fn a_return_with_nothing_pending_waits_for_nobody_and_one_with_something_deliver
     // SAFETY: this task's own slot, on its own thread.
     let hand = taskview::with_current_task(|t| unsafe { t.sighand.clone_arc() }).flatten().unwrap();
     let (held, is_held) = mpsc::channel();
+    let (release, wait_release) = mpsc::channel();
     let holder = std::thread::spawn(move || {
         let guard = hand.lock();
         held.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(600));
+        let _ = wait_release.recv_timeout(Duration::from_secs(5));
         drop(guard);
     });
     is_held.recv().unwrap();
+    // `holder` keeps `sighand->lock` held until we send on `release`, so
+    // `back_to_the_guest()` returning here proves it did not acquire the lock.
     let took = back_to_the_guest();
+    let _ = release.send(());
     holder.join().unwrap();
-    assert!(took < Duration::from_millis(300), "the signal lock was somebody else's, and this waited {took:?} for it");
+    assert!(took < Duration::from_secs(2), "the signal lock was somebody else's, and this waited {took:?} for it");
 
     // A stack for the frames, and handlers for two signals.
     let rw = ffi::P_READ | ffi::P_WRITE;
@@ -125,18 +129,24 @@ fn a_return_with_nothing_pending_waits_for_nobody_and_one_with_something_deliver
     blocked(0);
     back_to_the_guest();
     let (stopped, is_stopped) = mpsc::channel();
+    let continued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let continued_other = std::sync::Arc::clone(&continued);
     let other = std::thread::spawn(move || {
         let pids = kernel_pids::PidsGuard::take();
         pids.find(1).unwrap().group().unwrap().stop().stop(SIGSTOP << 8 | 0x7f);
         drop(pids);
         stopped.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(150));
+        continued_other.store(true, std::sync::atomic::Ordering::Release);
         kill(SIGCONT);
     });
     is_stopped.recv().unwrap();
-    let took = back_to_the_guest();
+    let _took = back_to_the_guest();
+    assert!(
+        continued.load(std::sync::atomic::Ordering::Acquire),
+        "ran on in a stopped group before SIGCONT was sent"
+    );
     other.join().unwrap();
-    assert!(took > Duration::from_millis(200), "ran on in a stopped group, after {took:?}");
     assert_eq!(taskview::with_current_group(|g| g.stop.engaged()), Some(false), "the continue was claimed");
 
     let _ = std::fs::remove_dir_all(&root);

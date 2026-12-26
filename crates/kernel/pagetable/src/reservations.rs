@@ -33,7 +33,7 @@ const NO_ROOM: fn(std::collections::TryReserveError) -> Errno = |_| Errno::ENOME
 
 /// Whether the pages of a reservation with these flags count against the budget before
 /// they are made.
-fn counts(flags: u32) -> bool {
+pub(crate) fn counts(flags: u32) -> bool {
     charged(flags) && flags & ffi::P_NORESERVE == 0
 }
 
@@ -84,7 +84,7 @@ impl SpaceMut<'_> {
         // anything is taken away.
         self.reservations.room(2).map_err(NO_ROOM)?;
         if !self.space().is_hole(start, pages) {
-            self.unmap_always(start, pages);
+            self.clear_range(start, pages);
         }
         let flags = (flags | ffi::P_ANONYMOUS) & !ffi::P_GROWSDOWN;
         self.reservations.add([ffi::Reservation { start, pages, flags }].into_iter()).map_err(NO_ROOM)?;
@@ -92,6 +92,21 @@ impl SpaceMut<'_> {
             anonbudget::anon_pages_add(pages);
         }
         Ok(())
+    }
+
+    /// Remove or split reservations in `[start, start + pages)`, refunding
+    /// any promised anonymous budget (including any split tail dropped on OOM).
+    pub(crate) fn remove_reservations(&mut self, start: u64, pages: u64) {
+        if pages == 0 {
+            return;
+        }
+        anonbudget::anon_pages_sub(self.space().promised(start, pages));
+        if let Some(dropped) = self.reservations.remove(start, pages)
+            && counts(dropped.flags)
+        {
+            let mapped = self.space().mapped(dropped.start, dropped.pages).count() as u64;
+            anonbudget::anon_pages_sub(dropped.pages.saturating_sub(mapped));
+        }
     }
 
     /// The part of an `mprotect` that is about what is reserved. Also of what lies under
@@ -115,32 +130,54 @@ impl SpaceMut<'_> {
     /// reserved, to be made when it is touched.
     ///
     /// And the rest of the leaves of the page table that it begins and ends in, as far as
-    /// they are reserved too. A heap that grows into its reservation a page at a time, as
-    /// one of glibc's does, was a host mapping for each page until 2026-12-26.
+    /// they belong to the same non-NORESERVE reservation. A heap that grows into its
+    /// reservation a page at a time, as one of glibc's does, was a host mapping for each
+    /// page until 2026-12-26.
     pub(crate) fn make_reserved(&mut self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
         let space = self.space();
-        let to_make = |p: &u64| space.pt(*p).is_none() && space.find_reservation(*p).is_some();
-        let mut at = (start - start % DENSE..start).rev().take_while(to_make).last().unwrap_or(start);
-        let last = (end..end.next_multiple_of(DENSE)).take_while(to_make).last().map_or(end, |p| p + 1);
+        let can_coalesce = |f: u32| f & ffi::P_NORESERVE == 0 || f & ffi::P_NOACCESS != 0;
+        let start_flags = space.find_reservation(start).map(|r| r.flags).filter(|&f| can_coalesce(f));
+        let end_flags = space.find_reservation(end - 1).map(|r| r.flags).filter(|&f| can_coalesce(f));
+        let at = match start_flags {
+            Some(f) => (start - start % DENSE..start)
+                .rev()
+                .take_while(|p| space.pt(*p).is_none() && space.find_reservation(*p).is_some_and(|r| r.flags == f))
+                .last()
+                .unwrap_or(start),
+            None => start,
+        };
+        let last = match end_flags {
+            Some(f) => (end..end.next_multiple_of(DENSE))
+                .take_while(|p| space.pt(*p).is_none() && space.find_reservation(*p).is_some_and(|r| r.flags == f))
+                .last()
+                .map_or(end, |p| p + 1),
+            None => end,
+        };
+        let mut at = at;
         while let Some(r) = self.space().find_reservation(at).and_then(|r| r.within(at, last)) {
-            let _ = self.map_nothing(at, r.pages, r.flags & !ffi::P_NORESERVE);
+            let _ = self.map_nothing_in_reservation(at, r.pages, r.flags & !ffi::P_NORESERVE);
             at = r.end();
         }
         self.space().pt(start).is_some()
     }
 
     /// Make the reserved page `page`, which something has touched, and with it as many of
-    /// those around it as the reservation says, up to what has been made already. Of a
-    /// range that may not be touched only the page: whoever touches it is refused.
+    /// those around it as the reservation says, up to what has been made already.
     ///
-    /// Nothing if the page is not reserved any more, or has been made: the lock was down on
-    /// the way here.
-    pub(crate) fn commit_reserved(&mut self, page: u64) {
+    /// Nothing if the page is not reserved any more, has been made, or the access
+    /// is forbidden by the reservation's flags.
+    pub(crate) fn commit_reserved(&mut self, page: u64, kind: std::ffi::c_int) {
         let space = self.space();
         let free = |p: &u64| space.pt(*p).is_none();
         let Some(r) = space.find_reservation(page).filter(|_| free(&page)) else {
             return;
         };
+        if !crate::fault::reservation_allows(r.flags, kind) {
+            return;
+        }
         let around = match r.flags {
             flags if flags & (ffi::P_NOACCESS | ffi::P_GUARD) != 0 => 1,
             flags if flags & ffi::P_NORESERVE != 0 => SPARSE,
@@ -152,7 +189,7 @@ impl SpaceMut<'_> {
         let end = (page..high).take_while(free).last().map_or(page, |p| p + 1);
         // A refusal of the host's leaves the page absent, which the caller's lookup
         // then reports.
-        let _ = self.map_nothing(from, end - from, r.flags & !ffi::P_NORESERVE);
+        let _ = self.map_nothing_in_reservation(from, end - from, r.flags & !ffi::P_NORESERVE);
     }
 
     /// Somewhere to put `size` pages, or `BAD_PAGE`.
@@ -197,7 +234,7 @@ impl Space<'_> {
     /// not used again, as the tree keeps its nodes: after 511 the answer was `ENOMEM`.
     fn find_hole_high(&self, size: u64) -> u64 {
         const GIGABYTE: u64 = 0x40000;
-        let align = size.next_power_of_two().min(GIGABYTE);
+        let align = size.min(GIGABYTE).next_power_of_two();
         let first_fit = |from: u64, to: u64| {
             let mut at = from;
             loop {
@@ -258,12 +295,13 @@ impl Space<'_> {
 
         let hole_start = ffi::MMAP_HOLE_START as u64;
         let hole_end = ffi::MMAP_HOLE_END as u64;
-        let mut start = if hint == 0 || hint > hole_start || hint <= hole_end + size {
+        let mut start = if hint == 0 || hint > hole_start || hint <= hole_end.saturating_add(size) {
             hole_start
         } else {
             hint
         };
 
+        let from_top = start >= hole_start;
         // Twice: once from the hint, and once from the top if the hint was
         // below it. A candidate that overlaps a reservation is retried below
         // that reservation, which is lower each time. Ten times until 2026-12-26: a
@@ -271,7 +309,7 @@ impl Space<'_> {
         // `mmap` above 4 GB.
         for round in 0..2 {
             if round == 1 {
-                if start >= hole_start {
+                if from_top {
                     break;
                 }
                 start = hole_start;

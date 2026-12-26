@@ -97,3 +97,34 @@ fn a_reservation_that_is_opened_page_by_page_is_made_in_leaves() {
     // SAFETY: nothing else has it.
     unsafe { pagetable::mem_destroy(mem) };
 }
+
+#[test]
+fn mprotect_hole_and_map_fixed_and_budget_limits_hold() {
+    let mem: *mut ffi::mem = Box::into_raw(Box::new(ffi::mem::default()));
+    // SAFETY: just made; destroyed at the end, when nothing else has it.
+    unsafe { pagetable::mem_init(mem) };
+    // SAFETY: this test's address space, of which one guard is held at a time.
+    let (reading, writing) = (|| unsafe { memlock::ReadGuard::new(mem) }, || unsafe { memlock::WriteGuard::new(mem) });
+    let rw = ffi::P_READ | ffi::P_WRITE;
+
+    // 1. mprotect hitting a hole right after a reservation must not materialise pages before the hole.
+    let base = 0x12_0000;
+    writing().map_lazy(base, 10, NONE).unwrap();
+    assert!(writing().set_flags(base + 10, 4, rw as i32).is_err());
+    assert_eq!(made(&reading(), base, 14), [], "hole did not materialise earlier reservation");
+
+    // 2. map_nothing (MAP_FIXED) over a MAP_NORESERVE reservation clears the underlying reservation.
+    writing().map_lazy(base + 0x100, 16, rw).unwrap();
+    writing().map_nothing(base + 0x104, 4, rw).unwrap();
+    assert!(reading().find_reservation(base + 0x104).is_none(), "no ghost reservation under MAP_FIXED");
+    assert!(reading().find_reservation(base + 0x103).is_some());
+    assert!(reading().find_reservation(base + 0x108).is_some());
+
+    // 3. mprotect opening a PROT_NONE reservation beyond the anonymous budget returns ENOMEM.
+    let over = ffi::ANON_MMAP_LIMIT_PAGES as u64 + 64;
+    writing().map_lazy(0x20_0000, over, NONE).unwrap();
+    assert_eq!(writing().set_flags(0x20_0000, over, rw as i32), Err(guest_errno::Errno::ENOMEM));
+
+    // SAFETY: nothing else has it.
+    unsafe { pagetable::mem_destroy(mem) };
+}

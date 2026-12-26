@@ -461,6 +461,22 @@ pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Ex
 /// correctness rule rather than a safety one -- mapping over occupied pages
 /// replaces them, which is wrong and not unsound -- so this is not `unsafe`
 /// since 2026-10-17, when the descriptor half of its contract went.
+/// Whether extending a range by `pages` with `flags` and `ext` fits in the
+/// anonymous-page budget (checked before moving/unmapping existing pages).
+pub(crate) fn extension_would_fit(pages: u64, flags: u32, ext: &Extension) -> bool {
+    match ext.backing {
+        remap::Backing::Anonymous if ext.noreserve => true,
+        remap::Backing::Anonymous => {
+            if !private_memory(flags) || flags & ffi::P_NOACCESS == 0 {
+                pagetable::anonbudget::anon_pages_would_fit(pages)
+            } else {
+                true
+            }
+        }
+        remap::Backing::File { .. } => true,
+    }
+}
+
 pub(crate) fn extend(
     guard: &mut WriteGuard,
     at: u64,
@@ -472,10 +488,9 @@ pub(crate) fn extend(
         remap::Backing::Anonymous if ext.noreserve => guard.map_lazy(at, pages, flags),
         remap::Backing::Anonymous => {
             // Asked first, as `mmap` asks: the budget is what stands between a
-            // guest and the host running out. Only for pages it counts --
-            // `PROT_NONE` anonymous memory is address space and nothing else.
-            // The charge itself is `pt_map_nothing`'s.
-            if flags & ffi::P_NOACCESS == 0 && !pagetable::anonbudget::anon_pages_would_fit(pages) {
+            // guest and the host running out. Shared anonymous mappings are
+            // always backed eagerly (even PROT_NONE) so they count too.
+            if !extension_would_fit(pages, flags, ext) {
                 return Err(guest_errno::Errno::ENOMEM);
             }
             if private_memory(flags) { guard.map_private(at, pages, flags) } else { guard.map_nothing(at, pages, flags) }
