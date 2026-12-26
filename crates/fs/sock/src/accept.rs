@@ -189,7 +189,7 @@ fn accept_common(
     let buffer_len = if addr != 0 { get_u32(len_addr)? } else { 0 };
 
     let blocking = !sock.nonblocking();
-    let shut = || sock.state().read_shut.load(Ordering::Relaxed);
+    let shut = || sock.state().read_shut.load(Ordering::Acquire);
     let mut wait = Wait::new(sock.real()?, Timeout::Recv);
     // The socket said a connection was there, and there was none to take.
     let mut missed = false;

@@ -256,6 +256,16 @@ fn t_a_blocked_sender_blocks_nobody_else(h: &mut Harness) {
         }
     }
     let (sent, e) = blocked.join().unwrap_or((-1, 0));
+    // Drain any bytes/descriptors queued between the last empty nonblocking
+    // receive and the sender finishing.
+    loop {
+        let (data, more) = receive(rx, 65536);
+        bytes += data.len();
+        fds.extend(more);
+        if data.is_empty() {
+            break;
+        }
+    }
     check!(h, sent == 16384, "the blocked send completes: {sent} errno {e}");
     check!(h, mark(&fds) == Some(A), "with its descriptor: {fds:?} after {bytes} bytes");
     other.join().ok();
@@ -365,9 +375,15 @@ fn t_waiting_for_a_full_receiver(h: &mut Harness, dir: &str) {
             let n = unsafe { libc::poll(&mut p, 1, 100) };
             check!(h, n == 0, "{kind}, {how}: poll does not say so when there is none: {n} {:#x}", p.revents);
             let before = cpu();
+            let t0 = std::time::Instant::now();
             let n = wait(500);
             let used = cpu() - before;
-            check!(h, n == 0 && used < Duration::from_millis(150), "{kind}, {how}: nor epoll, which sleeps: {n}, {used:?} of CPU");
+            let wall = t0.elapsed();
+            check!(
+                h,
+                n == 0 && used < Duration::from_millis(150) && wall >= Duration::from_millis(400),
+                "{kind}, {how}: nor epoll, which sleeps: {n}, {used:?} of CPU in {wall:?}"
+            );
             let reader = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(400));
                 let mut b = [0u8; 2000];

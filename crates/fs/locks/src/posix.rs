@@ -290,4 +290,19 @@ mod tests {
         let found = s.conflict(&rec(0, 500, Kind::Read, A)).copied();
         assert_eq!(found.map(|r| (r.start, r.end)), Some((0, 99)));
     }
+
+    /// What `F_OFD_GETLK` of an unlock asks: the requester's own, of any kind,
+    /// and nobody else's.
+    #[test]
+    fn an_owner_can_ask_what_it_holds_in_a_range() {
+        let mut s = Set::default();
+        granted(&mut s, rec(0, 9, Kind::Read, A));
+        granted(&mut s, rec(20, 29, Kind::Write, A));
+        granted(&mut s, rec(0, 9, Kind::Read, B));
+        let start = |from, to, owner| s.held_in(&rec(from, to, Kind::Read, owner)).map(|r| r.start);
+        assert_eq!(start(5, 25, A), Some(0), "the lowest");
+        assert_eq!(start(10, 25, A), Some(20), "a write lock too");
+        assert_eq!(start(10, 19, A), None);
+        assert_eq!(start(20, 29, B), None, "not another owner's");
+    }
 }

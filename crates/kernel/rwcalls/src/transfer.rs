@@ -7,8 +7,8 @@ use usercopy::GuestMem;
 
 use guest_errno::Errno;
 
-use crate::descriptor::{remove_privs, wrote};
-use crate::{Fd, ffi, pread_at, pwrite_at};
+use crate::descriptor::{opened_for, pread_untold, remove_privs, was_read, wrote};
+use crate::{Fd, ffi, pwrite_at};
 use kernel_copyloop as copyloop;
 
 // ---------------------------------------------------------------------------
@@ -117,6 +117,7 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
     };
     let mut c = copyloop::Copier::new(cursor(*in_off), cursor(*out_off), len);
     let mut buf = [0u8; 4096];
+    let mut told = false;
 
     while let Some(chunk) = c.next_chunk(buf.len() as u32) {
         let chunk = chunk as usize;
@@ -128,10 +129,10 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
         // what to do with it: report the errno if nothing has moved, and the
         // running total if something has.
         let nread = match c.read_at() {
-            // pread_at, not a plain read: reading from the descriptor's own
+            // Positional, not a plain read: reading from the descriptor's own
             // position would copy the wrong bytes and move a descriptor the
             // caller never asked it to move.
-            Some(at) => pread_at(in_fd, &mut buf[..chunk], at),
+            Some(at) => pread_untold(in_fd, &mut buf[..chunk], at),
             None => {
                 let ops = in_fd.driver();
                 if in_fd.caps().read {
@@ -170,6 +171,11 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
                     }
                 }
             };
+            // Once for the copy, and only once bytes actually moved: a failing
+            // first write (e.g. EAGAIN on a full pipe) transfers nothing.
+            if nwritten > 0 && !std::mem::replace(&mut told, true) {
+                was_read(in_fd, nwritten);
+            }
         }
 
         // Only an input reading from its own position has anything to give
@@ -197,14 +203,21 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
     c.total() as i64
 }
 
-/// Both ends, checked for the operations the transfer needs.
+/// Both ends, opened for it, and checked for the operations the transfer needs.
+///
+/// `EBADF` for one that was not opened for its part comes first, except from
+/// `copy_file_range`, which looks at what they are before that (`opened`).
 fn copy_ends(
     in_no: c_int,
     out_no: c_int,
     need_out_write: bool,
+    opened: bool,
 ) -> Result<(Fd, Fd), Errno> {
-    let in_fd = Fd::get(in_no)?;
-    let out_fd = Fd::get(out_no)?;
+    let in_fd = Fd::get_io(in_no)?;
+    let out_fd = Fd::get_io(out_no)?;
+    if opened {
+        opened_for_copy(&in_fd, &out_fd)?;
+    }
     // Asked before the offset argument is read out of guest memory, so a bad
     // pair is `EINVAL` and not `EFAULT` — which is the order Linux has and the
     // reason `FdOps::caps` exists rather than the operations simply answering
@@ -223,6 +236,16 @@ fn copy_ends(
         return Err(Errno::EINVAL);
     }
     Ok((in_fd, out_fd))
+}
+
+fn opened_for_copy(in_fd: &Fd, out_fd: &Fd) -> Result<(), Errno> {
+    if opened_for(in_fd, false) && opened_for(out_fd, true) { Ok(()) } else { Err(Errno::EBADF) }
+}
+
+/// `sendfile` and `splice` put what they move at a position, which a file that is appended
+/// to has none of: `EINVAL`, whatever the length.
+fn refuse_appending(out_fd: &Fd) -> Result<(), Errno> {
+    if out_fd.flags() & ffi::O_APPEND_ != 0 { Err(Errno::EINVAL) } else { Ok(()) }
 }
 
 /// Reads an offset argument, or `-1` when the caller passed NULL.
@@ -254,7 +277,10 @@ fn sendfile64(
     count: u64,
 ) -> Result<i64, Errno> {
     strace!("sendfile64({out_no}, {in_no}, {offset_addr:#x}, {count})");
-    let (in_fd, out_fd) = copy_ends(in_no, out_no, true)?;
+    let (in_fd, out_fd) = copy_ends(in_no, out_no, true, true)?;
+    if !fd_is_fifo(&out_fd) {
+        refuse_appending(&out_fd)?;
+    }
     // The input must be seekable. `splice_direct_to_actor`:
     //
     //     /*
@@ -316,7 +342,7 @@ fn copy_file_range(
     if flags != 0 {
         return Err(Errno::EINVAL);
     }
-    let (in_fd, out_fd) = copy_ends(in_no, out_no, false)?;
+    let (in_fd, out_fd) = copy_ends(in_no, out_no, false, false)?;
     let (mut in_off, mut out_off) = (read_off_arg(in_off_addr)?, read_off_arg(out_off_addr)?);
 
     // Regular files only, and that is the whole rule -- Linux's
@@ -339,6 +365,12 @@ fn copy_file_range(
             Some(0o100000) => {}
             _ => return Err(Errno::EINVAL),
         }
+    }
+    // And only now what they were opened for: `generic_file_rw_checks`. One that appends
+    // is none that can be written at an offset.
+    opened_for_copy(&in_fd, &out_fd)?;
+    if out_fd.flags() & ffi::O_APPEND_ != 0 {
+        return Err(Errno::EBADF);
     }
 
     // The offsets and the length, and whether they name overlapping parts of one
@@ -419,7 +451,7 @@ pub fn sys_splice(
     if flags & !SPLICE_F_KNOWN != 0 {
         return Err(Errno::EINVAL);
     }
-    let (in_fd, out_fd) = copy_ends(in_no, out_no, false)?;
+    let (in_fd, out_fd) = copy_ends(in_no, out_no, false, true)?;
 
     // At least one end must be a pipe. Without this, splice would be a second
     // spelling of copy_file_range and a program using it to detect pipe support
@@ -435,6 +467,9 @@ pub fn sys_splice(
     // Both ends being pipes is what tee() is for; splice refuses it.
     if in_fifo && out_fifo {
         return Err(Errno::EINVAL);
+    }
+    if !out_fifo {
+        refuse_appending(&out_fd)?;
     }
 
     let (mut in_off, mut out_off) = (read_off_arg(in_off_addr)?, read_off_arg(out_off_addr)?);

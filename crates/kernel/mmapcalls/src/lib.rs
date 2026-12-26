@@ -228,12 +228,13 @@ fn survey(held: &impl Held, first: u64, pages: u64, prot: c_int) -> Stop {
         // memfd under F_SEAL_WRITE, and mprotect answers EACCES for a VMA
         // without it. Without this the host's own refusal answered, after the
         // guest's flags had already been changed.
+        //
+        // Nor may a file of a `noexec` mount be mapped first and made
+        // executable after: VM_MAYEXEC, the same way.
         let eacces = (prot & P_EXEC != 0
             && (mmflags::deny_write_exec(mm_flags, x.flags, prot as u32)
                 || x.data.fd().is_some_and(|fd| fd.mount().is_some_and(ffi::mount::noexec))))
-            || (prot & P_WRITE != 0
-                && x.data.shared()
-                && x.data.fd().is_some_and(|fd| !mm::shared_may_write(fd)));
+            || (prot & P_WRITE != 0 && !x.data.may_write());
         if eacces {
             return Stop { at: x.start, refused: Some(Errno::EACCES) };
         }

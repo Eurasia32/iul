@@ -132,6 +132,10 @@ pub struct State {
     /// the last close, which is what stops a process that set it and died
     /// from making the terminal unusable.
     pub exclusive: bool,
+    /// True when an external/console driver accepted the leading `\r` of an
+    /// `OPOST | ONLCR` `\r\n` expansion without taking the trailing `\n`, so a
+    /// caller retrying from `\n` emits only `\n` rather than `\r\r\n`.
+    pub split_nl: bool,
     pub winsize: Winsize,
     pub termios: Termios,
     /// `c_ispeed` and `c_ospeed`, which only `TCGETS2`/`TCSETS2` carry.
@@ -174,6 +178,7 @@ impl State {
             // usable as soon as it exists.
             locked: kind == Kind::PtySlave,
             exclusive: false,
+            split_nl: false,
             winsize: Winsize::default(),
             termios: default_termios(kind),
             // 38400, which is what `INIT_C_CFLAG`'s `B38400` names and what

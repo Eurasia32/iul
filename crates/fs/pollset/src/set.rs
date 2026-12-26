@@ -283,7 +283,7 @@ impl<M: Members> PollSet<M> {
     /// reads. (What it saw that *is* wanted and still not ready is an epoll set,
     /// whose own transitions the scan took: the next one is news.)
     fn narrow(&mut self) {
-        const READING: c_short = libc::POLLIN | libc::POLLPRI | libc::POLLHUP;
+        const READ_IN_HUP: c_short = libc::POLLIN | libc::POLLHUP;
         for member in self.members.iter().filter(|m| m.slot >= 0) {
             let entry = &mut self.host[member.slot as usize];
             let (can, seen) = (entry.events, entry.revents);
@@ -298,7 +298,9 @@ impl<M: Members> PollSet<M> {
             }
             ask &= !(seen & (libc::POLLOUT | libc::POLLPRI));
             if seen & libc::POLLIN & !wanted != 0 {
-                ask &= !READING;
+                // Clear only ordinary input/hangup, never `POLLPRI`: unread
+                // ordinary bytes must not silence urgent-data wakes.
+                ask &= !READ_IN_HUP;
             }
             if seen & libc::POLLNVAL != 0 {
                 ask = 0;

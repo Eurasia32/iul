@@ -584,6 +584,147 @@ fn t_poll(h: &mut Harness, dir: &str) {
     sys::close(fd);
 }
 
+/// The three events that change nothing: a file was opened, read, and closed
+/// having been open to be read. They were accepted in a mask and never came.
+fn t_opens_and_reads(h: &mut Harness, dir: &str) {
+    h.group("opens-and-reads");
+    let top = format!("{dir}/reads");
+    let _ = std::fs::remove_dir_all(&top);
+    let _ = std::fs::create_dir_all(format!("{top}/d"));
+    let p = |name: &str| format!("{top}/{name}");
+    // More than one page, which a copy inside the kernel takes in pieces.
+    let contents = [b'x'; 9000];
+    for name in ["f", "g", "d/x"] {
+        let _ = std::fs::write(p(name), contents);
+    }
+    const OPEN: u32 = libc::IN_OPEN;
+    const ACCESS: u32 = libc::IN_ACCESS;
+    const CLOSE: u32 = libc::IN_CLOSE_NOWRITE;
+    let mut case = |what: &str, act: &dyn Fn(), want: &[(u32, &str)]| {
+        let fd = init();
+        add(fd, &top, IN_ALL_EVENTS);
+        act();
+        let got: Vec<(u32, String)> = drain(fd).into_iter().map(|e| (e.mask, e.name)).collect();
+        sys::close(fd);
+        let same = got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && g.1 == w.1);
+        check!(h, same, "{what}: heard {got:x?}, wanted {want:x?}");
+    };
+    let with_fd = |name: &str, flags: i32, f: &dyn Fn(i32)| {
+        let fd = sys::open(&p(name), flags, 0o600);
+        f(fd);
+        sys::close(fd);
+    };
+    let read = |fd: i32, len: usize| {
+        let mut buf = [0u8; 9000];
+        unsafe { libc::read(fd, buf.as_mut_ptr().cast(), len) }
+    };
+
+    case("an open and a close", &|| with_fd("f", libc::O_RDONLY, &|_| {}), &[(OPEN, "f"), (CLOSE, "f")]);
+    case("a duplicate, closed first", &|| with_fd("f", libc::O_RDONLY, &|fd| {
+        let other = unsafe { libc::dup(fd) };
+        sys::close(other);
+        read(fd, 1);
+    }), &[(OPEN, "f"), (ACCESS, "f"), (CLOSE, "f")]);
+    case("reads to the end", &|| with_fd("f", libc::O_RDONLY, &|fd| while read(fd, 1000) > 0 {}),
+        &[(OPEN, "f"), (ACCESS, "f"), (CLOSE, "f")]);
+    case("a read at the end", &|| with_fd("f", libc::O_RDONLY, &|fd| {
+        unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+        read(fd, 1);
+    }), &[(OPEN, "f"), (CLOSE, "f")]);
+    case("pread and readv", &|| with_fd("f", libc::O_RDONLY, &|fd| {
+        let mut b = 0u8;
+        let one = libc::iovec { iov_base: (&raw mut b).cast(), iov_len: 1 };
+        unsafe { libc::pread(fd, (&raw mut b).cast(), 1, 5) };
+        with_fd("g", libc::O_RDONLY, &|_| {});
+        unsafe { libc::readv(fd, &one, 1) };
+    }), &[(OPEN, "f"), (ACCESS, "f"), (OPEN, "g"), (CLOSE, "g"), (ACCESS, "f"), (CLOSE, "f")]);
+    case("a file written", &|| with_fd("f", libc::O_WRONLY, &|fd| {
+        unsafe { libc::write(fd, c"y".as_ptr().cast(), 1) };
+    }), &[(OPEN, "f"), (IN_MODIFY, "f"), (IN_CLOSE_WRITE, "f")]);
+    case("one emptied", &|| with_fd("g", libc::O_WRONLY | libc::O_TRUNC, &|_| {}),
+        &[(OPEN, "g"), (IN_MODIFY, "g"), (IN_CLOSE_WRITE, "g")]);
+    case("one made", &|| with_fd("new", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, &|_| {}),
+        &[(IN_CREATE, "new"), (OPEN, "new"), (IN_CLOSE_WRITE, "new")]);
+    case("a copy in the kernel", &|| with_fd("f", libc::O_RDONLY, &|from| {
+        with_fd("g", libc::O_WRONLY, &|to| {
+            unsafe { libc::sendfile(to, from, std::ptr::null_mut(), 9000) };
+        });
+    }), &[(OPEN, "f"), (OPEN, "g"), (ACCESS, "f"), (IN_MODIFY, "g"), (IN_CLOSE_WRITE, "g"), (CLOSE, "f")]);
+    case("O_PATH opens nothing", &|| with_fd("f", libc::O_PATH, &|_| {}), &[]);
+    case("a refused open", &|| {
+        sys::open(&p("nothing"), libc::O_RDONLY, 0);
+        sys::open(&p("f"), libc::O_RDONLY | libc::O_DIRECTORY, 0);
+    }, &[]);
+    case("through /proc/self/fd", &|| with_fd("f", libc::O_RDONLY, &|fd| {
+        read(fd, 1);
+        sys::close(sys::open(&format!("/proc/self/fd/{fd}"), libc::O_RDONLY, 0));
+    }), &[(OPEN, "f"), (ACCESS, "f"), (OPEN, "f"), (CLOSE, "f")]);
+    case("a directory listed", &|| with_fd("d", libc::O_RDONLY | libc::O_DIRECTORY, &|fd| {
+        let mut buf = [0u8; 1024];
+        while unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) } > 0 {}
+    }), &[(OPEN | IN_ISDIR, "d"), (ACCESS | IN_ISDIR, "d"), (CLOSE | IN_ISDIR, "d")]);
+}
+
+/// A queue that fills says so once, and again when it fills again: the marker
+/// is there or it is not, whether or not the reader ever caught up. An indexer
+/// scans everything again when it sees one, and misses what was lost without.
+fn t_overflow(h: &mut Harness, dir: &str) {
+    h.group("overflow");
+    let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    check!(h, limit > 0, "the queue's limit: {limit}");
+
+    let watched = format!("{dir}/overflow");
+    let _ = std::fs::create_dir(&watched);
+    let files: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|name| {
+            let path = format!("{watched}/{name}");
+            let _ = std::fs::write(&path, b"");
+            cpath(&path)
+        })
+        .collect();
+    let fd = init();
+    add(fd, &watched, libc::IN_ATTRIB);
+    // Turn about, or each would be the same event as the one before it and be
+    // merged with it.
+    let changes = |n: usize| {
+        for i in 0..n {
+            unsafe { libc::chmod(files[i % 2].as_ptr(), 0o644) };
+        }
+    };
+    // Reads `n` records and counts the markers. Each is 32 bytes with a name
+    // and 16 without, which the marker is, and there is no reading half of one.
+    let read = |n: usize| {
+        let mut markers = 0;
+        for i in 0..n {
+            let mut buf = [0u8; 47];
+            let got = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 47) };
+            if got <= 0 {
+                return (i, markers);
+            }
+            let mask = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
+            markers += usize::from(mask & libc::IN_Q_OVERFLOW != 0);
+        }
+        (n, markers)
+    };
+
+    changes(limit + 10);
+    let half = limit / 2;
+    let r = read(half);
+    check!(h, r == (half, 0), "half of a full queue: {r:?}");
+    changes(3);
+    let r = read(limit - half + 1);
+    check!(h, r.1 == 1, "then the marker: {r:?}");
+    // Three are still there, so the queue has not been empty since.
+    changes(limit + 10);
+    let r = read(limit + 10);
+    check!(h, r == (limit + 1, 1), "a second loss has its own: {r:?} of {}", limit + 1);
+    sys::close(fd);
+}
+
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/inoev".into());
     let _ = std::fs::remove_dir_all(&dir);
@@ -597,5 +738,7 @@ fn main() {
     t_oneshot(&mut h, &dir);
     t_who_hears_what(&mut h, &dir);
     t_poll(&mut h, &dir);
+    t_opens_and_reads(&mut h, &dir);
+    t_overflow(&mut h, &dir);
     std::process::exit(h.finish());
 }

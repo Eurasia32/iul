@@ -271,7 +271,7 @@ pub fn sys_setns(fd: c_int, nstype: c_int) -> Result<(), Errno> {
         }
         let theirs = {
             let pids = Pids::take();
-            pids.find_by_ref(target.task).ok_or(Errno::ESRCH)?.task().nsproxy()
+            pids.find_by_ref(target.task).and_then(|t| t.task().nsproxy_of_other()).ok_or(Errno::ESRCH)?
         };
         Kind::ALL.into_iter().filter(|k| nstype & k.flag() != 0).map(|k| theirs.get(k)).collect()
     } else if let Some(file) = fs_fdobj::f_get(fd) {
@@ -307,11 +307,7 @@ pub fn sys_setns(fd: c_int, nstype: c_int) -> Result<(), Errno> {
         drop(pids);
         drop(fs);
     }
-    // As `unshare`: the undo list's sets are the namespace being left
-    // (Linux's `commit_nsset`).
-    if join.iter().any(|ns| ns.kind() == Kind::Ipc) {
-        taskview::with_current_task(sysvsem::leave_undo_list);
-    }
+    let ipc_changed = join.iter().any(|ns| ns.kind() == Kind::Ipc);
     let left = taskview::with_current_task(|t| {
         let left = t.nsproxy();
         let mut proxy = std::sync::Arc::clone(&left);
@@ -337,7 +333,8 @@ pub fn sys_setns(fd: c_int, nstype: c_int) -> Result<(), Errno> {
                 // Every refusal above is decided before anything changes, and
                 // this one cannot be: undo the switch, so a failed `setns`
                 // has done nothing -- not a task in the new namespace with
-                // the old working directory and no root.
+                // the old working directory and no root, and preserving the
+                // old IPC undo list untouched.
                 taskview::with_current_task(|t| t.set_nsproxy(left));
                 if let Some(root) = old_root {
                     taskview::with_current_fs(|fs| fs.chroot(root));
@@ -346,6 +343,11 @@ pub fn sys_setns(fd: c_int, nstype: c_int) -> Result<(), Errno> {
             }
         };
         fs_mounttable::sweep_parked();
+    }
+    // Only leave the old IPC namespace's undo list once the switch has
+    // committed so a failed mount-root open rolls back cleanly.
+    if ipc_changed {
+        taskview::with_current_task(|t| sysvsem::leave_undo_list_in(t, &left.ipc));
     }
     Ok(())
 }

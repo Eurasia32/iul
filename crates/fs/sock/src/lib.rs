@@ -64,7 +64,6 @@ pub use buffer::{sys_recvfrom, sys_sendto};
 mod receive;
 
 mod urgent;
-
 mod send;
 
 mod rights;
@@ -351,10 +350,10 @@ pub fn sys_shutdown(sock_fd: c_int, how: c_uint) -> Result<(), Errno> {
     let writing = matches!(how, rustix::net::Shutdown::Write | rustix::net::Shutdown::Both);
     let shut = rustix::net::shutdown(host, how);
     if writing && shut.is_ok() {
-        sock.state().write_shut.store(true, Ordering::Relaxed);
+        sock.state().write_shut.store(true, Ordering::Release);
     }
     if reading && (shut.is_ok() || shut == Err(rustix::io::Errno::NOTCONN)) {
-        sock.state().read_shut.store(true, Ordering::Relaxed);
+        sock.state().read_shut.store(true, Ordering::Release);
         sockrestart::sockrestart_wake_accepting(&sock);
     }
     // A thread waiting for a hangup may have been waiting for this half of it,

@@ -88,8 +88,9 @@ pub fn mount_root_at(fs: &'static dyn ffi::FsOps, source: &std::ffi::CStr) -> Re
 }
 
 /// Raise the host's descriptor limit as far as it will go. See the module
-/// comment.
-fn raise_nofile() {
+/// comment. Public for `crates/tools/iul`, whose log is at a number the limit a
+/// Mac starts a process with does not reach.
+pub fn raise_nofile() {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     let now = getrlimit(Resource::Nofile);
     let cur = now.current.unwrap_or(u64::MAX);
@@ -252,6 +253,8 @@ pub extern "C" fn become_first_process() -> c_int {
     // See the module comment for both of these.
     rustix::process::umask(rustix::fs::Mode::empty());
     raise_nofile();
+    // Now that the number exists, and before the guest can be given it.
+    logline::claim_log_descriptor();
 
     let task = match construct_task(std::ptr::null_mut()) {
         Ok(task) => task,
@@ -270,20 +273,27 @@ pub extern "C" fn become_first_process() -> c_int {
     0
 }
 
+/// Build a task under init and make it `current`, for a session of its own.
+///
+/// `_ESRCH` when init has exited, or never was: the guest is over, or has not
+/// begun. It was an assertion until 2026-12-25, so an app that opened a session
+/// at either moment was gone.
 #[unsafe(no_mangle)]
 pub extern "C" fn become_new_init_child() -> c_int {
     // Held for the lookup only, which is narrower than `PidsGuard`'s contract
     // ("across the lookup *and* the use") and is safe for exactly one pid:
-    // init's exit ends the guest, and `halt_system` ends the host process with
-    // it, so there is no interleaving in which this pointer is freed and this
-    // thread runs on. `construct_task` takes `pids_lock` itself -- through
-    // `task_create_` and `task_setsid` -- so the guard cannot be held across
-    // it. It said "locking? who needs locking?!" until 2026-09-16.
+    // init is never freed. `crates/kernel/exitcalls` leaves it a zombie when
+    // it exits. `construct_task` takes `pids_lock` itself -- through
+    // `task_create_` and `group_setsid` -- so the guard cannot be held across
+    // it, and asks again once it has it. It said "locking? who needs locking?!"
+    // until 2026-09-16.
     let init = {
         let pids = kernel_pids::PidsGuard::take();
-        taskcalls::pid_get_task(pids.held(), 1)
+        pids.find_live(1).map(|t| t.raw())
     };
-    assert!(!init.is_null(), "there is no init to be a child of");
+    let Some(init) = init else {
+        return guest_errno::c_int_::ESRCH;
+    };
 
     let task = match construct_task(init) {
         Ok(task) => task,
@@ -297,6 +307,17 @@ pub extern "C" fn become_new_init_child() -> c_int {
     // SAFETY: a live task, handed to this thread until `task_start`.
     unsafe { taskview::bind_current(task.into_raw()) };
     0
+}
+
+/// Give the calling thread's process, and every one it forks from now on, the
+/// number that an embedder's path hooks and change events carry: `iul.h`.
+///
+/// There was no way to until 2026-12-26, so it was 0 for all of them, and a hook
+/// that answered by it had one answer. Without a process there is nothing to
+/// give it to.
+#[unsafe(no_mangle)]
+pub extern "C" fn iul_set_fs_context(context: u64) {
+    taskview::with_current_group(|g| g.fs_context.store(context, std::sync::atomic::Ordering::Relaxed));
 }
 
 use fs_fdobj::FDTABLE_OPS;

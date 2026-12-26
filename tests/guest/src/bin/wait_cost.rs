@@ -41,9 +41,11 @@ fn cost(wait: impl FnOnce() -> i32) -> (i32, Duration, Duration) {
 }
 
 #[track_caller]
-fn sleeps(h: &mut Harness, what: &str, wait: impl FnOnce() -> i32) {
+fn sleeps(h: &mut Harness, what: &str, expect_ms: i32, wait: impl FnOnce() -> i32) {
     let (n, cpu, wall) = cost(wait);
+    let min_wall = Duration::from_millis((expect_ms as u64).saturating_mul(8) / 10);
     check!(h, n == 0, "{what}: nothing is ready, so the wait times out: {n} errno {}", sys::errno());
+    check!(h, wall >= min_wall, "{what}: waited for the timeout: {wall:?} < {min_wall:?}");
     check!(h, cpu < BUDGET, "{what}: and sleeps until then: {cpu:?} of CPU in {wall:?}");
 }
 
@@ -136,11 +138,11 @@ fn t_idle_sockets(h: &mut Harness) {
     let (udp, _) = loopback(libc::SOCK_DGRAM);
     let (unix, tcp) = (unix_pair(), tcp_pair());
     for (name, fd) in [("unix", unix[0]), ("TCP", tcp[0]), ("UDP", udp)] {
-        sleeps(h, &format!("poll(POLLIN) on an idle {name} socket"), || poll(fd, libc::POLLIN, WAIT_MS).0);
+        sleeps(h, &format!("poll(POLLIN) on an idle {name} socket"), WAIT_MS, || poll(fd, libc::POLLIN, WAIT_MS).0);
     }
-    sleeps(h, "select for reading on an idle TCP socket", || select_read(tcp[0], WAIT_MS));
+    sleeps(h, "select for reading on an idle TCP socket", WAIT_MS, || select_read(tcp[0], WAIT_MS));
     let ep = epoll_with(tcp[0], libc::EPOLLIN as u32);
-    sleeps(h, "epoll_wait(EPOLLIN) on an idle TCP socket", || epoll_wait(ep, WAIT_MS).0);
+    sleeps(h, "epoll_wait(EPOLLIN) on an idle TCP socket", WAIT_MS, || epoll_wait(ep, WAIT_MS).0);
 
     // And it is still woken by what it did ask for.
     let peer = tcp[1];
@@ -164,11 +166,11 @@ fn t_poll_other_interest(h: &mut Harness) {
     let sv = unix_pair();
     fill(sv[0]);
     sys::write(sv[1], b"x");
-    sleeps(h, "poll(POLLOUT) on a full socket with unread input", || poll(sv[0], libc::POLLOUT, WAIT_MS).0);
-    sleeps(h, "poll(0) with unread input", || poll(sv[0], 0, WAIT_MS).0);
-    sleeps(h, "poll(POLLPRI) with unread input", || poll(sv[0], libc::POLLPRI, WAIT_MS).0);
-    sleeps(h, "poll(POLLRDHUP) with unread input", || poll(sv[0], libc::POLLRDHUP, WAIT_MS).0);
-    sleeps(h, "select(exceptfds) with unread input", || select_except(sv[0], WAIT_MS));
+    sleeps(h, "poll(POLLOUT) on a full socket with unread input", WAIT_MS, || poll(sv[0], libc::POLLOUT, WAIT_MS).0);
+    sleeps(h, "poll(0) with unread input", WAIT_MS, || poll(sv[0], 0, WAIT_MS).0);
+    sleeps(h, "poll(POLLPRI) with unread input", WAIT_MS, || poll(sv[0], libc::POLLPRI, WAIT_MS).0);
+    sleeps(h, "poll(POLLRDHUP) with unread input", WAIT_MS, || poll(sv[0], libc::POLLRDHUP, WAIT_MS).0);
+    sleeps(h, "select(exceptfds) with unread input", WAIT_MS, || select_except(sv[0], WAIT_MS));
 
     for (name, events) in [("POLLOUT", libc::POLLOUT), ("0", 0), ("POLLRDHUP", libc::POLLRDHUP)] {
         let sv = unix_pair();
@@ -197,7 +199,7 @@ fn t_poll_other_interest(h: &mut Harness) {
                 std::thread::sleep(Duration::from_millis(20));
             }
             let what = format!("poll(POLLRDHUP) on a {kind} socket, unread input {unread}");
-            sleeps(h, &what, || poll(sv[0], libc::POLLRDHUP, WAIT_MS / 2).0);
+            sleeps(h, &what, WAIT_MS / 2, || poll(sv[0], libc::POLLRDHUP, WAIT_MS / 2).0);
         }
         let mut byte = [0u8];
         sys::read(sv[0], &mut byte);
@@ -244,12 +246,12 @@ fn t_epoll_other_interest(h: &mut Harness) {
                 }
                 n
             };
-            sleeps(h, &format!("epoll_wait({name}) on a {kind} socket with unread input"), || wait(WAIT_MS));
+            sleeps(h, &format!("epoll_wait({name}) on a {kind} socket with unread input"), WAIT_MS, || wait(WAIT_MS));
             // More input is not a reason to report anything either.
             sys::write(sv[1], b"y");
             std::thread::sleep(Duration::from_millis(20));
             fill(sv[0]);
-            sleeps(h, &format!("epoll_wait({name}) on a {kind} socket after more of it"), || wait(WAIT_MS / 2));
+            sleeps(h, &format!("epoll_wait({name}) on a {kind} socket after more of it"), WAIT_MS / 2, || wait(WAIT_MS / 2));
             check!(h, said.is_none(), "epoll_wait({name}) on a {kind} socket: {}", said.unwrap_or_default());
             if kind == "unix" {
                 let peer = sv[1];

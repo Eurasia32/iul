@@ -167,16 +167,20 @@ pub extern "C" fn iul_set_fork_guard(guard: Option<ForkGuard>) {
     *FORK_GUARD.write().unwrap_or_else(|e| e.into_inner()) = guard;
 }
 
-/// Ask the guard, if there is one. A negative errno is returned to the guest
-/// verbatim and no task is created.
+/// Ask the guard, if there is one: any answer but 0 refuses, and what the guest
+/// is told is `EAGAIN`, as for a process limit. No task is created.
+///
+/// Only a negative answer refused until 2026-12-25, and it was the guest's errno
+/// as it stood; `iul.h` has always said what this does now, so a guard that
+/// answered 1 let every fork through.
 fn fork_allowed() -> Result<(), i64> {
     let guard = *FORK_GUARD.read().unwrap_or_else(|e| e.into_inner());
     let Some(guard) = guard else {
         return Ok(());
     };
     match unsafe { guard() } {
-        e if e < 0 => Err(e as i64),
-        _ => Ok(()),
+        0 => Ok(()),
+        _ => Err(EAGAIN),
     }
 }
 
@@ -360,20 +364,20 @@ fn do_clone(
     // before it runs, and stops at the event once the new task is running.
     let event = auto_attach(task.as_ptr(), flags);
 
-    // Last before it starts: a list the child holds is given up by the child's
-    // exit, or below if it never runs.
+    // Last, because nothing after it can fail except thread creation below,
+    // which undoes it: a list the child holds is given up by the child's exit.
     if flags & clone::SYSVSEM != 0 {
         sysvsem::share_undo_list(&task);
     }
 
     if let Err(task) = task.start() {
         // The host has no thread for it. Every step above goes back: the
-        // descriptor here, what `copy_task` and `publish` did with `given`,
-        // and with the task its pid, its place in the tree, its tracer and its
-        // count among the group's host threads. Nobody waits on the `vfork`
-        // handoff; both its handles go. The numbers already stored where
-        // CLONE_PIDFD and CLONE_PARENT_SETTID asked stay there, as a failure
-        // that late leaves them on Linux.
+        // descriptor here, any shared SysV undo list, what `copy_task` and
+        // `publish` did with `given`, and with the task its pid, its place in
+        // the tree, its tracer and its count among the group's host threads.
+        // Nobody waits on the `vfork` handoff; both its handles go. The numbers
+        // already stored where CLONE_PIDFD and CLONE_PARENT_SETTID asked stay
+        // there, as a failure that late leaves them on Linux.
         if flags & clone::SYSVSEM != 0 {
             sysvsem::leave_undo_list(&task);
         }
@@ -459,3 +463,33 @@ mod clone3;
 mod share;
 pub use clone3::sys_clone3;
 pub use share::{sys_kcmp, sys_setns, sys_unshare};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test, since the guard is process-wide.
+    #[test]
+    fn a_guard_refuses_with_anything_but_zero() {
+        extern "C" fn allow() -> c_int {
+            0
+        }
+        extern "C" fn refuse() -> c_int {
+            1
+        }
+        extern "C" fn refuse_as_the_engine_took_it() -> c_int {
+            -12
+        }
+        assert_eq!(fork_allowed(), Ok(()), "there is no guard");
+        for (guard, want) in [
+            (allow as ForkGuard, Ok(())),
+            (refuse, Err(EAGAIN)),
+            (refuse_as_the_engine_took_it, Err(EAGAIN)),
+        ] {
+            iul_set_fork_guard(Some(guard));
+            assert_eq!(fork_allowed(), want);
+        }
+        iul_set_fork_guard(None);
+        assert_eq!(fork_allowed(), Ok(()), "it was taken away");
+    }
+}

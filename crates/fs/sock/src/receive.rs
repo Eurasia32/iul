@@ -69,8 +69,16 @@ pub(crate) fn receive(
         sock.state().urgent.read_on(sock.real()?);
     }
     let id = got.rights.as_ref().and_then(rights::redeem);
-    let message = id.and_then(|id| unixpeer::with_table(|t| t.take(sock.peer(), id)));
-    Ok((got, message.map_or_else(Vec::new, |m| m.fds)))
+    let fds = match id {
+        Some(id) if ask.flags & libc::MSG_PEEK != 0 => {
+            unixpeer::with_table(|t| t.peek(sock.peer(), id)).unwrap_or_default()
+        }
+        Some(id) => {
+            unixpeer::with_table(|t| t.take(sock.peer(), id)).map_or_else(Vec::new, |m| m.fds)
+        }
+        None => Vec::new(),
+    };
+    Ok((got, fds))
 }
 
 /// `MSG_OOB`: one byte, or an error, and never a wait -- Linux's is `EAGAIN`
@@ -147,7 +155,10 @@ fn collect(
                     Some(got) if !peek => {
                         got.bytes += n;
                         got.full_len = got.bytes;
+                        got.flags |= new.flags;
+                        got.control.extend(new.control);
                         got.rights = new.rights;
+                        got.rights_unseen |= new.rights_unseen;
                         got.bytes
                     }
                     got => got.insert(new).bytes,

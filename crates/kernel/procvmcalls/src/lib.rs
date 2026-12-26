@@ -129,12 +129,22 @@ fn read_iovs(addr: u64, count: u64) -> Result<Vec<Iov>, Errno> {
 /// tables with no primitive that maps both -- so the bytes go through this
 /// process's own memory on the way. The read is done first and the write only
 /// if it succeeded, so a bad source leaves the destination alone.
+///
+/// A copy of many pages fails as a whole when one of them is not there, so it
+/// is then made again a page at a time: the pages before the bad one are part
+/// of the answer. A debugger reading a stack asks for more than there is and
+/// takes what it gets; it was `EFAULT` until 2026-12-26.
 fn move_piece(mm: &PinnedMm, how: Access, piece: &Piece, buf: &mut [u8]) -> u64 {
     let mut moved = 0u64;
+    let mut by_page = false;
     while moved < piece.len {
-        let n = ((piece.len - moved) as usize).min(buf.len());
         let local = piece.local.wrapping_add(moved);
         let remote = piece.remote.wrapping_add(moved);
+        let mut n = (piece.len - moved).min(buf.len() as u64);
+        if by_page {
+            n = n.min(plan::to_page_end(local)).min(plan::to_page_end(remote));
+        }
+        let n = n as usize;
         let (src, dst) = match how {
             Access::Read => (Side::Remote(remote), Side::Local(local)),
             Access::Write => (Side::Local(local), Side::Remote(remote)),
@@ -142,10 +152,13 @@ fn move_piece(mm: &PinnedMm, how: Access, piece: &Piece, buf: &mut [u8]) -> u64 
         // SAFETY: `buf[..n]` is `n` bytes of this process's own memory; `mm` is
         // pinned for its lifetime and the caller's space is this thread's.
         let ok = src.read(mm, &mut buf[..n]) == 0 && dst.write(mm, &buf[..n]) == 0;
-        if !ok {
+        if ok {
+            moved += n as u64;
+        } else if by_page {
             break;
+        } else {
+            by_page = true;
         }
-        moved += n as u64;
     }
     moved
 }

@@ -192,6 +192,17 @@ impl Pending {
         Some(found)
     }
 
+    /// Whether any queued entry matches `pred`, without altering queue order.
+    pub fn has(&self, pred: impl Fn(&SigInfo) -> bool) -> bool {
+        self.queue.iter().any(pred)
+    }
+
+    /// Borrow the first queued entry matching `pred` in place, preserving
+    /// signal number and queue order.
+    pub fn find_mut(&mut self, pred: impl Fn(&SigInfo) -> bool) -> Option<&mut SigInfo> {
+        self.queue.iter_mut().find(|info| pred(info))
+    }
+
     /// Drop every entry that `keep` does not select, and rebuild the mask from
     /// what is left.
     pub fn retain(&mut self, keep: impl Fn(&SigInfo) -> bool) {
@@ -427,6 +438,17 @@ impl Signals {
     pub fn recalc(&mut self, shared: &Pending) -> u64 {
         self.shared_hint &= shared.mask() & !self.blocked != 0;
         std::mem::take(&mut self.newly_blocked) & self.blocked & shared.mask()
+    }
+
+    /// Whether any queued signal of this thread's own matches `pred`.
+    pub fn has_own(&self, pred: impl Fn(&SigInfo) -> bool) -> bool {
+        self.own.has(pred)
+    }
+
+    /// Borrow the first queued signal of this thread's own matching `pred` in
+    /// place.
+    pub fn find_own_mut(&mut self, pred: impl Fn(&SigInfo) -> bool) -> Option<&mut SigInfo> {
+        self.own.find_mut(pred)
     }
 
     /// Drop every queued signal of this thread's own that `keep` does not

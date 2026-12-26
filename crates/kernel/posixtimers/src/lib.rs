@@ -68,8 +68,10 @@ pub struct Notification {
 pub struct Notify {
     /// Send it.
     pub send: fn(&Notification),
+    /// Whether the last one this timer sent is still pending (read-only).
+    pub pending: fn(&Notification) -> bool,
     /// If the last one this timer sent has not been taken yet, make its
-    /// `si_overrun` this notification's and answer true.
+    /// `si_overrun` this notification's in place and answer true.
     pub amend: fn(&Notification) -> bool,
 }
 
@@ -130,7 +132,7 @@ impl Armed {
             return 0;
         };
         let o = self.lock();
-        if o.sent && (notify.amend)(&self.saying(o.current)) { o.last } else { o.current }
+        if o.sent && (notify.pending)(&self.notification) { o.last } else { o.current }
     }
 }
 
@@ -140,15 +142,16 @@ impl util_timer::Expire for Armed {
             return;
         };
         // `DELAYTIMER_MAX`, where the count stays: `i32::MAX` on Linux.
-        let count = c_int::try_from(count).unwrap_or(c_int::MAX);
         let mut o = self.lock();
-        let merged = o.current.saturating_add(count);
+        let merged = c_int::try_from(u64::from(o.current.max(0) as u32).saturating_add(count))
+            .unwrap_or(c_int::MAX);
         if o.sent && (notify.amend)(&self.saying(merged)) {
             o.current = merged;
             return;
         }
-        // One of them is the signal itself.
-        *o = Overrun { sent: true, current: count - 1, last: o.current };
+        // One of them is the signal itself; subtract before saturating to `i32::MAX`.
+        let overrun = c_int::try_from(count.saturating_sub(1)).unwrap_or(c_int::MAX);
+        *o = Overrun { sent: true, current: overrun, last: o.current };
         (notify.send)(&self.saying(o.current));
     }
 }
@@ -256,11 +259,8 @@ impl Timers {
                 // slot remembers it: the service takes a relative value.
                 spec.value = until(spec.value, util_timer::now(slot.clockid));
             }
-            // A new arming has overrun nothing yet. What it sent before may
-            // still be pending, and is still its one signal.
-            let mut o = slot.armed.lock();
-            *o = Overrun { sent: o.sent, ..Overrun::default() };
-            drop(o);
+            // Keep any in-flight signal's overrun intact so `timer_getoverrun`
+            // and subsequent expirations while it is still pending match Linux.
             util_timer::timer_set(slot.handle, spec, Some(old))
         })
         .unwrap_or(EINVAL)

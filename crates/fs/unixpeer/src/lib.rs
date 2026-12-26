@@ -322,6 +322,13 @@ impl Table {
         }
     }
 
+    /// `connect(AF_UNSPEC)`: dissolve a datagram socket's remembered peer.
+    pub fn clear_expected(&mut self, h: u64) {
+        if let Some(ep) = self.endpoints.get_mut(&h) {
+            ep.expected = None;
+        }
+    }
+
     /// `connect`: publish an id for this endpoint and hand it back to be sent
     /// on the wire. `accept` on the other side claims it.
     pub fn publish(&mut self, h: u64) -> Option<u64> {
@@ -512,6 +519,11 @@ impl Table {
                 return Some(ep.outbox.remove(i));
             }
         }
+        for waiting in self.left_behind.values_mut() {
+            if let Some(i) = waiting.messages.iter().position(|m| m.id == id) {
+                return Some(waiting.messages.remove(i));
+            }
+        }
         None
     }
 
@@ -540,16 +552,29 @@ impl Table {
         self.unqueue(id)
     }
 
+    /// Inspect the descriptors for `id` without removing them (for `MSG_PEEK`).
+    pub fn peek(&self, h: u64, id: ScmId) -> Option<Vec<fs_fdobj::Owned>> {
+        if let Some(m) = self.endpoints.get(&h).and_then(|ep| ep.inbox.iter().find(|m| m.id == id)) {
+            return Some(m.fds.clone());
+        }
+        self.endpoints
+            .values()
+            .flat_map(|ep| ep.inbox.iter().chain(ep.outbox.iter()))
+            .chain(self.left_behind.values().flat_map(|w| w.messages.iter()))
+            .find(|m| m.id == id)
+            .map(|m| m.fds.clone())
+    }
+
     pub fn len(&self) -> usize {
         self.endpoints.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.endpoints.is_empty()
+        self.endpoints.is_empty() && self.left_behind.is_empty()
     }
 
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.left_behind.len()
     }
 
     /// For `/proc/iul/objects`: endpoints, and handshakes still outstanding.
@@ -557,7 +582,7 @@ impl Table {
     /// `sock_close` that skipped `unixpeer_close` shows up as an endpoint that
     /// never goes.
     pub fn counts(&self) -> (usize, usize) {
-        (self.endpoints.len(), self.pending.len())
+        (self.endpoints.len(), self.pending.len() + self.left_behind.len())
     }
 }
 

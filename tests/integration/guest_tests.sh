@@ -349,6 +349,10 @@ run "fs_conformance: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
     "rm -rf /tmp/conf-fake; /tmp/fs_conformance /tmp/conf-fake $HOST_GIDS"
 run "fs_conformance: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
     "mkdir -p /mnt/conf && mount -t tmpfs none /mnt/conf && /tmp/fs_conformance /mnt/conf/s $HOST_GIDS"
+run "what may change a file or enter a directory: realfs" "$IUL" -r "$ROOTFS" /tmp/write_access /tmp/wa-real
+run "what may change a file or enter a directory: fakefs" "$IUL" -f "$FAKEFS" /tmp/write_access /tmp/wa-fake
+run "what may change a file or enter a directory: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    "mkdir -p /mnt/wa && mount -t tmpfs none /mnt/wa && /tmp/write_access /mnt/wa/s"
 run "syscall ABI" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /tmp/abi; /tmp/syscall_abi /tmp/abi'
 run "scheduling and I/O hints" "$IUL" -r "$ROOTFS" /bin/sh -c \
@@ -356,6 +360,7 @@ run "scheduling and I/O hints" "$IUL" -r "$ROOTFS" /bin/sh -c \
 run "inotify arguments" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/inotify_args'
 run "floating-point modes" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/fpu_modes'
 run "TCP, UDP and socketpair" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/sock_net'
+run "netlink queries, and /proc/net/dev and if_inet6 beside them" "$IUL" -r "$ROOTFS" /tmp/netlink_queries
 run "socket semantics" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /tmp/socks; /tmp/sock_semantics /tmp/socks'
 run "tty line discipline" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/tty_ldisc'
@@ -829,6 +834,14 @@ run "descriptor limit" sh -c \
 # consistent and wrong does not pass.
 run "proc status" "$IUL" -r "$ROOTFS" /bin/sh -c 'mkdir -p /mnt; exec /tmp/proc_status'
 run "proc status signal masks" "$IUL" -r "$ROOTFS" /tmp/proc_sigmask
+run "what a reader of /proc takes for granted" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'rm -rf /tmp/pviews; /tmp/proc_views /tmp/pviews'
+# A memfd, and a file unlinked on a mount that keeps its own: a host file that
+# has lost its name cannot be opened a second time on this host.
+run "a descriptor's link in /proc leads to its file" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'mkdir -p /mnt/reopen && mount -t tmpfs none /mnt/reopen && /tmp/fd_reopen /mnt/reopen'
+# On fakefs, because the set-user-ID program has to belong to somebody else.
+run "a descriptor on a process's memory, across its exec" "$IUL" -f "$FAKEFS" /tmp/proc_mem_exec
 run "rt_sigprocmask and rt_sigaction at the syscall boundary" "$IUL" -r "$ROOTFS" /tmp/signal_abi
 run "nanosleep and clock_nanosleep at the syscall boundary" "$IUL" -r "$ROOTFS" /tmp/sleep_abi
 run "the auxiliary vector and the block it sits in" "$IUL" -r "$ROOTFS" /tmp/auxv_abi
@@ -844,6 +857,7 @@ run "memory ordering litmus" "$IUL" -r "$ROOTFS" /tmp/ordering_litmus
 run "DIT and the persistence cache operations" "$IUL" -r "$ROOTFS" /tmp/dit_dcpop
 run "RNDR is an illegal instruction without FEAT_RNG" "$IUL" -r "$ROOTFS" /tmp/rndr_undefined
 run "a pc or address above the address space faults there" "$IUL" -r "$ROOTFS" /tmp/bad_pc_addr
+run "code that a SIGSEGV handler puts there" "$IUL" -r "$ROOTFS" /tmp/lazy_code
 run "the shebang line and the end of the kernel's buffer" "$IUL" -r "$ROOTFS" /tmp/shebang_abi
 
 # A terminal that reports itself writable has to accept a write. tty_poll set
@@ -900,6 +914,12 @@ run "execve and #!" "$IUL" -r "$ROOTFS" /bin/sh -c \
 run "execve from a threaded process: realfs" "$IUL" -r "$ROOTFS" /tmp/exec_threads
 run "execve from a threaded process: fakefs" "$IUL" -f "$FAKEFS" /tmp/exec_threads
 run "execve ending parked and spinning threads, 200 rounds" "$IUL" -r "$ROOTFS" /tmp/exec_threads --stress 200
+# The same program over the guest's own shell and over the host's, which the
+# engine runs in its place (`-n`): an execve either way. macOS only, as `-n` is.
+run "an execve is one: emulated" "$IUL" -r "$ROOTFS" /tmp/native_program
+if [ -z "${IUL_SIMULATOR:-}" ] && [ "$(uname -s)" = Darwin ]; then
+    run "an execve is one: on the host" "$IUL" -r "$ROOTFS" -n hostsh=/bin/sh /tmp/native_program /bin/hostsh
+fi
 # A fatal signal ends the process when it is sent (Linux's complete_signal):
 # the status is the signal whatever the process does next, and an execve in
 # progress loses. Twice: as pid 1, which ignores what it has not caught, and
@@ -1155,6 +1175,7 @@ run "a stop and a continue reach a waiting parent" "$IUL" -r "$ROOTFS" /tmp/wait
 run "clone3's extensible argument struct" "$IUL" -r "$ROOTFS" /tmp/clone3_abi
 run "pidfds: PIDFD_THREAD, PIDFD_NONBLOCK, pidfd_getfd, PIDFD_GET_INFO" "$IUL" -r "$ROOTFS" /tmp/pidfd_semantics
 run "kcmp, sched_setattr, unshare, seccomp and the LSM list" "$IUL" -r "$ROOTFS" /tmp/procsec_semantics
+run "what SECCOMP_FILTER_FLAG_TSYNC gives the other threads" "$IUL" -r "$ROOTFS" /tmp/seccomp_tsync
 run "a multithreaded process exits promptly" "$IUL" -r "$ROOTFS" /tmp/exit_latency
 run "mprotect over a mixed range" "$IUL" -r "$ROOTFS" /tmp/mprotect_runs
 run "mseal, guard pages, fork dispositions and process_madvise" "$IUL" -r "$ROOTFS" /tmp/mm_seal_guard

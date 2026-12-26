@@ -198,7 +198,10 @@ fn a_reader_that_leaves_half_way_ends_a_write_with_what_went_in() {
     // Measured: the count, and SIGPIPE raised all the same.
     let (r, w) = pair();
     let leaving = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while r.queued() < DEFAULT_CAPACITY && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         drop(r);
     });
     assert_eq!(w.write(&[0; 200_000], false), Written { count: DEFAULT_CAPACITY as isize, broken: true });

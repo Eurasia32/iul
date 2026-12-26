@@ -398,7 +398,6 @@ pub trait FdOps: AsAny + Send + Sync + 'static {
     fn urgent(&self, _fd: &fd) -> bool {
         false
     }
-
     /// Whether this driver is ready in both directions for ever, so that a
     /// poll set need not watch it.
     ///
@@ -495,6 +494,14 @@ pub trait FdOps: AsAny + Send + Sync + 'static {
     /// other anonymous inodes; a pipe reopens (`tests/guest` fdlink_probe).
     fn reopen(&self, _fd: &fd, _flags: c_int) -> Result<crate::FdOwned, c_int> {
         Err(ENXIO)
+    }
+
+    /// Whether [`FdOps::reopen`] gives another description of a file that has
+    /// lost its name -- unlinked, or never in a directory -- with a position of
+    /// its own and at the start. `/proc/<pid>/fd/<n>` then leads to the file;
+    /// without it to whatever has the name now.
+    fn reopens_nameless(&self) -> bool {
+        false
     }
 
     /// The lines this driver adds to `/proc/<pid>/fdinfo/<n>` after the four

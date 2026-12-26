@@ -46,26 +46,32 @@ impl UndoList {
 /// through, so an address is never found belonging to a task before it. Not by
 /// its number: `execve` in a thread that is not the leader changes that.
 #[derive(Default)]
-struct Undos(Mutex<HashMap<usize, Arc<UndoList>>>);
+struct UndosState {
+    by_task: HashMap<usize, Arc<UndoList>>,
+    /// Lists whose last holder has left and which are currently applying
+    /// adjustments. Kept visible here so concurrent `SETVAL`/`SETALL`/`IPC_RMID`
+    /// invalidations (`forget_undos_of`) clear pending adjustments before they
+    /// land under `set.state.lock()`.
+    draining: Vec<Arc<UndoList>>,
+}
+
+#[derive(Default)]
+struct Undos(Mutex<UndosState>);
 
 impl Undos {
     fn of(t: &task) -> Arc<Undos> {
         t.nsproxy().ipc.part()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<usize, Arc<UndoList>>> {
+    fn lock(&self) -> MutexGuard<'_, UndosState> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The list `t` holds, made if it had none: Linux's `get_undo_list`.
-    fn list(&self, t: &task) -> Arc<UndoList> {
-        Arc::clone(self.lock().entry(key(t)).or_default())
     }
 
     /// Every adjustment to set `id`, of one semaphore or of all, is forgotten.
     fn forget(&self, id: i32, sem: Option<usize>) {
         // Shared lists are visited once per holder, which is harmless.
-        for list in self.lock().values() {
+        let state = self.lock();
+        for list in state.by_task.values().chain(state.draining.iter()) {
             list.lock().retain(|&(set, num), _| set != id || sem.is_some_and(|s| s != num));
         }
     }
@@ -88,18 +94,24 @@ pub(super) fn record_undo(id: i32, ops: &[Op]) {
     }
     // A task the group exit gave up on has left its list and is not to make
     // another: nobody would take it off that one.
-    let list = taskview::with_current_task(|t| (!t.exiting.get()).then(|| undos().list(t))).flatten();
-    let Some(list) = list else {
-        return;
-    };
-    let mut list = list.lock();
-    for o in undone() {
-        let slot = list.entry((id, o.num as usize)).or_insert(0);
-        *slot -= o.op as i32;
-        if *slot == 0 {
-            list.remove(&(id, o.num as usize));
+    // Keep `Arc<UndoList>` inside `Undos`'s lock and check `t.exiting` under
+    // that lock so `leave_undo_list` never races a newly created list or an
+    // escaped stack clone.
+    let undos = undos();
+    taskview::with_current_task(|t| {
+        let mut state = undos.lock();
+        if t.exiting.get() {
+            return;
         }
-    }
+        let mut list = state.by_task.entry(key(t)).or_default().lock();
+        for o in undone() {
+            let slot = list.entry((id, o.num as usize)).or_insert(0);
+            *slot = slot.saturating_sub(i32::from(o.op));
+            if *slot == 0 {
+                list.remove(&(id, o.num as usize));
+            }
+        }
+    });
 }
 
 /// Forget everybody's adjustments to one semaphore of a set, or with `None` to
@@ -118,8 +130,9 @@ pub(super) fn forget_undos_of(id: i32, sem: Option<usize>) {
 pub fn share_undo_list(child: &task) {
     taskview::with_current_task(|me| {
         let undos = Undos::of(me);
-        let list = undos.list(me);
-        undos.lock().insert(key(child), list);
+        let mut state = undos.lock();
+        let list = Arc::clone(state.by_task.entry(key(me)).or_default());
+        state.by_task.insert(key(child), list);
     });
 }
 
@@ -127,34 +140,50 @@ pub fn share_undo_list(child: &task) {
 /// NULL, and otherwise a number two tasks have in common exactly when they
 /// share it.
 pub fn undo_list_id(t: &task) -> usize {
-    Undos::of(t).lock().get(&key(t)).map_or(0, |list| Arc::as_ptr(list).addr())
+    Undos::of(t).lock().by_task.get(&key(t)).map_or(0, |list| Arc::as_ptr(list).addr())
 }
 
-/// `t` lets go of its list -- it is exiting, or calling `unshare` or `setns` --
-/// and if nobody else holds it the adjustments are applied: Linux's
-/// `exit_sem`.
-///
-/// While `t` is still in the namespace the list is of, since that is where it
-/// is looked for: after, there is nothing to find and the semaphores stay held.
-///
-/// Not only on `t`'s own thread: a thread the group exit gave up on is taken
-/// off its list by the thread that did.
+/// `t` lets go of its list in its current IPC namespace -- it is exiting, or
+/// calling `unshare` -- and if nobody else holds it the adjustments are
+/// applied: Linux's `exit_sem`.
 pub fn leave_undo_list(t: &task) {
-    let ipc = t.nsproxy();
-    let undos: Arc<Undos> = ipc.ipc.part();
-    let held = undos.lock().remove(&key(t));
-    // The last of them to get here, however many are leaving at once: exactly
-    // one `into_inner` answers.
-    let Some(list) = held.and_then(Arc::into_inner) else {
-        return;
+    let ns = t.nsproxy();
+    leave_undo_list_in(t, &ns.ipc);
+}
+
+/// Like [`leave_undo_list`], for an explicit IPC namespace (e.g. `setns`
+/// leaving the previous IPC namespace only after the switch commits).
+pub fn leave_undo_list_in(t: &task, ipc: &taskview::nsproxy::Ipc) {
+    let undos: Arc<Undos> = ipc.part();
+    let list = {
+        let mut state = undos.lock();
+        let Some(held) = state.by_task.remove(&key(t)) else {
+            return;
+        };
+        // No other task holds this list (every clone stays inside `undos.lock()`):
+        // move it to `draining` so `SETVAL`/`SETALL` invalidation still sees it
+        // while we apply adjustments under each set's lock.
+        if Arc::strong_count(&held) != 1 {
+            return;
+        }
+        state.draining.push(Arc::clone(&held));
+        held
     };
-    let table: Arc<Mutex<sysvipc::Registry<SemSet>>> = ipc.ipc.part();
+    let table: Arc<Mutex<sysvipc::Registry<SemSet>>> = ipc.part();
     let pid = t.tgid.load(std::sync::atomic::Ordering::Relaxed);
-    for ((id, num), adj) in list.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
+    let keys: Vec<(i32, usize)> = list.lock().keys().copied().collect();
+    for (id, num) in keys {
         let Some(set) = table.lock().unwrap_or_else(|e| e.into_inner()).get(id) else {
+            list.lock().remove(&(id, num));
             continue;
         };
         let mut s = set.state.lock();
+        // Re-read and remove under `set.state.lock()` (strict `set.state -> UndoList`
+        // order, matching `SETVAL`/`SETALL`'s `set.state -> Undos -> UndoList`): if a
+        // concurrent `SETVAL`/`SETALL` already cleared this entry, skip it.
+        let Some(adj) = list.lock().remove(&(id, num)) else {
+            continue;
+        };
         if s.removed || num >= s.sems.len() {
             continue;
         }
@@ -163,4 +192,6 @@ pub fn leave_undo_list(t: &task) {
         drop(s);
         set.state.notify(CHANGED);
     }
+    let mut state = undos.lock();
+    state.draining.retain(|d| !Arc::ptr_eq(d, &list));
 }
