@@ -103,7 +103,8 @@ fn main() {
     let up = uptime_ticks();
     let start = field(&f, 22);
     check!(h, start > 0, "field 22 is not zero: {start}");
-    check!(h, start <= up, "and is in the past: {start} vs an uptime of {up}");
+    // Each is cut to a tick, and this may have begun in the one that is now.
+    check!(h, start <= up + 1, "and is in the past: {start} vs an uptime of {up}");
     // The age `ps -o etime` computes. This process is seconds old, not as old
     // as the machine -- which is what a zero here would have made it. Ten
     // minutes of slack so a container that has just started still passes.
