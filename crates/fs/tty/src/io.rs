@@ -124,20 +124,49 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
 /// many arrived: a newline is two on the way out.
 fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, oflags: u32) -> isize {
     let driver = |write: &dyn Fn(&[u8]) -> isize| {
-        let made: Vec<u8> = bytes.iter().flat_map(|&b| { let (made, n) = output(oflags, b); made.into_iter().take(n) }).collect();
+        let onlcr = oflags & (OPOST | ONLCR) == (OPOST | ONLCR);
+        let skip_cr = {
+            let mut state = tty.lock();
+            let had = state.split_nl;
+            if had && (!onlcr || bytes.first() != Some(&b'\n')) {
+                state.split_nl = false;
+            }
+            had && onlcr && bytes.first() == Some(&b'\n')
+        };
+        let mut made = Vec::with_capacity(bytes.len());
+        for (i, &b) in bytes.iter().enumerate() {
+            if i == 0 && skip_cr {
+                made.push(b'\n');
+            } else {
+                let (exp, n) = output(oflags, b);
+                made.extend_from_slice(&exp[..n]);
+            }
+        }
         let sent = write(&made);
         let Ok(sent) = usize::try_from(sent) else {
             return sent;
         };
         if sent == 0 || sent >= made.len() {
+            if skip_cr {
+                tty.lock().split_nl = false;
+            }
             return bytes.len() as isize;
         }
-        let (mut went, boundary) = whole_bytes_boundary(oflags, bytes, sent);
-        if went == 0 && boundary > sent {
-            let tail = &made[sent..boundary];
-            let rest = write(tail);
-            if rest >= 0 && (rest == 0 || rest as usize >= tail.len()) {
-                went = whole_bytes_boundary(oflags, bytes, boundary).0;
+        if skip_cr {
+            tty.lock().split_nl = false;
+        }
+        let (mut went, boundary) = whole_bytes_boundary(oflags, bytes, sent, skip_cr);
+        if boundary > sent {
+            if went == 0 {
+                let tail = &made[sent..boundary];
+                let rest = write(tail);
+                if rest >= 0 && (rest == 0 || rest as usize >= tail.len()) {
+                    went = whole_bytes_boundary(oflags, bytes, boundary, skip_cr).0;
+                } else {
+                    tty.lock().split_nl = true;
+                }
+            } else {
+                tty.lock().split_nl = true;
             }
         }
         if went > 0 { went as isize } else { EAGAIN as isize }
@@ -166,10 +195,10 @@ fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, oflags: u32) -> isize
 /// How many caller bytes are completely covered by `sent` expanded bytes, and
 /// the expanded offset ending the partially-written character if `sent` split
 /// a 2-byte sequence (equal to `sent` if it ended on a boundary).
-fn whole_bytes_boundary(oflags: u32, bytes: &[u8], sent: usize) -> (usize, usize) {
+fn whole_bytes_boundary(oflags: u32, bytes: &[u8], sent: usize, skip_cr: bool) -> (usize, usize) {
     let mut out = 0;
     for (i, &byte) in bytes.iter().enumerate() {
-        let n = output(oflags, byte).1;
+        let n = if i == 0 && skip_cr { 1 } else { output(oflags, byte).1 };
         if out + n > sent {
             let boundary = if out < sent { out + n } else { sent };
             return (i, boundary);
@@ -492,7 +521,13 @@ pub fn poll(open: &Open) -> c_int {
     let ready = if state.termios.lflags & ICANON != 0 {
         state.ldisc.buffer.canon_len().is_some()
     } else {
-        !state.ldisc.buffer.is_empty()
+        let min = state.termios.cc[VMIN] as usize;
+        let time = state.termios.cc[VTIME];
+        if time == 0 && min > 0 {
+            state.ldisc.buffer.len() >= min
+        } else {
+            !state.ldisc.buffer.is_empty()
+        }
     };
     if ready {
         types |= POLL_READ;

@@ -225,7 +225,7 @@ fn expirations_while_a_signal_is_pending_are_its_overrun() {
     assert_eq!(armed.last_taken(), 2);
 
     armed.expired(u64::MAX);
-    assert_eq!(armed.last_taken(), c_int::MAX - 1, "and it stops at the top");
+    assert_eq!(armed.last_taken(), c_int::MAX, "and it stops at the top");
 
     // Re-arming while a signal is pending must not overwrite its pending overrun.
     let timers = Timers::new();

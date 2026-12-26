@@ -50,7 +50,7 @@ mod semop;
 mod undo;
 use abi::{SEMID_DS_LEN, semid_ds, seminfo};
 pub use semop::{sys_semop, sys_semtimedop};
-pub use undo::{leave_undo_list, share_undo_list, undo_list_id};
+pub use undo::{leave_undo_list, leave_undo_list_in, share_undo_list, undo_list_id};
 
 /// The one condition: something about this set changed.
 const CHANGED: u32 = 0;

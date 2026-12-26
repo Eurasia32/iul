@@ -552,6 +552,19 @@ impl Table {
         self.unqueue(id)
     }
 
+    /// Inspect the descriptors for `id` without removing them (for `MSG_PEEK`).
+    pub fn peek(&self, h: u64, id: ScmId) -> Option<Vec<fs_fdobj::Owned>> {
+        if let Some(m) = self.endpoints.get(&h).and_then(|ep| ep.inbox.iter().find(|m| m.id == id)) {
+            return Some(m.fds.clone());
+        }
+        self.endpoints
+            .values()
+            .flat_map(|ep| ep.inbox.iter().chain(ep.outbox.iter()))
+            .chain(self.left_behind.values().flat_map(|w| w.messages.iter()))
+            .find(|m| m.id == id)
+            .map(|m| m.fds.clone())
+    }
+
     pub fn len(&self) -> usize {
         self.endpoints.len()
     }

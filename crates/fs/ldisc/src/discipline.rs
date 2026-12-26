@@ -118,6 +118,16 @@ impl Discipline {
     /// `IGNCR` is about the byte that arrived: the carriage return `INLCR`
     /// makes out of a newline is delivered.
     pub fn input(&mut self, t: &Termios, ch: u8) -> Step {
+        if let Some(sig) = self.signal_for(t, ch) {
+            if t.lflags & NOFLSH == 0 {
+                self.buffer.clear();
+            }
+            // Consumed: a signal character is not delivered to the reader.
+            return Step::Consumed(Outcome {
+                signal: sig,
+                wake: false,
+            });
+        }
         let ch = match ch {
             b'\r' if t.iflags & IGNCR != 0 => return Step::Consumed(Outcome::default()),
             b'\r' if t.iflags & ICRNL != 0 => b'\n',
@@ -132,16 +142,6 @@ impl Discipline {
     }
 
     fn raw(&mut self, t: &Termios, ch: u8) -> Step {
-        if let Some(sig) = self.signal_for(t, ch) {
-            if t.lflags & NOFLSH == 0 {
-                self.buffer.clear();
-            }
-            // Consumed: a signal character is not delivered to the reader.
-            return Step::Consumed(Outcome {
-                signal: sig,
-                wake: false,
-            });
-        }
         if self.buffer.is_full() {
             return Step::NeedRoom;
         }
@@ -192,15 +192,6 @@ impl Discipline {
                 return Step::Consumed(Outcome {
                     signal: 0,
                     wake: true,
-                });
-            }
-            if let Some(sig) = self.signal_for(t, ch) {
-                if t.lflags & NOFLSH == 0 {
-                    self.buffer.clear();
-                }
-                return Step::Consumed(Outcome {
-                    signal: sig,
-                    wake: false,
                 });
             }
         }

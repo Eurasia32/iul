@@ -231,9 +231,10 @@ mod tests {
     #[test]
     fn a_signal_sent_after_the_last_look_still_ends_the_wait() {
         use std::os::fd::AsFd;
+        extern "C" fn noop(_: c_int) {}
         std::thread::spawn(|| {
-            // SAFETY: the handler stores to an atomic.
-            unsafe { install(&[libc::SIGWINCH], Handler::Plain(plain), &[], false) };
+            // SAFETY: no-op handler, avoids touching shared `SEEN` used by sibling tests.
+            unsafe { install(&[libc::SIGWINCH], Handler::Plain(noop), &[], false) };
             let (a, _b) = pair();
             let long = Some(Duration::from_secs(20));
             let start = std::time::Instant::now();

@@ -63,8 +63,16 @@ pub(crate) fn receive(
         }
     }
     let id = got.rights.as_ref().and_then(rights::redeem);
-    let message = id.and_then(|id| unixpeer::with_table(|t| t.take(sock.peer(), id)));
-    Ok((got, message.map_or_else(Vec::new, |m| m.fds)))
+    let fds = match id {
+        Some(id) if ask.flags & libc::MSG_PEEK != 0 => {
+            unixpeer::with_table(|t| t.peek(sock.peer(), id)).unwrap_or_default()
+        }
+        Some(id) => {
+            unixpeer::with_table(|t| t.take(sock.peer(), id)).map_or_else(Vec::new, |m| m.fds)
+        }
+        None => Vec::new(),
+    };
+    Ok((got, fds))
 }
 
 /// [`receive`], given what it asks a socket.

@@ -142,15 +142,16 @@ impl util_timer::Expire for Armed {
             return;
         };
         // `DELAYTIMER_MAX`, where the count stays: `i32::MAX` on Linux.
-        let count = c_int::try_from(count).unwrap_or(c_int::MAX);
         let mut o = self.lock();
-        let merged = o.current.saturating_add(count);
+        let merged = c_int::try_from(u64::from(o.current.max(0) as u32).saturating_add(count))
+            .unwrap_or(c_int::MAX);
         if o.sent && (notify.amend)(&self.saying(merged)) {
             o.current = merged;
             return;
         }
-        // One of them is the signal itself.
-        *o = Overrun { sent: true, current: count - 1, last: o.current };
+        // One of them is the signal itself; subtract before saturating to `i32::MAX`.
+        let overrun = c_int::try_from(count.saturating_sub(1)).unwrap_or(c_int::MAX);
+        *o = Overrun { sent: true, current: overrun, last: o.current };
         (notify.send)(&self.saying(o.current));
     }
 }

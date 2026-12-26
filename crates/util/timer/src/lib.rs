@@ -197,10 +197,13 @@ impl Timer {
     /// From the deadline and not from now: a periodic timer that is served late
     /// must not drift.
     fn expire(&mut self) -> Option<u64> {
-        if !self.active || self.wait().is_positive() {
+        if !self.active {
             return None;
         }
         let at = now(self.clockid);
+        if self.end.max(self.rested).sub(at).is_positive() {
+            return None;
+        }
         let (count, next) = overdue(self.late(at), self.interval.nanos().max(0) as u128);
         if next == 0 {
             self.active = false;
@@ -318,11 +321,14 @@ fn service_thread() {
             continue;
         }
 
+        let mut skipped = Vec::new();
         for DueTimer { id, armed, count, target } in due {
             // Set again, or freed, while the ones before it ran: what expired
-            // is a deadline that has been replaced.
+            // is a deadline that has been replaced. Defer dropping `target`
+            // until after `SERVICE` is released.
             let svc = g.get_or_insert_with(Service::default);
             if svc.timers.get(&id).is_none_or(|t| t.armed != armed) {
+                skipped.push(target);
                 continue;
             }
             svc.running = Some(id);
@@ -345,6 +351,7 @@ fn service_thread() {
             WAKE.notify_all();
         }
         drop(g);
+        drop(skipped);
     }
 }
 
