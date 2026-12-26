@@ -181,9 +181,6 @@ dependencies = [
 [[package]]
 name = "dirent"
 version = "0.1.2"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "elf"
@@ -973,16 +970,10 @@ dependencies = [
  "fs-pollset",
  "fs-tty",
  "iul-buildcfg",
- "kernel-creds",
- "kernel-groupexit",
  "kernel-grouprusage",
  "kernel-groupstop",
- "kernel-hostthreads",
  "kernel-itimer",
- "kernel-offloadreg",
- "kernel-procattr",
  "kernel-siginfo",
- "kernel-syscallrestart",
  "ldisc",
  "libc",
  "util-errno",
@@ -1614,7 +1605,6 @@ name = "kernel-offloadtest"
 version = "0.1.2"
 dependencies = [
  "asbestos-offloadsym",
- "kernel-taskview",
  "libc",
 ]
 
@@ -1819,7 +1809,6 @@ dependencies = [
  "kernel-proctree",
  "kernel-rlimit",
  "kernel-schedabi",
- "kernel-taskcalls",
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
@@ -1856,7 +1845,6 @@ dependencies = [
  "inotify",
  "kernel-copyloop",
  "kernel-errno",
- "kernel-inotifycalls",
  "kernel-taskview",
  "kernel-usercopy",
  "kernel-v8mute",
@@ -2171,7 +2159,6 @@ dependencies = [
  "kernel-pids",
  "kernel-procattr",
  "kernel-proctree",
- "kernel-ptrace",
  "kernel-rlimit",
  "kernel-seccomp",
  "kernel-sighand",
@@ -2371,8 +2358,6 @@ dependencies = [
 name = "ldisc"
 version = "0.1.2"
 dependencies = [
- "libc",
- "util-ioctlarg",
  "util-plain",
 ]
 
@@ -2771,10 +2756,6 @@ dependencies = [
 [[package]]
 name = "util-iulenv"
 version = "0.1.0"
-dependencies = [
- "iul-buildcfg",
- "libc",
-]
 
 [[package]]
 name = "util-locks"
@@ -2853,7 +2834,6 @@ dependencies = [
  "util-errno",
  "util-locks",
  "util-synctypes",
- "util-timeabi",
 ]
 
 [[package]]
