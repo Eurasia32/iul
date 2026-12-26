@@ -356,11 +356,8 @@ pub fn write(open: &Open, bytes: &[u8], nonblock: bool) -> isize {
     // Output processing, then the driver, with the terminal's lock dropped:
     // for a pty the driver's write is the other end's input path.
     let processed = process_output(oflags, bytes);
-    match write_out(tty, &processed, !nonblock) {
-        sent if sent < 0 => sent,
-        sent if sent as usize == processed.len() => bytes.len() as isize,
-        sent => taken(oflags, bytes, sent as usize) as isize,
-    }
+    let sent = write_out(tty, &processed, !nonblock);
+    if sent < 0 { sent } else { bytes.len() as isize }
 }
 
 fn process_output(oflags: u32, bytes: &[u8]) -> Vec<u8> {
@@ -380,21 +377,6 @@ fn process_output(oflags: u32, bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// How many of `bytes` have gone when `sent` of what they became have: the other end had
-/// no room for the rest, and the caller was told not to wait or was interrupted. All of
-/// them, it was told until 2026-12-26, and the rest was lost.
-///
-/// Of a newline that is two bytes the first may have gone. It goes again with the newline,
-/// and a second carriage return is as one.
-fn taken(oflags: u32, bytes: &[u8], sent: usize) -> usize {
-    let mut out = 0;
-    let gone = |byte: &&u8| {
-        out += process_output(oflags, std::slice::from_ref(byte)).len();
-        out <= sent
-    };
-    bytes.iter().take_while(gone).count()
 }
 
 // ---------------------------------------------------------------------------

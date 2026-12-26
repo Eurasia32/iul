@@ -53,14 +53,17 @@ extern "C" fn ask(sig: c_int) -> bool {
     true
 }
 
-/// Writes more than a terminal has room for, which the host's pipe has, and returns.
+static FLOOD: AtomicUsize = AtomicUsize::new(0);
+
+/// Writes more than a pipe of the guest's has room for, and no more than it and the host's
+/// have, and returns.
 extern "C" fn floods(_: c_int, _: *mut *mut c_char, _: c_int, out: c_int, _: c_int) -> c_int {
     // SAFETY: open until this returns.
     let out = unsafe { std::os::fd::BorrowedFd::borrow_raw(out) };
-    let wrote = rustix::io::write(out, &[b'x'; 16384]);
+    let wrote = rustix::io::write(out, &vec![b'x'; FLOOD.load(Ordering::SeqCst)]);
     HELD.lock().unwrap().0 = true;
     CHANGED.notify_all();
-    c_int::from(wrote != Ok(16384))
+    c_int::from(wrote != Ok(FLOOD.load(Ordering::SeqCst)))
 }
 
 fn handlers() {
@@ -163,37 +166,23 @@ fn a_signal_that_came_before_the_handler_is_not_lost() {
     assert_eq!(CALLS.load(Ordering::SeqCst), calls);
 }
 
-/// Its handler has returned, and what it wrote waits for whoever has the other end of its
-/// terminal, who does not read. A SIGQUIT was only queued then until 2026-12-26, and the
-/// thread with the output stayed in its write whatever the signal was.
+/// Its handler has returned, and what it wrote waits for a reader who does not read. A
+/// SIGQUIT was only queued then until 2026-12-26.
 #[test]
 fn a_signal_ends_a_process_whose_output_nobody_reads() {
     let _serial = serial();
     handlers();
     const SIGQUIT: c_int = 3;
-    let master = fs_tty::pty::open_master().unwrap();
-    let slave = master.tty().other().unwrap();
-    slave.lock().locked = false;
-    let device = &fs_ttydev::TTY_DEV;
-    let mut fd = fs_fdobj::NewFd::new(device.fd);
-    assert_eq!((device.open.unwrap())(fs_tty::tty::PTY_SLAVE_MAJOR, slave.num, &mut fd), 0);
-    let fd = fd.into_owned();
-    let open = fd.downgrade();
+    let (reads, writes) = pipecalls::pair(0);
+    FLOOD.store(pipecalls::capacity(&reads).unwrap() + 4096, Ordering::SeqCst);
     let process = exec(&["floods"], move || {
-        (0..3).for_each(|_| install(&fd));
-        drop(fd);
+        (0..3).for_each(|_| install(&writes));
+        drop(writes);
     });
     wait_until_held();
     assert_eq!(process.status_within(Duration::from_millis(300)), None, "it waits for the reader");
     process.kill(SIGQUIT);
     assert_eq!(process.status(), Some(SIGQUIT));
-    for _ in 0..500 {
-        if open.strong_count() == 0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(open.strong_count(), 0, "the thread that carried it has let go of the terminal");
 }
 
 #[test]

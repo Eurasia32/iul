@@ -78,13 +78,12 @@ fn forward(pipe_rd: OwnedFd, sink: Sink, running: Sender<Infallible>, left: Arc<
 enum Room {
     /// A pipe of the guest's, which is told not to wait.
     Pipe,
-    /// A terminal, told the same: the reader of a pty may be a guest program that has
-    /// stopped reading.
-    Terminal,
     /// A FIFO or a socket of the host's, which is asked first, and then given so many
     /// bytes at the most.
     Host(usize),
-    /// A file.
+    /// A file, or a terminal, whose reader is the application. Or the guest, of a pty: one
+    /// that has stopped reading keeps this thread. TODO: `fs_tty::tty::write` can be told
+    /// not to wait, once it answers how much of a write went.
     Ample,
 }
 
@@ -96,9 +95,6 @@ impl Room {
         let Sink::Guest(fd) = sink;
         if pipecalls::capacity(fd).is_some() {
             return Room::Pipe;
-        }
-        if fd.driver_state::<fs_tty::tty::Open>().is_some() {
-            return Room::Terminal;
         }
         // A datagram goes whole. In pieces it was that many datagrams until 2026-12-26.
         let whole = |fd| rustix::net::sockopt::socket_type(fd).is_ok_and(|t| t != rustix::net::SocketType::STREAM);
@@ -115,9 +111,6 @@ impl Room {
         use guest_errno::isize_::EAGAIN;
         match self {
             Room::Pipe => pipecalls::vmsplice_write(fd, bytes, true).unwrap_or(EAGAIN),
-            Room::Terminal => {
-                fd.driver_state().map_or(EAGAIN, |open: &fs_tty::tty::Open| fs_tty::tty::write(open, bytes, true))
-            }
             Room::Host(most) => {
                 use rustix::event::{PollFd, PollFlags, Timespec, poll};
                 let Some(host) = fd.host() else { return EAGAIN };
