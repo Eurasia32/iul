@@ -2,37 +2,38 @@
 //!
 //! # Release and acquire
 //!
-//! Guest threads are host threads, so acquire and release become `dmb ish`
-//! around a plain access. The placement matters, because the architecture
-//! orders a **release followed by an RCsc acquire** (`STLR; LDAR`, and the
-//! `STLXR`/`LDAXR`, `STLXP`/`LDAXP` and atomic `A`/`L` forms of the same):
-//! the load may not be satisfied before the store is observed. Store buffering
+//! Guest threads are host threads, and each ordered instruction is that instruction of
+//! the host's, or a stronger one: `LDAR` and `STLR` are gadgets of those names, and what
+//! goes through `slow_call` (`atomic_rmw`, `atomic_cas`, `atomic_cas128`, `c_stxr_cas`)
+//! uses `SeqCst` host atomics, which are `ldaddal`, `casal` and `caspal`, or a loop of
+//! `ldaxr` and `stlxr`. So the host orders them against each other and against the plain
+//! accesses around them as the guest's CPU does.
+//!
+//! That includes a **release followed by an RCsc acquire** (`STLR; LDAR`, and the
+//! `STLXR`/`LDAXR` and atomic `A`/`L` forms of the same), of which the load may not be
+//! satisfied before the store is observed. Store buffering
 //!
 //! ```text
 //! T0: stlr 1, [x]; ldar r0, [y]      T1: stlr 1, [y]; ldar r1, [x]
 //! ```
 //!
 //! must never end with `r0 == r1 == 0`, and C++/Rust `SeqCst` stores and loads
-//! are exactly this pair on arm64, so Dekker-style locks rely on it. With
-//! `dmb; str` for the release and `ldr; dmb` for the acquire there is no
-//! barrier between the store and the load, and the host reorders them (observed
-//! in `tests/guest/src/bin/ordering_litmus.rs`: 15 to 115 of 100000-200000
-//! rounds).
+//! are exactly this pair on arm64, so Dekker-style locks rely on it.
+//! `tests/guest/src/bin/ordering_litmus.rs` looks for it.
 //!
-//! The fix is a **trailing** `dmb ish` on every release (`dmb; str; dmb`), not
-//! a leading one on every RCsc acquire: acquires (mutex lock, `atomic.load`)
-//! are far more frequent than releases, and every acquire already pays its
-//! trailing `dmb`. LDAPR and LDAPUR are RCpc, may pass an earlier STLR, and
-//! stay at one barrier; the release's trailing one happens to order them too,
-//! which is allowed.
+//! And an atomic with both `A` and `L` is a full barrier, for the plain accesses on either
+//! side of it too: compilers make `__sync_fetch_and_add` of an `LDADDAL` and nothing else.
+//! That is of the one instruction. The loop is not, whose `stlxr` a later load may pass --
+//! Linux has a `dmb ish` after its own for this (8e86f0b409a4) -- and a library built for
+//! `aarch64-apple-ios` has the loop, since there are devices without the instruction. So
+//! there it has a barrier after it ([`Gen::slow_atomic`]).
 //!
-//! The LSE read-modify-write and compare-and-swap helpers (`atomic_rmw`,
-//! `atomic_cas`, `atomic_cas128`, `c_stxr_cas`, `stxp_cas`) already use
-//! `SeqCst` host atomics, which are `ldaddal`/`casal` or an `ldaxr`/`stlxr`
-//! loop, so an atomic acquire after an earlier `STLR` needs nothing more (the
-//! litmus is clean for them before this change). An atomic that is itself a
-//! release is followed by the same `dmb` so that a later plain-load acquire
-//! (`LDAR` here is `ldr; dmb`) cannot pass its store.
+//! What is left with a plain access has `dmb ish` on **both** sides of it, for the same
+//! reason: the pairs `LDAXP` and `STLXP`, an access that is not aligned to its size, and,
+//! with one, the sign-extending `LDAPUR`, which is RCpc and may pass an earlier `STLR`.
+//!
+//! Until 2026-12-26 all of them were made of plain accesses and barriers, and the atomics
+//! had barriers beside what already ordered them.
 
 use super::*;
 
@@ -40,14 +41,20 @@ use super::*;
 // Atomics
 // ---------------------------------------------------------------------------
 
+impl Gen<'_, '_> {
+    /// `f(arg)`, which has both the acquire and the release, for an atomic with `acquire`
+    /// and `release`.
+    fn slow_atomic(&mut self, f: emu_tlb::access::SlowFn, arg: u64, acquire: bool, release: bool) {
+        self.slow_call(f, arg);
+        if cfg!(not(target_feature = "lse")) && acquire && release {
+            self.barrier();
+        }
+    }
+}
+
 /// `LDADD`, `LDCLR`, `LDEOR`, `LDSET`, the four extremes and `SWP`.
-///
-/// The acquire and release bits become real barriers (see the module comment):
-/// release ahead of the operation and, for the RCsc pairing, behind it too.
 pub(super) fn atomic_rmw(g: &mut Gen, insn: u32) -> c_int {
     let size = (insn >> 30) & 0x3;
-    let acquire = (insn >> 23) & 1;
-    let release = (insn >> 22) & 1;
     let rs = (insn >> 16) & 0x1f;
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
@@ -59,16 +66,13 @@ pub(super) fn atomic_rmw(g: &mut Gen, insn: u32) -> c_int {
     }
 
     g.address(rn);
-    if release != 0 {
-        g.barrier();
-    }
-    g.slow_call(
+    g.slow_atomic(
         emu_tlb::access::slow_atomic_rmw,
         rs as u64 | ((size as u64) << 8) | ((op as u64) << 16) | ((rt as u64) << 24),
+        // `Rt == 31` (`ST*`) has no acquire semantics even if bit 23 is set.
+        insn & 1 << 23 != 0 && rt != 31,
+        insn & 1 << 22 != 0,
     );
-    if acquire != 0 || release != 0 {
-        g.barrier();
-    }
     DECODED
 }
 
@@ -80,8 +84,6 @@ pub(super) fn atomic_rmw(g: &mut Gen, insn: u32) -> c_int {
 /// Treating the first as a 64-bit compare-and-swap tears the pair, which is
 /// the `libpas` versioned-field corruption that hangs Bun.
 pub(super) fn casp(g: &mut Gen, insn: u32, wide: bool) -> c_int {
-    let acquire = (insn >> 22) & 1;
-    let release = (insn >> 15) & 1;
     let rs = (insn >> 16) & 0x1f;
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
@@ -91,15 +93,9 @@ pub(super) fn casp(g: &mut Gen, insn: u32, wide: bool) -> c_int {
     }
 
     g.address(rn);
-    if release != 0 {
-        g.barrier();
-    }
     let f: emu_tlb::access::SlowFn =
         if wide { emu_tlb::access::slow_casp } else { emu_tlb::access::slow_casp32 };
-    g.slow_call(f, rs as u64 | ((rt as u64) << 8));
-    if acquire != 0 || release != 0 {
-        g.barrier();
-    }
+    g.slow_atomic(f, rs as u64 | ((rt as u64) << 8), insn & 1 << 22 != 0, insn & 1 << 15 != 0);
     DECODED
 }
 
@@ -107,20 +103,13 @@ pub(super) fn casp(g: &mut Gen, insn: u32, wide: bool) -> c_int {
 /// instruction does — the expected register is also the result.
 pub(super) fn cas(g: &mut Gen, insn: u32) -> c_int {
     let size = (insn >> 30) & 0x3;
-    let acquire = (insn >> 22) & 1;
-    let release = (insn >> 15) & 1;
     let rs = (insn >> 16) & 0x1f;
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
 
     g.address(rn);
-    if release != 0 {
-        g.barrier();
-    }
-    g.slow_call(emu_tlb::access::slow_atomic_cas, rs as u64 | ((rt as u64) << 8) | ((size as u64) << 16));
-    if acquire != 0 || release != 0 {
-        g.barrier();
-    }
+    let arg = rs as u64 | ((rt as u64) << 8) | ((size as u64) << 16);
+    g.slow_atomic(emu_tlb::access::slow_atomic_cas, arg, insn & 1 << 22 != 0, insn & 1 << 15 != 0);
     DECODED
 }
 
@@ -147,6 +136,9 @@ pub(super) fn exclusive(g: &mut Gen, insn: u32) -> c_int {
             return g.undefined();
         }
         if l != 0 {
+            if o0 != 0 {
+                g.barrier(); // LDAXP: an acquire, ordered after an earlier STLR
+            }
             g.address(rn);
             g.slow_call(emu_tlb::access::slow_ldxp, rt as u64 | ((rt2 as u64) << 8) | ((size as u64) << 16));
             if o0 != 0 {
@@ -179,30 +171,23 @@ pub(super) fn exclusive(g: &mut Gen, insn: u32) -> c_int {
         }
         // `LDAR`/`STLR`: ordered but not exclusive, so no `Rs` and no result.
         if l != 0 {
-            plain(g, size, 1, rn, rt, 0);
-            g.barrier();
+            g.load_acquire(size, rn, rt, 0);
         } else {
-            g.barrier();
-            plain(g, size, 0, rn, rt, 0);
-            g.barrier(); // STLR: a release, ordered before a later LDAR
+            g.store_release(size, rn, rt, 0);
         }
         return DECODED;
     }
 
     if l != 0 {
-        let gadget = [gadget_ldxr8, gadget_ldxr16, gadget_ldxr32, gadget_ldxr64][size as usize];
-        g.op(gadget, slot::base(rn), 0, slot::dest(rt), 0);
-        if o0 != 0 {
-            g.barrier();
-        }
+        let gadgets = if o0 == 0 {
+            [gadget_ldxr8, gadget_ldxr16, gadget_ldxr32, gadget_ldxr64]
+        } else {
+            [gadget_ldaxr8, gadget_ldaxr16, gadget_ldaxr32, gadget_ldaxr64]
+        };
+        g.op(gadgets[size as usize], slot::base(rn), 0, slot::dest(rt), 0);
     } else {
-        if o0 != 0 {
-            g.barrier();
-        }
+        // A release whichever it is: a `casal`.
         g.op(gadget_stxr, slot::base(rn), slot::source(rt), slot::dest(rs), size as u16);
-        if o0 != 0 {
-            g.barrier(); // STLXR: a release, ordered before a later LDAXR
-        }
     }
     DECODED
 }

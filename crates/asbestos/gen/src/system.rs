@@ -197,8 +197,14 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
                 g.start(gadget_clrex, 0);
                 return DECODED;
             }
-            // `DSB` and `DMB`, at any domain and ordering.
-            4 | 5 => {
+            // `DMB`, at any domain, of loads, of stores or of both. The low two bits of
+            // `CRm` are 0 for encodings that are reserved and mean both.
+            5 => {
+                g.barrier_of([gadget_dmb, gadget_dmb_ld, gadget_dmb_st, gadget_dmb][(crm & 3) as usize]);
+                return DECODED;
+            }
+            // `DSB`, at any domain and ordering.
+            4 => {
                 g.barrier();
                 return DECODED;
             }
@@ -375,6 +381,24 @@ mod tests {
             for crm in 0..16u32 {
                 assert!(!d.decodes(decode, bar(crm, op2)), "op2 {op2} CRm {crm}");
             }
+        }
+    }
+
+    /// `DMB` maps `CRm & 3` to full (`0`/`3`), load (`1`), and store (`2`)
+    /// barrier gadgets across every domain.
+    #[test]
+    fn dmb_selects_barrier_by_crm_low_bits() {
+        let mut d = Decoder::new();
+        let dmb = |crm: u32| 0xd503_30bf | (crm << 8);
+        let expect = [
+            gadget_dmb as *const () as usize as u64,
+            gadget_dmb_ld as *const () as usize as u64,
+            gadget_dmb_st as *const () as usize as u64,
+            gadget_dmb as *const () as usize as u64,
+        ];
+        for crm in 0..16u32 {
+            assert!(d.decodes(decode, dmb(crm)), "DMB CRm {crm}");
+            assert_eq!(d.last_pair(), (expect[(crm & 3) as usize], 0), "DMB CRm {crm}");
         }
     }
 

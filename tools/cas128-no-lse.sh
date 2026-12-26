@@ -18,4 +18,4 @@
 # usage: cas128-no-lse.sh <source-root>
 set -e
 cd "$1"
-RUSTFLAGS='-C target-feature=-lse' exec cargo test --quiet -p emu-tlb
+RUSTFLAGS='-C target-feature=-lse' exec cargo test --quiet -p emu-tlb -p asbestos-gen

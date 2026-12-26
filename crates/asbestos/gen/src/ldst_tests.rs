@@ -447,3 +447,59 @@ fn an_encoding_that_is_not_allocated_is_refused() {
         assert_eq!(refused(insn), reserved, "{insn:#010x}");
     }
 }
+
+/// An ordered access is one gadget, and an atomic has no barrier beside it: what it is made
+/// of orders it.
+#[test]
+fn an_ordered_access_has_no_barrier_beside_it() {
+    let (at_x2, x1) = (crate::slot::base(2), crate::slot::dest(1));
+    let one = |gadget, ops: u64| vec![at(gadget), ops];
+    for (insn, want) in [
+        (0xc8df_fc41, one(gadget_ldar64, crate::slot::ops(at_x2, 0, x1, 0))), // ldar x1, [x2]
+        (0x38bf_c041, one(gadget_ldar8, crate::slot::ops(at_x2, 0, x1, 0))),  // ldaprb w1, [x2]
+        (0xd95f_8041, one(gadget_ldar64, crate::slot::ops(at_x2, 0, x1, -8i16 as u16))), // ldapur x1, [x2, #-8]
+        (0x889f_fc41, one(gadget_stlr32, crate::slot::ops(crate::slot::source(1), 0, at_x2, 0))), // stlr w1, [x2]
+        (0x485f_fc41, one(gadget_ldaxr16, crate::slot::ops(at_x2, 0, x1, 0))), // ldaxrh w1, [x2]
+    ] {
+        let decode = if insn & 0x3f00_0000 == 0x0800_0000 { super::decode } else { ordered_feature };
+        assert_eq!(words(decode, insn), want, "{insn:#010x}");
+    }
+    let barrier = at(gadget_dmb);
+    // ldadda, ldaddl, casa, casl, caspa, stlxr, and staddal (Rt == 31 has no acquire)
+    for insn in [0xf8a0_0041u32, 0xf860_0041, 0xc8e0_7c41, 0xc8a0_fc41, 0x4860_7c42, 0xc800_fc41, 0xf8e0_005f] {
+        assert!(!words(super::decode, insn).contains(&barrier), "{insn:#010x}");
+    }
+    // Sign-extending LDAPUR* uses load_acquire + sign-extend move, with no extra barrier.
+    for (insn, load_g, ext_g) in [
+        (0x5980_0041u32, gadget_ldar16 as crate::Gadget, gadget_move_sxth_64 as crate::Gadget),
+        (0x9980_0041u32, gadget_ldar32 as crate::Gadget, gadget_move_sxtw as crate::Gadget),
+    ] {
+        let emitted = words(ordered_feature, insn);
+        assert_eq!(
+            emitted,
+            vec![
+                at(load_g),
+                crate::slot::ops(at_x2, 0, x1, 0),
+                at(ext_g),
+                crate::slot::ops(x1, 0, x1, 0),
+            ],
+            "{insn:#010x}"
+        );
+    }
+    // ldaddal, swpal, casal, caspal: full barriers, which a loop on the host is not.
+    let after = usize::from(cfg!(not(target_feature = "lse")));
+    for insn in [0xf8e0_0041u32, 0xf8e0_8041, 0xc8e0_fc41, 0x4860_fc42] {
+        let words = words(super::decode, insn);
+        assert_eq!(words.iter().filter(|&&w| w == barrier).count(), after, "{insn:#010x}");
+        let place = |w| words.iter().position(|&at| at == w);
+        assert!(after == 0 || place(barrier) > place(at(gadget_slow_call)), "{insn:#010x}");
+    }
+    // ldaxp and stlxp are made of loads and of a swap that is a loop on some hosts.
+    for insn in [0xc87f_8c41u32, 0xc820_8c41] {
+        assert_eq!(words(super::decode, insn).iter().filter(|&&w| w == barrier).count(), 2, "{insn:#010x}");
+    }
+}
+
+fn ordered_feature(g: &mut crate::Gen<'_, '_>, insn: u32) -> std::ffi::c_int {
+    crate::features::decode(g, insn).expect("LRCPC")
+}
