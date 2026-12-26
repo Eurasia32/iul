@@ -272,6 +272,7 @@ pub(crate) fn fakefs_path_generation_get() -> u64 {
 /// answer, but not to one from before the bump that it caches afterwards.
 pub(crate) fn fakefs_paths_changed_pub() {
     PATH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    fs_fdobj::watch::names_moved();
 }
 
 /// The descriptor operations a fakefs file gets: realfs's, with `readdir` and
@@ -482,12 +483,14 @@ fn io_err(e: std::io::Error) -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn fakefs_set_path_translate_hook(hook: Option<bindmount::TranslateHook>) {
     bindmount::bindmount_set_translate_hook(hook);
+    fs_fdobj::watch::names_moved();
 }
 
 /// The other direction: a host path back to the guest path it came from.
 #[unsafe(no_mangle)]
 pub extern "C" fn fakefs_set_path_reverse_hook(hook: Option<bindmount::ReverseHook>) {
     bindmount::bindmount_set_reverse_hook(hook);
+    fs_fdobj::watch::names_moved();
 }
 
 /// Where the fakefs's `data/` directory is on the host, so that a bind mount

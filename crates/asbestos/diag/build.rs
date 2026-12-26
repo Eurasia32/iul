@@ -6,9 +6,9 @@
 //! header for -- and a bindgen run costs about twelve seconds of every build
 //! that touches this crate.
 //!
-//! What is left is the `cfg` for `-DIUL_GADGET_PROFILE`, which is a build flag
-//! rather than a type.
+//! What is left is the `cfg`s for `-DIUL_GADGET_PROFILE` and
+//! `-DENABLE_WRITE_WATCHPOINT`, which are build flags rather than types.
 
 fn main() {
-    buildcfg::emit_cfgs(&["IUL_GADGET_PROFILE"]);
+    buildcfg::emit_cfgs(&["IUL_GADGET_PROFILE", "ENABLE_WRITE_WATCHPOINT"]);
 }

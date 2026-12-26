@@ -23,6 +23,10 @@ const MMAP_HOLE_END: u64 = ffi::MMAP_HOLE_END as u64;
 /// fourth constant guessed wrong in two days, and the reason `build.rs`
 /// generates every one that has a header to come from.
 const STACK_TOP_PAGE: u64 = ffi::STACK_TOP_PAGE as u64;
+/// A `MAP_NORESERVE` mapping of more pages than this is a reservation: 256 MB.
+const NORESERVE_PAGES: u64 = 0x10000;
+/// A `PROT_NONE` one of at least this many: 128 MB, V8's heap cage.
+const PROT_NONE_PAGES: u64 = 0x8000;
 /// `MMAPABI_HINT` — the placement that may be moved.
 const PLACEMENT_HINT: c_int = 2;
 
@@ -112,7 +116,7 @@ fn do_mmap(
         let is_v8_cage = prot == 0
             && flags & (MMAP_PRIVATE | MMAP_ANONYMOUS) == (MMAP_PRIVATE | MMAP_ANONYMOUS)
             && flags & MMAP_SHARED == 0
-            && pages >= 0x8000; // 128 MB
+            && pages >= PROT_NONE_PAGES;
         page = if is_v8_cage {
             guard.find_hole_for_reservation(pages)
         } else {
@@ -139,30 +143,38 @@ fn do_mmap(
         // so it is not counted against the anonymous page budget.
         let is_prot_none = prot & (P_READ | P_WRITE | P_EXEC) == 0;
 
-        if flags & MMAP_NORESERVE != 0 && pages > 0x10000 {
-            let align = pages.min(0x40000);
-            let aligned = (page / align) * align;
-            if aligned >= MMAP_HOLE_END
-                && guard.is_hole(aligned, pages)
-            {
-                page = aligned;
+        // A large reservation is recorded and not mapped, each page of it
+        // committed by the first mprotect or touch: MAP_NORESERVE says so, and
+        // PROT_NONE is for the V8 cage above -- allocating all 128 MB of host
+        // memory up front would waste some 640 MB per node process.
+        //
+        // Private ones. Two processes sharing a mapping share its pages, which
+        // have to exist before the fork that shares them; recorded, a shared
+        // one gave each side pages of its own until 2026-12-25.
+        let reserved = flags & MMAP_NORESERVE != 0 && pages > NORESERVE_PAGES || is_prot_none && pages >= PROT_NONE_PAGES;
+        if reserved && flags & MMAP_SHARED == 0 {
+            // Aligned down to its own size, up to a gigabyte, when the address
+            // is this kernel's to choose. Not one the guest named: MAP_FIXED
+            // answered an address up to a gigabyte below the one it was given
+            // until 2026-12-25, and mapped nothing at the top of the range.
+            if addr == 0 && flags & MMAP_NORESERVE != 0 {
+                let align = pages.min(0x40000);
+                let aligned = (page / align) * align;
+                if aligned >= MMAP_HOLE_END && guard.is_hole(aligned, pages) {
+                    page = aligned;
+                }
             }
-            guard.map_lazy(page, pages, prot as c_uint)?;
-            return Ok((page << PAGE_BITS) as i64);
-        }
-        // A large PROT_NONE reservation is lazily mapped even without
-        // MAP_NORESERVE, for the V8 cage above: allocating all 128 MB of host
-        // memory up front would waste some 640 MB per node process. It is
-        // tracked as a reservation and each page demand-mapped on first
-        // mprotect or touch.
-        if is_prot_none && pages >= 0x8000 {
             guard.map_lazy(page, pages, prot as c_uint)?;
             return Ok((page << PAGE_BITS) as i64);
         }
         // Asked, not charged: `pt_map_nothing` is the one place an anonymous
         // page is charged, against `pt_unmap_always` as the one place it is
         // given back.
-        if !is_prot_none && !pagetable::anonbudget::anon_pages_would_fit(pages) {
+        //
+        // A shared reservation is asked about too, PROT_NONE or not. It is
+        // page-table entries from the start, 24 bytes a page, and a guest that
+        // reserved a terabyte would otherwise be 6 GB of them.
+        if (!is_prot_none || reserved) && !pagetable::anonbudget::anon_pages_would_fit(pages) {
             return Err(Errno::ENOMEM);
         }
         guard.map_nothing(page, pages, prot as c_uint)?;
@@ -558,9 +570,6 @@ fn dont_unmap(guard: &mut WriteGuard, start: u64, dest: u64, pages: u64) -> Resu
     Ok(())
 }
 
-/// The name `/proc/<pid>/maps` gives the heap, as Linux does.
-static HEAP_NAME: &std::ffi::CStr = c"[heap]";
-
 /// The break, and it **cannot fail**: every failure answers the *current*
 /// break rather than an errno, which is what `brk(2)` does -- a caller compares
 /// the result against what it asked for.
@@ -604,7 +613,6 @@ fn brk_locked(guard: &mut WriteGuard, new_brk: u64) -> i64 {
         if guard.map_nothing(start, size, (P_READ | P_WRITE) as c_uint).is_err() {
             return old_brk as i64;
         }
-        guard.name_region(start, HEAP_NAME);
     } else if new_brk < old_brk {
         // Unmap only the pages entirely above the new break: the page holding
         // it may still have live data below it.

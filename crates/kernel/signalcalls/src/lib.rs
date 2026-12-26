@@ -304,8 +304,7 @@ pub fn sigaltstack<M: usercopy::GuestIo>(
 // syscalls exist -- the edge is gone rather than reversed.
 //
 // What they needed from delivery was `sig_state`, a two-field read of the
-// calling task. That is `crates/kernel/taskview::current_sighand` and
-// `current_sigqueue`, which is what its accessors are for.
+// calling task. That is `taskview::with_current_queue`.
 
 /// Called on a guest thread, from the syscall table.
 pub fn sys_rt_sigaction(
