@@ -350,9 +350,8 @@ make_lane 64, ldr,  str,  x, 2d
     address imm
     and _addr, _addr, #0x00ffffffffffffff
 .if \bits > 8
-    and x8, _addr, #15
-    cmp x8, #(16 - \bits / 8)
-    b.hi ldxr_misaligned
+    tst _addr, #(\bits / 8 - 1)
+    b.ne ldxr_misaligned
 .endif
     load_prep \bits, ldxr\bits
     \load \w\()11, [_host]
@@ -573,7 +572,7 @@ fault:
     mov w0, #INT_GPF
     b fiber_exit
 
-#ifdef ENABLE_WRITE_WATCHPOINT
+#if defined(ENABLE_WRITE_WATCHPOINT) && ENABLE_WRITE_WATCHPOINT
 /* A store to a page that is watched: x7 the address, _pc where the block is. */
 watched_store:
     save_c

@@ -125,9 +125,14 @@ impl Held<'_> {
     /// `EINVAL` for a condition the primitive does not have.
     pub fn wait(&mut self, cond: u32, timeout_ns: i64, ignore_signals: bool) -> c_int {
         let p = self.primitive;
-        let Some(c) = p.cond(cond) else {
-            return EINVAL;
-        };
+        match p.cond(cond) {
+            Some(c) => self.wait_on(c, timeout_ns, ignore_signals),
+            None => EINVAL,
+        }
+    }
+
+    /// The same, on a condition that is not one of the primitive's own.
+    pub fn wait_on(&mut self, c: &ffi::cond_t, timeout_ns: i64, ignore_signals: bool) -> c_int {
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -279,6 +284,15 @@ impl<T> GuestGuard<'_, T> {
     /// emulator's own handshakes rather than anything the guest asked for.
     pub fn wait_ignoring_signals(&mut self, cond: u32, timeout: Option<Duration>) -> Woke {
         Woke::of(self.held.wait(cond, nanos(timeout), true))
+    }
+
+    /// [`GuestGuard::wait`] on a condition of the caller's own.
+    ///
+    /// For a queue whose waker chooses *which* threads run: with one condition
+    /// per waiter it wakes those, where one of the lock's wakes everybody. Who
+    /// may notify it, and that it outlives them, is the caller's to arrange.
+    pub fn wait_on(&mut self, cond: &ffi::cond_t, timeout: Option<Duration>) -> Woke {
+        Woke::of(self.held.wait_on(cond, nanos(timeout), false))
     }
 
     /// The lock this guard holds, so a caller can notify without dropping it.

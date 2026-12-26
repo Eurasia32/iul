@@ -9,13 +9,7 @@
 //!
 //! So these ask what arrives.
 
-use guest_tests::{Harness, check, check_fails, sys};
-
-fn cstr(s: &str) -> Vec<u8> {
-    let mut v = s.as_bytes().to_vec();
-    v.push(0);
-    v
-}
+use guest_tests::{Harness, check, check_fails, cpath, sys};
 
 const IN_MODIFY: u32 = 0x0000_0002;
 const IN_ATTRIB: u32 = 0x0000_0004;
@@ -46,7 +40,7 @@ fn init() -> i32 {
 }
 
 fn add(fd: i32, path: &str, mask: u32) -> i32 {
-    unsafe { libc::inotify_add_watch(fd, cstr(path).as_ptr(), mask) }
+    unsafe { libc::inotify_add_watch(fd, cpath(path).as_ptr(), mask) }
 }
 
 /// Every event queued, parsed the way a reader parses them: by `len`, which is
@@ -91,7 +85,7 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
     h.group("directory");
     let watched = format!("{dir}/watched");
     let _ = std::fs::remove_dir_all(&watched);
-    unsafe { libc::mkdir(cstr(&watched).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&watched).as_ptr(), 0o755) };
 
     let fd = init();
     if fd < 0 {
@@ -103,7 +97,7 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
 
     // Creating a file.
     let f = unsafe {
-        libc::open(cstr(&format!("{watched}/a")).as_ptr(),
+        libc::open(cpath(&format!("{watched}/a")).as_ptr(),
                    libc::O_CREAT | libc::O_WRONLY, 0o644)
     };
     check!(h, f >= 0, "creating a file in the watched directory");
@@ -132,8 +126,8 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
     // Renaming, which is two halves sharing a cookie.
     unsafe {
         libc::rename(
-            cstr(&format!("{watched}/a")).as_ptr(),
-            cstr(&format!("{watched}/b")).as_ptr(),
+            cpath(&format!("{watched}/a")).as_ptr(),
+            cpath(&format!("{watched}/b")).as_ptr(),
         )
     };
     let events = drain(fd);
@@ -148,14 +142,14 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
     );
 
     // A directory, which carries IN_ISDIR.
-    unsafe { libc::mkdir(cstr(&format!("{watched}/d")).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&format!("{watched}/d")).as_ptr(), 0o755) };
     let events = drain(fd);
     check!(
         h,
         has(&events, IN_CREATE | IN_ISDIR, "d"),
         "IN_CREATE with IN_ISDIR for a directory: {events:?}"
     );
-    unsafe { libc::rmdir(cstr(&format!("{watched}/d")).as_ptr()) };
+    unsafe { libc::rmdir(cpath(&format!("{watched}/d")).as_ptr()) };
     let events = drain(fd);
     check!(
         h,
@@ -164,7 +158,7 @@ fn t_directory_events(h: &mut Harness, dir: &str) {
     );
 
     // Unlinking.
-    unsafe { libc::unlink(cstr(&format!("{watched}/b")).as_ptr()) };
+    unsafe { libc::unlink(cpath(&format!("{watched}/b")).as_ptr()) };
     let events = drain(fd);
     check!(h, has(&events, IN_DELETE, "b"), "IN_DELETE: {events:?}");
 
@@ -175,7 +169,7 @@ fn t_only_what_was_asked_for(h: &mut Harness, dir: &str) {
     h.group("mask");
     let watched = format!("{dir}/narrow");
     let _ = std::fs::remove_dir_all(&watched);
-    unsafe { libc::mkdir(cstr(&watched).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&watched).as_ptr(), 0o755) };
 
     let fd = init();
     let wd = add(fd, &watched, IN_DELETE);
@@ -183,7 +177,7 @@ fn t_only_what_was_asked_for(h: &mut Harness, dir: &str) {
 
     // Creating is not IN_DELETE.
     let f = unsafe {
-        libc::open(cstr(&format!("{watched}/x")).as_ptr(),
+        libc::open(cpath(&format!("{watched}/x")).as_ptr(),
                    libc::O_CREAT | libc::O_WRONLY, 0o644)
     };
     sys::write(f, b"x");
@@ -191,16 +185,16 @@ fn t_only_what_was_asked_for(h: &mut Harness, dir: &str) {
     let events = drain(fd);
     check!(h, events.is_empty(), "reports nothing for a create: {events:?}");
 
-    unsafe { libc::unlink(cstr(&format!("{watched}/x")).as_ptr()) };
+    unsafe { libc::unlink(cpath(&format!("{watched}/x")).as_ptr()) };
     let events = drain(fd);
     check!(h, has(&events, IN_DELETE, "x"), "and reports the delete: {events:?}");
 
     // Another directory is not this one.
     let other = format!("{dir}/other");
     let _ = std::fs::remove_dir_all(&other);
-    unsafe { libc::mkdir(cstr(&other).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&other).as_ptr(), 0o755) };
     let _ = std::fs::write(format!("{other}/y"), b"y");
-    unsafe { libc::unlink(cstr(&format!("{other}/y")).as_ptr()) };
+    unsafe { libc::unlink(cpath(&format!("{other}/y")).as_ptr()) };
     let events = drain(fd);
     check!(
         h,
@@ -219,7 +213,7 @@ fn t_watch_a_file(h: &mut Harness, dir: &str) {
     let wd = add(fd, &path, IN_MODIFY | IN_ATTRIB);
     check!(h, wd > 0, "watching a file rather than a directory: errno {}", sys::errno());
 
-    let f = unsafe { libc::open(cstr(&path).as_ptr(), libc::O_WRONLY, 0) };
+    let f = unsafe { libc::open(cpath(&path).as_ptr(), libc::O_WRONLY, 0) };
     sys::write(f, b"more");
     sys::close(f);
     let events = drain(fd);
@@ -238,7 +232,7 @@ fn t_watch_management(h: &mut Harness, dir: &str) {
     let b = format!("{dir}/wb");
     for p in [&a, &b] {
         let _ = std::fs::remove_dir_all(p);
-        unsafe { libc::mkdir(cstr(p).as_ptr(), 0o755) };
+        unsafe { libc::mkdir(cpath(p).as_ptr(), 0o755) };
     }
     let fd = init();
 
@@ -252,7 +246,7 @@ fn t_watch_management(h: &mut Harness, dir: &str) {
     // IN_MASK_ADD unions rather than replacing.
     check!(h, add(fd, &a, IN_DELETE | IN_MASK_ADD) == wa, "IN_MASK_ADD keeps the descriptor");
     let _ = std::fs::write(format!("{a}/f"), b"f");
-    unsafe { libc::unlink(cstr(&format!("{a}/f")).as_ptr()) };
+    unsafe { libc::unlink(cpath(&format!("{a}/f")).as_ptr()) };
     let events = drain(fd);
     check!(
         h,
@@ -313,15 +307,15 @@ fn t_errors(h: &mut Harness, dir: &str) {
 
     check_fails!(
         h,
-        unsafe { libc::inotify_add_watch(9999, cstr(dir).as_ptr(), IN_CREATE) },
+        unsafe { libc::inotify_add_watch(9999, cpath(dir).as_ptr(), IN_CREATE) },
         libc::EBADF,
         "a descriptor that is not open"
     );
     // A descriptor that is open but is not an inotify.
-    let notinotify = unsafe { libc::open(cstr(dir).as_ptr(), libc::O_RDONLY, 0) };
+    let notinotify = unsafe { libc::open(cpath(dir).as_ptr(), libc::O_RDONLY, 0) };
     check_fails!(
         h,
-        unsafe { libc::inotify_add_watch(notinotify, cstr(dir).as_ptr(), IN_CREATE) },
+        unsafe { libc::inotify_add_watch(notinotify, cpath(dir).as_ptr(), IN_CREATE) },
         libc::EINVAL,
         "a descriptor that is not an inotify"
     );
@@ -358,7 +352,7 @@ fn t_oneshot(h: &mut Harness, dir: &str) {
     h.group("oneshot");
     let watched = format!("{dir}/once");
     let _ = std::fs::remove_dir_all(&watched);
-    unsafe { libc::mkdir(cstr(&watched).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&watched).as_ptr(), 0o755) };
     let fd = init();
     let wd = add(fd, &watched, IN_CREATE | IN_ONESHOT);
     check!(h, wd > 0, "a one-shot watch");
@@ -422,7 +416,7 @@ fn t_who_hears_what(h: &mut Harness, dir: &str) {
         let want: Vec<(&str, u32, String)> = want.iter().map(|w| (w.0, w.1, w.2.to_string())).collect();
         check!(h, same, "{what}: heard [{}], wanted [{}]", show(&got), show(&want));
     };
-    let c = |name: &str| guest_tests::cpath(&p(name));
+    let c = |name: &str| cpath(&p(name));
     let with_fd = |name: &str, flags: i32, f: &dyn Fn(i32)| {
         let fd = sys::open(&p(name), flags, 0);
         f(fd);
@@ -500,6 +494,34 @@ fn t_who_hears_what(h: &mut Harness, dir: &str) {
         libc::sendfile(out, src, std::ptr::null_mut(), 5);
     })), modify);
 
+    // A descriptor written twice, and its file renamed in between: the name in
+    // the event is the one it has, not the one it was opened or written by.
+    let poke = |fd: i32| { unsafe { libc::pwrite(fd, c"z".as_ptr().cast(), 1, 0) }; };
+    case("writes before and after a rename", &[".", "f"], &|| with_fd("f", libc::O_RDWR, &|fd| {
+        poke(fd);
+        sys::rename(&p("f"), &p("h"));
+        poke(fd);
+    }), &[(".", IN_MODIFY, "f"), ("f", IN_MODIFY, ""), (".", IN_MOVED_FROM, "f"), (".", IN_MOVED_TO, "h"),
+          ("f", IN_MOVE_SELF, ""), (".", IN_MODIFY, "h"), ("f", IN_MODIFY, "")]);
+    case("writes before and after a move to another directory", &[".", "d"], &|| with_fd("f", libc::O_RDWR, &|fd| {
+        poke(fd);
+        sys::rename(&p("f"), &p("d/f"));
+        poke(fd);
+    }), &[(".", IN_MODIFY, "f"), (".", IN_MOVED_FROM, "f"), ("d", IN_MOVED_TO, "f"), ("d", IN_MODIFY, "f")]);
+    case("writes before and after the directory above moved", &["d"], &|| with_fd("d/x", libc::O_RDWR, &|fd| {
+        poke(fd);
+        sys::rename(&p("d"), &p("e"));
+        poke(fd);
+    }), &[("d", IN_MODIFY, "x"), ("d", IN_MOVE_SELF, ""), ("d", IN_MODIFY, "x")]);
+    case("writes before and after an exchange", &["."], &|| with_fd("f", libc::O_RDWR, &|fd| {
+        poke(fd);
+        unsafe {
+            libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c("f").as_ptr(), libc::AT_FDCWD, c("g").as_ptr(), 2);
+        }
+        poke(fd);
+    }), &[(".", IN_MODIFY, "f"), (".", IN_MOVED_FROM, "f"), (".", IN_MOVED_TO, "g"),
+          (".", IN_MOVED_FROM, "g"), (".", IN_MOVED_TO, "f"), (".", IN_MODIFY, "g")]);
+
     // A watch that did not ask to hear of the removal still ends with the file.
     let other = std::cell::RefCell::new(Vec::new());
     case("a file two instances watch", &["f"], &|| {
@@ -537,7 +559,7 @@ fn t_poll(h: &mut Harness, dir: &str) {
     h.group("poll");
     let watched = format!("{dir}/polled");
     let _ = std::fs::remove_dir_all(&watched);
-    unsafe { libc::mkdir(cstr(&watched).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&watched).as_ptr(), 0o755) };
     let fd = init();
     add(fd, &watched, IN_CREATE);
 
@@ -565,7 +587,7 @@ fn t_poll(h: &mut Harness, dir: &str) {
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/inoev".into());
     let _ = std::fs::remove_dir_all(&dir);
-    unsafe { libc::mkdir(cstr(&dir).as_ptr(), 0o755) };
+    unsafe { libc::mkdir(cpath(&dir).as_ptr(), 0o755) };
     let mut h = Harness::new();
     t_directory_events(&mut h, &dir);
     t_only_what_was_asked_for(&mut h, &dir);

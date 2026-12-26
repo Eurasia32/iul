@@ -3,7 +3,7 @@
 use super::*;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The page a guest address is in. Blocks are indexed by page so that
 /// invalidating a mapping does not walk every block there is.
@@ -501,10 +501,15 @@ impl Cache {
             }
             for i in 0..2 {
                 let slot = (*from).jump_ip[i];
-                if slot.is_null() || *slot & chain::FAKE_IP_PC_MASK != (*to).addr {
+                if slot.is_null() {
                     continue;
                 }
-                *slot = (*to).code.as_ptr() as usize as u64;
+                let atomic_slot = AtomicU64::from_ptr(slot);
+                let cur = atomic_slot.load(Ordering::Relaxed);
+                if cur != (*from).old_jump_ip[i] || cur & chain::FAKE_IP_PC_MASK != (*to).addr {
+                    continue;
+                }
+                atomic_slot.store((*to).code.as_ptr() as usize as u64, Ordering::Release);
                 self.push_pred(f as usize, i, t as usize);
             }
         }
@@ -537,8 +542,9 @@ impl Cache {
     fn unchain(&mut self, node: usize, exit: usize) {
         let block = self.block(node).as_ptr();
         // SAFETY: `Held`'s invariant; the slot points into the block's own code,
-        // as the compiler made it, and an exit that is chained has one.
-        unsafe { *(*block).jump_ip[exit] = (*block).old_jump_ip[exit] };
+        // as the compiler made it, and an exit that is chained has one. Another thread may be
+        // running through it.
+        unsafe { AtomicU64::from_ptr((*block).jump_ip[exit]).store((*block).old_jump_ip[exit], Ordering::Release) };
         self.unlink_pred(node, exit);
     }
 
