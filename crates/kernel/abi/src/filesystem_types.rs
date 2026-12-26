@@ -165,18 +165,21 @@ pub enum Attr {
 pub struct Owner {
     pub uid: Option<uid_t_>,
     pub gid: Option<uid_t_>,
+    /// Reduced mode when `chown` clears set-id bits, applied atomically with
+    /// the ownership change.
+    pub mode: Option<mode_t_>,
 }
 
 impl Owner {
     /// Of the two numbers `chown` is given.
     pub fn of_call(uid: u32, gid: u32) -> Owner {
         let given = |id: u32| (id != u32::MAX).then_some(id);
-        Owner { uid: given(uid), gid: given(gid) }
+        Owner { uid: given(uid), gid: given(gid), mode: None }
     }
 
     /// `chown(-1, -1)`, which changes when the file changed and may take its set-id bits.
     pub fn is_nobody(self) -> bool {
-        self == Owner::default()
+        self.uid.is_none() && self.gid.is_none()
     }
 }
 

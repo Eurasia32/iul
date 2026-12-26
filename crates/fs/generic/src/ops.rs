@@ -322,11 +322,10 @@ pub fn generic_setattrat(
         notify_touched(&mount, &path, inotify::IN_MODIFY);
         return 0;
     }
-    let reduced = fs_perm::mode_after_chown(&stat).filter(|_| matches!(attr, ffi::Attr::Owner(_)));
-    let err = mount.fs().setattr(
-mount.get(), path.as_cstr(), attr);
+    let err = mount.fs().setattr(mount.get(), path.as_cstr(), attr);
     if err >= 0 && matches!(attr, ffi::Attr::Owner(_)) {
-        // A change of ownership takes the set-id bits with it, and the file's
+        // A change of ownership takes the set-id bits (carried in `Owner::mode`
+        // and applied atomically with ownership above) and the file's
         // capabilities (`ATTR_KILL_PRIV`, measured). Best effort: the
         // ownership change is done, and failing here would report the wrong
         // operation.
@@ -334,19 +333,12 @@ mount.get(), path.as_cstr(), attr);
             let remove = ffi::XattrCall::Remove { name: c"security.capability" };
             mount.fs().xattr(mount.get(), path.as_cstr(), remove, follow_links);
         }
-        if let Some(reduced) = reduced {
-            // A mode, where it was written through the union's `size` arm --
-            // right only because both start at offset 0 on a little-endian
-            // machine. The mode bits fit: `mode_after_chown` only clears.
-            let mode_attr = ffi::Attr::Mode(reduced as ffi::mode_t_);
-            mount.fs().setattr(mount.get(), path.as_cstr(), mode_attr);
-        }
     }
     if err >= 0 {
         if !matches!(attr, ffi::Attr::Size(_)) {
             fs_inode::privs_changed_at(mount.get(), stat.inode);
         }
-        if let Some(what) = event_of(attr, reduced.is_some()) {
+        if let Some(what) = event_of(attr) {
             notify_touched(&mount, &path, what);
         }
     }
@@ -354,12 +346,12 @@ mount.get(), path.as_cstr(), attr);
 }
 
 /// What a watcher hears of a change that was made: Linux's `fsnotify_change`. Of
-/// `chown(-1, -1)` nothing, unless the mode lost its set-id bits (`mode_lost`): only the
-/// change time is another (measured).
-pub fn event_of(attr: ffi::Attr, mode_lost: bool) -> Option<u32> {
+/// `chown(-1, -1)` nothing, unless the mode lost its set-id bits (`to.mode.is_some()`):
+/// only the change time is another (measured).
+pub fn event_of(attr: ffi::Attr) -> Option<u32> {
     match attr {
         ffi::Attr::Size(_) => Some(inotify::IN_MODIFY),
-        ffi::Attr::Owner(to) if to.is_nobody() && !mode_lost => None,
+        ffi::Attr::Owner(to) if to.is_nobody() && to.mode.is_none() => None,
         ffi::Attr::Owner(_) | ffi::Attr::Mode(_) => Some(inotify::IN_ATTRIB),
     }
 }

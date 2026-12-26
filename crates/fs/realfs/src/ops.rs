@@ -468,7 +468,17 @@ pub fn realfs_setattr(mount: &ffi::mount,
     // flag serves both directions.
     const NOFOLLOW: AtFlags = AtFlags::SYMLINK_NOFOLLOW;
     match attr {
-        ffi::Attr::Owner(to) => host_chown(to, |uid, gid| rx(fs::chownat(root, at_path(path), uid, gid, NOFOLLOW))),
+        ffi::Attr::Owner(to) => {
+            if let Some(mode) = to.mode {
+                let err = status(chmod_result(mode.into(), |m| {
+                    rx(fs::chmodat(root, at_path(path), m, AtFlags::empty()))
+                }));
+                if err < 0 {
+                    return err;
+                }
+            }
+            host_chown(to, |uid, gid| rx(fs::chownat(root, at_path(path), uid, gid, NOFOLLOW)))
+        }
         ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| {
             rx(fs::chmodat(root, at_path(path), m, AtFlags::empty()))
         })),
@@ -485,7 +495,15 @@ pub fn realfs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         Err(e) => return e,
     };
     match attr {
-        ffi::Attr::Owner(to) => host_chown(to, |uid, gid| rx(fs::fchown(host, uid, gid))),
+        ffi::Attr::Owner(to) => {
+            if let Some(mode) = to.mode {
+                let err = status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m))));
+                if err < 0 {
+                    return err;
+                }
+            }
+            host_chown(to, |uid, gid| rx(fs::fchown(host, uid, gid)))
+        }
         ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m)))),
         ffi::Attr::Size(size) => status(
             u64::try_from(size)
@@ -600,7 +618,7 @@ mod tests {
             given.borrow_mut().push(gid.map(Gid::as_raw));
             Ok(())
         };
-        let chown = |uid, gid| (host_chown(ffi::Owner { uid, gid }, host), given.take());
+        let chown = |uid, gid| (host_chown(ffi::Owner { uid, gid, mode: None }, host), given.take());
         assert_eq!(chown(Some(0), Some(20)), (0, vec![Some(20)]));
         assert_eq!(chown(Some(0), None), (0, vec![]));
         assert_eq!(chown(None, Some(0)), (0, vec![]));
@@ -611,7 +629,7 @@ mod tests {
             calls.set(calls.get() + 1);
             Err(guest_errno::c_int_::ENOENT)
         };
-        assert_eq!(host_chown(ffi::Owner { uid: Some(0), gid: Some(20) }, gone), guest_errno::c_int_::ENOENT);
+        assert_eq!(host_chown(ffi::Owner { uid: Some(0), gid: Some(20), mode: None }, gone), guest_errno::c_int_::ENOENT);
         assert_eq!(calls.get(), 1);
     }
 

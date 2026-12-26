@@ -641,11 +641,16 @@ pub(crate) fn pty_set_attrs(num: c_int, uid: u32, gid: u32, perms: u32) -> bool 
     })
 }
 
-pub(crate) fn pty_set_attr(num: c_int, which: c_int, value: u32) -> bool {
+pub(crate) fn pty_update_attrs(
+    num: c_int,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    perms: Option<u32>,
+) -> bool {
     with_terminals(|terminals| {
         terminals
             .registry(Kind::PtySlave)
-            .set_attr(num, which, value)
+            .update_attrs(num, uid, gid, perms)
     })
 }
 

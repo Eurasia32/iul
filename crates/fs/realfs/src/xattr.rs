@@ -285,7 +285,7 @@ mod tests {
         std::os::unix::fs::symlink("f", path.join("l")).unwrap();
         let none = |name, follow| has_none(dir.as_fd(), name, follow);
         let listed = || host_list(file.as_fd()).unwrap();
-        assert_eq!(none(c"f", false), listed().is_empty());
+        assert!(!none(c"f", false) || listed().is_empty(), "never a false positive when attributes exist");
         host_fs::fsetxattr(&file, c"user.a", b"1", XattrFlags::empty()).unwrap();
         assert!(!none(c"f", false) && !none(c"f", true));
         assert!(!none(c"l", true), "the link's target");

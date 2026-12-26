@@ -158,14 +158,13 @@ fn apply_attr(node: Node, attr: ffi::Attr) -> c_int {
         // Nothing about the mount point is settable.
         return EROFS;
     };
-    let changes = match attr {
-        ffi::Attr::Owner(to) => [to.uid.map(|uid| (ffi::PTY_ATTR_UID, uid)), to.gid.map(|gid| (ffi::PTY_ATTR_GID, gid))],
-        ffi::Attr::Mode(mode) => [Some((ffi::PTY_ATTR_MODE, u32::from(mode) & 0o7777)), None],
+    let (uid, gid, mode) = match attr {
+        ffi::Attr::Owner(to) => (to.uid, to.gid, to.mode.map(|m| u32::from(m) & 0o7777)),
+        ffi::Attr::Mode(mode) => (None, None, Some(u32::from(mode) & 0o7777)),
         // A character device has no size to set.
         ffi::Attr::Size(_) => return EINVAL,
     };
-    let set = |(which, value)| fs_tty::abi::pty_slave_set(num, which as c_int, value);
-    if changes.into_iter().flatten().all(set) { 0 } else { ENOENT }
+    if fs_tty::abi::pty_slave_update_attrs(num, uid, gid, mode) { 0 } else { ENOENT }
 }
 
 // ============================================================

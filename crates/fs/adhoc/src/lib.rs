@@ -312,6 +312,10 @@ fn adhoc_fstat(fd: &ffi::fd) -> Result<ffi::statbuf, c_int> {
 fn adhoc_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
     match attr {
         ffi::Attr::Owner(to) => {
+            if let Some(mode) = to.mode {
+                let old = fd.attr_mode();
+                fd.set_attr_mode((old & ffi::S_IFMT) | (u32::from(mode) & !ffi::S_IFMT));
+            }
             to.uid.into_iter().for_each(|uid| fd.set_attr_uid(uid));
             to.gid.into_iter().for_each(|gid| fd.set_attr_gid(gid));
         }

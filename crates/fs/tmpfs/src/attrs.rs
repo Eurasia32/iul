@@ -32,6 +32,9 @@ fn apply_attr(dirent: &Dirent, attr: ffi::Attr) -> Result<()> {
         ffi::Attr::Owner(to) => {
             body.uid = to.uid.unwrap_or(body.uid);
             body.gid = to.gid.unwrap_or(body.gid);
+            if let Some(mode) = to.mode {
+                body.mode = (body.mode & S_IFMT) | (u32::from(mode) & 0o7777);
+            }
         }
         ffi::Attr::Mode(mode) => {
             // Only the permission bits are settable; the file type is not.

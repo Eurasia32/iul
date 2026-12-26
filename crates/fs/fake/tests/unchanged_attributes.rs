@@ -43,7 +43,7 @@ fn an_attribute_a_file_has_is_not_written_again() {
         assert_eq!(fakefs.0.fsetattr(&fd, attr), 0);
         (by_path != before, log() != by_path)
     };
-    let owner = |uid, gid| ffi::Attr::Owner(ffi::Owner { uid, gid });
+    let owner = |uid, gid| ffi::Attr::Owner(ffi::Owner { uid, gid, mode: None });
     for same in [owner(Some(0), None), owner(None, Some(0)), owner(Some(0), Some(0)), owner(None, None), ffi::Attr::Mode(0o640)] {
         assert_eq!(writes(same), (false, false));
         assert_eq!(is(), made);

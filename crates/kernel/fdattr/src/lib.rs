@@ -118,29 +118,24 @@ fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
         // `crates/fs/generic`'s `killpriv`.
         done(fs_generic::remove_privs(fd))?;
     }
-    let reduced = stat.filter(|_| matches!(a, ffi::Attr::Owner(_))).and_then(|st| fs_perm::mode_after_chown(&st));
     done(fs.fsetattr(fd, a))?;
-    if let Some(what) = fs_generic::event_of(a, reduced.is_some()) {
-        fs_fdobj::watch::fd_touched(fd, what);
-    }
-    if !matches!(a, ffi::Attr::Size(_)) {
-        fs_generic::privs_changed(fd);
-    }
     if let Some(st) = stat
         && matches!(a, ffi::Attr::Owner(_))
     {
-        // A change of ownership takes the set-id bits with it -- see
-        // `kernel_creds::mode_after_chown` for which ones -- and the file's
+        // A change of ownership takes the set-id bits (carried in `Owner::mode`
+        // and applied atomically with ownership above) and the file's
         // capabilities, `ATTR_KILL_PRIV`.
         // Best effort: the ownership change has already happened and
         // reporting a failure here would be reporting the wrong thing.
         if st.mode & 0o170000 != 0o040000 {
             fs.fxattr(fd, ffi::XattrCall::Remove { name: c"security.capability" });
         }
-        if let Some(reduced) = reduced {
-            // The mode bits fit: `mode_after_chown` only clears.
-            fs.fsetattr(fd, ffi::Attr::Mode(reduced as ffi::mode_t_));
-        }
+    }
+    if !matches!(a, ffi::Attr::Size(_)) {
+        fs_generic::privs_changed(fd);
+    }
+    if let Some(what) = fs_generic::event_of(a) {
+        fs_fdobj::watch::fd_touched(fd, what);
     }
     Ok(())
 }

@@ -22,6 +22,10 @@ fn apply(iul: &mut fakedb::IulStat, attr: ffi::Attr) -> bool {
         ffi::Attr::Owner(to) => {
             iul.uid = to.uid.unwrap_or(iul.uid);
             iul.gid = to.gid.unwrap_or(iul.gid);
+            if let Some(mode) = to.mode {
+                let fmt = libc::S_IFMT as u32;
+                iul.mode = (iul.mode & fmt) | (u32::from(mode) & !fmt);
+            }
         }
         ffi::Attr::Mode(mode) => {
             let fmt = libc::S_IFMT as u32;
@@ -51,6 +55,7 @@ fn says_so_already(iul: fakedb::IulStat, attr: ffi::Attr) -> bool {
 fn host_setattr(attr: ffi::Attr, apply_mode: impl FnOnce(u32) -> c_int) -> c_int {
     match attr {
         ffi::Attr::Mode(mode) => apply_mode(mode.into()),
+        ffi::Attr::Owner(ffi::Owner { mode: Some(mode), .. }) => apply_mode(mode.into()),
         _ => 0,
     }
 }

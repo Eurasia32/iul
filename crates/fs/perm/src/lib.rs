@@ -92,9 +92,11 @@ pub fn mode_after_write(stat: &ffi::statbuf) -> Option<u32> {
 }
 
 /// The mode a change of owner by this caller leaves `stat` with, or `None` if it has no
-/// set-id bit to lose: `kernel_creds::mode_after_chown`.
-pub fn mode_after_chown(stat: &ffi::statbuf) -> Option<u32> {
-    with_current_creds(|c| c.mode_after_chown(stat.gid, stat.mode))
+/// set-id bit to lose: `kernel_creds::mode_after_chown`, evaluated against the resulting
+/// group (`to.gid.unwrap_or(stat.gid)`).
+pub fn mode_after_chown(stat: &ffi::statbuf, to: ffi::Owner) -> Option<u32> {
+    let gid = to.gid.unwrap_or(stat.gid);
+    with_current_creds(|c| c.mode_after_chown(gid, stat.mode))
         .unwrap_or_else(|| kernel_creds::mode_after_chown(stat.mode, true, true))
 }
 
@@ -109,17 +111,24 @@ pub fn mode_after_chown(stat: &ffi::statbuf) -> Option<u32> {
 ///
 /// As [`access_check`], answering the change to make: a mode loses
 /// `S_ISGID` when the caller is neither in the file's group nor holds
-/// `CAP_FSETID`, which `setattr_prepare` does silently.
+/// `CAP_FSETID`, which `setattr_prepare` does silently, and an ownership
+/// change carries any set-id strip in `Owner::mode` so filesystems apply both
+/// together.
 pub fn setattr_check(stat: &ffi::statbuf, attr: ffi::Attr) -> Result<ffi::Attr, c_int> {
     use kernel_creds::Change;
+    let reduced = match attr {
+        ffi::Attr::Owner(to) => mode_after_chown(stat, to),
+        _ => None,
+    };
     let changes = match attr {
         // Both, before either is changed. And the mode, if set-id bits go with it: Linux
         // makes one change of it all, so `chown(-1, -1)` of somebody else's set-user-ID
         // program is EPERM, where of any other file it is allowed.
-        ffi::Attr::Owner(to) => {
-            let kills = mode_after_chown(stat).is_some();
-            [to.uid.map(Change::Uid), to.gid.map(Change::Gid), kills.then_some(Change::Mode)]
-        }
+        ffi::Attr::Owner(to) => [
+            to.uid.map(Change::Uid),
+            to.gid.map(Change::Gid),
+            reduced.is_some().then_some(Change::Mode),
+        ],
         ffi::Attr::Mode(_) => [Some(Change::Mode), None, None],
         ffi::Attr::Size(_) => [Some(Change::Size), None, None],
     };
@@ -129,6 +138,11 @@ pub fn setattr_check(stat: &ffi::statbuf, attr: ffi::Attr) -> Result<ffi::Attr, 
             c.setattr(stat.uid, stat.gid, stat.mode, change)?;
         }
         Ok(match attr {
+            ffi::Attr::Owner(to) => ffi::Attr::Owner(ffi::Owner {
+                uid: to.uid,
+                gid: to.gid,
+                mode: reduced.map(|m| m as ffi::mode_t_),
+            }),
             ffi::Attr::Mode(m) => ffi::Attr::Mode(c.chmod_mode(stat.gid, m as u32) as ffi::mode_t_),
             other => other,
         })

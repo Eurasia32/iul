@@ -219,6 +219,9 @@ impl ffi::FsOps for MqueueFs {
             ffi::Attr::Owner(to) => {
                 s.inode.uid = to.uid.unwrap_or(s.inode.uid);
                 s.inode.gid = to.gid.unwrap_or(s.inode.gid);
+                if let Some(mode) = to.mode {
+                    s.inode.mode = S_IFREG | (u32::from(mode) & 0o7777);
+                }
             }
             // `do_sys_ftruncate` wants the description open for writing, and
             // answers `EINVAL` rather than `EBADF` without it.
