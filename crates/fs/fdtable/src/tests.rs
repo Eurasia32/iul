@@ -257,6 +257,8 @@ fn numbers_lists_the_open_descriptors_in_order() {
     assert!(matches!(table.install_lowest(owned(1, release), 9, false, 32), Ok(9)));
     assert!(matches!(table.install_lowest(owned(2, release), 4, false, 32), Ok(4)));
     assert_eq!(table.numbers().expect("two numbers fit"), vec![4, 9]);
+    // One at a time, which is how a directory is listed.
+    assert_eq!([0, 4, 5, 9, 10, 4000].map(|from| table.next_open(from)), [Some(4), Some(4), Some(9), Some(9), None, None]);
     drop(table);
 }
 

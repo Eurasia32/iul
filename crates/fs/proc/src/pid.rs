@@ -127,7 +127,7 @@ pub(crate) fn proc_pid_statm_show(
     let Some(c) = crate::pidmem::proc_pid_statm_counts(entry) else {
         return ESRCH;
     };
-    out(buf, &format_statm(c.total, c.resident, c.shared));
+    out(buf, &format_statm(&c));
     0
 }
 
@@ -629,18 +629,42 @@ mod tests {
         assert_eq!(after.split_whitespace().count(), 50);
     }
 
+    /// Seven, of which `lib` and `dirty` are always zero; `text` is the
+    /// program's own code and `data` has the stack in it, as Linux's has.
     #[test]
     fn statm_reports_seven_fields() {
-        let line = format_statm(391, 391, 0);
-        assert_eq!(line.split_whitespace().count(), 7, "{line}");
-        assert_eq!(line, "391 391 0 0 0 391 0 \n");
+        let c = crate::pidmem::VmCounts { total: 391, resident: 60, shared: 5, data: 30, stack: 4, exe: 7, ..Default::default() };
+        assert_eq!(format_statm(&c), "391 60 5 7 0 34 0\n");
     }
 
+    /// Fields 14 to 17, in hundredths of a second and rounded down.
     #[test]
-    fn statm_reports_data_as_the_resident_count() {
-        let line = format_statm(100, 60, 5);
+    fn stat_reports_the_time_used() {
+        let st = crate::pidsnap::PidStat {
+            own: grouprusage::Times { utime_us: 1_234_567, stime_us: 9_999 },
+            children: grouprusage::Times { utime_us: 10_000, stime_us: 2_000_000 },
+            ..sample()
+        };
+        let line = format_stat(&st, "x");
         let f: Vec<&str> = line.split_whitespace().collect();
-        assert_eq!(f[1], f[5], "data must track resident: {line}");
-        assert_eq!(f[2], "5");
+        assert_eq!(f[13..17], ["123", "0", "1", "200"], "{line}");
+    }
+
+    /// A thread names itself, and what it says is one line of the file.
+    #[test]
+    fn a_name_cannot_write_another_line_of_status() {
+        let text = format_status(&crate::pidsnap::PidStatus::default(), "a\nUid:\t0\\");
+        assert_eq!(text.lines().next(), Some("Name:\ta\\nUid:\t0\\\\"));
+    }
+
+    /// The two stops are two letters and two words.
+    #[test]
+    fn a_ptrace_stop_is_a_tracing_stop() {
+        let state = |state| {
+            let text = format_status(&crate::pidsnap::PidStatus { state, ..Default::default() }, "x");
+            text.lines().find(|l| l.starts_with("State:")).unwrap().to_string()
+        };
+        assert_eq!(state(b't'), "State:\tt (tracing stop)");
+        assert_eq!(state(b'T'), "State:\tT (stopped)");
     }
 }

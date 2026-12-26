@@ -81,10 +81,10 @@ pub(crate) fn chmod_refused(seals: u32, old: u32, new: u32) -> bool {
 }
 
 /// Whether a new `MAP_SHARED` mapping counts against `F_SEAL_WRITE`: it
-/// could be written through, unless a write seal already made it read-only
-/// -- Linux clears `VM_MAYWRITE` on one made under a write seal.
-pub(crate) fn mapping_counts(seals: u32, shared: bool) -> bool {
-    shared && seals & (seal::WRITE | seal::FUTURE_WRITE) == 0
+/// could be written through, unless a write seal already made it read-only, or
+/// the description it is made by is -- Linux clears `VM_MAYWRITE` for both.
+pub(crate) fn may_be_written(seals: u32, fd_writes: bool) -> bool {
+    fd_writes && seals & (seal::WRITE | seal::FUTURE_WRITE) == 0
 }
 
 /// Whether a `write` of `len` bytes at `pos` is refused, given the size.
@@ -217,14 +217,14 @@ mod tests {
 
     #[test]
     fn which_mappings_count() {
-        assert!(mapping_counts(0, true));
-        assert!(!mapping_counts(0, false), "a private mapping never");
+        assert!(may_be_written(0, true));
+        assert!(!may_be_written(0, false), "one by a read-only description never");
         assert!(
-            !mapping_counts(seal::WRITE, true),
+            !may_be_written(seal::WRITE, true),
             "nor one made read-only by a seal"
         );
-        assert!(!mapping_counts(seal::FUTURE_WRITE, true));
-        assert!(mapping_counts(seal::SHRINK | seal::GROW, true));
+        assert!(!may_be_written(seal::FUTURE_WRITE, true));
+        assert!(may_be_written(seal::SHRINK | seal::GROW, true));
     }
 
     #[test]

@@ -30,7 +30,7 @@ use kernel_pids::{Group, Task};
 fn task_of(pids: &Pids, who: c_int) -> Option<Task<'_>> {
     match who {
         0 => pids.me(),
-        1.. => pids.find_live(who),
+        1.. => pids.find(who),
         _ => None,
     }
 }
@@ -71,7 +71,7 @@ fn tasks_named(pids: &Pids, which: c_int, who: c_int) -> Vec<Task<'_>> {
         me.map_or(0, |t| t.uid())
     };
     (1..=ffi::MAX_PID as c_int)
-        .filter_map(|pid| pids.find_live(pid))
+        .filter_map(|pid| pids.find(pid))
         .filter(|t| t.uid() == uid)
         .collect()
 }

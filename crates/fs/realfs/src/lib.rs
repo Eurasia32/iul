@@ -52,7 +52,7 @@ pub mod xattr;
 use errno::{Result, ck};
 pub use io::{
     realfs_interrupted_before_blocking, realfs_pread, realfs_pwrite, realfs_read,
-    realfs_write_bytes,
+    realfs_write_bytes, retrying,
 };
 pub use metadata::{realfs_fstat, realfs_getpath, realfs_readlink, realfs_stat, realfs_statfs};
 
@@ -198,12 +198,16 @@ pub fn realfs_open_at(mount: &ffi::mount,
         host_flags = (host_flags & !libc::O_NOFOLLOW) | libc::O_SYMLINK;
     }
 
-    let host_fd = errno::rx(rustix::fs::openat(
-        root(mount).map_err(guest_errno::Errno::from_negative_or_eio)?,
-        at_path(path),
-        rustix::fs::OFlags::from_bits_retain(host_flags as _),
-        rustix::fs::Mode::from_raw_mode(mode as libc::mode_t),
-    ))
+    let root = root(mount).map_err(guest_errno::Errno::from_negative_or_eio)?;
+    // A FIFO waits here for its other end.
+    let host_fd = retrying(|| {
+        rustix::fs::openat(
+            root,
+            at_path(path),
+            rustix::fs::OFlags::from_bits_retain(host_flags as _),
+            rustix::fs::Mode::from_raw_mode(mode as libc::mode_t),
+        )
+    })
     .map_err(guest_errno::Errno::from_negative_or_eio)?;
 
     let mut fd = Box::new({

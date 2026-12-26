@@ -11,6 +11,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 util-errno = { path = "../../util/errno" }
+# The wait a guest signal cannot slip past.
+util-hostsig = { path = "../../util/hostsig" }
 kernel-hoststats = { path = "../hoststats" }
 kernel-errno = { path = "../errno" }
 kernel-hostrusage = { path = "../hostrusage" }
@@ -27,7 +29,6 @@ kernel-taskview = { path = "../../kernel/taskview" }
 # The restart block an interrupted relative sleep leaves.
 kernel-syscallrestart = { path = "../../kernel/syscallrestart" }
 libc.workspace = true
-rustix.workspace = true
 util-timeabi = { path = "../../util/timeabi" }
 kernel-usercopy = { path = "../usercopy" }
 util-strace = { path = "../../util/strace" }

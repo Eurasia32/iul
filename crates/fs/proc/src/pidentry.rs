@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use crate::ffi;
 use crate::pidsnap::{Found, general_of};
-use crate::root::{Children, Entry, blank};
+use crate::root::{Children, Entry, blank, number_from_name, pid_from_name};
 
 use guest_errno::c_int_::{EACCES, ENOENT, ESRCH};
 
@@ -66,29 +66,33 @@ fn task_getname(entry: &mut ffi::proc_entry, buf: &mut [u8]) {
 /// descriptors away under `pids_lock`, and the group-exit valve can take them
 /// from a thread stuck in a host call. Dereferencing it anyway was half of the
 /// crash the module comment records.
-fn take_files(entry: &mut ffi::proc_entry) -> Option<Arc<ffi::fdtable>> {
+fn take_files(entry: &ffi::proc_entry) -> Option<Arc<ffi::fdtable>> {
     // Cloned under pids_lock, which `found` holds until the end of this
     // statement -- after the clone, which is the order that matters.
     Found::get(entry)?.task().files()
 }
 
 fn fd_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ffi::proc_entry> {
-    let files = take_files(entry)?;
-    // One complete snapshot, taken under the table's mutex. It was a sizing
-    // call and a filling one, with a retry loop for the table changing
-    // between the two.
-    let numbers = files.numbers().ok()?;
-    drop(files);
-
-    let at = numbers.iter().position(|&f| (f as c_ulong) >= *index)?;
-    let f = numbers[at];
+    let f = take_files(entry)?.next_open(usize::try_from(*index).ok()?)?;
     *index = f as c_ulong + 1;
-    Some(ffi::proc_entry {
-        meta: Some(&PROC_PID_FD.0),
+    Some(numbered(entry, &PROC_PID_FD, f))
+}
+
+/// The descriptor called `name`, if it is a number and that one is open.
+fn fd_lookup(entry: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    let f = number_from_name(name)?;
+    take_files(entry)?.cloexec(f)?;
+    Some(numbered(entry, &PROC_PID_FD, f))
+}
+
+/// An entry about descriptor `f` of the task `entry` is about.
+fn numbered(entry: &ffi::proc_entry, meta: &'static Entry, f: c_int) -> ffi::proc_entry {
+    ffi::proc_entry {
+        meta: Some(&meta.0),
         pid: entry.pid,
         fd: f,
         ..ffi::proc_entry::default()
-    })
+    }
 }
 
 /// `generic_getpath` on a descriptor, as the **reader** names it: relative
@@ -147,13 +151,20 @@ fn fdinfo_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ff
     Some(next)
 }
 
+fn fdinfo_lookup(entry: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    let mut next = fd_lookup(entry, name)?;
+    next.meta = Some(&PROC_PID_FDINFO.0);
+    Some(next)
+}
+
 /// Linux's `ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS)`, `EACCES`
 /// otherwise: the one check behind every entry that hands out what a
 /// debugger could read -- the address space (`maps`, `smaps`,
 /// `smaps_rollup`, `mem`, `auxv`, `environ`), where the process runs from
 /// (`exe`, `cwd`, `root`, `map_files`), its descriptors (`fdinfo`) and its
-/// namespaces (`ns/*`). Asked where Linux asks it: at `open` for a file, at
-/// `readlink` and when a link is followed, and on every lookup in a
+/// namespaces (`ns/*`). The memory files ask it through
+/// [`crate::pidmem::open_space`], which goes on to hold what was granted. Asked
+/// where Linux asks it: at `open` for a file, at `readlink` and when a link is followed, and on every lookup in a
 /// directory. `stat` blanks its own fields with [`may_read`] instead, and
 /// the entries that ask when they are read (`io`, `syscall`, `personality`)
 /// ask `kernel_pids::Task::may_ptrace` themselves. `mem` is
@@ -162,7 +173,7 @@ fn fdinfo_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ff
 /// Until 2026-11-12 only `fdinfo` asked, so any user could read another's
 /// memory map and follow its `cwd` (`procaccess_probe`).
 pub(crate) fn ptrace_guard(entry: &ffi::proc_entry) -> c_int {
-    match Found::for_pid(entry.pid) {
+    match Found::get(entry) {
         None => ESRCH,
         Some(found) if may_read(&found) => 0,
         Some(_) => EACCES,
@@ -185,7 +196,7 @@ pub(crate) fn is_callers_group(found: &Found) -> bool {
 /// [`ffi::proc_dir_entry::own_group_passes`]: the entry lets its own thread
 /// group in, and the caller is in it.
 pub(crate) fn own_group_passes(entry: &ffi::proc_entry) -> bool {
-    entry.meta.is_some_and(|m| m.own_group_passes) && Found::for_pid(entry.pid).is_some_and(|f| is_callers_group(&f))
+    entry.meta.is_some_and(|m| m.own_group_passes) && Found::get(entry).is_some_and(|f| is_callers_group(&f))
 }
 
 /// `/proc/<pid>/fdinfo/<n>`: `seq_show` in Linux's `fs/proc/fd.c`.
@@ -250,10 +261,14 @@ fn lock_lines(locks: &[fs_fdobj::HeldLock], st: &ffi::statbuf, out: &mut String)
     }
 }
 
-/// The descriptor itself, when its link is not a path -- `pipe:[123]`,
-/// `socket:[45]`, `anon_inode:[eventfd]` -- so that opening or stat-ing the
-/// link reaches it, as Linux's `proc_fd_link` does. A descriptor with a path
-/// is followed by that path instead.
+/// The descriptor itself, when its link is not a name for it -- `pipe:[123]`,
+/// `socket:[45]`, `anon_inode:[eventfd]`, `/memfd:x (deleted)`, the path of a
+/// file that has been unlinked -- so that opening or stat-ing the link reaches
+/// it, as Linux's `proc_fd_link` does. A descriptor whose path does lead to its
+/// file is followed by that path instead, which is how each filesystem opens.
+///
+/// Only a file its driver can open again: the host's cannot be, once it is
+/// unlinked, and is still looked for by the name it had.
 fn fd_magic(entry: &mut ffi::proc_entry) -> Result<Option<fs_fdobj::Owned>, c_int> {
     let Some(fd) = take_files(entry).and_then(|files| files.lookup_retain(entry.fd)) else {
         return Ok(None);
@@ -264,8 +279,27 @@ fn fd_magic(entry: &mut ffi::proc_entry) -> Result<Option<fs_fdobj::Owned>, c_in
     if fd.unnamed.is_some() {
         return Ok(Some(fd));
     }
-    let mut buf = vec![0u8; ffi::MAX_PATH as usize];
-    Ok((fs_generic::generic_getpath(&fd, &mut buf) >= 0 && buf[0] != b'/').then_some(fd))
+    let mut buf = vec![0u8; ffi::MAX_PATH as usize + 1];
+    if fs_generic::generic_getpath(&fd, &mut buf) < 0 {
+        return Ok(None);
+    }
+    let itself = buf[0] != b'/' || (fd.ops.is_some_and(|ops| ops.reopens_nameless()) && !leads_to(&fd));
+    Ok(itself.then_some(fd))
+}
+
+/// Whether the name a descriptor's link has, for this reader, is a name of the
+/// file it is open on.
+fn leads_to(fd: &fs_fdobj::Owned) -> bool {
+    let mut buf = vec![0u8; ffi::MAX_PATH as usize + 1];
+    if path_of(Some(fd.clone()), &mut buf) < 0 {
+        return false;
+    }
+    let Ok(path) = std::ffi::CStr::from_bytes_until_nul(&buf) else {
+        return false;
+    };
+    let mut there = ffi::statbuf::default();
+    fs_generic::generic_statat(ffi::At::Pwd, path, &mut there, false) == 0
+        && fs_fdobj::fd_fstat(fd).is_ok_and(|own| (own.dev, own.inode) == (there.dev, there.inode))
 }
 
 fn exe_readlink(entry: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
@@ -327,16 +361,15 @@ fn root_readlink(entry: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
 /// listed the leader alone, as a symlink to `/proc/<pid>`, so `top -H`,
 /// `ps -T` and anything else that enumerates a process's threads saw one.
 ///
-/// A zombie has left its group's list and is listed on its own, which is the
-/// one thread Linux still counts for it.
+/// A leader that has left its group's list is listed all the same, before the
+/// others if there are any: Linux counts it until it is reaped.
 fn task_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ffi::proc_entry> {
     let found = Found::get(entry)?;
     let i = *index;
-    let task = found.task();
-    let thread = if task.is_zombie() {
-        (i == 0).then_some(task)
-    } else {
-        u32::try_from(i).ok().and_then(|i| found.group().thread(i))
+    let group = found.group();
+    let thread = match (crate::pidsnap::leader_left(group), i) {
+        (Some(leader), 0) => Some(leader),
+        (left, i) => u32::try_from(i - c_ulong::from(left.is_some())).ok().and_then(|i| group.thread(i)),
     };
     let tid = thread.map_or(0, |t| t.pid());
     drop(found);
@@ -344,11 +377,24 @@ fn task_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ffi:
         return None;
     }
     *index = i + 1;
-    Some(ffi::proc_entry {
+    Some(thread_entry(tid))
+}
+
+fn thread_entry(tid: c_int) -> ffi::proc_entry {
+    ffi::proc_entry {
         meta: Some(&PROC_PID_TASK.0),
         pid: tid,
         ..ffi::proc_entry::default()
-    })
+    }
+}
+
+/// The thread called `name`, if the process has it: what the listing shows.
+fn task_lookup(entry: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    let tid = pid_from_name(name)?;
+    let found = Found::get(entry)?;
+    let group = found.group();
+    let there = group.leader_pid() == tid || group.threads().any(|t| t.pid() == tid);
+    there.then(|| thread_entry(tid))
 }
 
 // ---------------------------------------------------------------------------
@@ -379,7 +425,7 @@ static PROC_PID_TASK: Entry = Entry(ffi::proc_dir_entry {
     ..blank()
 });
 
-const PID_LEN: usize = 28;
+const PID_LEN: usize = 29;
 /// The thread directory has every entry but the `process_only` ones.
 const TID_LEN: usize = thread_len(&PID_ENTRIES);
 
@@ -429,7 +475,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"auxv"),
         mode: libc::S_IFREG | 0o400,
         show: Some(crate::pidmem::proc_pid_auxv_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     ffi::proc_dir_entry {
@@ -459,7 +505,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"environ"),
         mode: libc::S_IFREG | 0o400,
         show: Some(crate::pidmem::proc_pid_environ_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     ffi::proc_dir_entry {
@@ -477,6 +523,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"fd"),
         mode: libc::S_IFDIR | 0o500,
         readdir: Some(fd_readdir),
+        lookup: Some(fd_lookup),
         own_group_passes: true,
         ..blank()
     },
@@ -487,6 +534,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"fdinfo"),
         mode: libc::S_IFDIR | 0o555,
         readdir: Some(fdinfo_readdir),
+        lookup: Some(fdinfo_lookup),
         guard: Some(ptrace_guard),
         ..blank()
     },
@@ -506,6 +554,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"map_files"),
         mode: libc::S_IFDIR | 0o500,
         readdir: Some(crate::mapfiles::map_files_readdir),
+        lookup: Some(crate::mapfiles::map_files_lookup),
         guard: Some(ptrace_guard),
         own_group_passes: true,
         process_only: true,
@@ -514,7 +563,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
     ffi::proc_dir_entry {
         name: Some(c"maps"),
         show: Some(crate::maps::proc_pid_maps_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     // 0600, not the 0444 a regular file defaults to. World-readable, this
@@ -524,7 +573,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
     ffi::proc_dir_entry {
         name: Some(c"mem"),
         mode: libc::S_IFREG | 0o600,
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         show: Some(crate::pidmem::proc_pid_mem_show),
         pread: Some(crate::pidmem::proc_pid_mem_pread),
         pwrite: Some(crate::pidmem::proc_pid_mem_pwrite),
@@ -543,6 +592,14 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
     ffi::proc_dir_entry {
         name: Some(c"mounts"),
         show: Some(crate::root::proc_mounts_show),
+        ..blank()
+    },
+    // The network of the task's namespace, and there is one: `/proc/net` is a
+    // link to `self/net` on Linux, and programs name either.
+    ffi::proc_dir_entry {
+        name: Some(c"net"),
+        mode: libc::S_IFDIR,
+        children: Some(crate::root::proc_net_children.as_slice()),
         ..blank()
     },
     // dr-x--x--x: anyone may look a name up, the links ask the rest.
@@ -587,13 +644,13 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
     ffi::proc_dir_entry {
         name: Some(c"smaps"),
         show: Some(crate::smaps::proc_pid_smaps_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     ffi::proc_dir_entry {
         name: Some(c"smaps_rollup"),
         show: Some(crate::smaps::proc_pid_smaps_rollup_show),
-        guard: Some(ptrace_guard),
+        open: Some(crate::pidmem::open_space),
         ..blank()
     },
     ffi::proc_dir_entry {
@@ -621,6 +678,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
         name: Some(c"task"),
         mode: libc::S_IFDIR,
         readdir: Some(task_readdir),
+        lookup: Some(task_lookup),
         links: ffi::Links::Threads,
         process_only: true,
         ..blank()

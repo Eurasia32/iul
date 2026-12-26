@@ -24,6 +24,14 @@ impl Args {
         &self.buf
     }
 
+    /// The strings alone, each with its NUL: what goes on the stack, and so
+    /// what `/proc/<pid>/cmdline` and `environ` read back. The list's own
+    /// terminator went with them until 2026-12-26, and both files ended in an
+    /// empty string no caller had passed.
+    pub(super) fn strings(&self) -> &[u8] {
+        self.buf.strip_suffix(b"\0").unwrap_or(&self.buf)
+    }
+
     /// An empty list: no strings, and the terminator that ends one.
     pub(super) fn empty() -> Args {
         Args {

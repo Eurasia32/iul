@@ -1,15 +1,16 @@
 //! File-operation callbacks for memfd descriptors.
 
 use std::ffi::c_int;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use taskview::ffi;
+use taskview::ffi::{self, FdOps as _};
 
-use super::rules::{chmod_refused, mapping_counts, mmap_refused, truncate_refused, write_refused};
-use guest_errno::c_int_::{EIO, ENOENT, EPERM};
+use super::rules::{chmod_refused, may_be_written, mmap_refused, truncate_refused, write_refused};
+use guest_errno::c_int_::{EBADF, EINVAL, EIO, ENFILE, ENOENT, EPERM};
 use guest_errno::{Errno, isize_};
 
-use super::{seal, size_of, state};
+use super::{Open, seal, size_of, state};
 
 /// `fstat`: the host file's, with the owner this memfd records.
 pub(super) fn memfd_fstat(fd: &ffi::fd) -> Result<ffi::statbuf, c_int> {
@@ -25,39 +26,81 @@ pub(super) fn mode_of(fd: &ffi::fd) -> Result<u32, Errno> {
     Ok((super::host_stat(fd)?.st_mode & 0o7777) as u32)
 }
 
-pub(super) fn memfd_write(fd: &ffi::fd, buf: &[u8]) -> isize {
-    let len = buf.len();
-    if let Some(m) = state(fd) {
-        let seals = m.seals.load(Ordering::Acquire);
-        if seals & (seal::WRITE | seal::FUTURE_WRITE | seal::GROW) != 0 {
-            // The position a plain write lands at: the descriptor's, or the
-            // end under O_APPEND.
-            let (pos, size) = match (position_of(fd), size_of(fd)) {
-                (Ok(p), Ok(s)) => (p, s),
-                _ => return isize_::EIO,
-            };
-            let pos = if fd.flags() & ffi::O_APPEND_ != 0 {
-                size
-            } else {
-                pos
-            };
-            if write_refused(seals, pos, len, size) {
-                return isize_::EPERM;
-            }
-        }
+/// Whether the description was opened for this: the host's descriptor is open
+/// for both whatever its own flags say, so it does not refuse for it.
+fn allows(fd: &ffi::fd, writing: bool) -> bool {
+    match fd.flags() & ffi::O_ACCMODE_ {
+        ffi::O_RDONLY_ => !writing,
+        ffi::O_WRONLY_ => writing,
+        _ => true,
     }
-    realfs::realfs_write_bytes(fd, buf)
+}
+
+pub(super) fn memfd_read(fd: &ffi::fd, buf: &mut [u8]) -> isize {
+    let Some(open) = fd.fs_data::<Open>() else {
+        return isize_::EBADF;
+    };
+    let _turn = open.turn();
+    let at = fd.offset();
+    let n = memfd_pread(fd, buf, at);
+    fd.set_offset(at + n.max(0) as i64);
+    n
+}
+
+pub(super) fn memfd_pread(fd: &ffi::fd, buf: &mut [u8], off: i64) -> isize {
+    if !allows(fd, false) {
+        return isize_::EBADF;
+    }
+    realfs::realfs_pread(fd, buf, off)
+}
+
+pub(super) fn memfd_write(fd: &ffi::fd, buf: &[u8]) -> isize {
+    let Some(open) = fd.fs_data::<Open>() else {
+        return isize_::EBADF;
+    };
+    let _turn = open.turn();
+    // Serialize writes against O_APPEND so EOF lookup and write are atomic
+    // across all descriptions of this memfd.
+    let _append = open.file.append_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let at = if fd.flags() & ffi::O_APPEND_ != 0 {
+        match size_of(fd) {
+            Ok(size) => size,
+            Err(_) => return isize_::EIO,
+        }
+    } else {
+        fd.offset()
+    };
+    let n = pwrite_locked(fd, buf, at);
+    if n > 0 {
+        fd.set_offset(at + n as i64);
+    }
+    n
 }
 
 pub(super) fn memfd_pwrite(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
-    let len = buf.len();
+    let _append = state(fd).map(|m| m.append_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let at = if fd.flags() & ffi::O_APPEND_ != 0 {
+        match size_of(fd) {
+            Ok(size) => size,
+            Err(_) => return isize_::EIO,
+        }
+    } else {
+        off
+    };
+    pwrite_locked(fd, buf, at)
+}
+
+fn pwrite_locked(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
+    if !allows(fd, true) {
+        return isize_::EBADF;
+    }
     if let Some(m) = state(fd) {
         let seals = m.seals.load(Ordering::Acquire);
         if seals & (seal::WRITE | seal::FUTURE_WRITE | seal::GROW) != 0 {
             let Ok(size) = size_of(fd) else {
                 return isize_::EIO;
             };
-            if write_refused(seals, off, len, size) {
+            if write_refused(seals, off, buf.len(), size) {
                 return isize_::EPERM;
             }
         }
@@ -65,10 +108,58 @@ pub(super) fn memfd_pwrite(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
     realfs::realfs_pwrite(fd, buf, off)
 }
 
-fn position_of(fd: &ffi::fd) -> Result<i64, Errno> {
-    let host = fd.host().ok_or(Errno::EIO)?;
-    let pos = rustix::fs::seek(host, rustix::fs::SeekFrom::Current(0)).map_err(|_| Errno::EIO)?;
-    Ok(pos as i64)
+/// `SEEK_DATA` and `SEEK_HOLE` are the host's to answer: the file is its.
+pub(super) fn memfd_lseek(fd: &ffi::fd, off: i64, whence: c_int) -> i64 {
+    let Some(open) = fd.fs_data::<Open>() else {
+        return i64::from(EBADF);
+    };
+    let _turn = open.turn();
+    let to = match whence as u32 {
+        ffi::LSEEK_SET => Some(off),
+        ffi::LSEEK_CUR => fd.offset().checked_add(off),
+        ffi::LSEEK_END => match size_of(fd) {
+            Ok(size) => size.checked_add(off),
+            Err(e) => return e.as_i64(),
+        },
+        ffi::LSEEK_DATA | ffi::LSEEK_HOLE => match realfs::REALFS_FDOPS.lseek(fd, off, whence) {
+            at if at < 0 => return at,
+            at => Some(at),
+        },
+        _ => None,
+    };
+    match to {
+        Some(to) if to >= 0 => {
+            fd.set_offset(to);
+            to
+        }
+        _ => i64::from(EINVAL),
+    }
+}
+
+/// `FIONREAD`: how much there is after the position, which the host does not
+/// know. The rest is its.
+pub(super) fn memfd_ioctl(fd: &ffi::fd, cmd: c_int, arg: ffi::IoctlArg<'_>) -> c_int {
+    if cmd as u32 != ffi::FIONREAD_ {
+        return realfs::REALFS_FDOPS.ioctl(fd, cmd, arg);
+    }
+    let (Ok(size), ffi::IoctlArg::Buf(out)) = (size_of(fd), arg) else {
+        return EINVAL;
+    };
+    out.copy_from_slice(&(size.wrapping_sub(fd.offset()) as i32).to_le_bytes());
+    0
+}
+
+/// `open("/proc/<pid>/fd/<n>")` of a memfd, which is how one is handed on
+/// read-only, run by `execve` and loaded by `dlopen`: the same file, seals and
+/// all, from its start.
+pub(super) fn memfd_reopen(fd: &ffi::fd, flags: c_int) -> Result<ffi::FdOwned, c_int> {
+    let open = fd.fs_data::<Open>().ok_or(EBADF)?;
+    let host = fd.host().ok_or(EIO)?;
+    let host = host.try_clone_to_owned().map_err(|_| ENFILE)?;
+    let mut new = fs_fdobj::another_of(fd, flags)?;
+    new.real_fd = Some(host);
+    new.set_fs_data(Open::of(Arc::clone(&open.file)));
+    Ok(new.into_owned())
 }
 
 pub(super) unsafe fn memfd_mmap(fd: &ffi::fd,
@@ -89,8 +180,11 @@ pub(super) unsafe fn memfd_mmap(fd: &ffi::fd,
         return EPERM;
     }
     let err = unsafe { realfs::map::realfs_mmap(fd, mem, start, pages, offset, prot, flags) };
-    if err >= 0 && mapping_counts(seals, shared) {
+    if err >= 0 && shared {
         m.shared_maps.fetch_add(1, Ordering::AcqRel);
+        if may_be_written(seals, allows(fd, true)) {
+            m.writable_maps.fetch_add(1, Ordering::AcqRel);
+        }
     }
     err
 }

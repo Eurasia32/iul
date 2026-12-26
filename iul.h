@@ -165,6 +165,10 @@ struct termios_ {
 /* `oflags` */
 #define OPOST_ (1 << 0)
 
+/* `write` answers how many of the `len` bytes it took, or a negative errno --
+ * `_EAGAIN` for none, when `blocking` is false. Fewer than `len` is a short
+ * write to the program, which sends the rest again; until 2026-12-25 any answer
+ * that was not negative meant all of them, and 0 still does. */
 struct tty_driver_ops {
     int (*init)(struct tty *tty);
     int (*open)(struct tty *tty);
