@@ -29,7 +29,7 @@ impl Hit {
     /// watched is mostly one word, and `memcpy` does not begin there.
     fn reaches(&self, lo: u64, hi: u64) -> bool {
         let width = if self.from == 0 { 32 } else { 1 };
-        self.addr < hi && self.addr.saturating_add(width) > lo
+        lo < hi && self.addr < hi && self.addr.saturating_add(width) > lo
     }
 }
 
@@ -282,7 +282,8 @@ pub fn watch_record_memptr(addr: u64) {
 /// this stayed behind when the C went, and [`dump_watch_hits`] printed registers that
 /// nothing recorded.
 ///
-/// `_code` is where the thread is in the block's code, which `block_pc` names already.
+/// `_code` is the threaded-code cursor inside the block whose entry guest PC is
+/// `(*cpu).pc`.
 ///
 /// # Safety
 /// `cpu` is the running frame's.
@@ -294,7 +295,7 @@ pub unsafe extern "C" fn jit_watch_write_hit(cpu: *const emu_abi::cpu_state, add
     let (pc, regs) = unsafe { ((*cpu).pc, (*cpu).regs) };
     record(addr, pc, 0);
     let field = g_watch_field.load(Relaxed);
-    if field == 0 || !(Hit { addr, ..Hit::default() }).reaches(field, field + 4) {
+    if field == 0 || !(Hit { addr, from: 0, ..Hit::default() }).reaches(field, field.saturating_add(4)) {
         return;
     }
     let Ok(mut f) = FIELD_REGS.lock() else { return };
@@ -302,7 +303,7 @@ pub unsafe extern "C" fn jit_watch_write_hit(cpu: *const emu_abi::cpu_state, add
         (f.first, f.first_pc) = (regs, pc);
     }
     (f.last, f.last_pc) = (regs, pc);
-    f.hits += 1;
+    f.hits = f.hits.saturating_add(1);
 }
 
 // `c_watch_write_hit` was here, recording a store made by a C helper rather
@@ -313,7 +314,7 @@ pub unsafe extern "C" fn jit_watch_write_hit(cpu: *const emu_abi::cpu_state, add
 
 #[derive(Default)]
 struct FieldRegs {
-    hits: u32,
+    hits: u64,
     first: [u64; 31],
     first_pc: u64,
     last: [u64; 31],
@@ -399,5 +400,33 @@ mod tests {
         // Of a host-side write only the address is known, and it is one of many bytes.
         assert!(reaches(WORD, 2) && !reaches(WORD - 1, 2));
         assert!(!Hit { addr: u64::MAX, ..Hit::default() }.reaches(WORD, WORD + 4), "and nothing wraps");
+        // Empty or inverted ranges never match.
+        assert!(!Hit { addr: WORD - 16, from: 0, ..Hit::default() }.reaches(WORD, WORD));
+        assert!(!Hit { addr: WORD - 16, from: 0, ..Hit::default() }.reaches(WORD + 8, WORD));
+    }
+
+    #[test]
+    fn jit_watch_write_hit_strips_tag_and_handles_field_boundary() {
+        let mut cpu = emu_abi::cpu_state::default();
+        cpu.pc = 0x40_0000;
+        cpu.regs[0] = 0x1111;
+        g_watch_field.store(0x1010, Relaxed);
+        *FIELD_REGS.lock().unwrap() = FieldRegs::default();
+        // Tagged pointer 16 bytes below watched field still matches a 32-byte store.
+        unsafe { jit_watch_write_hit(&raw const cpu, 0xb400_0000_0000_1000, 0) };
+        cpu.pc = 0x40_0008;
+        cpu.regs[0] = 0x2222;
+        unsafe { jit_watch_write_hit(&raw const cpu, 0x1010, 0) };
+        {
+            let f = FIELD_REGS.lock().unwrap();
+            assert_eq!(f.hits, 2);
+            assert_eq!((f.first_pc, f.first[0]), (0x40_0000, 0x1111));
+            assert_eq!((f.last_pc, f.last[0]), (0x40_0008, 0x2222));
+        }
+        // Saturated field near u64::MAX must not overflow or panic.
+        g_watch_field.store(u64::MAX, Relaxed);
+        unsafe { jit_watch_write_hit(&raw const cpu, 0x1000, 0) };
+        g_watch_field.store(0, Relaxed);
+        *FIELD_REGS.lock().unwrap() = FieldRegs::default();
     }
 }
