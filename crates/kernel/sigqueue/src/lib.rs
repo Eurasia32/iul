@@ -281,7 +281,13 @@ impl Signals {
         self.waiting
     }
 
+    /// What this thread waits for. A signal it stops waiting for and has
+    /// blocked is one it has blocked as far as its process goes: it was chosen
+    /// for the signal because it was waiting, and if it leaves without it --
+    /// the wait timed out -- somebody else is to be told. Linux unblocks the
+    /// set for the wait and blocks it again after, which retargets.
     pub fn set_waiting(&mut self, mask: u64) {
+        self.newly_blocked |= self.waiting & !mask & self.blocked;
         self.waiting = mask;
     }
 
@@ -389,10 +395,15 @@ impl Signals {
     /// set. Whatever this thread could take of it has been taken, so it is
     /// told to look again only by a signal that it can still take.
     ///
+    /// **It is never told here.** What is left may be another thread's, which was chosen
+    /// for it and has not come to it yet. Until 2026-12-26 a pass told this one, so a thread
+    /// that did `kill(getpid())` and then slept took the signal: every pass that leaves
+    /// something is one after which a thread asks.
+    ///
     /// Answers what of the shared set this thread has blocked since the last
     /// pass and still blocks, which another thread has to be told about.
     pub fn recalc(&mut self, shared: &Pending) -> u64 {
-        self.shared_hint = shared.mask() & !self.blocked != 0;
+        self.shared_hint &= shared.mask() & !self.blocked != 0;
         std::mem::take(&mut self.newly_blocked) & self.blocked & shared.mask()
     }
 
