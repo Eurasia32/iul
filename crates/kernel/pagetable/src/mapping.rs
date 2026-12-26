@@ -49,6 +49,8 @@ impl SpaceMut<'_> {
         // which still answers `errno_map()`.
         let data = Data::new(memory, pages as usize * ffi::PAGE_SIZE as usize + offset);
 
+        // What was promised here counts by its entries from now on, if they do.
+        anonbudget::anon_pages_sub(self.space().promised(start, pages));
         let mut replaced = false;
         for page in start..start + pages {
             // Replaced, and not given back to the address space, so the hole
@@ -122,6 +124,7 @@ impl SpaceMut<'_> {
     /// Unmap whatever of the range is mapped. Cannot fail.
     pub fn unmap_always(&mut self, start: u64, pages: u64) {
         self.search_from(start + pages - 1, start);
+        anonbudget::anon_pages_sub(self.space().promised(start, pages));
         self.reservations.remove(start, pages);
 
         let mut page = start;
@@ -519,6 +522,7 @@ impl SpaceMut<'_> {
                 anonbudget::anon_pages_add(1);
             }
         }
+        anonbudget::anon_pages_add(self.space().promised(dst, pages));
         self.changed();
         Ok(())
     }
@@ -623,6 +627,7 @@ impl SpaceMut<'_> {
             .filter(|r| r.flags & ffi::P_DONTFORK == 0)
             .map(|r| ffi::Reservation { flags: r.flags & !ffi::P_LOCKED, ..r });
         let _ = dst.reservations.add(kept);
+        anonbudget::anon_pages_add(dst.space().promised(start, pages));
         // What is above the parent's hint has no room in the child either.
         *dst.mmap_hint = *self.mmap_hint;
         self.changed();

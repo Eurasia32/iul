@@ -14,10 +14,8 @@ use crate::{page_t, pages_t};
 pub struct Reservation {
     pub start: page_t,
     pub pages: pages_t,
-    /// The `P_*` flags its pages are made with.
+    /// The `P_*` flags its pages are made with, and `P_NORESERVE`.
     pub flags: std::ffi::c_uint,
-    /// How many pages, at the most, the first touch of one of them makes.
-    pub at_once: std::ffi::c_uint,
 }
 
 impl Reservation {
@@ -132,7 +130,7 @@ impl Reservations {
     /// again leaves the list as it was, and does not make every fault search a longer one.
     fn join(&mut self) {
         self.0.dedup_by(|r, before| {
-            let same = before.end() == r.start && (before.flags, before.at_once) == (r.flags, r.at_once);
+            let same = before.end() == r.start && before.flags == r.flags;
             if same {
                 before.pages += r.pages;
             }
@@ -146,7 +144,7 @@ mod tests {
     use super::*;
 
     fn one(start: u64, pages: u64, flags: u32) -> Reservation {
-        Reservation { start, pages, flags, at_once: 4 }
+        Reservation { start, pages, flags }
     }
 
     /// Against an address space of 24 pages that is written down page by page.
