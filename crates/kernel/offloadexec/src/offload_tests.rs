@@ -171,6 +171,31 @@ fn output_waits_for_room_and_stops_when_nobody_reads() {
     assert_eq!(*RELUCTANT.taken.lock().unwrap(), b"0123456789");
 }
 
+/// What a program sends in one write is one datagram, up to what the thread reads at once.
+#[test]
+fn a_datagram_is_not_cut() {
+    struct Host;
+    impl ffi::FdOps for Host {
+        fn caps(&self) -> ffi::Caps {
+            ffi::Caps::STREAM
+        }
+        fn write(&self, fd: &ffi::fd, buf: &[u8]) -> isize {
+            rustix::io::write(fd.host().unwrap(), buf).map_or(-1, |n| n as isize)
+        }
+    }
+    let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    ours.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let mut fd = fs_fdobj::NewFd::new(Some(&Host));
+    fd.real_fd = Some(theirs.into());
+    let stdio = Stdio { stdin: None, stdout: Some(fd.into_owned()), stderr: None };
+    let (out, _) = pipes::outputs(&stdio, pipes::host_thread).unwrap();
+    let (pipe, ended) = out.unwrap();
+    assert_eq!(rustix::io::write(&pipe, &[7; 1400]), Ok(1400));
+    drop(pipe);
+    ended.wait(|| false);
+    assert_eq!(ours.recv(&mut [0; 4096]).unwrap(), 1400);
+}
+
 /// A process that has been killed does not wait for a reader that never reads;
 /// one that has not been, does. Nor does the thread that carries its output stay
 /// behind in the write.

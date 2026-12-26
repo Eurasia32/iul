@@ -319,6 +319,45 @@ fn a_write_to_one_end_is_a_read_on_the_other() {
     tty::release(&master);
 }
 
+/// A write that does not wait says how much of it went, and the rest is the writer's to
+/// send again. It said all of it until 2026-12-26, and what did not fit was gone.
+#[test]
+fn a_write_that_finds_no_room_says_so() {
+    let _serial = setup();
+    let (master, slave) = pair();
+    let m = tty::Open::of(&master);
+    let s = tty::Open::of(&slave);
+    slave.lock().termios.lflags &= !(tty::ICANON | tty::ECHO);
+    master.lock().termios.lflags &= !tty::ICANON;
+    // Lines, which the slave's side makes longer: the newline is two bytes to the master.
+    assert_eq!(slave.lock().termios.oflags & (tty::OPOST | tty::ONLCR), tty::OPOST | tty::ONLCR);
+    let text: Vec<u8> = (0..20_000).map(|i| if i % 7 == 6 { b'\n' } else { b'a' + (i % 23) as u8 }).collect();
+    for (to, from, returns) in [(&m, &s, false), (&s, &m, true)] {
+        let (mut sent, mut got) = (0, Vec::new());
+        while sent < text.len() {
+            match tty::write(to, &text[sent..], true) {
+                n if n > 0 => sent += n as usize,
+                refused => assert_eq!(refused, tty::EAGAIN as isize),
+            }
+            let mut out = [0; 1000];
+            let n = tty::read(from, &mut out, true);
+            assert!(n > 0, "{n}");
+            got.extend_from_slice(&out[..n as usize]);
+        }
+        let mut out = [0; 1000];
+        while let n @ 1.. = tty::read(from, &mut out, true) {
+            got.extend_from_slice(&out[..n as usize]);
+        }
+        // Where the two bytes of a newline came apart the first of them went twice.
+        got.dedup_by(|a, b| *a == b'\r' && *b == b'\r');
+        if returns {
+            got.retain(|&b| b != b'\r');
+        }
+        assert!(got == text, "{} bytes of {}", got.len(), text.len());
+    }
+    tty::release(&master);
+}
+
 #[test]
 fn a_canonical_read_waits_for_a_whole_line() {
     let _serial = setup();

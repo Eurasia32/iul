@@ -103,16 +103,37 @@ fn under(dir: &Path, path: &[u8]) -> PathBuf {
 /// realfs and the text of the link on a fakefs, an `x://../..` climbed out of the
 /// root, and `sed 's/../X/'` was given a path for a script.
 pub(super) fn argument(arg: &[u8]) -> Option<Vec<u8>> {
-    // What an option holds is the program's own to say.
-    if arg.is_empty() || arg.starts_with(b"-") {
-        return Some(arg.to_vec());
+    if arg.is_empty() {
+        return Some(Vec::new());
     }
     if let Some((lead, path)) = in_file_url(arg) {
-        // `%` is a character to some programs and the start of one to others, and a file
-        // that two of them read differently is none to be given.
-        let host = if path.contains(&b'%') { None } else { argument(path) };
-        return Some([lead, &host?].concat());
+        return in_url(lead, path);
     }
+    let given = file(arg)?;
+    // What an option holds is the program's own to say. But `-l` after a `--`, and to many
+    // programs after the first argument that is none, is a file; and if it is a link to
+    // somewhere else, what the program makes of it cannot be told from here.
+    (!arg.starts_with(b"-") || given == arg).then_some(given)
+}
+
+/// [`argument`], of `path` in a `file:` URL that begins with `lead`.
+///
+/// None that two programs read differently. `file://x/y` is `/y` of the host `x` to one and
+/// `/x/y` to another. And to some, `%` begins the code of a character and `?` and `#` end the
+/// path: a file `/l?` beside a link `/l` was a way to what the link leads to. In the answer
+/// as in the question, since a link's target may have any of them. (`curl` 8.14 reads all
+/// three so, and ffmpeg none.)
+fn in_url(lead: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    let plain = |path: &[u8]| !path.iter().any(|b| matches!(b, b'%' | b'?' | b'#' | b'\\') || b.is_ascii_control());
+    if lead.len() == b"file:/".len() || !plain(path) {
+        return None;
+    }
+    let host = file(path).filter(|host| plain(host))?;
+    Some([lead, &host].concat())
+}
+
+/// [`argument`], of a path.
+fn file(arg: &[u8]) -> Option<Vec<u8>> {
     // What the host makes of it as it is, and whether it stops at the first name in it,
     // as it does in most text with a slash.
     let typed = if arg.starts_with(b"/") {
@@ -159,10 +180,14 @@ pub(super) fn argument(arg: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The path in a `file:` URL, which names a file of the host's as a path does, and what
-/// is before it.
+/// is before it. In capitals too: a scheme has none of its own.
 pub(super) fn in_file_url(arg: &[u8]) -> Option<(&[u8], &[u8])> {
-    let slashes = arg.strip_prefix(b"file:")?.iter().take_while(|&&b| b == b'/').count();
-    Some(arg.split_at(b"file:".len() + slashes.saturating_sub(1)))
+    let (scheme, rest) = arg.split_at_checked(b"file:".len())?;
+    if !scheme.eq_ignore_ascii_case(b"file:") {
+        return None;
+    }
+    let slashes = rest.iter().take_while(|&&b| b == b'/').count();
+    Some(arg.split_at(scheme.len() + slashes.saturating_sub(1)))
 }
 
 fn climbs(path: &[u8]) -> bool {

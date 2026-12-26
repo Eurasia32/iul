@@ -20,6 +20,16 @@ const PWD: ffi::At<'static> = ffi::At::Pwd;
 /// The arguments and the working directory a handler had.
 type Shown = (Vec<String>, PathBuf);
 
+/// What a handler was called.
+static CALLED: Mutex<Option<String>> = Mutex::new(None);
+
+extern "C" fn called(argc: c_int, argv: *mut *mut c_char, _: c_int, _: c_int, _: c_int) -> c_int {
+    // SAFETY: as in `show`.
+    let args = unsafe { common::args(argc, argv) };
+    *CALLED.lock().unwrap() = Some(args[0].clone());
+    0
+}
+
 /// By its first argument.
 static SHOWN: Mutex<Option<HashMap<String, Shown>>> = Mutex::new(None);
 
@@ -50,6 +60,7 @@ fn tree() -> &'static std::path::Path {
     MADE.call_once(|| {
         register("show", show);
         register("make", make);
+        register("called", called);
         for dir in ["dir", "jail/dir", "fake", "tmpfs"] {
             std::fs::create_dir_all(root().join(dir)).unwrap();
         }
@@ -71,6 +82,13 @@ fn tree() -> &'static std::path::Path {
             assert_eq!(fs_generic::symlink_at(&c(outside.to_str().unwrap()), PWD, c"/out"), 0);
             assert_eq!(fs_generic::symlink_at(&c(outside.parent().unwrap().to_str().unwrap()), PWD, c"/outdir"), 0);
             assert_eq!(fs_generic::mkdir_at(PWD, c"/x:", 0o755), 0);
+            // Names that a program may take for something else.
+            assert_eq!(fs_generic::symlink_at(&c(outside.to_str().unwrap()), PWD, c"/-l"), 0);
+            assert_eq!(fs_generic::mkdir_at(PWD, c"/-d", 0o755), 0);
+            assert_eq!(fs_generic::symlink_at(&c("/%2e%2e/outside"), PWD, c"/coded"), 0);
+            assert_eq!(fs_generic::symlink_at(&c("/in.txt"), PWD, c"/50%"), 0);
+            drop(guest_file("/out?x"));
+            drop(guest_file("/out#x"));
             assert_eq!(fs_generic::mkdir_at(PWD, c"/fake/dir", 0o755), 0);
             drop(guest_file("/fake/real"));
             assert_eq!(fs_generic::symlink_at(c"/fake/real", PWD, c"/fake/link"), 0);
@@ -141,6 +159,13 @@ fn an_argument_is_the_file_the_guest_means() {
         ("/", "/", "file:///in.txt", format!("file://{}", at("in.txt"))),
         ("/", "/", "file:/../../outside", format!("file:{}", at("outside"))),
         ("/", "/dir", "file:x", "file:x".into()),
+        ("/", "/", "FILE:///in.txt", format!("FILE://{}", at("in.txt"))),
+        ("/", "/", "file:-d/../in.txt", format!("file:{}", at("in.txt"))),
+        // An option is one, though a path to the guest.
+        ("/", "/", "-d", "-d".into()),
+        ("/", "/", "-", "-".into()),
+        ("/", "/", "--out=/in.txt", "--out=/in.txt".into()),
+        ("/", "/", "50%", at("in.txt")),
     ]
     .into_iter()
     .enumerate()
@@ -153,6 +178,15 @@ fn an_argument_is_the_file_the_guest_means() {
         let in_the_root = host.join(jail.trim_start_matches('/')).join(cwd.trim_start_matches('/'));
         assert_eq!(ran_in, if cwd == "/fake" { fake() } else { in_the_root });
     }
+}
+
+/// A program of many names goes by the one it was called.
+#[test]
+fn a_program_has_the_name_it_was_called_by() {
+    tree();
+    process(|| assert_eq!(fs_generic::symlink_at(c"/in.txt", PWD, c"/called"), 0)).recv().unwrap();
+    assert_eq!(exec(&["called"], || enter("/", "/")).status(), Some(0));
+    assert_eq!(CALLED.lock().unwrap().as_deref(), Some("called"));
 }
 
 /// Emulated instead, if there is anything to emulate.
@@ -171,6 +205,15 @@ fn a_file_the_host_does_not_have_is_not_offloaded() {
         ("/dir", "../out"),
         ("/", "file:///out"),
         ("/", "file:///%2e%2e/outside"),
+        ("/", "file:///coded"),
+        ("/", "FILE:///out"),
+        // `/out` to one program and a file beside it to another.
+        ("/", "file:///out?x"),
+        ("/", "file:///out#x"),
+        ("/", "file://localhost/in.txt"),
+        // Files, if the program says that its options have ended.
+        ("/", "-l"),
+        ("/", "-d/../../outside"),
     ] {
         let run = exec(&["show", "refused", arg], move || enter("/", cwd));
         assert_eq!(run.errno(), Some(ENOEXEC), "{arg} from {cwd}");

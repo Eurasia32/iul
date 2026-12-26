@@ -495,9 +495,12 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
  * typed, which did none of this, and let `/../x` name a file of the application's.
  *
  * **That is a translation and does not confine the handler**, which runs as the
- * application does. A path in an option (`--out=/x`, a filter's `movie=/x`) or in a
- * file the handler reads (a playlist, an archive) is not seen, and is the host's
- * unless the handler sees to it.
+ * application does. A path in an option (`--out=/x`, a filter's `movie=/x`), in a
+ * file the handler reads (a playlist, an archive), or in a name that only the handler
+ * can read (ffmpeg's `concat:/x|/y`, `cache:/x` and `subfile,,:/x`, a `{file:/x}` that
+ * curl expands) is not seen, and is the host's unless the handler sees to it. Of the
+ * URLs only `file:` is read, and one that programs read differently is refused: with a
+ * host name, or with a `%`, `?`, `#` or `\` in the path.
  *
  * The macOS CLI also offloads to a host binary through `posix_spawn`:
  *

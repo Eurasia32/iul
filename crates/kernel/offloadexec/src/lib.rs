@@ -279,11 +279,10 @@ fn exec_handler(
     // `open`.
     let mut translated = Vec::with_capacity(argv.len());
     for (i, arg) in argv.iter().enumerate() {
-        let given = match paths::argument(arg) {
-            Some(given) => given,
-            // What it was called, which it does not open.
-            None if i == 0 => arg.clone(),
-            None => return not_on_the_host(&String::from_utf8_lossy(arg)),
+        // The first is what it was called, which it does not open and may go by: a program
+        // of many names has each as a link to it.
+        let Some(given) = (if i == 0 { Some(arg.clone()) } else { paths::argument(arg) }) else {
+            return not_on_the_host(&String::from_utf8_lossy(arg));
         };
         translated.push(CString::new(given).unwrap_or_default());
     }
@@ -341,8 +340,10 @@ fn exec_handler(
     // The write ends, so the forwarding threads see EOF.
     drop((out_wr, err_wr));
     for ended in [out_ended, err_ended].into_iter().flatten() {
-        ended.wait(|| taskview::current_must_leave().is_some());
+        ended.wait(|| dying().is_some());
     }
+    // Killed while what it wrote was on its way, which is while it runs to everybody else.
+    let status = dying().unwrap_or(status);
     drop(stdio);
 
     register_new_files(argv);

@@ -78,9 +78,13 @@ fn forward(pipe_rd: OwnedFd, sink: Sink, running: Sender<Infallible>, left: Arc<
 enum Room {
     /// A pipe of the guest's, which is told not to wait.
     Pipe,
-    /// A FIFO or a socket of the host's, which is asked first.
-    Host,
-    /// A file, or a terminal, whose reader is the application.
+    /// A terminal, told the same: the reader of a pty may be a guest program that has
+    /// stopped reading.
+    Terminal,
+    /// A FIFO or a socket of the host's, which is asked first, and then given so many
+    /// bytes at the most.
+    Host(usize),
+    /// A file.
     Ample,
 }
 
@@ -93,9 +97,15 @@ impl Room {
         if pipecalls::capacity(fd).is_some() {
             return Room::Pipe;
         }
+        if fd.driver_state::<fs_tty::tty::Open>().is_some() {
+            return Room::Terminal;
+        }
+        // A datagram goes whole. In pieces it was that many datagrams until 2026-12-26.
+        let whole = |fd| rustix::net::sockopt::socket_type(fd).is_ok_and(|t| t != rustix::net::SocketType::STREAM);
         let kind = fd.host().and_then(|h| rustix::fs::fstat(h).ok()).map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode));
         match kind {
-            Some(rustix::fs::FileType::Fifo | rustix::fs::FileType::Socket) => Room::Host,
+            Some(rustix::fs::FileType::Socket) if fd.host().is_some_and(whole) => Room::Host(usize::MAX),
+            Some(rustix::fs::FileType::Fifo | rustix::fs::FileType::Socket) => Room::Host(HOST_ROOM),
             _ => Room::Ample,
         }
     }
@@ -105,12 +115,15 @@ impl Room {
         use guest_errno::isize_::EAGAIN;
         match self {
             Room::Pipe => pipecalls::vmsplice_write(fd, bytes, true).unwrap_or(EAGAIN),
-            Room::Host => {
+            Room::Terminal => {
+                fd.driver_state().map_or(EAGAIN, |open: &fs_tty::tty::Open| fs_tty::tty::write(open, bytes, true))
+            }
+            Room::Host(most) => {
                 use rustix::event::{PollFd, PollFlags, Timespec, poll};
                 let Some(host) = fd.host() else { return EAGAIN };
                 let mut asked = [PollFd::new(&host, PollFlags::OUT)];
                 match poll(&mut asked, Some(&Timespec::default())) {
-                    Ok(1..) => ops.write(fd, &bytes[..bytes.len().min(HOST_ROOM)]),
+                    Ok(1..) => ops.write(fd, &bytes[..bytes.len().min(most)]),
                     _ => EAGAIN,
                 }
             }
