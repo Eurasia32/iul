@@ -224,8 +224,9 @@ fn the_unprivileged_loads_and_stores_are_the_unscaled_ones() {
     assert!(!d.decodes(unscaled_or_indexed, un(0, 0, 2) | (1 << 26)));
 }
 
-/// An integer pair has `opc` 00 and 10; `01` is `LDPSW` and `STGP`, which
-/// have no non-temporal form, and `11` is nothing.
+/// An integer pair has `opc` 00 and 10 at every mode. `01` is `LDPSW` as a load,
+/// which has no non-temporal form, and `STGP` as a store, which is MTE and not
+/// advertised; `11` is nothing.
 #[test]
 fn the_integer_pair_opcodes_that_exist() {
     let mut d = Decoder::new();
@@ -239,14 +240,8 @@ fn the_integer_pair_opcodes_that_exist() {
             assert!(d.decodes(pair, p(2, mode, l)), "64-bit pair");
             assert!(!d.decodes(pair, p(3, mode, l)), "opc 3 names nothing");
         }
-        for l in 0..2u32 {
-            let expected = mode != 0;
-            assert_eq!(
-                d.decodes(pair, p(1, mode, l)),
-                expected,
-                "opc 1 mode {mode}: LDPSW and STGP have no non-temporal form"
-            );
-        }
+        assert_eq!(d.decodes(pair, p(1, mode, 1)), mode != 0, "LDPSW, mode {mode}");
+        assert!(!d.decodes(pair, p(1, mode, 0)), "STGP, mode {mode}: it ran as a 32-bit STP");
     }
 }
 

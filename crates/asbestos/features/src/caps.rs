@@ -99,7 +99,7 @@ pub const CAPS: &[Cap] = &[
     cap("sb", 1 << 29, 0, &[Field(Isar1, 36, 1)]),
     // Half-precision arithmetic, scalar and AdvSIMD, all in software
     // (`crates/asbestos/features::fp16`), with FPCR.FZ16 kept by
-    // `msr_fpcr_fz16`. PFR0.FP and PFR0.AdvSIMD = 1 say half precision.
+    // `msr_fpcr`. PFR0.FP and PFR0.AdvSIMD = 1 say half precision.
     cap("fphp", 1 << 9, 0, &[Field(Pfr0, 16, 1)]),
     cap("asimdhp", 1 << 10, 0, &[Field(Pfr0, 20, 1)]),
     // FJCVTZS, in software: `crates/asbestos/features::jscvt`.

@@ -27,7 +27,6 @@ util-waitfor = { path = "../../util/waitfor" }
 kernel-mmapcalls = { path = "../../kernel/mmapcalls" }
 kernel-fsinfo = { path = "../../kernel/fsinfo" }
 fdtable = { path = "../../fs/fdtable" }
-kernel-ptrace = { path = "../../kernel/ptrace" }
 kernel-hostthreads = { path = "../../kernel/hostthreads" }
 kernel-procattr = { path = "../../kernel/procattr" }
 kernel-groupexit = { path = "../../kernel/groupexit" }
