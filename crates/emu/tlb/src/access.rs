@@ -452,9 +452,9 @@ impl Tlb<'_> {
     /// lock-free algorithm built on `LDXP`/`STXP` — libpas's versioned fields
     /// reach it through `__atomic_compare_exchange_16`'s out-of-line fallback.
     ///
-    /// `size` 2 is a 32-bit pair, which is **one 64-bit compare-exchange** and
-    /// needs no 128-bit primitive and no alignment rule beyond the hardware's
-    /// own; 3 is a 64-bit pair, which needs both.
+    /// `size` 2 is a 32-bit pair (a 64-bit compare-exchange, falling back to
+    /// `unaligned_granule_cas` when unaligned inside a 16-byte granule); 3 is a
+    /// 64-bit pair, which always requires 16-byte alignment and a 128-bit CAS.
     fn stxp_cas(self, addr: u64, exp: [u64; 2], new: [u64; 2], size: u32) -> Option<bool> {
         match size {
             2 => {
@@ -504,7 +504,7 @@ const ATOMIC_GRANULE: u64 = 16;
 
 /// May an atomic of `size` bytes at `addr` be done as one operation?
 fn atomic_aligned(addr: u64, size: usize) -> bool {
-    addr / ATOMIC_GRANULE == (addr + size as u64 - 1) / ATOMIC_GRANULE
+    size > 0 && (addr & (ATOMIC_GRANULE - 1)) + size as u64 <= ATOMIC_GRANULE
 }
 
 /// Compute the new value for an RMW operation at width `1 << size`.
