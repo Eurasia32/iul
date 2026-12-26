@@ -16,6 +16,9 @@ pub(crate) struct FdState {
 
 /// Whether a descriptor was opened for reading.
 pub(crate) fn readable(fd: &ffi::fd) -> bool {
+    if fd.is_path_only() {
+        return false;
+    }
     let mode = (fd.flags()) & ffi::O_ACCMODE_;
     mode == ffi::O_RDONLY_ || mode == ffi::O_RDWR_
 }

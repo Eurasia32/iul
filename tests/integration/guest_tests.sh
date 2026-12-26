@@ -349,6 +349,10 @@ run "fs_conformance: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
     "rm -rf /tmp/conf-fake; /tmp/fs_conformance /tmp/conf-fake $HOST_GIDS"
 run "fs_conformance: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
     "mkdir -p /mnt/conf && mount -t tmpfs none /mnt/conf && /tmp/fs_conformance /mnt/conf/s $HOST_GIDS"
+run "what may change a file or enter a directory: realfs" "$IUL" -r "$ROOTFS" /tmp/write_access /tmp/wa-real
+run "what may change a file or enter a directory: fakefs" "$IUL" -f "$FAKEFS" /tmp/write_access /tmp/wa-fake
+run "what may change a file or enter a directory: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    "mkdir -p /mnt/wa && mount -t tmpfs none /mnt/wa && /tmp/write_access /mnt/wa/s"
 run "syscall ABI" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /tmp/abi; /tmp/syscall_abi /tmp/abi'
 run "scheduling and I/O hints" "$IUL" -r "$ROOTFS" /bin/sh -c \
