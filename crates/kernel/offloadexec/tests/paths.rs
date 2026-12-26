@@ -150,7 +150,8 @@ fn an_argument_is_the_file_the_guest_means() {
         assert_eq!(run.status(), Some(0), "{arg}");
         let (args, ran_in) = SHOWN.lock().unwrap().as_mut().unwrap().remove(&tag).unwrap();
         assert_eq!(args, [want], "{arg} from {cwd} in {jail}");
-        assert_eq!(ran_in, host.join(jail.trim_start_matches('/')).join(cwd.trim_start_matches('/')));
+        let in_the_root = host.join(jail.trim_start_matches('/')).join(cwd.trim_start_matches('/'));
+        assert_eq!(ran_in, if cwd == "/fake" { fake() } else { in_the_root });
     }
 }
 
