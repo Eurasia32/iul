@@ -88,11 +88,18 @@ pub trait Members {
     /// the cast agreed with it. [`crate::DescriptionKey`] is the address, an
     /// identity only; the core reaches a member through its `Weak`.
     type Member: Send + Sync + 'static;
-    /// The descriptor's own readiness, in guest `POLL_*` terms.
-    fn poll(member: &Self::Member) -> c_int;
+    /// The descriptor's own readiness, in guest `POLL_*` terms, for a
+    /// registration that asked about `wanted`: some of it costs a host call of
+    /// its own.
+    fn poll(member: &Self::Member, wanted: u32) -> c_int;
     /// A host descriptor that answers for this one, or -1.
     fn host_fd(member: &Self::Member) -> c_int;
     fn is_socket(member: &Self::Member) -> bool;
+    /// Whether [`Members::poll`] may say a member is not writable while its host
+    /// descriptor is. Its watchers are told when that ends.
+    fn holds_back_writable(_member: &Self::Member) -> bool {
+        false
+    }
 }
 
 impl pollset::Watcher for Epoll {

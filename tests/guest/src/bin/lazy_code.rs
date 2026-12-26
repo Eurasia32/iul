@@ -94,26 +94,51 @@ fn call(at: usize) -> i32 {
     unsafe { std::mem::transmute::<usize, extern "C" fn() -> i32>(at)() }
 }
 
-/// What `f` answers for two pages nothing is mapped at, in a child with `handler`.
-fn in_child(handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), f: fn(usize) -> i32) -> i32 {
+/// What `f` answers for two pages nothing is mapped at, in a child with `handler`
+/// registered for `sig`.
+fn in_child(
+    sig: i32,
+    handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void),
+    f: fn(usize) -> i32,
+) -> i32 {
     // SAFETY: fork in a single-threaded test program; the child ends in `_exit`.
     unsafe {
         let pid = libc::fork();
+        if pid < 0 {
+            eprintln!("fork failed: {}", std::io::Error::last_os_error());
+            return 102;
+        }
         if pid == 0 {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handler as *const () as usize;
             sa.sa_flags = libc::SA_SIGINFO;
-            libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGILL, &sa, std::ptr::null_mut());
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
             let p = libc::mmap(std::ptr::null_mut(), 2 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             libc::munmap(p, 2 * PAGE);
             libc::_exit(f(p as usize));
         }
         let mut status = 0;
         let start = Instant::now();
-        while libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 {
+        loop {
+            let r = libc::waitpid(pid, &mut status, libc::WNOHANG);
+            if r == pid {
+                break;
+            }
+            if r < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                eprintln!("waitpid({pid}) returned {r}: {}", std::io::Error::last_os_error());
+                return 103;
+            }
             if start.elapsed() > Duration::from_secs(60) {
                 libc::kill(pid, libc::SIGKILL);
+                loop {
+                    let wr = libc::waitpid(pid, &mut status, 0);
+                    if wr == pid || (wr < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)) {
+                        break;
+                    }
+                }
                 return 102;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -345,19 +370,19 @@ fn raced(_: usize) -> i32 {
 
 fn main() {
     let mut t = Harness::new();
-    let cases: [(&str, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 8] = [
-        ("unmapped", map_it, unmapped),
-        ("prot-none", let_it_be_read, prot_none),
-        ("runs-on", map_it, runs_on),
-        ("taken-back", let_it_be_read, taken_back),
-        ("reserved", return_from_it, reserved),
-        ("discarded", return_from_it, discarded),
-        ("removed", return_from_it, removed),
-        ("raced", map_it_once, raced),
+    let cases: [(&str, i32, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void), fn(usize) -> i32); 8] = [
+        ("unmapped", libc::SIGSEGV, map_it, unmapped),
+        ("prot-none", libc::SIGSEGV, let_it_be_read, prot_none),
+        ("runs-on", libc::SIGSEGV, map_it, runs_on),
+        ("taken-back", libc::SIGSEGV, let_it_be_read, taken_back),
+        ("reserved", libc::SIGILL, return_from_it, reserved),
+        ("discarded", libc::SIGILL, return_from_it, discarded),
+        ("removed", libc::SIGILL, return_from_it, removed),
+        ("raced", libc::SIGSEGV, map_it_once, raced),
     ];
-    for (name, handler, case) in cases {
+    for (name, sig, handler, case) in cases {
         t.group(name);
-        let r = in_child(handler, case);
+        let r = in_child(sig, handler, case);
         check!(t, r == 0, "answered {r}: the step that went wrong, 100 for a fault that keeps coming, 102 for no end, or minus a signal");
     }
     std::process::exit(t.finish());

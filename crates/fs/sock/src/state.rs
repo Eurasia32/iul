@@ -117,6 +117,9 @@ pub(super) struct SocketState {
     /// from that call and Darwin `EISCONN`, and this is what tells them apart.
     pub(super) connect_in_progress: AtomicBool,
 
+    /// Serialises temporary `O_NONBLOCK` toggling during blocking `connect`.
+    pub(super) connect_lock: Mutex<()>,
+
     /// `shutdown(SHUT_RD)` or `SHUT_RDWR` has been called. What it changes is
     /// a blocking `accept`, which Linux ends with `EINVAL` -- the one already
     /// waiting and any that starts later. The host's own shutdown ends
@@ -130,6 +133,15 @@ pub(super) struct SocketState {
     /// are shut. See `host_revents`.
     pub(super) write_shut: AtomicBool,
 
+    /// A unix datagram socket's last send found its receiver full, and the
+    /// receiver has not read since. The host says such a socket is writable --
+    /// its own buffer is, and is not where a datagram waits -- so a program told
+    /// `EAGAIN` that then waited for `POLLOUT` was told to try again at once,
+    /// for ever. See `crate::send`.
+    pub(super) refused: std::sync::Arc<AtomicBool>,
+
+    /// What a TCP socket's urgent byte has come to. See `crate::urgent`.
+    pub(super) urgent: crate::urgent::Urgent,
     /// On an IPv6 socket, which pktinfo the guest asked for: `IP_PKTINFO`
     /// (Linux applies it to the IPv4 datagrams a dual-stack socket receives;
     /// Darwin refuses it) and `IPV6_RECVPKTINFO`. The host is asked for the
@@ -217,8 +229,12 @@ pub(super) fn state_of(fd: &ffi::fd) -> Option<&SocketState> {
     fd.driver_state()
 }
 
-/// The host's poll bits for this socket, with its own `SHUT_WR` read as Linux
-/// reads it.
+/// The host's poll bits for this socket, less a `POLLOUT` that is not so
+/// ([`SocketState::refused`]) and any `POLLPRI`, and with its own `SHUT_WR` read
+/// as Linux reads it.
+///
+/// Darwin's `POLLPRI` on a socket comes with a hangup and means nothing;
+/// `crate::urgent` knows of the one that does.
 ///
 /// Darwin reports a socket that has shut its own writing side as `POLLHUP`
 /// and not writable. Linux keeps it writable -- the write is EPIPE -- and
@@ -229,14 +245,19 @@ pub(super) fn state_of(fd: &ffi::fd) -> Option<&SocketState> {
 /// udp_probe).
 pub(super) fn host_revents(fd: &ffi::fd, revents: c_int) -> c_int {
     let hup = libc::POLLHUP as c_int;
+    let revents = revents & !c_int::from(libc::POLLPRI);
     let Some(state) = state_of(fd) else {
         return revents;
     };
-    if revents & hup == 0 || !state.write_shut.load(Ordering::Relaxed) {
+    if revents & hup == 0 {
+        let refused = state.refused.load(Ordering::Acquire);
+        return if refused { revents & !c_int::from(libc::POLLOUT) } else { revents };
+    }
+    if !state.write_shut.load(Ordering::Acquire) {
         return revents;
     }
     let out = revents | libc::POLLOUT as c_int;
-    if state.read_shut.load(Ordering::Relaxed) || (revents & libc::POLLIN as c_int != 0 && peer_finished(fd, state)) {
+    if state.read_shut.load(Ordering::Acquire) || (revents & libc::POLLIN as c_int != 0 && peer_finished(fd, state)) {
         return out;
     }
     out & !hup

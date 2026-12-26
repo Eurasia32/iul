@@ -49,7 +49,7 @@ pub fn ifreq_name(req: &[u8]) -> Vec<u8> {
 /// which selects by the index in the union and writes the name — the one that
 /// goes the other way, and the one a loop over indices uses.
 pub fn ifreq_ioctl(cmd: u32, req: &mut [u8], ifaces: &[Iface]) -> Result<(), c_int> {
-    use guest_errno::c_int_::{EINVAL, ENODEV};
+    use guest_errno::c_int_::{EADDRNOTAVAIL, EINVAL, ENODEV};
     if req.len() < IFREQ_LEN {
         return Err(EINVAL);
     }
@@ -91,7 +91,8 @@ pub fn ifreq_ioctl(cmd: u32, req: &mut [u8], ifaces: &[Iface]) -> Result<(), c_i
             let Some((_, prefix, bytes)) =
                 i.addrs.iter().find(|(f, _, _)| *f as i32 == libc::AF_INET)
             else {
-                return Err(ENODEV);
+                // The interface is there and has no address to give.
+                return Err(EADDRNOTAVAIL);
             };
             req[16..18].copy_from_slice(&2u16.to_le_bytes()); // AF_INET, Linux's
             if cmd == SIOCGIFADDR {

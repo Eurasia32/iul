@@ -42,8 +42,10 @@ pub enum Applied {
     /// Granted. `released` is true when this changed what someone else could
     /// take, so a waiter should be woken.
     Granted { released: bool },
-    /// Another description holds an incompatible lock.
-    Blocked,
+    /// Another description holds an incompatible lock. `released` as above:
+    /// the lock this one had is gone all the same, and that may be what a
+    /// waiter was waiting for.
+    Blocked { released: bool },
 }
 
 impl Set {
@@ -65,10 +67,16 @@ impl Set {
     /// conversion then blocks — or fails, and leaves the caller holding
     /// nothing. Reproduced here rather than improved on, because a program
     /// that has read the manual page is entitled to that behaviour.
+    ///
+    /// Asking for the lock that is already held changes nothing, and nothing is
+    /// what a waiter is told.
     pub fn acquire(&mut self, owner: Owner, mode: Mode, pid: i32) -> Applied {
+        if self.held.iter().any(|h| h.owner == owner && h.mode == mode) {
+            return Applied::Granted { released: false };
+        }
         let released = self.release(owner);
         if self.would_block(owner, mode) {
-            return Applied::Blocked;
+            return Applied::Blocked { released };
         }
         self.held.push(Held { owner, mode, pid });
         Applied::Granted { released }
@@ -104,6 +112,8 @@ mod tests {
     const B: Owner = Owner::Description(2);
     const C: Owner = Owner::Description(3);
 
+    const BLOCKED: Applied = Applied::Blocked { released: false };
+
     fn ok(released: bool) -> Applied {
         Applied::Granted { released }
     }
@@ -112,8 +122,8 @@ mod tests {
     fn an_exclusive_lock_excludes_another_description() {
         let mut s = Set::default();
         assert_eq!(s.acquire(A, Mode::Exclusive, 0), ok(false));
-        assert_eq!(s.acquire(B, Mode::Exclusive, 0), Applied::Blocked);
-        assert_eq!(s.acquire(B, Mode::Shared, 0), Applied::Blocked);
+        assert_eq!(s.acquire(B, Mode::Exclusive, 0), BLOCKED);
+        assert_eq!(s.acquire(B, Mode::Shared, 0), BLOCKED);
     }
 
     #[test]
@@ -123,7 +133,7 @@ mod tests {
         assert_eq!(s.acquire(B, Mode::Shared, 0), ok(false));
         assert_eq!(s.acquire(C, Mode::Shared, 0), ok(false));
         // And still exclude an exclusive one.
-        assert_eq!(s.acquire(A, Mode::Exclusive, 0), Applied::Blocked);
+        assert_eq!(s.acquire(A, Mode::Exclusive, 0), Applied::Blocked { released: true });
     }
 
     #[test]
@@ -132,7 +142,7 @@ mod tests {
         s.acquire(A, Mode::Shared, 0);
         s.acquire(B, Mode::Shared, 0);
         assert!(s.release(A));
-        assert_eq!(s.acquire(C, Mode::Exclusive, 0), Applied::Blocked);
+        assert_eq!(s.acquire(C, Mode::Exclusive, 0), BLOCKED);
         assert!(s.release(B));
         assert_eq!(s.acquire(C, Mode::Exclusive, 0), ok(false));
     }
@@ -141,8 +151,20 @@ mod tests {
     fn re_locking_the_same_way_is_not_a_conflict_with_itself() {
         let mut s = Set::default();
         s.acquire(A, Mode::Exclusive, 0);
-        assert_eq!(s.acquire(A, Mode::Exclusive, 0), ok(true));
+        assert_eq!(s.acquire(A, Mode::Exclusive, 0), ok(false), "and has nothing to tell a waiter");
         assert_eq!(s.held.len(), 1, "one description holds one lock");
+    }
+
+    /// Every pass of a wait asks again. One that changed nothing must say so:
+    /// a waiter that wakes the others each time it looks, and is woken by each
+    /// of them, never sleeps.
+    #[test]
+    fn a_waiter_that_looks_again_released_nothing() {
+        let mut s = Set::default();
+        s.acquire(A, Mode::Exclusive, 0);
+        for waiter in [B, C, B, C] {
+            assert_eq!(s.acquire(waiter, Mode::Exclusive, 0), BLOCKED);
+        }
     }
 
     #[test]
@@ -160,10 +182,10 @@ mod tests {
         let mut s = Set::default();
         s.acquire(A, Mode::Shared, 0);
         s.acquire(B, Mode::Shared, 0);
-        assert_eq!(s.acquire(A, Mode::Exclusive, 0), Applied::Blocked);
+        assert_eq!(s.acquire(A, Mode::Exclusive, 0), Applied::Blocked { released: true });
         assert!(!s.release(A), "A's shared lock is gone, not restored");
         // B is unaffected.
-        assert_eq!(s.acquire(C, Mode::Exclusive, 0), Applied::Blocked);
+        assert_eq!(s.acquire(C, Mode::Exclusive, 0), BLOCKED);
     }
 
     #[test]

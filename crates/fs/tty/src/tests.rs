@@ -76,13 +76,17 @@ unsafe fn is_controlling(raw: ops::TtyId) -> bool {
     // Rust's. This is what sees it: every path that reaches the callback in
     // these tests proves it is not holding the lock. Three were not, on
     // 2026-08-31.
+    //
+    // Asked again for a while, because in a test of two threads it may be the
+    // other one that has it, and that one lets go.
     let tty = unsafe { &*raw.as_ptr() };
-    let held = tty.try_lock();
-    assert!(
-        held.is_some(),
-        "is_controlling was asked with the terminal's own lock held"
-    );
-    drop(held);
+    let free = (0..2000).any(|_| {
+        tty.try_lock().is_some() || {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            false
+        }
+    });
+    assert!(free, "is_controlling was asked with the terminal's own lock held");
     CONTROLLING.lock().unwrap().contains(&raw)
 }
 fn sys_admin() -> bool {
@@ -725,6 +729,307 @@ fn a_session_leader_leaving_the_console_hangs_it_up() {
     assert_eq!(tty::write(&c, b"x", false), tty::EIO as isize);
     drop(c);
     tty::release(&console);
+}
+
+/// A pair with the slave in raw mode, both ends open.
+fn raw_pair() -> (Arc<Tty>, tty::Open, tty::Open) {
+    let (master, slave) = pair();
+    let settings = tty::termios(&slave);
+    slave.lock().termios = Termios { iflags: 0, oflags: 0, lflags: 0, ..settings };
+    let (m, s) = (tty::Open::of(&master), tty::Open::of(&slave));
+    (master, m, s)
+}
+
+/// It answered the whole length whatever became of the bytes, so a program that
+/// writes the rest again after a short write never knew there was a rest.
+#[test]
+fn a_nonblocking_write_answers_what_went() {
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    let bytes: Vec<u8> = (0..6000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(tty::write(&m, &bytes[..3000], true), 3000);
+    let room = ldisc::SIZE - 3000;
+    assert_eq!(tty::write(&m, &bytes[3000..], true), room as isize, "what there was room for");
+    assert_eq!(tty::write(&m, &bytes[3000 + room..], true), tty::EAGAIN as isize);
+    let mut out = vec![0u8; ldisc::SIZE];
+    assert_eq!(tty::read(&s, &mut out, true), ldisc::SIZE as isize);
+    assert_eq!(out, bytes[..ldisc::SIZE], "and it is what arrived");
+    tty::release(&master);
+}
+
+/// With output processing the count is still the program's, and a newline goes
+/// as its two bytes or not at all.
+#[test]
+fn a_short_write_never_splits_a_newline() {
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    s.tty().lock().termios.oflags = tty::OPOST | tty::ONLCR;
+    assert_eq!(tty::write(&s, &vec![b'x'; ldisc::SIZE - 1], true), ldisc::SIZE as isize - 1);
+    assert_eq!(tty::write(&s, b"\nab", true), tty::EAGAIN as isize, "one byte of room is not a newline's");
+    assert_eq!(tty::write(&s, b"a\nb", true), 1);
+    let mut out = vec![0u8; ldisc::SIZE];
+    assert_eq!(tty::read(&m, &mut out[..3], true), 3);
+    assert_eq!(tty::write(&s, b"\nb", true), 2, "three bytes of room, for three");
+    assert_eq!(tty::read(&m, &mut out, true), ldisc::SIZE as isize);
+    assert!(out.ends_with(b"xa\r\nb"), "{:?}", &out[ldisc::SIZE - 5..]);
+    tty::release(&master);
+}
+
+/// Every event a terminal's epoll registration has been told about.
+#[derive(Default)]
+struct Heard(Mutex<Vec<u32>>);
+
+impl pollset::Watcher for Heard {
+    fn notify(&self, _key: u64, events: u32) {
+        self.0.lock().unwrap().push(events);
+    }
+    fn detach(&self, _key: u64) {}
+}
+
+impl Heard {
+    /// Register with a new description of `tty`, as an epoll set does.
+    fn on(tty: &Arc<Tty>) -> Arc<Heard> {
+        let heard = Arc::new(Heard::default());
+        let watcher: Arc<dyn pollset::Watcher> = heard.clone();
+        let list = watchers();
+        {
+            let mut list = list.watchers_locked();
+            assert!(list.reserve(&watcher));
+            list.commit(&watcher, 1);
+        }
+        assert_eq!(tty::attach(tty, &list, jobctl::O_NOCTTY), 0);
+        heard
+    }
+
+    /// Whether it has been told since the last time this was asked that the
+    /// terminal can be written to.
+    fn told_writable(&self) -> bool {
+        std::mem::take(&mut *self.0.lock().unwrap()).iter().any(|e| e & tty::POLL_WRITE as u32 != 0)
+    }
+}
+
+fn writable(open: &tty::Open) -> bool {
+    tty::poll(open) & tty::POLL_WRITE != 0
+}
+
+/// Whoever waits for one end to be writable waits for the other end's queue,
+/// and a read of that told only a writer blocked in `write`: an epoll set was
+/// never told, and `poll` found out up to a second late.
+#[test]
+fn a_poller_is_told_when_the_other_end_takes_its_input() {
+    let _serial = setup();
+    let full = [b'x'; ldisc::SIZE];
+    let mut out = vec![0u8; ldisc::SIZE];
+    // Both ways round: the master's writer and the slave's.
+    for from_master in [true, false] {
+        let (master, m, s) = raw_pair();
+        let (writer, reader) = if from_master { (&m, &s) } else { (&s, &m) };
+        let heard = Heard::on(writer.tty());
+        assert_eq!(tty::write(writer, &full, true), ldisc::SIZE as isize);
+        assert!(!writable(writer), "full");
+        heard.told_writable();
+        assert_eq!(tty::read(reader, &mut out, true), ldisc::SIZE as isize);
+        assert!(writable(writer));
+        assert!(heard.told_writable(), "from the master: {from_master}");
+        tty::release(&master);
+    }
+}
+
+/// Input goes in more ways than by being read.
+#[test]
+fn a_poller_is_told_when_the_queue_is_thrown_away() {
+    let _serial = setup();
+    type Way = fn(master: &tty::Open, slave: &tty::Open);
+    let ways: [(&str, Way); 6] = [
+        ("TCIFLUSH", |_, s| assert_eq!(ioctl::ioctl(s, ioctl::TCFLSH, Arg::Value(ioctl::TCIFLUSH)), 0)),
+        ("TCSETSF", |_, s| {
+            let mut same = s.tty().lock().termios;
+            assert_eq!(ioctl::ioctl(s, ioctl::TCSETSF, Arg::Termios(&mut same)), 0);
+        }),
+        ("TCSETSF2", |_, s| {
+            let mut same = ldisc::Termios2::of(&s.tty().lock().termios, 0, 0);
+            assert_eq!(ioctl::ioctl(s, ioctl::TCSETSF2, Arg::Termios2(&mut same)), 0);
+        }),
+        // Nobody is in the foreground, so there is nobody to signal: the queue
+        // goes all the same.
+        ("^C", |m, s| {
+            s.tty().lock().termios.lflags |= tty::ISIG;
+            assert_eq!(tty::write(m, &[3], true), 1);
+        }),
+        ("^U", |m, s| {
+            s.tty().lock().termios.lflags |= tty::ICANON;
+            assert_eq!(tty::write(m, &[21], true), 1);
+        }),
+        ("a hangup", |_, s| tty::hangup(s.tty())),
+    ];
+    for (what, way) in ways {
+        let (master, m, s) = raw_pair();
+        let heard = Heard::on(&master);
+        assert_eq!(tty::write(&m, &[b'x'; ldisc::SIZE], true), ldisc::SIZE as isize);
+        assert!(!writable(&m), "{what}: full");
+        heard.told_writable();
+        way(&m, &s);
+        assert!(writable(&m), "{what}: there is room");
+        assert!(heard.told_writable(), "{what}: and the poller is told");
+        tty::release(&master);
+    }
+}
+
+/// Unlike `tcsetattr`, `tcflush` is about the end it names. On a master it
+/// threw away what had been typed for the slave and kept what the slave had
+/// written.
+#[test]
+fn a_flush_drops_the_input_of_the_end_it_names() {
+    let _serial = setup();
+    for on_master in [true, false] {
+        let (master, m, s) = raw_pair();
+        assert_eq!(tty::write(&m, b"abc", true), 3);
+        assert_eq!(tty::write(&s, b"defgh", true), 5);
+        let named = if on_master { &m } else { &s };
+        assert_eq!(ioctl::ioctl(named, ioctl::TCFLSH, Arg::Value(ioctl::TCIFLUSH)), 0);
+        assert_eq!((queued(&s), queued(&m)), if on_master { (3, 0) } else { (0, 5) });
+        tty::release(&master);
+    }
+}
+
+fn queued(open: &tty::Open) -> u32 {
+    let mut n = u32::MAX;
+    assert_eq!(ioctl::ioctl(open, ioctl::FIONREAD, Arg::Word(&mut n)), 0);
+    n
+}
+
+/// What `FIONREAD` counts is what a read could have, which is lines while the
+/// terminal is read by the line, and is each end's own: the master was told
+/// about the slave's. The numbers are Linux's.
+#[test]
+fn fionread_counts_what_the_end_it_names_can_read() {
+    let _serial = setup();
+    for (typed, want) in [(&b"abc"[..], 0), (b"abc\n", 4), (b"abc\nde", 4), (b"abc\nde\nf", 7), (b"abc\x04", 3), (b"\x04", 0), (b"a\n\x04b\nc", 4)] {
+        let (master, m, s) = raw_pair();
+        s.tty().lock().termios.lflags = tty::ICANON;
+        assert_eq!(tty::write(&m, typed, true), typed.len() as isize);
+        assert_eq!(tty::write(&s, b"xy", true), 2);
+        assert_eq!((queued(&s), queued(&m)), (want, 2), "{typed:?}");
+        tty::release(&master);
+    }
+}
+
+/// `POLLOUT` is an invitation, and a program takes it with whatever comes next.
+#[test]
+fn a_newline_goes_whenever_there_is_pollout() {
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    s.tty().lock().termios.oflags = tty::OPOST | tty::ONLCR;
+    assert_eq!(tty::write(&s, &[b'x'; ldisc::SIZE], true), ldisc::SIZE as isize);
+    let mut one = [0u8];
+    assert!(!writable(&s));
+    assert_eq!(tty::read(&m, &mut one, true), 1);
+    assert!(!writable(&s), "one byte of room is not a newline's");
+    assert_eq!(tty::read(&m, &mut one, true), 1);
+    assert!(writable(&s));
+    assert_eq!(tty::write(&s, b"\n", true), 1);
+    tty::release(&master);
+}
+
+/// A reader waiting for input and a write longer than the buffer: the writer
+/// filled it and waited for the reader, which nobody had told.
+#[test]
+fn a_write_longer_than_the_buffer_wakes_the_reader_it_waits_for() {
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    const TOTAL: usize = 3 * ldisc::SIZE + 7;
+    let (done, finished) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let (mut got, mut buf) = (0, vec![0u8; ldisc::SIZE]);
+        while got < TOTAL {
+            match tty::read(&s, &mut buf, false) {
+                n if n > 0 => got += n as usize,
+                _ => break,
+            }
+        }
+        done.send(got).ok();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let writer = std::thread::spawn(move || tty::write(&m, &[b'x'; TOTAL], false));
+    let got = finished.recv_timeout(std::time::Duration::from_secs(5));
+    if got.is_err() {
+        // Ends both, so that the failure is this one.
+        tty::hangup(&master.other().expect("its slave"));
+    }
+    assert_eq!(got, Ok(TOTAL));
+    assert_eq!(writer.join().unwrap(), TOTAL as isize);
+    reader.join().unwrap();
+    tty::release(&master);
+}
+
+#[test]
+fn vmin_and_vtime_are_four_different_reads() {
+    use std::time::{Duration, Instant};
+    let _serial = setup();
+    let (master, m, s) = raw_pair();
+    let set = |min: u8, time: u8| {
+        let mut state = s.tty().lock();
+        state.termios.cc[tty::VMIN] = min;
+        state.termios.cc[tty::VTIME] = time;
+    };
+    let mut out = [0u8; 8];
+    // No minimum: the time is for the first byte. It answered 0 at once.
+    set(0, 1);
+    let start = Instant::now();
+    assert_eq!(tty::read(&s, &mut out, false), 0);
+    assert!(start.elapsed() >= Duration::from_millis(95), "{:?}", start.elapsed());
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize, "non-blocking does not wait");
+    tty::write(&m, b"k", true);
+    assert_eq!(tty::read(&s, &mut out, false), 1);
+    // Neither: a poll, whichever way the description is open.
+    set(0, 0);
+    assert_eq!(tty::read(&s, &mut out, false), 0);
+    assert_eq!(tty::read(&s, &mut out, true), 0);
+    // Both: the time is between bytes, so two of three are given up on.
+    set(3, 1);
+    tty::write(&m, b"ab", true);
+    let start = Instant::now();
+    assert_eq!(tty::read(&s, &mut out, false), 2);
+    assert!(start.elapsed() >= Duration::from_millis(95), "{:?}", start.elapsed());
+    // A minimum: no more than the caller has room for, and what is there is an
+    // answer when nothing more can come.
+    set(5, 0);
+    tty::write(&m, b"xyz", true);
+    assert_eq!(tty::read(&s, &mut out[..2], false), 2);
+    assert_eq!(tty::read(&s, &mut out, true), 1);
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize);
+    tty::release(&master);
+}
+
+/// An embedder's terminal that takes ten bytes at a time.
+fn ten_at_a_time(_: &Tty, buf: &[u8], _: bool) -> c_int {
+    buf.len().min(10) as c_int
+}
+
+#[test]
+fn a_driver_that_takes_part_of_a_write_is_believed() {
+    static CAPTURED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    fn capture_ten(_: &Tty, buf: &[u8], _: bool) -> c_int {
+        let take = buf.len().min(10);
+        CAPTURED.lock().unwrap().extend_from_slice(&buf[..take]);
+        take as c_int
+    }
+    let _serial = setup();
+    CAPTURED.lock().unwrap().clear();
+    let raw = super::abi::tty_open_external(capture_ten).expect("external tty");
+    let terminal = unsafe { &*raw };
+    terminal.lock().termios.oflags = tty::OPOST | tty::ONLCR;
+    // The tenth byte out would be half of a newline; retrying the unaccepted
+    // suffix must emit `\n` once, not `\r\r\n`.
+    let shared = tty::User::get(Kind::PtySlave, terminal.num).expect("it is listed");
+    let open = tty::Open::of(shared.tty());
+    assert_eq!(tty::write(&open, b"123456789\nabc", false), 9);
+    assert_eq!(tty::write(&open, b"\nabc", false), 4);
+    assert_eq!(&*CAPTURED.lock().unwrap(), b"123456789\r\nabc");
+    assert_eq!(tty::write(&open, b"12345678\nabc", false), 9, "ten bytes out are nine in");
+    assert_eq!(tty::write(&open, b"short", false), 5);
+    unsafe { super::abi::tty_release(raw) };
+    let _ = ten_at_a_time;
 }
 
 #[test]

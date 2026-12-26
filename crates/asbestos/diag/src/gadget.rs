@@ -29,9 +29,9 @@ fn resolve_sym(addr: u64) -> String {
     if unsafe { libc::dladdr(addr as *const libc::c_void, &mut info) } != 0
         && !info.dli_sname.is_null()
     {
-        return unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }
-            .to_string_lossy()
-            .into_owned();
+        let name = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy();
+        let off = addr.saturating_sub(info.dli_saddr as u64);
+        return if off != 0 { format!("{name}+{off}") } else { name.into_owned() };
     }
     "?".to_string()
 }

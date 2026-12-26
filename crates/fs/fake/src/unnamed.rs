@@ -117,28 +117,25 @@ pub fn fakefs_close_unnamed(fd: &ffi::fd) {
 }
 
 /// What a crash left in `unnamed/`: no description can be open on any of it
-/// at mount time, so every file goes, and the `stats` row of an inode no path
-/// names goes with it.
-pub fn clear_unnamed(root: BorrowedFd<'_>, db: &fakedb::Db) {
-    let Ok(dir) = rustix::fs::openat(root, DIR, rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY, rustix::fs::Mode::empty()) else {
+/// at mount time, so every file goes. The `stats` rows, of inodes no path names,
+/// went when the database was opened.
+pub fn clear_unnamed(root: BorrowedFd<'_>) {
+    let Ok(dir) = rustix::fs::openat(
+        root,
+        DIR,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) else {
         return;
     };
     let Ok(mut entries) = rustix::fs::Dir::read_from(&dir) else {
         return;
     };
-    let mut gone = Vec::new();
     while let Some(Ok(e)) = entries.read() {
         let n = e.file_name().to_bytes();
         if n == b"." || n == b".." {
             continue;
         }
-        if rustix::fs::unlinkat(&dir, e.file_name(), rustix::fs::AtFlags::empty()).is_ok()
-            && let Some(inode) = std::str::from_utf8(n).ok().and_then(|s| s.parse::<u64>().ok())
-        {
-            gone.push(inode);
-        }
-    }
-    for inode in gone {
-        db.inode_orphaned(inode);
+        let _ = rustix::fs::unlinkat(&dir, e.file_name(), rustix::fs::AtFlags::empty());
     }
 }

@@ -8,20 +8,9 @@ mod shorthand {
         with(|t| t.open(Ucred { pid, uid, gid })).unwrap_or(0)
     }
 
-    /// The socket has closed. Call [`unixpeer_drain`] first for what it held.
-    pub fn unixpeer_close(h: u64) {
-        // close() returns what was queued; the caller has already drained it,
-        // so anything left here is a caller that did not -- and since the
-        // queue owns its messages, they are released here rather than leaked.
-        // The assertion is about the *caller's* shape, not about safety.
-        let left = with(|t| t.close(h));
-        debug_assert!(left.is_empty(), "unixpeer_drain before unixpeer_close");
-    }
-
-    /// The next thing this endpoint is holding, or `None`. Called in a loop
-    /// before [`unixpeer_close`].
-    pub fn unixpeer_drain(h: u64) -> Option<ScmId> {
-        with(|t| t.drain_one(h)).map(|m| m.id())
+    /// The socket has closed: the ids of what it held.
+    pub fn unixpeer_close(h: u64) -> Vec<ScmId> {
+        with(|t| t.close(h)).iter().map(ControlMessage::id).collect()
     }
 
     /// `connect`: an id to send on the wire. 0 on failure.
@@ -55,12 +44,12 @@ mod shorthand {
 
     /// Queue a control message. Reports where it went.
     pub fn unixpeer_queue(h: u64, fds: Vec<fs_fdobj::Owned>) -> Option<Queued> {
-        with(|t| t.queue(h, fds))
+        with(|t| t.queue(h, None, fds)).ok()
     }
 
-    /// The next control message for this socket, or `None`.
-    pub fn unixpeer_take(h: u64) -> Option<ScmId> {
-        with(|t| t.take(h)).map(|m| m.id())
+    /// The control message a receive named, or `None`.
+    pub fn unixpeer_take(h: u64, id: ScmId) -> Option<ScmId> {
+        with(|t| t.take(h, id)).map(|m| m.id())
     }
 }
 
@@ -78,14 +67,14 @@ fn a_client_knows_its_listener_before_the_accept() {
 
     let client = t.open(cred(20)).unwrap();
     assert_eq!(t.peer_cred(client), None, "nothing known yet");
-    assert!(t.expect_peer(client, 7, b"/tmp/s"));
+    assert!(t.expect_peer(client, 7, b"/tmp/s", false));
     assert_eq!(t.peer_cred(client), Some(cred(10)));
     assert_eq!(t.peer_name(client), b"/tmp/s");
 
     // A listener that is not one of ours: nothing is recorded, and the
     // client is told nothing rather than something made up.
     let other = t.open(cred(30)).unwrap();
-    assert!(!t.expect_peer(other, 99, b"/tmp/x"));
+    assert!(!t.expect_peer(other, 99, b"/tmp/x", false));
     assert_eq!(t.peer_cred(other), None);
 
     // The accepted socket is the real peer from the claim on.
@@ -95,9 +84,9 @@ fn a_client_knows_its_listener_before_the_accept() {
     assert_eq!(t.peer_cred(client), Some(cred(11)));
 
     // A listener that closed is forgotten under its socket id.
-    t.close(listener);
+    assert!(t.close(listener).is_empty());
     let late = t.open(cred(40)).unwrap();
-    assert!(!t.expect_peer(late, 7, b"/tmp/s"));
+    assert!(!t.expect_peer(late, 7, b"/tmp/s", false));
 }
 
 /// A control message carrying no descriptors.
@@ -108,6 +97,13 @@ fn a_client_knows_its_listener_before_the_accept() {
 /// under test is the one the product uses rather than one the test made up.
 fn scm() -> Vec<fs_fdobj::Owned> {
     Vec::new()
+}
+
+fn queue(t: &mut Table, h: u64, to: Option<u64>) -> Queued {
+    match t.queue(h, to, scm()) {
+        Ok(queued) => queued,
+        Err(_) => panic!("there is an endpoint and there is room"),
+    }
 }
 
 fn cred(pid: i32) -> Ucred {
@@ -198,28 +194,27 @@ fn a_socket_that_closes_gives_back_what_it_held() {
     t.link(a, b);
     // Two for b to receive, and one a sent before it had a peer -- which
     // it cannot have here, so send it, unlink, and send again.
-    let one = t.queue(a, scm()).unwrap();
-    let two = t.queue(a, scm()).unwrap();
+    let one = queue(&mut t, a, None);
+    let two = queue(&mut t, a, None);
     assert!(matches!(one, Queued::Peer(_)));
     assert!(matches!(two, Queued::Peer(_)));
     let left: Vec<_> = t.close(b).iter().map(ControlMessage::id).collect();
     assert_eq!(left, vec![one.id(), two.id()], "in the order they arrived");
     // a's own outbox now, since its peer is gone.
-    let three = t.queue(a, scm()).unwrap();
+    let three = queue(&mut t, a, None);
     assert!(matches!(three, Queued::Own(_)));
     let left: Vec<_> = t.close(a).iter().map(ControlMessage::id).collect();
     assert_eq!(left, vec![three.id()]);
 }
 
 /// The whole point of the outbox: a message sent between `connect` and the
-/// server's `accept` is not lost and is not blocked on. It waits, and it
-/// arrives ahead of anything sent afterwards.
+/// server's `accept` is not lost and is not blocked on. It waits.
 #[test]
-fn messages_sent_before_a_peer_arrive_first_and_in_order() {
+fn messages_sent_before_a_peer_are_there_after_the_accept() {
     let mut t = Table::default();
     let client = t.open(cred(10)).unwrap();
-    let one = t.queue(client, scm()).unwrap();
-    let two = t.queue(client, scm()).unwrap();
+    let one = queue(&mut t, client, None);
+    let two = queue(&mut t, client, None);
     assert!(matches!(one, Queued::Own(_)));
     assert!(matches!(two, Queued::Own(_)));
 
@@ -228,12 +223,103 @@ fn messages_sent_before_a_peer_arrive_first_and_in_order() {
     assert_eq!(t.claim(server, id), Some(client));
 
     // And one after the link.
-    let three = t.queue(client, scm()).unwrap();
+    let three = queue(&mut t, client, None);
     assert!(matches!(three, Queued::Peer(_)));
-    assert_eq!(t.take(server).map(|m| m.id()), Some(one.id()));
-    assert_eq!(t.take(server).map(|m| m.id()), Some(two.id()));
-    assert_eq!(t.take(server).map(|m| m.id()), Some(three.id()));
-    assert!(t.take(server).is_none());
+    for sent in [one, two, three] {
+        assert_eq!(t.take(server, sent.id()).map(|m| m.id()), Some(sent.id()));
+        assert!(t.take(server, sent.id()).is_none(), "once");
+    }
+}
+
+/// A receive gets the descriptors of the message it received. They were handed
+/// out in the order they were sent, so one message nobody asked about -- taken
+/// with `read` -- gave its descriptors to the next.
+#[test]
+fn a_message_is_taken_by_its_own_id_whatever_was_sent_before_it() {
+    let mut t = Table::default();
+    let a = t.open(cred(10)).unwrap();
+    let b = t.open(cred(20)).unwrap();
+    t.link(a, b);
+    let first = queue(&mut t, a, None).id();
+    let second = queue(&mut t, a, None).id();
+    assert_eq!(t.take(b, second).map(|m| m.id()), Some(second));
+    // On the wire and back.
+    assert_eq!(ScmId::from_number(first.number()), first);
+    // And a number from nowhere is nothing.
+    assert!(t.take(b, ScmId::from_number(u64::MAX)).is_none());
+    assert_eq!(t.take(b, first).map(|m| m.id()), Some(first));
+}
+
+/// A datagram socket has no peer to queue to, only names: the one it is
+/// connected to and the one a send gives. Its messages waited on the sender,
+/// which released them when it closed.
+#[test]
+fn a_datagrams_descriptors_wait_at_the_socket_it_names() {
+    let mut t = Table::default();
+    let (one, two, sender) = (t.open(cred(1)).unwrap(), t.open(cred(2)).unwrap(), t.open(cred(3)).unwrap());
+    assert!(t.set_socket_id(one, 7) && t.set_socket_id(two, 8));
+    assert!(t.expect_peer(sender, 7, b"/tmp/one", true));
+    assert_eq!(t.peer_cred(sender).map(|c| (c.pid, c.uid)), Some((0, u32::MAX)), "nobody's credentials");
+    assert_eq!(t.peer_name(sender), b"/tmp/one");
+    let connected = queue(&mut t, sender, None);
+    let named = queue(&mut t, sender, Some(8));
+    assert!(matches!((connected, named), (Queued::Peer(_), Queued::Peer(_))));
+    assert!(t.close(sender).is_empty(), "nothing is the sender's to release");
+    assert_eq!(t.close(one).iter().map(ControlMessage::id).collect::<Vec<_>>(), [connected.id()]);
+    assert_eq!(t.take(two, named.id()).map(|m| m.id()), Some(named.id()));
+}
+
+/// A sender the receiver had no room for is told once, by whatever makes room:
+/// a receive, or the receiver going away.
+#[test]
+fn a_refused_sender_is_told_when_the_receiver_has_read() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let mut t = Table::default();
+    let (receiver, sender) = (t.open(cred(1)).unwrap(), t.open(cred(2)).unwrap());
+    let told = Arc::new(AtomicUsize::new(0));
+    let tell = || -> WhenRead {
+        let told = Arc::clone(&told);
+        Box::new(move || {
+            told.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    assert!(!t.when_read(sender, tell()), "it sends to nobody we know");
+    assert!(t.set_socket_id(receiver, 7) && t.expect_peer(sender, 7, b"/tmp/log", true));
+    assert!(t.when_read(sender, tell()));
+    assert_eq!(told.load(Ordering::SeqCst), 0);
+    t.read(receiver).into_iter().for_each(|then| then());
+    assert!(t.read(receiver).is_empty(), "once");
+    // And a pair, whose receiver is its peer.
+    let (a, b) = (t.open(cred(1)).unwrap(), t.open(cred(1)).unwrap());
+    t.link(a, b);
+    assert!(t.when_read(a, tell()));
+    t.read(b).into_iter().for_each(|then| then());
+    assert_eq!(told.load(Ordering::SeqCst), 2);
+}
+
+/// Connect, send, close, and only then does the server accept: the bytes are
+/// still there, and so are the descriptors and who sent them.
+#[test]
+fn a_client_that_closed_before_the_accept_is_still_received_from() {
+    let mut t = Table::default();
+    let listener = t.open(cred(1)).unwrap();
+    assert!(t.set_socket_id(listener, 7));
+    let gone = |t: &mut Table| {
+        let client = t.open(cred(20)).unwrap();
+        assert!(t.expect_peer(client, 7, b"/tmp/s", false));
+        let handshake = t.publish(client).unwrap();
+        let sent = queue(t, client, None).id();
+        assert!(t.close(client).is_empty(), "it waits for the accept");
+        (handshake, sent)
+    };
+    let (handshake, sent) = gone(&mut t);
+    let accepted = t.open(cred(1)).unwrap();
+    assert_eq!(t.claim(accepted, handshake), None, "there is nobody to link to");
+    assert_eq!(t.peer_cred(accepted), Some(cred(20)));
+    assert_eq!(t.take(accepted, sent).map(|m| m.id()), Some(sent));
+    // And a listener that closes accepts nothing more.
+    let (_, sent) = gone(&mut t);
+    assert_eq!(t.close(listener).iter().map(ControlMessage::id).collect::<Vec<_>>(), [sent]);
 }
 
 /// A `sendmsg` that queued and then failed takes its message back, from
@@ -244,14 +330,14 @@ fn a_failed_send_takes_its_message_back_from_wherever_it_went() {
     let a = t.open(cred(10)).unwrap();
     let b = t.open(cred(20)).unwrap();
     t.link(a, b);
-    let sent = t.queue(a, scm()).unwrap();
+    let sent = queue(&mut t, a, None);
     assert!(matches!(sent, Queued::Peer(_)));
     // The peer changes underneath: a is relinked to c.
     let c = t.open(cred(30)).unwrap();
     t.link(a, c);
     // The message is still in b's inbox, and unqueue finds it there.
     assert_eq!(t.unqueue(sent.id()).map(|m| m.id()), Some(sent.id()));
-    assert!(t.take(b).is_none());
+    assert!(t.take(b, sent.id()).is_none());
     assert!(t.unqueue(sent.id()).is_none(), "and only once");
 }
 
@@ -286,10 +372,10 @@ fn a_handle_that_is_not_one_answers_nothing() {
     assert_eq!(t.peer_of(404), None);
     assert_eq!(t.peer_cred(404), None);
     assert_eq!(t.name(404), b"");
-    assert!(t.take(404).is_none());
+    assert!(t.take(404, ScmId::from_number(1)).is_none());
     assert!(t.close(404).is_empty());
     assert_eq!(t.publish(404), None);
-    assert!(t.queue(404, scm()).is_none());
+    assert!(t.queue(404, None, scm()).is_err());
     assert!(!t.set_name(404, b"x"));
 }
 
@@ -302,7 +388,7 @@ fn a_socketpair_unlinks_like_anything_else() {
     let b = t.open(cred(20)).unwrap();
     t.link(a, b);
     assert_eq!(t.peer_cred(a).unwrap().pid, 20);
-    t.close(a);
+    assert!(t.close(a).is_empty());
     assert_eq!(t.peer_of(b), None);
     assert!(t.close(b).is_empty());
     assert!(t.is_empty());
@@ -327,14 +413,12 @@ fn the_c_api_links_queues_and_closes() {
 
     let one = unixpeer_queue(client, scm()).unwrap();
     assert!(matches!(one, Queued::Peer(_)));
-    assert_eq!(unixpeer_take(server), Some(one.id()));
-    assert!(unixpeer_take(server).is_none());
+    assert_eq!(unixpeer_take(server, one.id()), Some(one.id()));
+    assert!(unixpeer_take(server, one.id()).is_none());
 
     let two = unixpeer_queue(client, scm()).unwrap();
     assert!(matches!(two, Queued::Peer(_)));
-    assert_eq!(unixpeer_drain(server), Some(two.id()));
-    assert!(unixpeer_drain(server).is_none());
-    unixpeer_close(server);
+    assert_eq!(unixpeer_close(server), [two.id()]);
     assert!(!unixpeer_has_peer(client));
-    unixpeer_close(client);
+    assert!(unixpeer_close(client).is_empty());
 }

@@ -91,15 +91,16 @@ impl Perm {
 /// Whether a caller may reach an object.
 ///
 /// Linux's `ipcperms`: `CAP_IPC_OWNER` always may; the owner or creator is asked
-/// about the user bits; a member of the group about the group bits; anyone else
-/// about the other bits. Note that it is **not** the file rule of falling
+/// about the user bits; a member of the group -- by the fs gid or any
+/// supplementary one, which is what `in_group` answers -- about the group bits;
+/// anyone else about the other bits. Note that it is **not** the file rule of falling
 /// through — a uid match uses the user bits and stops, so an object with mode
 /// 0o077 refuses its own owner, which is a real thing to be able to express.
 pub fn may(
     perm: &Perm,
     ipc_owner: bool,
     euid: u32,
-    egid: u32,
+    in_group: impl Fn(u32) -> bool,
     want: u16,
 ) -> Result<(), Errno> {
     if ipc_owner {
@@ -107,7 +108,7 @@ pub fn may(
     }
     let granted = if euid == perm.uid || euid == perm.cuid {
         (perm.mode >> 6) & 7
-    } else if egid == perm.gid || egid == perm.cgid {
+    } else if in_group(perm.gid) || in_group(perm.cgid) {
         (perm.mode >> 3) & 7
     } else {
         perm.mode & 7
@@ -125,6 +126,14 @@ pub struct GetFlags {
     pub create: bool,
     pub exclusive: bool,
     pub mode: u16,
+}
+
+impl GetFlags {
+    /// What a `*get` of an object that exists asks of it: any of the three
+    /// classes' bits, so 0o040 asks to read as 0o400 does.
+    pub fn wanted(&self) -> u16 {
+        (self.mode >> 6 | self.mode >> 3 | self.mode) & 7
+    }
 }
 
 pub fn get_flags(flags: i32) -> GetFlags {
@@ -280,16 +289,25 @@ mod tests {
     fn the_mode_check_stops_at_the_first_class_that_matches() {
         let p = perm();
         // The owner is asked about the user bits and *only* those.
-        assert_eq!(may(&p, false, 1000, 100, READ), Ok(()));
-        assert_eq!(may(&p, false, 1000, 100, WRITE), Ok(()));
+        assert_eq!(may(&p, false, 1000, |gid| gid == 100, READ), Ok(()));
+        assert_eq!(may(&p, false, 1000, |gid| gid == 100, WRITE), Ok(()));
         // A group member about the group bits: 0o640 gives read, not write.
-        assert_eq!(may(&p, false, 2000, 100, READ), Ok(()));
-        assert_eq!(may(&p, false, 2000, 100, WRITE), Err(Errno::EACCES));
+        assert_eq!(may(&p, false, 2000, |gid| gid == 100, READ), Ok(()));
+        assert_eq!(may(&p, false, 2000, |gid| gid == 100, WRITE), Err(Errno::EACCES));
         // Anyone else about the other bits, which here are none.
-        assert_eq!(may(&p, false, 2000, 200, READ), Err(Errno::EACCES));
-        assert_eq!(may(&p, false, 2000, 200, WRITE), Err(Errno::EACCES));
+        assert_eq!(may(&p, false, 2000, |gid| gid == 200, READ), Err(Errno::EACCES));
+        assert_eq!(may(&p, false, 2000, |gid| gid == 200, WRITE), Err(Errno::EACCES));
         // And CAP_IPC_OWNER always.
-        assert_eq!(may(&p, true, 2000, 200, WRITE), Ok(()));
+        assert_eq!(may(&p, true, 2000, |gid| gid == 200, WRITE), Ok(()));
+        // A supplementary group is a group.
+        assert_eq!(may(&p, false, 2000, |gid| [200, 100].contains(&gid), READ), Ok(()));
+    }
+
+    #[test]
+    fn a_get_asks_for_whatever_any_class_of_its_mode_does() {
+        for (mode, wanted) in [(0, 0), (0o400, 4), (0o040, 4), (0o006, 6), (0o420, 6)] {
+            assert_eq!(get_flags(mode).wanted(), wanted, "{mode:#o}");
+        }
     }
 
     #[test]
@@ -301,8 +319,8 @@ mod tests {
             mode: 0o077,
             ..perm()
         };
-        assert_eq!(may(&p, false, 1000, 100, READ), Err(Errno::EACCES));
-        assert_eq!(may(&p, false, 2000, 200, READ), Ok(()));
+        assert_eq!(may(&p, false, 1000, |gid| gid == 100, READ), Err(Errno::EACCES));
+        assert_eq!(may(&p, false, 2000, |gid| gid == 200, READ), Ok(()));
     }
 
     #[test]
@@ -313,7 +331,7 @@ mod tests {
             mode: 0o666,
             ..perm()
         };
-        assert_eq!(may(&p, false, 2000, 200, WRITE), Ok(()));
+        assert_eq!(may(&p, false, 2000, |gid| gid == 200, WRITE), Ok(()));
         assert_eq!(may_control(&p, false, 2000), Err(Errno::EPERM));
         assert_eq!(may_control(&p, false, 1000), Ok(()));
         assert_eq!(may_control(&p, true, 2000), Ok(()));

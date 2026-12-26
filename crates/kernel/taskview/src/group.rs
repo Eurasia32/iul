@@ -21,9 +21,7 @@ use std::sync::atomic::AtomicU64;
 /// atomic, a lock or a cell. `limits`, `attr` and `nice` were plain fields
 /// written under `pids_lock` until that day; the lock orders the writers and
 /// says nothing to a reader that does not take it. What is left plain is
-/// written once, before any thread can reach the group (`leader`,
-/// `fs_context`), or only at teardown, when no thread is left
-/// (`posix_timers`).
+/// written only at teardown, when no thread is left (`posix_timers`).
 #[repr(C)]
 #[derive(Debug)]
 pub struct tgroup {
@@ -196,8 +194,9 @@ pub struct tgroup {
     pub last_progress_ns: AtomicU64,
     /// Opaque per-thread-group context for host integrations (e.g. fakefs
     /// path-translate hook). Inherited verbatim on fork via tgroup_copy().
-    /// iul itself never interprets this value; host registers a meaning.
-    pub fs_context: u64,
+    /// iul itself never interprets this value; host registers a meaning, and
+    /// gives a session one with `iul_set_fs_context`.
+    pub fs_context: AtomicU64,
     /// How many host threads this group still has running -- which is not the
     /// same question as which tasks are in the thread list, because a task
     /// leaves that partway through do_exit and its pthread keeps unwinding

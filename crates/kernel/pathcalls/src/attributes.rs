@@ -70,6 +70,7 @@ pub fn sys_fchownat(
         return Err(Errno::EINVAL);
     }
     let follow = follows(flags);
+    let a = ffi::Attr::Owner(ffi::Owner::of_call(owner, group));
     // `AT_EMPTY_PATH` with an empty path is the descriptor's own file. The
     // flag was *accepted* and not honoured, so the empty path went to the
     // resolver and came back ENOENT — a caller was told the file was not
@@ -85,25 +86,9 @@ pub fn sys_fchownat(
             Itself::Named(at) => at,
             Itself::Nameless(_) => return fdattr::sys_fchown32(at_f, owner, group),
         };
-        for a in [(owner != u32::MAX).then_some(ffi::Attr::Uid(owner)), (group != u32::MAX).then_some(ffi::Attr::Gid(group))]
-            .into_iter()
-            .flatten()
-        {
-            done(fs_generic::generic_setattrat(at.at(), c".", a, follow))?;
-        }
-        return Ok(());
+        return done(fs_generic::generic_setattrat(at.at(), c".", a, follow));
     }
-    // -1 means "leave this one", which is why the two are separate operations
-    // rather than one: there is no attribute that sets both.
-    if owner != u32::MAX {
-        let a = ffi::Attr::Uid(owner);
-        done(fs_generic::generic_setattrat(at.at(), path.as_cstr(), a, follow))?;
-    }
-    if group != u32::MAX {
-        let a = ffi::Attr::Gid(group);
-        done(fs_generic::generic_setattrat(at.at(), path.as_cstr(), a, follow))?;
-    }
-    Ok(())
+    done(fs_generic::generic_setattrat(at.at(), path.as_cstr(), a, follow))
 }
 
 pub fn sys_truncate64(path_addr: u64, size: i64) -> Result<(), Errno> {

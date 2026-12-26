@@ -71,7 +71,7 @@ pub fn sys_shmdt(addr: u64) -> Result<(), Errno> {
         let Some(owner) = memfdcalls::internal_owner::<super::Owner>(&fd) else {
             return Err(Errno::EINVAL);
         };
-        mmapcalls::share::unmap(addr, owner.pages);
+        mmapcalls::share::detach(&fd, addr, owner.pages);
         return Ok(());
     };
     let (id, pages) = {
@@ -82,7 +82,7 @@ pub fn sys_shmdt(addr: u64) -> Result<(), Errno> {
         let seg = r.slots[i].as_ref().expect("found");
         (id_of(i, seg.seq), seg.pages)
     };
-    mmapcalls::share::unmap(addr, pages);
+    mmapcalls::share::detach(&fd, addr, pages);
     // The segment may have gone with the unmap, if it was marked.
     let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = r.lookup(id) {

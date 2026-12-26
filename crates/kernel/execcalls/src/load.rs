@@ -373,7 +373,7 @@ fn load_entry(
         // Not shared: an ELF segment is mapped MAP_PRIVATE above. The
         // reference is taken by `set_file_backing` and given back by the
         // mapping's destructor.
-        held.set_file_backing(at.map_page, file.share(), at.file_offset as usize, false);
+        held.set_file_backing(at.map_page, file.share(), at.file_offset as usize, pagetable::Sharing::Private);
     }
 
     if at.tail_len != 0 {
@@ -524,6 +524,7 @@ fn elf_exec(file: &File, path: &CStr, argv: &Args, envp: &Args) -> Result<Starte
         h.fits().map_err(Failed::Recoverable)?;
     }
     let creds = exec_creds(file).map_err(Failed::Recoverable)?;
+    let hidden = creds.secure || !interp_readable || !readable(&file.stat().map_err(Failed::Recoverable)?);
 
     // ---------------------------------------------------------------- here
     // Free the process's memory. From this point on, if any error occurs the
@@ -567,6 +568,15 @@ fn elf_exec(file: &File, path: &CStr, argv: &Args, envp: &Args) -> Result<Starte
     futexcalls::futex_exec_release(old_tid, mm_shared);
     let new_mm = taskview::with_current_mm(|old| mmapcalls::mm::mm_new_from(Some(old)))
         .unwrap_or_else(|| mmapcalls::mm::mm_new_from(None));
+    // The process has the new image from the swap on and the credentials it
+    // runs with from `after_exec` on. In between, whoever might read the old
+    // program would pass for one that may read this: so nobody may, when the
+    // two are not the same people. `after_exec` says who may again. Linux makes
+    // the reader wait instead (`exec_update_lock`).
+    if hidden {
+        let _pids = kernel_pids::PidsGuard::take();
+        taskview::with_current_group(|g| g.attr.set_dumpable(0));
+    }
     // The swap *is* the detach and the attach; the old space goes after
     // `general_lock` is released.
     drop(taskcalls::replace_current_mm(new_mm));
@@ -697,7 +707,7 @@ mod tests {
         // A count that disagrees with its bytes is a value the caller has to
         // handle rather than a walk off the end.
         let args = Args {
-            buf: b"one\0".to_vec(),
+            buf: b"one\0\0".to_vec(),
             count: 5,
         };
         assert_eq!(

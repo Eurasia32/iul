@@ -28,7 +28,7 @@
 //! that is about to go.
 
 
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::ffi::{CStr, c_char, c_int};
 use std::sync::Arc;
 
 /// `struct mount` and `struct fs_ops`, which are `crates/kernel/taskview`'s
@@ -125,25 +125,6 @@ pub fn umount(point: &CStr) -> Result<(), c_int> {
     destroy(mounts_take_point(point)?);
     fs_mounttable::sweep_parked();
     Ok(())
-}
-
-/// Unmount everything in every mount namespace, for halting. A table whose
-/// first mount is still in use is left -- removing the rest of it past that
-/// mount would spin -- and the first such mount's point is the answer once
-/// every other table is done.
-pub fn umount_all() -> Result<(), CString> {
-    let mut busy_tables = Vec::new();
-    let mut first_busy = None;
-    while let Some(taken) = fs_mounttable::mounts_take_first_anywhere(&mut busy_tables) {
-        match taken {
-            Ok(mount) => destroy(mount),
-            Err(point) => {
-                first_busy.get_or_insert(point);
-            }
-        }
-    }
-    fs_mounttable::sweep_parked();
-    first_busy.map_or(Ok(()), Err)
 }
 
 /// [`umount`], for an embedder detaching a filesystem it mounted.

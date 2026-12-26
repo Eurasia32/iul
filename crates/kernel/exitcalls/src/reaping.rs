@@ -108,19 +108,10 @@ pub(super) fn detach_and_notify(
 
     let mut auto_reap = false;
     let last_of_group = exit_tgroup(me, deferred);
-    if last_of_group {
-        // SEM_UNDO: what this process held is given back. The whole reason the
-        // System V family is still used for locking is that a process which
-        // dies holding a semaphore does not leave it held -- and no third
-        // party can tell that case from a process that is merely slow. Here
-        // rather than per thread because the undo list is per thread group,
-        // which is what CLONE_SYSVSEM shares and every thread library sets.
-        sysvsem::group_exiting(t.tgid.load(Ordering::Relaxed));
-    }
     if last_of_group && !leader.is_zombie() {
         // Not already marked zombie by the do_exit_group force path.
         let mut parent = leader.parent();
-        if parent.is_none() && t.pid() != 1 {
+        if parent.is_none() && leader.pid() != 1 {
             // A non-init process with no parent: this happens during
             // reparenting, or if the parent exited first.
             parent = kernel_pids::Task::by_pid(pids, 1).filter(|t| !t.is_zombie());
@@ -130,17 +121,12 @@ pub(super) fn detach_and_notify(
         }
 
         let Some(parent) = parent else {
-            // init died, so the guest is over and this host process goes with
-            // it. The hook runs first: halt_system() does not return, and its
-            // `_exit(0)` is where the guest's status was being thrown away --
-            // `iul -r <rootfs> /bin/false` answered 0, and so did every other
-            // guest failure, which makes the CLI unusable from a script.
-            //
-            // An embedder's hook records and returns (ServerBox's writes the
-            // session's exit code), so it still reaches halt_system; the CLI's
-            // exits with the status and never gets there.
-            run_exit_hook(leader.pid(), status);
-            halt_system();
+            // init has gone, or had gone before this one: there is nobody to
+            // tell. init itself stays a zombie, so that its number names no
+            // other process and a child of it has a parent that never waits.
+            leader.mark_zombie();
+            deferred.exited(leader.pid(), wait_status(leader));
+            return (leader.raw(), leader.pid() != 1, keep_tid);
         };
 
         // A process that has exec'd tells its parent with SIGCHLD whatever
@@ -183,15 +169,9 @@ pub(super) fn detach_and_notify(
         // Straight to the registry, which is a leaf: the pidfd *syscalls*
         // depend on `fs-poll`, which ends a stuck wait through this crate, so
         // going through them would be a cycle.
-        // The status a wait would report, which is what `PIDFD_INFO_EXIT`
-        // reports once the zombie is reaped -- the same expression as
-        // `crates/kernel/waitcalls`' `reap_if_zombie`.
         let pid = leader.pid();
-        let wait_status = leader
-            .group()
-            .and_then(|g| g.exit_pending())
-            .unwrap_or(leader.exit_code()) as i32;
-        let matched = kernel_pidfd::notify_exit(pid, wait_status);
+        let status = wait_status(leader);
+        let matched = kernel_pidfd::notify_exit(pid, status);
         // IUL_PIDFD_TRACE. It counts what was woken rather than saying an exit
         // happened, because the failure this diagnoses is a poller that was
         // *not* woken.
@@ -207,9 +187,21 @@ pub(super) fn detach_and_notify(
             }
             None => notify_parent(parent, leader, me, utime, stime),
         }
-        run_exit_hook(leader.pid(), status);
+        deferred.exited(pid, status);
     }
     (leader.raw(), auto_reap, keep_tid)
+}
+
+/// The status a wait would report for the process `leader` leads, which is what
+/// `PIDFD_INFO_EXIT` reports once the zombie is reaped and what the exit hook is
+/// given: the same expression as `crates/kernel/waitcalls`' `reap_if_zombie`.
+///
+/// The hook had the last thread's own until 2026-12-25. They differ for a
+/// process killed while a native handler ran in it -- the handler comes back
+/// and its thread exits with what it answered -- and for one whose leader left
+/// first.
+fn wait_status(leader: kernel_pids::Task<'_>) -> c_int {
+    leader.group().and_then(|g| g.exit_pending()).unwrap_or(leader.exit_code()) as c_int
 }
 
 /// Whether two tasks are threads of one process.
@@ -399,6 +391,10 @@ fn pgrp_has_stopped(pids: &kernel_pids::PidsHeld, pgid: c_int) -> bool {
 ///
 /// Under the `pids_lock` both handles borrow.
 pub(super) fn parent_will_never_wait(parent: kernel_pids::Task<'_>, leader: kernel_pids::Task<'_>) -> bool {
+    // init, which has gone and left what it adopted to go after it.
+    if parent.is_zombie() {
+        return true;
+    }
     if leader.exit_signal() != ffi::SIGCHLD_ as c_int {
         return false;
     }

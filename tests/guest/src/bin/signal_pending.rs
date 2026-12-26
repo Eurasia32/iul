@@ -572,6 +572,35 @@ fn t_signalfd_sigchld(h: &mut Harness) {
     unblock(&[libc::SIGCHLD]);
 }
 
+unsafe extern "C" {
+    fn sigqueue(pid: libc::pid_t, sig: i32, value: libc::sigval) -> i32;
+}
+
+/// `sigqueue` passes a value with the signal, and `ssi_int` and `ssi_ptr` are
+/// where a reader looks for it. A `SIGCHLD` sent that way is no child's.
+fn t_signalfd_value(h: &mut Harness) {
+    h.group("signalfd-value");
+
+    let rt = libc::SIGRTMIN() + 1;
+    let signals = [rt, libc::SIGCHLD];
+    block(&signals);
+    let sfd = signalfd(-1, &signals, SFD_NONBLOCK);
+    let me = unsafe { libc::getpid() };
+    for sig in signals {
+        // Wider than an int, which `ssi_int` is the low half of.
+        let value = libc::sigval { sival_ptr: 0x1_0000_002a_usize as *mut libc::c_void };
+        let r = unsafe { sigqueue(me, sig, value) };
+        check!(h, r == 0, "sigqueue({sig}): errno {}", guest_tests::sys::errno());
+        let rec = read_record(sfd).unwrap_or_else(SignalfdSiginfo::zeroed);
+        check!(h, rec.signo == sig as u32 && rec.code == -1, "signal {sig}: {} code {}", rec.signo, rec.code);
+        check!(h, rec.pid == me as u32, "from us: {}", rec.pid);
+        check!(h, rec.int_ == 42 && rec.ptr == 0x1_0000_002a, "the value: {} {:#x}", rec.int_, rec.ptr);
+        check!(h, rec.status == 0 && rec.utime == 0, "and no exit status: {} {}", rec.status, rec.utime);
+    }
+    unsafe { libc::close(sfd) };
+    unblock(&signals);
+}
+
 /// pthread_t is a pointer on musl and so not Send; this carries it to a helper
 /// thread as a plain integer. The thread it names outlives every helper here.
 struct Tid(usize);
@@ -711,6 +740,7 @@ fn main() {
     t_signalfd_arguments(&mut h);
     t_signalfd_read(&mut h);
     t_signalfd_sigchld(&mut h);
+    t_signalfd_value(&mut h);
     t_signalfd_blocking_read(&mut h);
     t_sigkill_is_not_waitable(&mut h);
     std::process::exit(h.finish());

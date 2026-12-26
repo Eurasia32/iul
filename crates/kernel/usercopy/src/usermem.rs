@@ -147,7 +147,15 @@ pub fn write_held_ptrace(held: &mut ReadGuard<'_>, addr: u64, src: &[u8]) -> c_i
     if src.is_empty() {
         return 0;
     }
-    crate::write(held, addr, src, Access::WritePtrace, MAX_PAGE)
+    let res = crate::write(held, addr, src, Access::WritePtrace, MAX_PAGE);
+    if crate::range_ok(addr, src.len(), MAX_PAGE) {
+        let first = addr >> 12;
+        let last = (addr + (src.len() as u64 - 1)) >> 12;
+        for page in first..=last {
+            held.code_changed(page);
+        }
+    }
+    res
 }
 
 /// How many of `count` bytes at `addr` the calling thread could write, writing

@@ -29,8 +29,13 @@ pub(crate) fn tmpfs_fstat(fd: &ffi::fd) -> Result<ffi::statbuf> {
 fn apply_attr(dirent: &Dirent, attr: ffi::Attr) -> Result<()> {
     let mut body = lock(&dirent.inode.body);
     match attr {
-        ffi::Attr::Uid(uid) => body.uid = uid,
-        ffi::Attr::Gid(gid) => body.gid = gid,
+        ffi::Attr::Owner(to) => {
+            body.uid = to.uid.unwrap_or(body.uid);
+            body.gid = to.gid.unwrap_or(body.gid);
+            if let Some(mode) = to.mode {
+                body.mode = (body.mode & S_IFMT) | (u32::from(mode) & 0o7777);
+            }
+        }
         ffi::Attr::Mode(mode) => {
             // Only the permission bits are settable; the file type is not.
             body.mode = (body.mode & S_IFMT) | (u32::from(mode) & 0o7777);

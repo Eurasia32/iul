@@ -95,6 +95,8 @@ pub struct Data {
     /// the last page of one goes, which is what lets a memfd refuse
     /// `F_SEAL_WRITE` with `EBUSY` while one exists.
     shared: AtomicBool,
+    /// And one that an `mprotect` could make writable; see [`Sharing::Shared`].
+    may_write: AtomicBool,
     /// `[vdso]` or `[vvar]`, which `/proc/<pid>/maps` prints. Null,
     /// or a `&'static CStr` -- [`Data::set_name`] takes nothing else, which
     /// is what lets [`Data::name`] hand one back safely.
@@ -194,6 +196,7 @@ impl Data {
             fd: std::sync::OnceLock::new(),
             file_offset: AtomicUsize::new(0),
             shared: AtomicBool::new(false),
+            may_write: AtomicBool::new(false),
             name: AtomicPtr::new(std::ptr::null_mut()),
             eof: std::sync::OnceLock::new(),
             origin: std::sync::OnceLock::new(),
@@ -331,14 +334,22 @@ impl Data {
     ///
     /// Safe since 2026-10-17. It took a `*mut fd` and retained it, on a
     /// promise that the descriptor was live and the backing unset.
-    pub fn set_file_backing(&self, fd: fs_fdobj::Owned, file_offset: usize, shared: bool) {
+    pub fn set_file_backing(&self, fd: fs_fdobj::Owned, file_offset: usize, sharing: Sharing) {
         self.file_offset.store(file_offset, Relaxed);
-        self.shared.store(shared, Relaxed);
+        self.shared.store(sharing != Sharing::Private, Relaxed);
+        self.may_write.store(sharing == Sharing::Shared { may_write: true }, Relaxed);
         if let Some(eof) = crate::eof::Eof::new(fd.clone(), file_offset) {
             let _ = self.eof.set(eof);
         }
         let set = self.fd.set(fd);
         debug_assert!(set.is_ok(), "backing set twice");
+    }
+
+    /// Whether an `mprotect` may make this mapping writable, if it is a shared one of a
+    /// file: Linux's `VM_MAYWRITE`, decided when it was mapped. A memfd sealed since with
+    /// `F_SEAL_FUTURE_WRITE` is written through it all the same.
+    pub fn may_write(&self) -> bool {
+        !self.shared.load(Relaxed) || self.may_write.load(Relaxed)
     }
 
     pub(crate) fn eof(&self) -> Option<&crate::eof::Eof> {
@@ -354,6 +365,16 @@ impl Data {
     pub(crate) fn origin(&self) -> Option<&Origin> {
         self.origin.get()
     }
+}
+
+/// How a file is mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// `MAP_PRIVATE`: nothing reaches the file.
+    Private,
+    /// `MAP_SHARED`, and whether it is or could be made writable: Linux's `VM_MAYWRITE`,
+    /// which a description open for reading does not give, nor a sealed memfd.
+    Shared { may_write: bool },
 }
 
 impl Drop for Data {
@@ -378,7 +399,7 @@ impl Drop for Data {
             // **before** its reference goes -- which is why the notification is
             // here rather than after the handle falls out of scope.
             if self.shared.load(Relaxed) {
-                crate::shared_mapping_gone(&fd);
+                crate::shared_mapping_gone(&fd, self.may_write.load(Relaxed));
             }
         }
     }
@@ -417,9 +438,12 @@ pub struct FilePlace {
 pub struct PtEntry {
     /// `None` is an unmapped page, which is what the C's null pointer was.
     data: Option<Arc<Data>>,
-    pub offset: usize,
+    /// Which page of the mapping's memory it is: see [`PtEntry::offset`].
+    index: u32,
     pub(crate) flags: AtomicU32,
 }
+
+const _: () = assert!(size_of::<PtEntry>() == 16, "16 bytes a page, mapped or beside one that is");
 
 impl PtEntry {
     /// The mapping this page points at, or `None` when nothing is mapped.
@@ -431,13 +455,20 @@ impl PtEntry {
         self.data.as_ref()
     }
 
+    /// How far into the mapping's memory this page is.
+    #[inline]
+    pub fn offset(&self) -> usize {
+        (self.index as usize) << ffi::PAGE_BITS
+    }
+
     /// Points this page at `data` from `offset` into it, with `flags`, and
     /// answers what it pointed at. [`crate::tree::put`] is the caller, which
     /// counts what is mapped.
     pub(crate) fn put(&mut self, data: Arc<Data>, offset: usize, flags: u32) -> Option<Arc<Data>> {
         let was = self.take_data();
         self.data = Some(data);
-        self.offset = offset;
+        debug_assert!(offset.is_multiple_of(ffi::PAGE_SIZE as usize), "a page begins where one begins: {offset:#x}");
+        self.index = u32::try_from(offset >> ffi::PAGE_BITS).expect("a mapping of less than sixteen terabytes");
         self.set_flags(flags);
         was
     }
@@ -446,7 +477,7 @@ impl PtEntry {
     /// dropping it is what can run [`Data::drop`].
     pub(crate) fn take_data(&mut self) -> Option<Arc<Data>> {
         let data = self.data.take()?;
-        data.unshare(self.offset);
+        data.unshare(self.offset());
         Some(data)
     }
 
@@ -465,7 +496,7 @@ impl PtEntry {
     pub(crate) fn duplicate(&self) -> Arc<Data> {
         let data = self.data.as_ref().expect("a mapped page has a mapping");
         if self.private_memory() {
-            data.share(self.offset);
+            data.share(self.offset());
         }
         Arc::clone(data)
     }
@@ -482,7 +513,7 @@ impl PtEntry {
     /// **`false` holds for no time at all**: the others let go under their own
     /// locks. So ask once, and do what the answer was.
     pub(crate) fn only_owner(&self) -> bool {
-        self.private_memory() && self.data.as_ref().is_some_and(|d| d.single(self.offset))
+        self.private_memory() && self.data.as_ref().is_some_and(|d| d.single(self.offset()))
     }
 
     /// The host address of this page: the mapping's base plus the entry's
@@ -491,21 +522,21 @@ impl PtEntry {
     /// `wrapping_add` because this only computes an address; whoever
     /// dereferences it holds the lock that keeps the mapping alive.
     pub fn host(&self) -> Option<*mut u8> {
-        self.data.as_ref().map(|d| d.host().cast::<u8>().wrapping_add(self.offset))
+        self.data.as_ref().map(|d| d.host().cast::<u8>().wrapping_add(self.offset()))
     }
 
     /// The page is about to be written; see [`Data::take_back`].
     #[inline]
     pub(crate) fn take_back(&self) {
         if let Some(data) = &self.data {
-            data.take_back(self.offset, ffi::PAGE_SIZE as usize);
+            data.take_back(self.offset(), ffi::PAGE_SIZE as usize);
         }
     }
 
     /// [`Data::is_given_back`], of the host page this one is in.
     #[inline]
     pub(crate) fn is_given_back(&self) -> bool {
-        self.data.as_ref().is_some_and(|data| data.is_given_back(self.offset))
+        self.data.as_ref().is_some_and(|data| data.is_given_back(self.offset()))
     }
 
     /// The file page this entry shows, or for a private copy the one it was
@@ -515,7 +546,7 @@ impl PtEntry {
         let data = self.data.as_ref()?;
         match data.origin() {
             Some(origin) => Some(origin.page()),
-            None => data.fd().is_some().then_some((data, self.offset)),
+            None => data.fd().is_some().then_some((data, self.offset())),
         }
     }
 
@@ -531,7 +562,7 @@ impl PtEntry {
     pub fn file_place(&self) -> Option<FilePlace> {
         let data = self.data.as_ref()?;
         let (dev, ino) = data.eof()?.id();
-        Some(FilePlace { dev, ino, offset: (data.file_offset() + self.offset) as u64 })
+        Some(FilePlace { dev, ino, offset: (data.file_offset() + self.offset()) as u64 })
     }
 
     /// A page of a file mapping wholly past the end of its file.

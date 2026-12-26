@@ -90,6 +90,9 @@ pub const IFLA_MTU: u16 = 4;
 /// `ioctl(SIOCGIFTXQLEN)` without it and prints a failure per interface;
 /// nothing here has a queue, and 1000 is what Linux defaults to.
 pub const IFLA_TXQLEN: u16 = 13;
+/// A second name an interface may have, in a request that looks one up. None
+/// has one here, and a name longer than sixteen bytes is asked for this way.
+pub const IFLA_ALT_IFNAME: u16 = 53;
 /// `IF_OPER_*`, which `ip` prints as `state`: see [`operstate`].
 pub const IFLA_OPERSTATE: u16 = 16;
 
@@ -240,33 +243,60 @@ fn operstate(i: &Iface) -> u8 {
     }
 }
 
+/// One `RTM_NEWLINK`.
+fn link(out: &mut Vec<u8>, i: &Iface, flags: u16, seq: u32, pid: u32) {
+    let kind = if i.loopback {
+        ARPHRD_LOOPBACK
+    } else {
+        ARPHRD_ETHER
+    };
+    let mut m = Message::new(out, RTM_NEWLINK, flags, seq, pid);
+    m.body(&ifinfomsg(i.index, kind, i.flags));
+    // The name is NUL-terminated in the attribute, which is what a reader
+    // strips -- Go takes the bytes up to the first NUL and a name without
+    // one runs into the padding.
+    let mut name = i.name.clone().into_bytes();
+    name.push(0);
+    m.attr(IFLA_IFNAME, &name);
+    m.attr(IFLA_MTU, &i.mtu.to_le_bytes());
+    m.attr(IFLA_TXQLEN, &1000u32.to_le_bytes());
+    m.attr(IFLA_OPERSTATE, &[operstate(i)]);
+    if !i.mac.is_empty() {
+        m.attr(IFLA_ADDRESS, &i.mac);
+    }
+    m.finish(out);
+}
+
 /// The `RTM_GETLINK` dump.
 pub fn links(ifaces: &[Iface], seq: u32, pid: u32) -> Vec<u8> {
     let mut out = Vec::new();
     for i in ifaces {
-        let kind = if i.loopback {
-            ARPHRD_LOOPBACK
-        } else {
-            ARPHRD_ETHER
-        };
-        let mut m = Message::new(&mut out, RTM_NEWLINK, NLM_F_MULTI, seq, pid);
-        m.body(&ifinfomsg(i.index, kind, i.flags));
-        // The name is NUL-terminated in the attribute, which is what a reader
-        // strips -- Go takes the bytes up to the first NUL and a name without
-        // one runs into the padding.
-        let mut name = i.name.clone().into_bytes();
-        name.push(0);
-        m.attr(IFLA_IFNAME, &name);
-        m.attr(IFLA_MTU, &i.mtu.to_le_bytes());
-        m.attr(IFLA_TXQLEN, &1000u32.to_le_bytes());
-        m.attr(IFLA_OPERSTATE, &[operstate(i)]);
-        if !i.mac.is_empty() {
-            m.attr(IFLA_ADDRESS, &i.mac);
-        }
-        m.finish(&mut out);
+        link(&mut out, i, NLM_F_MULTI, seq, pid);
     }
     done(&mut out, seq, pid);
     out
+}
+
+/// The one interface an `RTM_GETLINK` that is not a dump asks for: `rtnl_getlink`.
+/// By the index in its `ifinfomsg`, and else by the name in an attribute.
+/// `ENODEV` for one that is not there, `EINVAL` for a request that names none.
+pub fn link_get(ifaces: &[Iface], req: &Request) -> Result<Vec<u8>, i32> {
+    let index = req.body.get(4..8).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
+    let found = if index > 0 {
+        ifaces.iter().find(|i| i.index == index as u32)
+    } else {
+        let attrs = attrs(&req.body, IFINFOMSG_LEN);
+        let (_, name) = attrs
+            .iter()
+            .find(|(k, _)| *k == IFLA_IFNAME)
+            .or_else(|| attrs.iter().find(|(k, _)| *k == IFLA_ALT_IFNAME))
+            .ok_or(22)?;
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        ifaces.iter().find(|i| i.name.as_bytes() == &name[..end])
+    };
+    let mut out = Vec::new();
+    link(&mut out, found.ok_or(19)?, 0, req.seq, req.pid);
+    Ok(out)
 }
 
 /// The `RTM_GETADDR` dump.

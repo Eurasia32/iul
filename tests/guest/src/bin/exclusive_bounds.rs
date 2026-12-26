@@ -237,6 +237,36 @@ fn main() {
         check!(h, got == want, "stxr w alone at granule +{off}: {got:x?} (want {want:x?})");
     }
 
+    // Exercise the store-side alignment paths directly: armed `stxrh` across a
+    // granule boundary (after `ldxrb` at +15) and `stxp` across a granule.
+    h.group("store-alignment-paths");
+    let at_15 = base as u64 + GRANULE as u64 + 15;
+    let got = outcome(|| {
+        let s: u64;
+        // SAFETY: mapped, writable memory; a fault ends the child.
+        unsafe { asm!("ldxrb wzr, [{p}]", "stxrh {s:w}, wzr, [{p}]", p = in(reg) at_15, s = out(reg) s) };
+        s
+    });
+    check!(h, got == (libc::SIGBUS, at_15), "armed stxrh across granule at +15: {got:x?}");
+
+    let at_9 = base as u64 + GRANULE as u64 + 9;
+    let got = outcome(|| {
+        let s: u64;
+        // SAFETY: mapped, writable memory; a fault ends the child.
+        unsafe { asm!("clrex", "stxp {s:w}, wzr, wzr, [{p}]", p = in(reg) at_9, s = out(reg) s) };
+        s
+    });
+    check!(h, got == (libc::SIGBUS, at_9), "stxp w across granule at +9: {got:x?}");
+
+    let at_8 = base as u64 + GRANULE as u64 + 8;
+    let got = outcome(|| {
+        let s: u64;
+        // SAFETY: mapped, writable memory; a fault ends the child.
+        unsafe { asm!("clrex", "stxp {s:w}, xzr, xzr, [{p}]", p = in(reg) at_8, s = out(reg) s) };
+        s
+    });
+    check!(h, got == (libc::SIGBUS, at_8), "stxp x across granule at +8: {got:x?}");
+
     h.group("casp-unaligned");
     let at = base as u64 + 0x808;
     let got = outcome(|| {

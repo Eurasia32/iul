@@ -34,12 +34,17 @@ static ENTRIES: [(&CStr, Kind); 10] = [
     (c"time_for_children", Kind::Time),
 ];
 
-/// The namespace this entry's task is in; `None` for a task that is gone.
+/// The namespace this entry's task is in; `None` for a task that is gone, and of one that
+/// has exited for all but the two that are not its `nsproxy`'s: the pid namespace, which
+/// goes with its number, and the user one, with its credentials (measured on Linux 7.4).
 fn of(entry: &mut ffi::proc_entry) -> Option<Ns> {
     let name = entry.meta?.name?;
     let kind = ENTRIES.iter().find(|(n, _)| *n == name)?.1;
-    let proxy = Found::get(entry)?.task().task().nsproxy();
-    Some(proxy.get(kind))
+    let proxy = Found::get(entry)?.task().task().nsproxy_of_other();
+    if name == c"pid" || name == c"user" {
+        return Some(Ns::Init(kind));
+    }
+    Some(proxy?.get(kind))
 }
 
 fn ns_readlink(entry: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {

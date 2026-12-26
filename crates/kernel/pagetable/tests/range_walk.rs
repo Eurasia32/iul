@@ -68,7 +68,7 @@ fn a_walk_by_leaf_answers_what_a_lookup_per_page_did() {
     // last page of a leaf, and a duplicate of it two leaves on. Adjacent in
     // the walk and not in the address space, so two extents.
     g.map_nothing(0x15ff, 1, anon).unwrap();
-    g.duplicate_pages(0x15ff, 0x1a00, 1);
+    g.duplicate_pages(0x15ff, 0x1a00, 1).unwrap();
     assert_eq!(extents(&g, 0x1500, 0x600), vec![(0x15ff, 1, anon), (0x1a00, 1, anon)]);
 
     // A change of flags in the middle of one mapping splits its extent.

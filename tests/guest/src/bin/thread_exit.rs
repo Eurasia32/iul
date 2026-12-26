@@ -57,6 +57,18 @@ fn main() {
          parent: {t_ppid} vs {main_ppid}"
     );
 
+    h.group("the-status-is-a-byte");
+    // In the whole word that `wait` writes, not only where the macros look.
+    for (code, want) in [(256, 0), (257, 0x100), (-1, 0xff00)] {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = -1i32;
+        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
+        check!(h, r == pid && status == want, "_exit({code}): {status:#x}, wanted {want:#x}");
+    }
+
     h.group("a-thread-is-not-a-child");
     // wait() in the thread that created one. On Linux a thread is not in
     // anybody's children list, so this is ECHILD -- and if it is not, whatever

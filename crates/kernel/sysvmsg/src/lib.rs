@@ -81,6 +81,10 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+fn in_group(gid: u32) -> bool {
+    taskview::with_current_creds(|c| c.in_group(gid)).unwrap_or(false)
+}
+
 fn creds() -> (Caller, u32, u32) {
     // With no task this dereferenced null; it answers what `capable` and
     // `current_fsids` answer for one now.
@@ -108,14 +112,14 @@ fn find(id: i32, want: u16) -> Result<Arc<Queue>, Errno> {
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
         .ok_or(Errno::EINVAL)?;
-    let (caller, euid, egid) = creds();
+    let (caller, euid, _) = creds();
     let s = q.state.lock();
     if s.removed {
         return Err(Errno::EIDRM);
     }
     let perm = s.perm;
     drop(s);
-    may(&perm, caller.ipc_owner, euid, egid, want)?;
+    may(&perm, caller.ipc_owner, euid, in_group, want)?;
     Ok(q)
 }
 
@@ -134,7 +138,7 @@ pub fn sys_msgget(key: i32, flags: c_int) -> Result<i64, Errno> {
                 return Err(Errno::EEXIST);
             }
             let perm = q.state.lock().perm;
-            may(&perm, caller.ipc_owner, euid, egid, f.mode >> 6)?;
+            may(&perm, caller.ipc_owner, euid, in_group, f.wanted())?;
             return Ok(id as i64);
         }
         if !f.create {

@@ -145,7 +145,7 @@ fn a_page_anybody_else_can_read_is_copied() {
     parent.store(0x1000, 1);
     assert_eq!(grandchild.load(0x1000), 100, "a grandchild still reads it");
 
-    grandchild.write().move_pages(0x1001, 0x2001, 3);
+    grandchild.write().move_pages(0x1001, 0x2001, 3).unwrap();
     parent.store(0x1001, 1);
     assert_eq!(grandchild.load(0x2001), 101, "at another address");
     grandchild.write().unmap_always(0x2002, 1);

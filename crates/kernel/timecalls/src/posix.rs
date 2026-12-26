@@ -132,8 +132,8 @@ pub fn sys_timer_create(
 
     let notify: Option<Notify> = match sigev.method {
         SIGEV_NONE => None,
-        SIGEV_THREAD_ID => Some(super::timers::notify_thread),
-        _ => Some(super::timers::notify_process),
+        SIGEV_THREAD_ID => Some(super::timers::TO_THREAD),
+        _ => Some(super::timers::TO_PROCESS),
     };
     with_posix_timers(|timers| {
         let id = timers.create(

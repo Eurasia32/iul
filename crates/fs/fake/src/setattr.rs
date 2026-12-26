@@ -10,7 +10,7 @@ use crate::{
 
 // ----------------------------------------------------------------- setattr
 
-/// The one field this attribute changes, applied to a `meta.db` row.
+/// What this attribute changes, applied to a `meta.db` row.
 ///
 /// `attr_size` is not one of them: realfs owns the size and `meta.db` stores
 /// none. Both callers route it away before reaching here, so arriving is an
@@ -19,8 +19,14 @@ use crate::{
 /// recorded nowhere.
 fn apply(iul: &mut fakedb::IulStat, attr: ffi::Attr) -> bool {
     match attr {
-        ffi::Attr::Uid(uid) => iul.uid = uid,
-        ffi::Attr::Gid(gid) => iul.gid = gid,
+        ffi::Attr::Owner(to) => {
+            iul.uid = to.uid.unwrap_or(iul.uid);
+            iul.gid = to.gid.unwrap_or(iul.gid);
+            if let Some(mode) = to.mode {
+                let fmt = libc::S_IFMT as u32;
+                iul.mode = (iul.mode & fmt) | (u32::from(mode) & !fmt);
+            }
+        }
         ffi::Attr::Mode(mode) => {
             let fmt = libc::S_IFMT as u32;
             iul.mode = (iul.mode & fmt) | (u32::from(mode) & !fmt);
@@ -28,6 +34,15 @@ fn apply(iul: &mut fakedb::IulStat, attr: ffi::Attr) -> bool {
         ffi::Attr::Size(_) => return false,
     }
     true
+}
+
+/// Whether the row says already what this attribute would make it say.
+///
+/// `tar`, `cp -p` and `install` tell every file they have made whose it is, and it is
+/// theirs. It was a write transaction that wrote the row as it was.
+fn says_so_already(iul: fakedb::IulStat, attr: ffi::Attr) -> bool {
+    let mut then = iul;
+    apply(&mut then, attr) && then == iul
 }
 
 /// What a hook-routed path does instead, and what an `fsetattr` with no row
@@ -40,6 +55,7 @@ fn apply(iul: &mut fakedb::IulStat, attr: ffi::Attr) -> bool {
 fn host_setattr(attr: ffi::Attr, apply_mode: impl FnOnce(u32) -> c_int) -> c_int {
     match attr {
         ffi::Attr::Mode(mode) => apply_mode(mode.into()),
+        ffi::Attr::Owner(ffi::Owner { mode: Some(mode), .. }) => apply_mode(mode.into()),
         _ => 0,
     }
 }
@@ -106,12 +122,20 @@ pub fn fakefs_rs_setattr(mount: &ffi::mount,
 /// against another writer; `write()` is `begin immediate`, which takes the
 /// write lock up front, so there is no upgrade to wait for.
 fn write_row(db: &fakedb::Db, path: &CStr, attr: ffi::Attr) -> Option<c_int> {
+    if db.path_stat_now(path.to_bytes()).is_some_and(|(iul, _)| says_so_already(iul, attr)) {
+        return Some(0);
+    }
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return Some(EIO);
+    }
     let (mut iul, inode) = match tx.path_stat(path.to_bytes()) {
         Some(pair) => pair,
         None => {
+            let sound = tx.sound();
             tx.rollback();
-            return None;
+            return if sound { None } else { Some(EIO) };
         }
     };
     apply(&mut iul, attr);
@@ -137,12 +161,23 @@ pub fn fakefs_rs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
     }
 
     let (db, inode) = (fd_db(fd), fd.fake_inode);
+    if db.inode_stat_now(inode).is_some_and(|iul| says_so_already(iul, attr)) {
+        return 0;
+    }
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     let Some(mut iul) = tx.inode_stat(inode) else {
+        let sound = tx.sound();
+        tx.rollback();
+        if !sound {
+            return EIO;
+        }
         // No row: this descriptor was opened on a hook-routed path, whose
         // inode is the host's and is never stored. The change goes to the
         // host descriptor.
-        tx.rollback();
         return host_setattr(attr, |mode| {
             let Some(host) = fd.host() else {
                 return EIO;

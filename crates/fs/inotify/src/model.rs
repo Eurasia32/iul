@@ -1,6 +1,6 @@
 //! Inotify watch state, event queueing and guest wire encoding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_int;
 
 /// Bytes before the name.
@@ -202,7 +202,9 @@ pub struct Instance {
     /// and what the caller relies on to avoid duplicate events.
     by_inode: HashMap<Inode, i32>,
     next_wd: i32,
-    queue: Vec<Event>,
+    queue: VecDeque<Event>,
+    /// `IN_Q_OVERFLOW` is in the queue, once: what is lost after it has been
+    /// read is told again.
     overflowed: bool,
 }
 
@@ -297,7 +299,7 @@ impl Instance {
             // One overflow marker, not one per dropped event.
             if !self.overflowed {
                 self.overflowed = true;
-                self.queue.push(Event {
+                self.queue.push_back(Event {
                     wd: -1,
                     mask: IN_Q_OVERFLOW,
                     cookie: 0,
@@ -309,10 +311,10 @@ impl Instance {
         // Linux coalesces an event that is identical to the one already at the
         // tail, which is what stops a program writing in a loop from filling
         // the queue with IN_MODIFY.
-        if self.queue.last() == Some(&event) {
+        if self.queue.back() == Some(&event) {
             return;
         }
-        self.queue.push(event);
+        self.queue.push_back(event);
     }
 
     /// Queue `mask` for the watch on `inode`, if there is one and it asked.
@@ -433,22 +435,15 @@ impl Instance {
     /// because 0 from a read means end of file and an inotify descriptor never
     /// ends.
     pub fn read_into(&mut self, cap: usize) -> Result<Vec<u8>, c_int> {
-        if self.queue.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.queue[0].size() > cap {
+        if self.queue.front().is_some_and(|first| first.size() > cap) {
             return Err(EINVAL);
         }
         let mut out = Vec::new();
-        while let Some(event) = self.queue.first() {
-            if out.len() + event.size() > cap {
-                break;
+        while let Some(event) = self.queue.pop_front_if(|e| out.len() + e.size() <= cap) {
+            if event.mask == IN_Q_OVERFLOW {
+                self.overflowed = false;
             }
-            let event = self.queue.remove(0);
             event.encode_into(&mut out);
-        }
-        if self.queue.is_empty() {
-            self.overflowed = false;
         }
         Ok(out)
     }
@@ -844,6 +839,33 @@ mod tests {
         assert_eq!(read_all(&mut inst).len(), 32, "one record, not a hundred");
     }
 
+    /// Each loss is told once: the marker is in the queue or it is not, whatever
+    /// is behind it. It came only once until the queue had been emptied, so a
+    /// reader that never quite caught up was told of the first loss alone.
+    #[test]
+    fn a_loss_after_the_marker_was_read_is_told_again() {
+        let mut inst = Instance::new();
+        inst.add_watch(on(DIR), IN_CREATE);
+        let flood = |inst: &mut Instance, round: u32| {
+            for i in 0..MAX_QUEUED + 100 {
+                inst.report(&made(&format!("{round}.{i}")));
+            }
+        };
+        flood(&mut inst, 1);
+        inst.read_into(32 * MAX_QUEUED / 2).unwrap();
+        for i in 0..3 {
+            inst.report(&made(&format!("behind{i}")));
+        }
+        // To the marker and past it, and not to the end.
+        inst.read_into(32 * MAX_QUEUED / 2 + 16).unwrap();
+        assert_eq!(inst.queue.len(), 3);
+        flood(&mut inst, 2);
+        let markers = |inst: &Instance| inst.queue.iter().filter(|e| e.mask == IN_Q_OVERFLOW).count();
+        assert_eq!(markers(&inst), 1);
+        inst.read_into(usize::MAX).unwrap();
+        assert_eq!(markers(&inst), 0);
+    }
+
     /// A guest that stops reading must not be able to grow this without bound.
     #[test]
     fn a_full_queue_overflows_once() {
@@ -853,7 +875,7 @@ mod tests {
             inst.report(&made(&format!("f{i}")));
         }
         assert_eq!(inst.queue.len(), MAX_QUEUED + 1, "the cap plus one marker");
-        let last = inst.queue.last().unwrap();
+        let last = inst.queue.back().unwrap();
         assert_eq!(last.mask, IN_Q_OVERFLOW);
         assert_eq!(last.wd, -1);
     }

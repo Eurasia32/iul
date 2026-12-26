@@ -101,8 +101,7 @@ pub fn sys_mseal(addr: u64, len: u64, flags: u64) -> Result<(), Errno> {
     if !guard.covered(first, pages) {
         return Err(Errno::ENOMEM);
     }
-    guard.change_meta(first, pages, ffi::P_SEALED, 0);
-    Ok(())
+    guard.change_meta(first, pages, ffi::P_SEALED, 0)
 }
 
 /// `madvise(2)` on the calling task's own address space.
@@ -123,38 +122,8 @@ pub fn sys_madvise(addr: u64, len: u64, advice: c_uint) -> Result<(), Errno> {
     }
     let (refused, covered) = {
         let held = mem_read();
-        let space = held.space();
-        let end = first.saturating_add(pages);
-        let mut refused = None;
-        let mut covered = true;
-        let mut expect = first;
-        for x in held.extents(first, pages) {
-            if x.start != expect {
-                if refused.is_none() {
-                    refused = space
-                        .first_reservation_refusal(expect, x.start - expect, |flags| refusal(advice, flags));
-                }
-                if covered && !space.reserved(expect, x.start) {
-                    covered = false;
-                }
-            }
-            if refused.is_none()
-                && let Some(e) = refusal(advice, x.flags)
-            {
-                refused = Some((x.start, e));
-            }
-            expect = x.start + x.pages;
-        }
-        if expect < end {
-            if refused.is_none() {
-                refused = space
-                    .first_reservation_refusal(expect, end - expect, |flags| refusal(advice, flags));
-            }
-            if covered && !space.reserved(expect, end) {
-                covered = false;
-            }
-        }
-        (refused, covered)
+        let refused = held.extents(first, pages).find_map(|x| refusal(advice, x.flags).map(|e| (x.start, e)));
+        (refused, held.covered(first, pages))
     };
     let end = refused.map_or(first + pages, |(at, _)| at);
     if end > first {
@@ -249,8 +218,7 @@ fn apply(first: u64, pages: u64, advice: c_uint) -> Result<(), Errno> {
 }
 
 fn meta(first: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
-    mem_write().change_meta(first, pages, set, clear);
-    Ok(())
+    mem_write().change_meta(first, pages, set, clear)
 }
 
 /// `MADV_POPULATE_*`: fault the range in, which here means asking each page
@@ -299,7 +267,6 @@ fn discard(first: u64, pages: u64) -> Result<(), Errno> {
     }
     Ok(())
 }
-
 /// `madvise` on **another** process's address space, for `process_madvise`:
 /// Linux allows only the advices that change no contents there (`COLD`,
 /// `PAGEOUT`, `WILLNEED`, `COLLAPSE`), and every one of those is a paging hint

@@ -32,7 +32,7 @@ use crate::errno::{Result, rx};
 use crate::{at_path, ffi, host, root};
 use rustix::fs::{self as host_fs, Mode, OFlags, XattrFlags};
 use std::ffi::{CStr, c_int};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
 // Darwin's `XATTR_NOFOLLOW` is 1, which is Linux's `XATTR_CREATE`. Not used: a
 // path operation names the link with `O_SYMLINK` on the open instead. The test
@@ -152,6 +152,41 @@ fn host_list(fd: BorrowedFd<'_>) -> Result<Vec<u8>> {
     }
 }
 
+/// Whether the host says that the file at `path` has no attribute at all, of the guest's
+/// or its own. Without opening it, which is ten times this: 11.3 us and 1.1 (macOS 15,
+/// APFS). Every file that a package manager unpacks and gives to its owner is asked for
+/// the `security.capability` that a `chown` takes away.
+///
+/// `false` is no answer: a file that had one and has none any more is not told apart, and
+/// neither a system nor a filesystem that does not know the flag says so.
+fn has_none(root: BorrowedFd<'_>, path: &CStr, follow_links: bool) -> bool {
+    /// `<sys/stat.h>`'s, which `libc` does not have.
+    const EF_NO_XATTRS: u32 = 2;
+    let mut asked = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_EXT_FLAGS,
+    };
+    // How long the answer is, and 64 flags, the low half first.
+    let mut answer = [0u32; 3];
+    let nofollow = if follow_links { 0 } else { libc::FSOPT_NOFOLLOW };
+    // SAFETY: an open directory, a NUL-terminated path, and two buffers of the sizes said.
+    let res = unsafe {
+        libc::getattrlistat(
+            root.as_raw_fd(),
+            path.as_ptr(),
+            (&raw mut asked).cast(),
+            answer.as_mut_ptr().cast(),
+            size_of_val(&answer),
+            (libc::FSOPT_ATTR_CMN_EXTENDED | nofollow).into(),
+        )
+    };
+    res == 0 && answer[0] as usize == size_of_val(&answer) && answer[1] & EF_NO_XATTRS != 0
+}
 
 /// `fs_ops.xattr`: by path, relative to the mount root.
 ///
@@ -167,6 +202,20 @@ pub fn realfs_xattr(mount: &ffi::mount,
     follow_links: bool,
 ) -> isize {
     {
+        // `user.*` get/remove require file read/write permission, so keep those
+        // on the `openat` path; `listxattr` and non-`user.*` lookups (notably
+        // `security.capability` on every `chown`/`killpriv`) can shortcut on
+        // `EF_NO_XATTRS` without opening the file.
+        let skip_open = match call {
+            ffi::XattrCall::List { .. } => true,
+            ffi::XattrCall::Get { name, .. } | ffi::XattrCall::Remove { name } => {
+                !name.to_bytes().starts_with(b"user.")
+            }
+            ffi::XattrCall::Set { .. } => false,
+        };
+        if skip_open && root(mount).is_ok_and(|root| has_none(root, at_path(path), follow_links)) {
+            return if matches!(call, ffi::XattrCall::List { .. }) { 0 } else { xattrabi::ENODATA as isize };
+        }
         // O_RDONLY: none of the four writes the file's contents, and asking for
         // write would refuse a `getxattr` on a read-only file that Linux
         // answers.
@@ -232,6 +281,28 @@ mod tests {
         // would be reading the host.
         let host = b"com.apple.provenance\0user.a\0com.apple.quarantine\0user.b\0";
         assert_eq!(filter_list(host), b"user.a\0user.b\0");
+    }
+
+    /// Never of a file that has one, whatever has happened to it, and of one that was just
+    /// made unless the host has given it one of its own.
+    #[test]
+    fn a_file_without_attributes_is_known_by_its_flag() {
+        let path = std::env::temp_dir().join(format!("realfs-no-xattrs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        let dir = std::fs::File::open(&path).unwrap();
+        let file = std::fs::File::create(path.join("f")).unwrap();
+        std::os::unix::fs::symlink("f", path.join("l")).unwrap();
+        let none = |name, follow| has_none(dir.as_fd(), name, follow);
+        let listed = || host_list(file.as_fd()).unwrap();
+        assert!(!none(c"f", false) || listed().is_empty(), "never a false positive when attributes exist");
+        host_fs::fsetxattr(&file, c"user.a", b"1", XattrFlags::empty()).unwrap();
+        assert!(!none(c"f", false) && !none(c"f", true));
+        assert!(!none(c"l", true), "the link's target");
+        host_fs::fremovexattr(&file, c"user.a").unwrap();
+        assert!(!none(c"f", false) || listed().is_empty());
+        assert!(!none(c"missing", false));
+        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]

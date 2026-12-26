@@ -169,7 +169,7 @@ fn rewind(fd: &Fd, by: i64) -> Errno {
 /// `read(-1, badptr, n)` is `EBADF` and a `read(dirfd, badptr, n)` is `EISDIR`,
 /// neither of them `EFAULT`.
 fn read_fd(fd_no: c_int) -> Result<Fd, Errno> {
-    let fd = Fd::get_io(fd_no)?;
+    let fd = Fd::get_for(fd_no, false)?;
     // S_ISDIR: reading a directory through `read` is EISDIR; `getdents64` is
     // how a guest lists one.
     if fd.type_ & 0o170000 == 0o40000 {
@@ -203,15 +203,14 @@ pub fn read(fd_no: c_int, buf_addr: u64, size: u64) -> Result<i64, Errno> {
 }
 
 /// The stream write, from a buffer this owns.
-fn write_buf(fd_no: c_int, buf: &[u8]) -> Result<i64, Errno> {
+fn write_buf(fd_no: c_int, fd: &Fd, buf: &[u8]) -> Result<i64, Errno> {
     // V8 chatter on its way to a fatal abort is swallowed; see
     // `crates/kernel/v8mute`, which owns both the signatures and the sticky
     // abort mode they put the thread group into.
     if v8mute::muted(fd_no, buf) {
         return Ok(buf.len() as i64);
     }
-    let fd = Fd::get_io(fd_no)?;
-    Errno::split(fd_write(&fd, buf))
+    Errno::split(fd_write(fd, buf))
 }
 
 /// A write larger than one bounce buffer, looped.
@@ -221,9 +220,10 @@ fn write_buf(fd_no: c_int, buf: &[u8]) -> Result<i64, Errno> {
 /// and what a caller resuming from the returned count needs.
 fn write_chunked(
     fd_no: c_int,
+    fd: &Fd,
     buf_addr: u64,
     size: u64,
-    positional: Option<(&Fd, i64)>,
+    positional: Option<i64>,
 ) -> Result<i64, Errno> {
     let total = size.min(rwabi::MAX_RW_COUNT);
     // A write of nothing still reaches the file, as Linux's `vfs_write` does:
@@ -233,11 +233,11 @@ fn write_chunked(
     // answered 0 for any descriptor number at all.
     if total == 0 {
         return match positional {
-            Some((fd, off)) => {
+            Some(off) => {
                 let _guard = fd.locked();
                 Errno::split(pwrite_at(fd, &[], off))
             }
-            None => write_buf(fd_no, &[]),
+            None => write_buf(fd_no, fd, &[]),
         };
     }
     let cap = rwabi::bounce_clamp(total);
@@ -249,7 +249,7 @@ fn write_chunked(
             return partial(done, Errno::EFAULT);
         }
         let wrote = match positional {
-            Some((fd, off)) => {
+            Some(off) => {
                 let _guard = fd.locked();
                 Errno::split(pwrite_at(fd, &buf[..chunk], off + done as i64))
             }
@@ -258,7 +258,7 @@ fn write_chunked(
                     "write({fd_no}, {:?}, {chunk})",
                     String::from_utf8_lossy(&buf[..chunk.min(100)])
                 );
-                write_buf(fd_no, &buf[..chunk])
+                write_buf(fd_no, fd, &buf[..chunk])
             }
         };
         let n = match wrote {
@@ -281,17 +281,18 @@ fn partial(done: u64, e: Errno) -> Result<i64, Errno> {
 }
 
 pub fn write(fd_no: c_int, buf_addr: u64, size: u64) -> Result<i64, Errno> {
-    write_chunked(fd_no, buf_addr, size, None)
+    write_chunked(fd_no, &Fd::get_for(fd_no, true)?, buf_addr, size, None)
 }
 
 pub fn pread(fd_no: c_int, buf_addr: u64, size: u64, off: i64) -> Result<i64, Errno> {
     strace!("pread({fd_no}, {buf_addr:#x}, {size:#x}, {off})");
-    let fd = Fd::get_io(fd_no)?;
-    // A negative offset is EINVAL on Linux whatever the file is. It used to be
+    // A negative offset is EINVAL on Linux whatever the file is, and before
+    // there is one. It used to be
     // passed down, where realfs happened to reject it and tmpfs answered EPERM.
     if off < 0 {
         return Err(Errno::EINVAL);
     }
+    let fd = Fd::get_at(fd_no, false)?;
     // No question about the destination here, and none about putting anything
     // back: a positional read consumes nothing. The offset is the caller's
     // argument rather than the descriptor's state, and a descriptor with no
@@ -322,12 +323,12 @@ pub fn pwrite_placed(
     append: rwabi::Append,
 ) -> Result<i64, Errno> {
     strace!("pwrite({fd_no}, {buf_addr:#x}, {size:#x}, {off})");
-    let fd = Fd::get_io(fd_no)?;
     if off < 0 {
         return Err(Errno::EINVAL);
     }
+    let fd = Fd::get_at(fd_no, true)?;
     let at = placed(&fd, off, append)?;
-    write_chunked(fd_no, buf_addr, size, Some((&fd, at)))
+    write_chunked(fd_no, &fd, buf_addr, size, Some(at))
 }
 
 /// Where a positional write goes: `off`, or the end of the file when the call
@@ -432,9 +433,10 @@ pub fn readv(fd_no: c_int, iovec_addr: u64, count: c_uint) -> Result<i64, Errno>
 
 pub fn writev(fd_no: c_int, iovec_addr: u64, count: c_uint) -> Result<i64, Errno> {
     strace!("writev({fd_no}, {iovec_addr:#x}, {count})");
+    let fd = Fd::get_for(fd_no, true)?;
     let (vectors, io_size) = read_iovec(iovec_addr, count)?;
     let cap = rwabi::bounce_clamp(io_size as u64);
-    writev_chunked(&vectors, io_size, cap, |buf| write_buf(fd_no, buf))
+    writev_chunked(&vectors, io_size, cap, |buf| write_buf(fd_no, &fd, buf))
 }
 
 // `preadv`/`pwritev` — the offset arrives in two registers, and on a 64-bit
@@ -470,7 +472,10 @@ pub fn preadv(
 ) -> Result<i64, Errno> {
     let off = pos_l as i64;
     strace!("preadv({fd_no}, {iovec_addr:#x}, {count}, {off})");
-    let fd = Fd::get_io(fd_no)?;
+    if off < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let fd = Fd::get_at(fd_no, false)?;
     let (vectors, io_size) = read_iovec(iovec_addr, count)?;
     // Whether the offset and the total name a range at all. The `off < 0` test
     // that used to be here was half of it: an offset that is positive and a
@@ -515,7 +520,10 @@ pub fn pwritev_placed(
     append: rwabi::Append,
 ) -> Result<i64, Errno> {
     strace!("pwritev({fd_no}, {iovec_addr:#x}, {count}, {off})");
-    let fd = Fd::get_io(fd_no)?;
+    if off < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let fd = Fd::get_at(fd_no, true)?;
     let (vectors, io_size) = read_iovec(iovec_addr, count)?;
     rwabi::verify_area(off, io_size as u64).map_err(Errno::from_negative_or_eio)?;
     let cap = rwabi::bounce_clamp(io_size as u64);
@@ -609,7 +617,7 @@ fn pwritev2(
     // description, `RWF_NOAPPEND` on an O_APPEND one -- is written here: at the
     // end or at the position, positionally, and the position then moves past
     // it as a stream write would have moved it.
-    let fd = Fd::get_io(fd_no)?;
+    let fd = Fd::get_for(fd_no, true)?;
     let o_append = fd.flags() & ffi::O_APPEND_ != 0;
     let at_end = rwf.append.at_end(o_append);
     if !fd.caps().seek || at_end == o_append {

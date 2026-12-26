@@ -61,15 +61,21 @@ mod buffer;
 use buffer::{O_NONBLOCK_GUEST, read_addr, send_err, send_flags, to_real_flags};
 pub use buffer::{sys_recvfrom, sys_sendto};
 
+mod receive;
+
+mod urgent;
+mod send;
+
+mod rights;
+
 mod message;
-use message::sock_rs_drain_scm;
 pub use message::{sys_recvmsg, sys_sendmsg};
 
 mod io;
 use io::{sock_read, sock_write};
 
 mod unix;
-pub(crate) use unix::{AddrFor, autobind_on_named_socket, read_addr_for};
+pub(crate) use unix::{AddrFor, HostAddr, autobind_on_named_socket, read_addr_for};
 
 mod proc;
 pub use proc::{NetInfo, net_info};
@@ -78,7 +84,6 @@ mod batch;
 pub use batch::{sys_recvmmsg, sys_sendmmsg};
 
 mod wait;
-pub(crate) use wait::interrupted_accept;
 
 mod create;
 pub use create::*;
@@ -92,7 +97,6 @@ pub use lifecycle::socket_fdops_get;
 
 mod connection;
 pub use connection::*;
-pub use wait::sock_wait_readable_for_rs;
 pub(crate) use wait::caller_cred;
 
 /// The guest errno type, from `crates/util/errno`.
@@ -199,12 +203,10 @@ impl<'a> Sock<'a> {
         host_of(self)
     }
 
-    /// Whether the *host* socket is nonblocking, which it can be without the
-    /// guest's flag -- `fcntl` on the host descriptor sets only that one.
-    fn host_nonblocking(&self) -> bool {
-        self.host()
-            .and_then(|h| rustix::fs::fcntl_getfl(h).ok())
-            .is_some_and(|f| f.contains(rustix::fs::OFlags::NONBLOCK))
+    /// Whether a call on this description never waits. The guest's flag, which
+    /// a listening socket's host descriptor does not follow: see [`sys_listen`].
+    fn nonblocking(&self) -> bool {
+        self.flags() & O_NONBLOCK_GUEST != 0
     }
 
     /// This socket's state, **shared**.
@@ -262,6 +264,12 @@ impl<'a> Sock<'a> {
         self.domain() == guest::PF_LOCAL
     }
 
+    /// What can carry an urgent byte. Linux's unix streams can too, and the
+    /// host's cannot: a send of one is `EOPNOTSUPP`.
+    fn is_tcp(&self) -> bool {
+        matches!(self.domain(), guest::PF_INET | guest::PF_INET6) && self.ty() == guest::SOCK_STREAM
+    }
+
     /// A netlink socket, which is a pair rather than a host socket.
     fn is_netlink(&self) -> bool {
         self.domain() == guest::PF_NETLINK
@@ -315,10 +323,23 @@ pub fn sys_listen(sock_fd: c_int, backlog: c_int) -> Result<(), Errno> {
     strace!("listen({sock_fd}, {backlog})");
     let sock = Sock::get(sock_fd)?;
     let host = sock.host().ok_or(Errno::EBADF)?;
-    rustix::net::listen(host, backlog).map_err(rx_err)?;
+    // On Linux, `listen(fd, 1)` accepts two queued connections (`backlog + 1`).
+    // On Darwin, passing `backlog == 1` for TCP leaves `so_qlimit == 1`, whose
+    // passive-open path intermittently drops the first `MSG_OOB` urgent byte
+    // (~50% on loopback). Raising 1 to 2 matches Linux's queue allowance and
+    // avoids the Darwin kernel bug.
+    #[cfg(target_vendor = "apple")]
+    let host_backlog = if sock.is_tcp() && backlog == 1 { 2 } else { backlog };
+    #[cfg(not(target_vendor = "apple"))]
+    let host_backlog = backlog;
+    rustix::net::listen(host, host_backlog).map_err(rx_err)?;
     sock.state().listening.store(true, Ordering::Relaxed);
+    // From here the host's side never blocks, whatever the guest's flag says.
+    // `accept` waits for a connection and then takes it, and another thread may
+    // take it in between. `SocketFd::setflags` keeps it so.
+    ffi::FdOps::setflags(&lifecycle::SocketFd, &sock, sock.flags());
     if let Some(owned) = sock.retain() {
-        sockrestart::sockrestart_begin_listen(&owned, backlog, sock.protocol());
+        sockrestart::sockrestart_begin_listen(&owned, host_backlog, sock.protocol());
     }
     Ok(())
 }
@@ -338,12 +359,16 @@ pub fn sys_shutdown(sock_fd: c_int, how: c_uint) -> Result<(), Errno> {
     let writing = matches!(how, rustix::net::Shutdown::Write | rustix::net::Shutdown::Both);
     let shut = rustix::net::shutdown(host, how);
     if writing && shut.is_ok() {
-        sock.state().write_shut.store(true, Ordering::Relaxed);
+        sock.state().write_shut.store(true, Ordering::Release);
     }
     if reading && (shut.is_ok() || shut == Err(rustix::io::Errno::NOTCONN)) {
-        sock.state().read_shut.store(true, Ordering::Relaxed);
+        sock.state().read_shut.store(true, Ordering::Release);
+        sock.state().urgent.shutdown_read();
         sockrestart::sockrestart_wake_accepting(&sock);
     }
+    // A thread waiting for a hangup may have been waiting for this half of it,
+    // and Darwin says nothing about a shutdown to the end that made it.
+    fs_poll::poll_wakeup(&sock, fs_poll::bits::READ | fs_poll::bits::WRITE | fs_poll::bits::HUP | fs_poll::bits::RDHUP);
     if let Err(e) = shut {
         // Linux's unix_shutdown sets the flag and answers 0 whatever state the
         // socket is in -- it does not consult the peer, and a socket with no

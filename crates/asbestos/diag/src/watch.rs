@@ -407,8 +407,7 @@ mod tests {
 
     #[test]
     fn jit_watch_write_hit_strips_tag_and_handles_field_boundary() {
-        let mut cpu = emu_abi::cpu_state::default();
-        cpu.pc = 0x40_0000;
+        let mut cpu = emu_abi::cpu_state { pc: 0x40_0000, ..Default::default() };
         cpu.regs[0] = 0x1111;
         g_watch_field.store(0x1010, Relaxed);
         *FIELD_REGS.lock().unwrap() = FieldRegs::default();

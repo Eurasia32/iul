@@ -56,6 +56,28 @@ fn main() {
         libc::chown(cpath(&ours).as_ptr(), 1000, 1000);
         libc::chmod(cpath(&ours).as_ptr(), 0o644);
     }
+    // Two that the child owns, and one that it does not, set-user-ID.
+    let set_id = |name: &str, uid| {
+        let path = format!("{dir}/{name}");
+        let _ = std::fs::write(&path, b"x");
+        unsafe {
+            libc::chown(cpath(&path).as_ptr(), uid, uid);
+            libc::chmod(cpath(&path).as_ptr(), 0o4755);
+        }
+        path
+    };
+    // Two set-group-ID without group execute, of groups the child is not in.
+    let marked = |name: &str, uid| {
+        let path = format!("{dir}/{name}");
+        let _ = std::fs::write(&path, b"x");
+        unsafe {
+            libc::chown(cpath(&path).as_ptr(), uid, 4242);
+            libc::chmod(cpath(&path).as_ptr(), 0o2644);
+        }
+        path
+    };
+    let (our_mark, their_mark) = (marked("our-mark", 1000), marked("their-mark", 0));
+    let (kept, dropped, their_suid) = (set_id("kept", 1000), set_id("dropped", 1000), set_id("their-suid", 0));
     // A copy of this binary for the escalation attempt.
     let shell = format!("{dir}/shell");
     let _ = std::fs::copy(&me, &shell);
@@ -86,6 +108,31 @@ fn main() {
             // already has. Programs do this to touch ctime.
             check!(h, libc::chown(cpath(&ours).as_ptr(), u32::MAX, u32::MAX) == 0,
                    "chown(-1, -1) on a file we own, errno {}", sys::errno());
+
+            // One change: refused for the group, the owner is not changed either, and nor
+            // are the set-id bits, which a change of owner takes away. Two changes until
+            // 2026-12-26, of which the first was made.
+            check_fails!(h, libc::chown(cpath(&kept).as_ptr(), 1000, 4242),
+                         libc::EPERM, "chown to ourselves and a group that is not ours");
+            check!(h, getuid_of(&kept) == (1000, 1000, 0o4755), "leaves the file as it was: {:?}", getuid_of(&kept));
+            let fd = sys::open(&kept, libc::O_RDONLY, 0);
+            check_fails!(h, libc::fchown(fd, 1000, 4242), libc::EPERM, "and fchown");
+            sys::close(fd);
+            check!(h, getuid_of(&kept).2 == 0o4755, "does too: {:o}", getuid_of(&kept).2);
+            // Of nobody it is a change of owner still.
+            check!(h, libc::chown(cpath(&dropped).as_ptr(), u32::MAX, u32::MAX) == 0 && getuid_of(&dropped).2 == 0o755,
+                   "chown(-1, -1) of a set-user-ID file of ours takes that away: {:o}", getuid_of(&dropped).2);
+            check!(h, libc::chown(cpath(&theirs).as_ptr(), u32::MAX, u32::MAX) == 0,
+                   "chown(-1, -1) of somebody else's file, errno {}", sys::errno());
+            check_fails!(h, libc::chown(cpath(&their_suid).as_ptr(), u32::MAX, u32::MAX),
+                         libc::EPERM, "and of one that is set-user-ID");
+            // The mark of mandatory locking is only a member's of the file's group to keep.
+            check!(h, libc::chown(cpath(&our_mark).as_ptr(), u32::MAX, u32::MAX) == 0 && getuid_of(&our_mark).2 == 0o644,
+                   "chown(-1, -1) of an 02644 file of ours and of another group: {:o}", getuid_of(&our_mark).2);
+            check_fails!(h, libc::chown(cpath(&their_mark).as_ptr(), u32::MAX, u32::MAX),
+                         libc::EPERM, "and of somebody else's");
+            check_fails!(h, libc::chown(cpath(&format!("{dir}/none")).as_ptr(), u32::MAX, u32::MAX),
+                         libc::ENOENT, "and of none");
 
             h.group("escalation");
             // The whole point. Both steps must fail; the exec afterwards is

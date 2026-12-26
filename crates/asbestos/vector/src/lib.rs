@@ -973,9 +973,53 @@ mod tests {
         // Not instructions: add v0.1d; fcmp with its low bits set.
         assert_eq!(text(0x0ee0_8400), None);
         assert_eq!(text(0x1e68_20e1), None);
-        for e in table().iter().filter(|e| e.shape != Shape::ByAmount) {
+        let all = table();
+        let mut expected = [0u16; Shape::ALL.len()];
+        for e in &all {
+            let idx = expected[e.shape as usize];
+            expected[e.shape as usize] += 1;
+            if e.shape == Shape::ByAmount {
+                let f = index.by_amount(e.word).unwrap_or_else(|| panic!("{}", e.text));
+                assert_eq!(f, Found { shape: Shape::ByAmount, index: idx }, "{}", e.text);
+                continue;
+            }
             let f = index.find(e.word | !e.shape.fixed()).unwrap_or_else(|| panic!("{}", e.text));
-            assert_eq!(f.shape, e.shape, "{}", e.text);
+            assert_eq!(f, Found { shape: e.shape, index: idx }, "{}", e.text);
+        }
+        // No two non-ByAmount encodings may overlap across different masks.
+        let fixed_entries: Vec<_> = all.iter().filter(|e| e.shape != Shape::ByAmount).collect();
+        for (i, a) in fixed_entries.iter().enumerate() {
+            let fa = a.shape.fixed();
+            for b in &fixed_entries[i + 1..] {
+                let common = fa & b.shape.fixed();
+                assert_ne!((a.word ^ b.word) & common, 0, "overlapping encodings: {} and {}", a.text, b.text);
+            }
+        }
+    }
+
+    #[test]
+    fn assembly_emits_only_plain_mnemonics_and_markers() {
+        let asm = assembly();
+        let shapes: Vec<&str> = Shape::ALL.iter().map(|s| s.name()).collect();
+        for line in asm.lines() {
+            let s = line.trim();
+            if s.is_empty() || s.starts_with("//") || s == "#include \"vector.h\"" || s == ".text" {
+                continue;
+            }
+            assert!(!s.contains(';'), "multiple statements on one line: {s}");
+            let mut parts = s.split_whitespace();
+            let head = parts.next().unwrap();
+            if matches!(head, "gadgets_from" | "gadgets_to") {
+                let sym = parts.next().expect("missing region symbol");
+                assert!(sym.starts_with("vector_") && parts.next().is_none(), "unexpected marker: {s}");
+                continue;
+            }
+            assert!(shapes.contains(&head), "unexpected line in generated vector.S: {s}");
+            let mnemonic = parts.next().expect("missing mnemonic");
+            assert!(
+                mnemonic.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "non-mnemonic token in generated vector.S: {s}"
+            );
         }
     }
 }

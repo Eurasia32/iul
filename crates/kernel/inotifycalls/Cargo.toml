@@ -14,6 +14,7 @@ util-errno = { path = "../../util/errno" }
 fs-generic = { path = "../../fs/generic" }
 path = { path = "../../fs/path" }
 fs-adhoc = { path = "../../fs/adhoc" }
+fs-perm = { path = "../../fs/perm" }
 kernel-mmapcalls = { path = "../../kernel/mmapcalls" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C
 # declaration; nothing here goes through it.

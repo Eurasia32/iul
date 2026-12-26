@@ -22,10 +22,12 @@
 //! crate never dereferences a member pointer.
 
 mod set;
+mod urgent;
 pub mod wait;
 mod waiter;
 
 pub use set::{Members, PollSet};
+pub use urgent::urgent_filter;
 pub use waiter::{Waiter, WakeSet, Watcher, Watchers};
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

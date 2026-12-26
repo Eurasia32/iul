@@ -14,6 +14,11 @@ impl Set {
         self.records.iter().find(|held| held.conflicts(request))
     }
 
+    /// The first lock the requester itself holds in the request's range.
+    pub fn held_in(&self, request: &Record) -> Option<&Record> {
+        self.records.iter().find(|held| held.owner == request.owner && held.overlaps(request))
+    }
+
     /// Take, downgrade or drop a lock.
     ///
     /// `kind` of `None` is `F_UNLCK`, which never conflicts and never fails.

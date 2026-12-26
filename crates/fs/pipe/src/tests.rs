@@ -11,7 +11,7 @@ fn pair() -> (Box<End>, Box<End>) {
 }
 
 fn write(w: &End, n: usize) -> isize {
-    w.write(&vec![0x5a; n], true)
+    w.write(&vec![0x5a; n], true).count
 }
 
 fn read(r: &End, n: usize) -> isize {
@@ -24,7 +24,7 @@ fn read(r: &End, n: usize) -> isize {
 #[test]
 fn bytes_come_back_in_order() {
     let (r, w) = pair();
-    assert_eq!(w.write(b"hello", true), 5);
+    assert_eq!(w.write(b"hello", true).count, 5);
     let mut buf = [0u8; 8];
     assert_eq!(r.read(&mut buf, true), 5);
     assert_eq!(&buf[..5], b"hello");
@@ -33,7 +33,7 @@ fn bytes_come_back_in_order() {
 #[test]
 fn a_read_takes_only_what_it_asked_for() {
     let (r, w) = pair();
-    w.write(b"0123456789", true);
+    assert!(w.write(b"0123456789", true).count > 0);
     let mut buf = [0u8; 4];
     assert_eq!(r.read(&mut buf, true), 4);
     assert_eq!(&buf, b"0123");
@@ -154,6 +154,74 @@ fn a_write_above_pipe_buf_may_be_partial() {
     assert_eq!(n, 8192, "as much as there was room for");
 }
 
+// ------------------------------------------------------- a writer that waits
+
+/// Reads `want` bytes a piece at a time, after giving the writer a head start.
+fn reader(r: Box<End>, want: usize, piece: usize) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (mut all, mut buf) = (Vec::new(), vec![0u8; piece]);
+        while all.len() < want {
+            let n = r.read(&mut buf, false);
+            if n <= 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n as usize]);
+        }
+        all
+    })
+}
+
+#[test]
+fn a_blocking_write_is_whole_however_long() {
+    // It waited for room once and answered 65536 here, as a non-blocking write
+    // would.
+    let data: Vec<u8> = (0..300_001u32).map(|i| (i % 251) as u8).collect();
+    for piece in [700, 65536] {
+        let (r, w) = pair();
+        let reading = reader(r, data.len(), piece);
+        assert_eq!(w.write(&data, false), Written { count: data.len() as isize, broken: false });
+        assert_eq!(reading.join().unwrap(), data);
+    }
+}
+
+#[test]
+fn a_blocking_write_in_packet_mode_is_whole_too() {
+    let (r, w) = new(true);
+    let reading = reader(r, 80_000, 65536);
+    assert_eq!(w.write(&[7; 80_000], false).count, 80_000);
+    assert_eq!(reading.join().unwrap().len(), 80_000);
+}
+
+#[test]
+fn a_reader_that_leaves_half_way_ends_a_write_with_what_went_in() {
+    // Measured: the count, and SIGPIPE raised all the same.
+    let (r, w) = pair();
+    let leaving = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while r.queued() < DEFAULT_CAPACITY && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(r);
+    });
+    assert_eq!(w.write(&[0; 200_000], false), Written { count: DEFAULT_CAPACITY as isize, broken: true });
+    leaving.join().unwrap();
+    assert_eq!(w.write(b"x", false), Written { count: EPIPE, broken: true });
+}
+
+#[test]
+fn vmsplice_waits_once_and_queues_plain_bytes() {
+    // Measured: 64K of a longer vector into an empty pipe, and two splices
+    // into an O_DIRECT pipe read back as one run.
+    let (r, w) = new(true);
+    assert_eq!(w.splice_in(&[1; 100_000], false).count, DEFAULT_CAPACITY as isize);
+    assert_eq!(w.splice_in(b"x", true).count, EAGAIN);
+    read(&r, 65536);
+    assert_eq!(w.splice_in(&[1; 10], false).count, 10);
+    assert_eq!(w.splice_in(&[1; 20], false).count, 20);
+    assert_eq!(read(&r, 100), 30);
+}
+
 // ------------------------------------------------------ ends going away
 
 #[test]
@@ -166,7 +234,7 @@ fn a_write_with_no_readers_is_epipe() {
 #[test]
 fn a_read_with_no_writers_is_end_of_file_for_ever() {
     let (r, w) = pair();
-    w.write(b"abc", true);
+    assert!(w.write(b"abc", true).count > 0);
     drop(w);
     // What is left comes out first.
     let mut buf = [0u8; 8];
@@ -209,6 +277,71 @@ fn a_full_pipe_is_not_writable() {
     // kernel said 12 by adding POLLOUT to a descriptor with no room.
     drop(r);
     assert_eq!(w.poll(), POLL_ERR);
+}
+
+#[test]
+fn writable_means_a_page_would_go_in() {
+    // Whatever poll says, a non-blocking write of PIPE_BUF has to agree with.
+    // It said POLLOUT for any room at all, and the write said EAGAIN.
+    let (r, w) = pair();
+    write(&w, DEFAULT_CAPACITY);
+    for _ in 0..PIPE_BUF / 512 {
+        assert_eq!((w.poll(), write(&w, PIPE_BUF)), (0, EAGAIN), "{} queued", w.queued());
+        read(&r, 512);
+    }
+    assert_eq!((w.poll(), write(&w, PIPE_BUF)), (POLL_WRITE, PIPE_BUF as isize));
+}
+
+/// A poller that does what an epoll set does on being told: takes the pipe's
+/// lock to ask whether it is ready.
+struct Asks {
+    pipe: Arc<Pipe>,
+    told: std::sync::atomic::AtomicU32,
+    refused: std::sync::atomic::AtomicU32,
+}
+
+impl pollset::Watcher for Asks {
+    fn notify(&self, _key: u64, events: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.told.fetch_or(events, Relaxed);
+        self.refused.fetch_add(u32::from(self.pipe.inner.try_lock().is_none()), Relaxed);
+    }
+    fn detach(&self, _key: u64) {}
+}
+
+#[test]
+fn pollers_are_told_with_the_pipe_unlocked() {
+    // Every notification was made holding the lock, so a writer and an
+    // epoll_wait each held what the other was waiting for.
+    use std::sync::atomic::Ordering::Relaxed;
+    let (r, w) = pair();
+    let asks = Arc::new(Asks { pipe: r.pipe.clone(), told: 0.into(), refused: 0.into() });
+    let watcher: Arc<dyn pollset::Watcher> = asks.clone();
+    let list = Arc::new(Watchers::default());
+    {
+        let mut listed = list.watchers_locked();
+        assert!(listed.reserve(&watcher));
+        listed.commit(&watcher, 0);
+    }
+    r.watch(&list);
+    w.watch(&list);
+    let step = |what: &str, want: i32| {
+        assert_eq!(asks.told.swap(0, Relaxed), want as u32, "{what} tells the pollers");
+        assert_eq!(asks.refused.swap(0, Relaxed), 0, "{what} does so with the lock dropped");
+    };
+    write(&w, DEFAULT_CAPACITY);
+    step("a write", POLL_READ);
+    read(&r, 10);
+    step("a read", POLL_WRITE);
+    w.set_capacity(1 << 20, false);
+    step("growing", POLL_WRITE);
+    let r2 = r.clone();
+    drop(r);
+    step("a reader leaving another", 0);
+    drop(r2);
+    step("the last reader leaving", POLL_WRITE | POLL_ERR);
+    drop(w);
+    step("the last writer leaving", POLL_READ | POLL_HUP);
 }
 
 #[test]
@@ -263,10 +396,17 @@ fn a_byte_mode_pipe_merges_writes() {
 }
 
 #[test]
-fn a_record_larger_than_the_pipe_cannot_ever_fit() {
-    let (_r, w) = new(true);
+fn a_long_write_in_packet_mode_is_several_records() {
+    // Measured: 10000 bytes are three records, and 8192 into a pipe of 4096
+    // are one record and a short count. This refused the second and made the
+    // first a single record no reader's buffer was the size of.
+    let (r, w) = new(true);
+    assert_eq!(write(&w, 10_000), 10_000);
+    assert_eq!([read(&r, 65536), read(&r, 65536), read(&r, 65536)], [4096, 4096, 1808]);
     w.set_capacity(4096, false);
-    assert_eq!(write(&w, 8192), EAGAIN);
+    assert_eq!(write(&w, 8192), 4096);
+    assert_eq!(read(&r, 65536), 4096);
+    assert_eq!(read(&r, 65536), EAGAIN);
 }
 
 #[test]
@@ -319,7 +459,7 @@ fn a_read_runs_through_plain_bytes_into_the_packet_after_them() {
 fn tee_copies_without_consuming() {
     let (r1, w1) = pair();
     let (r2, w2) = pair();
-    w1.write(b"hello", true);
+    assert!(w1.write(b"hello", true).count > 0);
     assert_eq!(r1.tee(&w2, 5, true), 5);
     // Both ends have it.
     let mut a = [0u8; 8];
@@ -381,7 +521,7 @@ fn tee_keeps_a_record_a_record() {
 fn tee_into_a_pipe_with_no_readers_is_epipe() {
     let (r1, w1) = pair();
     let (r2, w2) = pair();
-    w1.write(b"x", true);
+    assert!(w1.write(b"x", true).count > 0);
     drop(r2);
     assert_eq!(r1.tee(&w2, 4, true), EPIPE);
 }
@@ -391,11 +531,11 @@ fn tee_into_a_pipe_with_no_readers_is_epipe() {
 #[test]
 fn zero_length_transfers_do_nothing() {
     let (r, w) = pair();
-    assert_eq!(w.write(b"", true), 0);
+    assert_eq!(w.write(b"", true).count, 0);
     assert_eq!(r.queued(), 0, "not even a zero-length packet");
     let mut empty: [u8; 0] = [];
     assert_eq!(r.read(&mut empty, true), 0);
-    w.write(b"x", true);
+    assert!(w.write(b"x", true).count > 0);
     assert_eq!(
         r.read(&mut empty, true),
         0,

@@ -55,7 +55,7 @@ fn set_locked(addr: u64, len: u64, locked: bool) -> Result<(), Errno> {
     let (first, pages) = (page_of(addr), page_round_up(len));
     if pages != 0 {
         let (set, clear) = if locked { (ffi::P_LOCKED, 0) } else { (0, ffi::P_LOCKED) };
-        mem_write().change_meta(first, pages, set, clear);
+        mem_write().change_meta(first, pages, set, clear)?;
     }
     Ok(())
 }
@@ -125,14 +125,14 @@ pub fn sys_mlockall(flags: c_uint) -> Result<(), Errno> {
     // TODO: MCL_FUTURE as a per-mm default that `map_nothing` and the file
     // mappings apply.
     if flags & MCL_CURRENT != 0 {
-        mem_write().change_meta(0, USER_ADDR_MAX_PAGE + 1, ffi::P_LOCKED, 0);
+        mem_write().change_meta(0, USER_ADDR_MAX_PAGE + 1, ffi::P_LOCKED, 0)?;
     }
     Ok(())
 }
 
 /// Unlock everything. No argument to get wrong.
-pub fn sys_munlockall() {
-    mem_write().change_meta(0, USER_ADDR_MAX_PAGE + 1, 0, ffi::P_LOCKED);
+pub fn sys_munlockall() -> Result<(), Errno> {
+    mem_write().change_meta(0, USER_ADDR_MAX_PAGE + 1, 0, ffi::P_LOCKED)
 }
 
 // ---------------------------------------------------------------------------

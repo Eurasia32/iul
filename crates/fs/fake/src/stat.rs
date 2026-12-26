@@ -129,6 +129,33 @@ pub fn fakefs_rs_stat(mount: &ffi::mount, path: &CStr) -> Result<ffi::statbuf, c
     Ok(stat)
 }
 
+/// The mode, the owner and the inode of a path that `meta.db` answers for by itself.
+/// `None` for one that the host has a say in, which is what a bind mount or the embedder's
+/// hook puts there, and for a name with no row.
+///
+/// The host is not asked whether it has the file too. A row without one is a damaged
+/// fakefs, and whatever is then done with the file finds out.
+pub(crate) fn known_attributes(mount: &ffi::mount, path: &CStr) -> Option<Result<ffi::statbuf, c_int>> {
+    if translate(mount, path).is_some() {
+        return None;
+    }
+    let Some((row, inode)) = mount_db(mount).lookup_path(path.to_bytes()) else {
+        return if is_under_bind_mount(mount, path) { None } else { Some(Err(ENOENT)) };
+    };
+    let mut stat = ffi::statbuf::default();
+    db_fields(&mut stat, inode, &row);
+    Some(Ok(stat))
+}
+
+/// The path a directory was opened by, if that names this directory still and not what a
+/// bind mount or the embedder's hook puts there. One that was moved or replaced meanwhile
+/// is not the inode of that path.
+pub(crate) fn still_named(fd: &ffi::fd) -> Option<&[u8]> {
+    let (path, mount) = (fd.opened_as.as_deref()?, fd.mount()?);
+    let named = translate(mount, path).is_none() && mount_db(mount).lookup_inode(path.to_bytes()) == fd.fake_inode;
+    named.then_some(path.to_bytes())
+}
+
 /// `lstat` or `stat` of a host path. `follow` is what the two callers differ
 /// on: the mount point is stat'ed through the graft, and a hook-routed path is
 /// not.

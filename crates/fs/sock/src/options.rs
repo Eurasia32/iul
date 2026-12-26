@@ -130,8 +130,18 @@ pub fn sys_setsockopt(
         _ => {}
     }
 
-    host::setsockopt(sock.real()?, sockabi::level_to_real(level), opt.real, &value[..value_len as usize])
-        .map_err(rx_err)
+    let real = sock.real()?;
+    host::setsockopt(real, sockabi::level_to_real(level), opt.real, &value[..value_len as usize])
+        .map_err(rx_err)?;
+    if level == guest::SOL_SOCKET
+        && option == guest::SO_OOBINLINE
+        && sock.is_tcp()
+        && value_len as usize >= std::mem::size_of::<i32>()
+        && i32::from_le_bytes(value[..4].try_into().unwrap()) != 0
+    {
+        sock.state().urgent.on_oobinline(real);
+    }
+    Ok(())
 }
 
 /// `IP_PKTINFO` or `IPV6_RECVPKTINFO` on an IPv6 socket, which are answered

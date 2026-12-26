@@ -307,6 +307,9 @@ pub struct fd {
     ///
     /// A `strdup`ed `char *` that `fd_finalize` `free`d until 2026-09-29.
     pub change_path: Option<std::ffi::CString>,
+    /// The guest path a directory of a fakefs was opened by, which every name looked up
+    /// in it begins with. Whether it is its path still is for the fakefs to say.
+    pub opened_as: Option<std::ffi::CString>,
     /// The inode this description is open on, for the filesystems that have
     /// an inode table. An `Arc` since 2026-10-01; it was a `*mut` holding a
     /// reference that `fd_finalize` gave back with `inode_release`.

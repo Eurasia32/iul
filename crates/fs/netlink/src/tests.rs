@@ -357,6 +357,35 @@ mod ioctl_tests {
         r
     }
 
+    /// `RTM_GETLINK` for one interface: by index, by name, and the two
+    /// refusals. It answered the whole dump, of which a caller takes the first.
+    #[test]
+    fn a_link_query_answers_the_one_it_names() {
+        let ifs = sample();
+        let ask = |index: i32, name: Option<&[u8]>| {
+            let mut out = Vec::new();
+            let mut m = Message::new(&mut out, RTM_GETLINK, NLM_F_REQUEST, 7, 0);
+            m.body(&ifinfomsg(index as u32, 0, 0));
+            if let Some(name) = name {
+                m.attr(IFLA_IFNAME, name);
+            }
+            m.finish(&mut out);
+            link_get(&ifs, &parse(&out)[0])
+        };
+        let index_of = |answer: Vec<u8>| {
+            let msgs = parse(&answer);
+            assert_eq!((msgs.len(), msgs[0].kind, msgs[0].flags, msgs[0].seq), (1, RTM_NEWLINK, 0, 7));
+            i32::from_le_bytes(msgs[0].body[4..8].try_into().unwrap())
+        };
+        assert_eq!(index_of(ask(2, None).unwrap()), 2);
+        assert_eq!(index_of(ask(0, Some(b"eth0\0")).unwrap()), 2);
+        assert_eq!(index_of(ask(0, Some(b"lo")).unwrap()), 1, "a name need not be terminated");
+        assert_eq!(index_of(ask(1, Some(b"eth0\0")).unwrap()), 1, "the index is what counts when there is one");
+        assert_eq!(ask(9, None), Err(19));
+        assert_eq!(ask(0, Some(b"nope0\0")), Err(19));
+        assert_eq!(ask(0, None), Err(22));
+    }
+
     #[test]
     fn the_sizes_are_the_ones_an_arm64_kernel_reports() {
         // Measured in a container, because there is no Linux header here to
@@ -472,9 +501,10 @@ mod ioctl_tests {
             addrs: vec![(libc::AF_INET6 as u8, 64, vec![0xfe, 0x80])],
         }];
         assert!(ifconf_entries(&ifs).is_empty());
-        // And the ioctls that answer an address say ENODEV rather than zero.
+        // And the ioctls that answer an address say that it has none, which is
+        // not that there is no such interface.
         let mut r = req_for("v6only");
-        assert_eq!(ifreq_ioctl(SIOCGIFADDR, &mut r, &ifs), Err(-19));
+        assert_eq!(ifreq_ioctl(SIOCGIFADDR, &mut r, &ifs), Err(-99));
         // But the ones that do not need one still work.
         let mut r = req_for("v6only");
         assert!(ifreq_ioctl(SIOCGIFMTU, &mut r, &ifs).is_ok());

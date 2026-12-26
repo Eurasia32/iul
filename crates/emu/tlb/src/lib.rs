@@ -72,6 +72,13 @@ pub struct Translator {
     /// # Safety
     /// `mmu` is live, and this thread holds its address space's read lock.
     pub translate: unsafe fn(mmu: *mut ffi::mmu, page: u64, kind: c_int) -> *mut c_void,
+    /// As `translate` for `MEM_READ`, but null instead of resolving a fault or
+    /// upgrading `mem->lock`: the block compiler uses it while holding
+    /// `asbestos.cache()` so lock order is never inverted.
+    ///
+    /// # Safety
+    /// As `translate`.
+    pub translate_read_nofault: unsafe fn(mmu: *mut ffi::mmu, page: u64) -> *mut c_void,
     /// As `translate` for `MEM_WRITE`, but null instead of resolving a fault:
     /// a read miss uses it to fill write permission speculatively.
     ///
@@ -212,6 +219,8 @@ pub fn space_changed(changes: &std::sync::atomic::AtomicU64) {
 /// `tlb` and `mmu` are live and this is the thread that owns `tlb`.
 pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
     unsafe {
+        debug_assert_ne!((*mmu).space, 0, "an address space has a non-zero identity");
+        debug_assert_ne!(generation(mmu), 0, "an address space has a non-zero generation");
         if (*tlb).mmu == mmu && (*tlb).mem_changes == generation(mmu) {
             return;
         }
@@ -302,6 +311,15 @@ fn tables() -> std::sync::MutexGuard<'static, Vec<Table>> {
     TABLES.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+fn host_page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: no preconditions.
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(p).ok().filter(|&n| n > 0).unwrap_or(4096)
+    })
+}
+
 /// Give the host the memory of what the threads of an address space have cached, for a host
 /// that is short of it, and answer how many bytes that is at the most. Of a process that
 /// waits it is most of what it does not share with others, and it is found again a page at
@@ -315,17 +333,21 @@ fn tables() -> std::sync::MutexGuard<'static, Vec<Table>> {
 /// No thread of the address space `mmu` is in the interpreter, or can enter it, until this
 /// returns.
 pub unsafe fn give_back(mmu: *const ffi::mmu) -> usize {
-    // SAFETY: no preconditions.
-    let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let host_page = host_page_size();
     let from = std::mem::offset_of!(ffi::tlb, entries).next_multiple_of(host_page);
     let end = std::mem::offset_of!(ffi::tlb, block_cache_gen) / host_page * host_page;
+    if from >= end {
+        return 0;
+    }
+    // SAFETY: `mmu` is live for this call.
+    let space = unsafe { (*mmu).space };
     let mut bytes = 0;
     for table in tables().iter() {
         // SAFETY: mapped, and `mmu` changes only under the lock that is held. The range is
         // whole pages of the table's own mapping, which only the interpreter reads, and
         // `tlb_refresh` writes with the lock.
         unsafe {
-            if !std::ptr::eq((*table.0).mmu, mmu) {
+            if !std::ptr::eq((*table.0).mmu, mmu) || (*table.0).space != space {
                 continue;
             }
             let (prot, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_FIXED);
@@ -338,13 +360,16 @@ pub unsafe fn give_back(mmu: *const ffi::mmu) -> usize {
     bytes
 }
 
-/// And the tables kept for threads to come.
-pub fn give_back_spares() {
+/// And the tables kept for threads to come. Answers how many bytes were unmapped.
+pub fn give_back_spares() -> usize {
     let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|p| p.into_inner()));
+    let mut bytes = 0;
     for spare in spares.into_iter().flatten() {
         // SAFETY: from `map_table`, and nothing else has it.
         unsafe { unmap_table(spare.0.as_ptr()) };
+        bytes += size_of::<ffi::tlb>();
     }
+    bytes
 }
 
 /// A TLB for one guest thread: one that a thread left, or a new one, in a mapping of
@@ -394,16 +419,18 @@ fn map_table() -> *mut ffi::tlb {
 /// # Safety
 /// `tlb` came from [`tlb_new`] and nothing holds it any more.
 pub unsafe fn tlb_free(tlb: *mut ffi::tlb) {
+    let Some(non_null) = std::ptr::NonNull::new(tlb) else {
+        return;
+    };
     LIVE.fetch_sub(1, Ordering::Relaxed);
     {
         let mut tables = tables();
-        // SAFETY: the caller's contract.
+        // SAFETY: the caller's contract, and non-null above.
         unsafe { leave_the_space(&mut *tlb) };
         tables.retain(|t| !std::ptr::eq(t.0, tlb));
     }
-    let left = std::ptr::NonNull::new(tlb).map(Spare);
     if let Some(place) = SPARE.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find(|s| s.is_none()) {
-        *place = left;
+        *place = Some(Spare(non_null));
         return;
     }
     // SAFETY: the caller's contract.

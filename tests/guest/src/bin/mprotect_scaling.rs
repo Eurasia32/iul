@@ -154,8 +154,11 @@ fn main() {
     // of this check passed through one. Then divided by the control, so the
     // answer is about this kernel rather than about the build.
     // In pcm, thousandths of a percent: a healthy page is a few thousandths of
-    // the call, and a coarser unit rounds the finding away.
-    const RATIO_PCM: u128 = 1000;
+    // the call, and a coarser unit rounds the finding away. Seven runs on macOS were
+    // at 506 to 1125, 3 to 6 ns a page against calls of 495 to 965 ns, and the
+    // deadline was 1000 until 2026-12-26; a host call for each page, which is what
+    // this is about, was 318 ns.
+    const RATIO_PCM: u128 = 5000;
     let (small_pages, small_ns) = at[1];
     let (large_pages, large_ns) = at[2];
     let slope = large_ns.saturating_sub(small_ns) * 1000 / (large_pages - small_pages) as u128;

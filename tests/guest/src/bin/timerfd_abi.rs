@@ -291,7 +291,11 @@ fn main() {
     let (fd, _) = create(CLOCK_MONOTONIC, TFD_NONBLOCK);
     let (r, _) = settime(fd, 0, &Itimerspec::after(10));
     check!(h, r == 0, "armed: r={r}");
-    std::thread::sleep(Duration::from_millis(80));
+    // Until it has expired, and not for a while: on a Mac three waits in a hundred, of any
+    // length, end about 90 ms late.
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let r = unsafe { libc::poll(&mut pfd, 1, 5000) };
+    check!(h, r == 1, "it expires: poll answers {r}");
     let mut small = [0u8; 4];
     let r = unsafe { libc::read(fd, small.as_mut_ptr().cast(), 4) };
     let e = errno();

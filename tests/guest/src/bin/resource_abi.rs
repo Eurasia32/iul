@@ -51,6 +51,23 @@ fn main() {
     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     check!(h, r_bad == -1 && e == libc::ESRCH, "an absent pid is ESRCH, not {e}");
 
+    h.group("no-more-than-nr_open");
+    // Whoever asks, with whatever capabilities: descriptors have a ceiling of
+    // their own, `fs.nr_open`, which a system may set up to INT_MAX and an
+    // infinite limit is past anyway. Raising the hard limit without
+    // CAP_SYS_RESOURCE is the same errno.
+    let infinite = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
+    let r = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &infinite) };
+    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    check!(h, r == -1 && e == libc::EPERM, "an infinite RLIMIT_NOFILE is EPERM: r={r} errno={e}");
+    let mut after: libc::rlimit = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut after) };
+    check!(
+        h,
+        (after.rlim_cur, after.rlim_max) == (old.rlim_cur, old.rlim_max),
+        "and changes nothing: {} {}", after.rlim_cur, after.rlim_max
+    );
+
     h.group("prlimit-another-process");
     // The case prlimit exists for, and the one that was untested: naming a
     // *different* process. It is also the only call here that has to hold the

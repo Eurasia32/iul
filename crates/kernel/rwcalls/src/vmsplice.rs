@@ -13,7 +13,8 @@
 //! - the direction is the description's access mode -- writable means into
 //!   the pipe, so an `O_RDWR` FIFO or `/proc/self/fd` reopen is written to;
 //! - `nr_segs` is `unsigned long` and `import_iovec` takes an `unsigned int`,
-//!   so `1 << 32 | 1` is one segment;
+//!   so `1 << 32 | 1` is one segment -- up to Linux 7.2; 7.4 answers `EINVAL`,
+//!   and `uname` here says 7.0;
 //! - nothing to move is 0 even on a descriptor that is not a pipe; with
 //!   something to move, a non-pipe is `EBADF`;
 //! - only `SPLICE_F_NONBLOCK` makes it non-blocking: both directions wait on a

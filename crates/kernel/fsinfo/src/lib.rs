@@ -18,7 +18,7 @@
 //!
 //! Both are in the interface here rather than in each caller: there is no
 //! function that hands out a bare pointer, so 1 cannot be got wrong, and
-//! [`FsInfo::pwd_and_root`] is the only way to get both, so neither can 2.
+//! [`FsInfo::bases`] is the only way to get both, so neither can 2.
 //!
 //! # What the C had
 //!
@@ -54,6 +54,17 @@ struct Inner {
     umask: u32,
     pwd: Held,
     root: Held,
+    /// See [`FsInfo::root_is_top`].
+    top: bool,
+}
+
+/// What a task resolves a path against, each a reference of the caller's own.
+#[derive(Default)]
+pub struct Bases {
+    pub pwd: Option<Owned>,
+    pub root: Option<Owned>,
+    /// `root` is known to be `/`, and nobody has to ask the filesystem what it is called.
+    pub root_is_top: bool,
 }
 
 /// One task's path context. Shared by every thread of a `CLONE_FS` group.
@@ -77,6 +88,7 @@ impl FsInfo {
                 umask: g.umask,
                 pwd: g.pwd.clone(),
                 root: g.root.clone(),
+                top: g.top,
             }),
         }
     }
@@ -85,9 +97,17 @@ impl FsInfo {
     ///
     /// Either may be `None`: a task has no root until something chroots, and
     /// none of either until `become_first_process` has run.
-    pub fn pwd_and_root(&self) -> (Option<Owned>, Option<Owned>) {
+    pub fn bases(&self) -> Bases {
         let g = self.lock();
-        (g.pwd.clone(), g.root.clone())
+        Bases { pwd: g.pwd.clone(), root: g.root.clone(), root_is_top: g.top }
+    }
+
+    /// The filesystem said that `root` is `/`, which it stays: the top of the tree has no
+    /// name to change. Every path that is resolved needs to know, and asking is a system
+    /// call of the host's (`F_GETPATH`) for each. Nothing if there is another by now.
+    pub fn root_is_top(&self, root: &Owned) {
+        let mut g = self.lock();
+        g.top |= g.root.as_ref().is_some_and(|r| r.as_ptr() == root.as_ptr());
     }
 
     /// The working directory, a reference of the caller's own.
@@ -111,14 +131,21 @@ impl FsInfo {
 
     /// Replaces the root with `fd`.
     pub fn chroot(&self, fd: Owned) {
-        let old = self.lock().root.replace(fd);
+        self.replace_root(Some(fd));
+    }
+
+    fn replace_root(&self, root: Held) {
+        let mut g = self.lock();
+        g.top = false;
+        let old = std::mem::replace(&mut g.root, root);
+        drop(g);
+        // Outside the lock: see `chdir`.
         drop(old);
     }
 
     /// No root of its own: the machine's.
     pub fn reset_root(&self) {
-        let old = self.lock().root.take();
-        drop(old);
+        self.replace_root(None);
     }
 
     /// The current mask.

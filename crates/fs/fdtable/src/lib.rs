@@ -502,6 +502,14 @@ impl<D: Descriptor> Table<D> {
         Ok(out)
     }
 
+    /// The lowest open descriptor number at or above `from`: one step of a
+    /// listing, without copying the rest of the table for it.
+    pub fn next_open(&self, from: usize) -> Option<c_int> {
+        let state = lock(self);
+        let open = state.entries.iter().skip(from).position(|entry| entry.fd.is_some())?;
+        c_int::try_from(from + open).ok()
+    }
+
     /// Drain CLOEXEC slots. Entries are removed atomically, then released after
     /// the mutex is dropped.
     pub fn exec_close(&self) {

@@ -43,8 +43,19 @@ fn readlink_self(_e: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
     // program that reads the link to find its own pid gets "2/" out of one
     // that has one. Path resolution never needed it — a separator goes in
     // between the expanded target and the rest of the path anyway.
-    let pid = taskview::current_pid();
+    //
+    // The *process*, whichever of its threads asks. It was the calling thread
+    // until 2026-12-25, so a runtime that reads `/proc/self/stat` from a worker
+    // was told the worker's number and name, and had its path go away with the
+    // worker.
+    let pid = taskview::current_tgid();
     ffi::fill_path(buf, format!("{pid}").as_bytes())
+}
+
+/// `/proc/thread-self`: the one that is the calling thread.
+fn readlink_thread_self(_e: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
+    let link = format!("{}/task/{}", taskview::current_tgid(), taskview::current_pid());
+    ffi::fill_path(buf, link.as_bytes())
 }
 
 /// `/proc/devices`: which driver is at which major number.
@@ -68,24 +79,6 @@ pub(crate) fn show_devices(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -
     }
     s += "\nBlock devices:\n";
     out(buf, &s);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// /proc/net
-// ---------------------------------------------------------------------------
-
-fn show_net_dev(_e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -> c_int {
-    out(
-        buf,
-        "Inter-|   Receive                                                |  Transmit\n\
-         \x20face |bytes    packets errs drop fifo frame compressed multicast|bytes    \
-         packets errs drop fifo colls carrier compressed\n\
-         \x20   lo:       0       0    0    0    0     0          0         0        \
-         0       0    0    0    0     0       0          0\n\
-         \x20 eth0:       0       0    0    0    0     0          0         0        \
-         0       0    0    0    0     0       0          0\n",
-    );
     0
 }
 
@@ -132,8 +125,10 @@ pub(crate) const fn blank() -> ffi::proc_dir_entry {
         unlink: None,
         children: None,
         readdir: None,
+        lookup: None,
         inode: 0,
         guard: None,
+        open: None,
         own_group_passes: false,
         links: ffi::Links::Subdirs,
         process_only: false,
@@ -157,9 +152,10 @@ const fn file(name: &'static std::ffi::CStr, show: ShowFn) -> ffi::proc_dir_entr
 /// answered `netstat: /proc/net/tcp: No such file or directory` -- every tool
 /// that lists connections reads the other five.
 #[unsafe(no_mangle)]
-pub static proc_net_children: Children<10> = Children([
+pub static proc_net_children: Children<11> = Children([
         file(c"arp", crate::net::SHOWS[8].1),
-        file(c"dev", Some(show_net_dev)),
+        file(c"dev", Some(crate::net::show_net_dev)),
+        file(c"if_inet6", Some(crate::net::show_if_inet6)),
         file(c"raw", crate::net::SHOWS[5].1),
         file(c"raw6", crate::net::SHOWS[6].1),
         file(c"route", crate::net::SHOWS[7].1),
@@ -170,7 +166,7 @@ pub static proc_net_children: Children<10> = Children([
         file(c"unix", crate::net::SHOWS[4].1),
     ]);
 
-const ROOT_LEN: usize = 14;
+const ROOT_LEN: usize = 15;
 static ROOT_ENTRIES: Children<ROOT_LEN> = Children([
         file(c"cpuinfo", Some(show_cpuinfo)),
         file(c"devices", Some(show_devices)),
@@ -199,6 +195,12 @@ static ROOT_ENTRIES: Children<ROOT_LEN> = Children([
         },
         file(c"stat", Some(show_stat)),
         crate::sysctl::entry(),
+        ffi::proc_dir_entry {
+            name: Some(c"thread-self"),
+            mode: libc::S_IFLNK,
+            readlink: Some(readlink_thread_self),
+            ..blank()
+        },
         file(c"uptime", Some(show_uptime)),
         file(c"version", Some(show_version)),
     ]);
@@ -241,28 +243,26 @@ fn root_readdir(
 pub static proc_root: Entry = Entry(ffi::proc_dir_entry {
     mode: libc::S_IFDIR,
     readdir: Some(root_readdir),
+    lookup: Some(root_lookup),
     links: ffi::Links::One,
     ..blank()
 });
 
-/// A `/proc/<n>` the listing does not show: a thread's, named by its tid.
+/// A name in `/proc`: one of the fixed entries, or a task.
 ///
-/// `/proc` lists processes, and a thread is reached through its process's
-/// `task` -- but Linux's `proc_pid_lookup` finds *any* task by number, so
-/// `/proc/<tid>/status` answers for a thread named directly, which is how
+/// *Any* task, where the listing is of processes: a thread is reached through
+/// its process's `task`, but Linux's `proc_pid_lookup` finds it by number too,
+/// so `/proc/<tid>/status` answers for a thread named directly -- which is how
 /// `gdb`, `perf` and a runtime reading its own threads' stacks reach one.
-/// This kernel's lookup walks a directory's listing, so what the listing
-/// hides it could not find; this is the fall-through for the root.
-///
-/// Answers only for the root directory, only for a name that is a pid as
-/// Linux's `name_to_int` reads one -- digits, no leading zero, non-zero --
-/// and only for a task that is there, zombie included.
-pub(crate) fn lookup_hidden_pid(dir: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
-    if !dir.meta.is_some_and(|m| std::ptr::eq(m, &proc_root.0)) {
-        return None;
+/// Zombies included, as in the listing.
+pub(crate) fn root_lookup(_dir: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    if let Some(fixed) = ROOT_ENTRIES.0.iter().find(|e| e.name.is_some_and(|n| n.to_bytes() == name)) {
+        return Some(ffi::proc_entry {
+            meta: Some(fixed),
+            ..ffi::proc_entry::default()
+        });
     }
     let pid = pid_from_name(name)?;
-    // A zombie counts, as it does in the listing.
     PidsGuard::take().find(pid)?;
     Some(ffi::proc_entry {
         meta: Some(&crate::pidentry::proc_pid.0),
@@ -271,9 +271,14 @@ pub(crate) fn lookup_hidden_pid(dir: &ffi::proc_entry, name: &[u8]) -> Option<ff
     })
 }
 
+/// [`number_from_name`], and then `proc_pid_lookup`'s refusal of zero.
+pub(crate) fn pid_from_name(name: &[u8]) -> Option<c_int> {
+    number_from_name(name).filter(|&n| n != 0)
+}
+
 /// Linux's `name_to_int`: decimal digits, no leading zero, and a value that
-/// fits -- and then `proc_pid_lookup`'s refusal of zero.
-fn pid_from_name(name: &[u8]) -> Option<c_int> {
+/// fits.
+pub(crate) fn number_from_name(name: &[u8]) -> Option<c_int> {
     if name.is_empty() || name.len() > 10 || !name.iter().all(u8::is_ascii_digit) {
         return None;
     }
@@ -281,7 +286,7 @@ fn pid_from_name(name: &[u8]) -> Option<c_int> {
         return None;
     }
     let n: i64 = std::str::from_utf8(name).ok()?.parse().ok()?;
-    (n > 0 && n <= c_int::MAX as i64).then_some(n as c_int)
+    c_int::try_from(n).ok()
 }
 
 #[cfg(test)]
@@ -323,12 +328,44 @@ mod mountinfo_tests {
     #[test]
     fn a_parent_is_the_longest_prefix_on_a_component_boundary() {
         let t = table();
-        assert_eq!(parent_of(b"/dev/pts", &t), Some(2));
-        assert_eq!(parent_of(b"/devices", &t), Some(1));
-        assert_eq!(parent_of(b"/dev", &t), Some(1));
-        assert_eq!(parent_of(b"/proc", &t), Some(1));
-        // The root has no parent; the caller reports it as its own.
-        assert_eq!(parent_of(b"/", &t), None);
+        assert_eq!(parent_of(b"/", &t[..0]), None);
+        assert_eq!(parent_of(b"/dev", &t[..1]), Some(1));
+        assert_eq!(parent_of(b"/dev/pts", &t[..2]), Some(2));
+        assert_eq!(parent_of(b"/proc", &t[..3]), Some(1));
+        assert_eq!(parent_of(b"/devices", &t[..4]), Some(1));
+    }
+
+    /// Two mounts on one point: the later one covers the earlier one (taking it
+    /// as its parent), and earlier submounts keep the mount they were actually
+    /// mounted onto rather than a later overmount.
+    #[test]
+    fn the_parent_is_the_mount_that_shows() {
+        let t = [
+            row(1, "/", "x", "real", 0, 0),
+            row(2, "/a", "x", "tmpfs", 0, 0),
+            row(3, "/a", "x", "tmpfs", 0, 0),
+            row(4, "/a/b", "x", "tmpfs", 0, 0),
+        ];
+        assert_eq!(parent_of(b"/a", &t[..2]), Some(2));
+        assert_eq!(parent_of(b"/a/b", &t[..3]), Some(3));
+
+        // Submount (id 3) created before overmount on /a (id 4): id 3's parent
+        // stays id 2, while id 4's parent is id 2.
+        let over = [
+            row(1, "/", "x", "real", 0, 0),
+            row(2, "/a", "x", "tmpfs", 0, 0),
+            row(3, "/a/b", "x", "tmpfs", 0, 0),
+            row(4, "/a", "x", "tmpfs", 0, 0),
+        ];
+        let text = String::from_utf8(mountinfo(&over)).unwrap();
+        let parents: Vec<(u32, u32)> = text
+            .lines()
+            .map(|l| {
+                let mut f = l.split_whitespace();
+                (f.next().unwrap().parse().unwrap(), f.next().unwrap().parse().unwrap())
+            })
+            .collect();
+        assert_eq!(parents, vec![(1, 1), (2, 1), (3, 2), (4, 2)]);
     }
 
     /// Ten fields, the `-` between the optional ones and the type, and the
@@ -336,7 +373,7 @@ mod mountinfo_tests {
     /// block, which is what every parser splits on.
     #[test]
     fn a_line_has_the_fields_a_parser_expects() {
-        let text = mountinfo(&table());
+        let text = String::from_utf8(mountinfo(&table())).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 5);
         for l in &lines {
@@ -365,7 +402,7 @@ mod mountinfo_tests {
     #[test]
     fn a_space_in_a_mount_point_is_escaped() {
         let t = vec![row(1, "/mnt/two words", "src", "real", 0, 0)];
-        let line = mountinfo(&t);
+        let line = String::from_utf8(mountinfo(&t)).unwrap();
         assert!(line.contains("two\\040words"), "{line}");
         assert_eq!(line.split_whitespace().count(), 10);
     }
@@ -440,22 +477,25 @@ mod tests {
         assert_eq!(pid_from_name(b"99999999999"), None, "does not fit");
     }
 
-    /// Only the root falls through to a pid; `/proc/<pid>/fd/<n>` for a
-    /// closed descriptor is still ENOENT.
     #[test]
-    fn only_the_root_looks_a_hidden_pid_up() {
-        let not_root = ffi::proc_entry {
-            meta: Some(&crate::pidentry::proc_pid.0),
-            ..ffi::proc_entry::default()
-        };
-        assert!(lookup_hidden_pid(&not_root, b"1").is_none());
-        // The root asks the pid table, which the stub answers empty.
-        let root = ffi::proc_entry {
-            meta: Some(&proc_root.0),
-            ..ffi::proc_entry::default()
-        };
-        assert!(lookup_hidden_pid(&root, b"1").is_none());
-        assert!(lookup_hidden_pid(&root, b"self").is_none());
+    fn a_descriptors_name_may_be_zero() {
+        assert_eq!(number_from_name(b"0"), Some(0));
+        assert_eq!(number_from_name(b"2147483647"), Some(c_int::MAX));
+        assert_eq!(number_from_name(b"2147483648"), None);
+        assert_eq!(number_from_name(b"00"), None);
+    }
+
+    /// Every fixed name is found as the entry the listing shows by it, and the
+    /// pid table -- empty here -- is what is left to ask.
+    #[test]
+    fn the_root_finds_what_it_lists() {
+        let root = ffi::proc_entry { meta: Some(&proc_root.0), ..ffi::proc_entry::default() };
+        for e in &ROOT_ENTRIES.0 {
+            let found = root_lookup(&root, e.name.unwrap().to_bytes()).and_then(|f| f.meta);
+            assert!(found.is_some_and(|m| std::ptr::eq(m, e)), "{:?}", e.name);
+        }
+        assert!(root_lookup(&root, b"1").is_none());
+        assert!(root_lookup(&root, b"nothing").is_none());
     }
 
     /* Three `#[no_mangle]` doubles were here — `mounts_at`, `mount_point_of`
@@ -472,10 +512,22 @@ mod tests {
     fn the_mounts_format_escapes_its_own_separators() {
         // A mount point with a space in it would otherwise split a field, and
         // a reader would take the tail for the filesystem type.
-        assert_eq!(escaped(b"/mnt/my disk"), "/mnt/my\\040disk");
-        assert_eq!(escaped(b"/a\tb"), "/a\\011b");
-        assert_eq!(escaped(b"/a\\b"), "/a\\134b");
-        assert_eq!(escaped(b"/plain/path"), "/plain/path");
+        let field = |bytes: &[u8], also: &[u8]| {
+            let mut out = Vec::new();
+            escaped(&mut out, bytes, also);
+            out
+        };
+        assert_eq!(field(b"/mnt/my disk", b""), b"/mnt/my\\040disk");
+        assert_eq!(field(b"/a\tb", b""), b"/a\\011b");
+        assert_eq!(field(b"/a\\b", b""), b"/a\\134b");
+        assert_eq!(field(b"/plain/path", b""), b"/plain/path");
+        // A newline would start another mount's line.
+        assert_eq!(field(b"/a\nb", b""), b"/a\\012b");
+        assert_eq!(field(b"/a#b", b""), b"/a#b");
+        assert_eq!(field(b"a#b", b"#"), b"a\\043b");
+        // And the rest is what it was, UTF-8 or not.
+        assert_eq!(field("/mnt/caf\u{e9}".as_bytes(), b""), "/mnt/caf\u{e9}".as_bytes());
+        assert_eq!(field(b"/mnt/\xff", b""), b"/mnt/\xff");
     }
 
     #[test]

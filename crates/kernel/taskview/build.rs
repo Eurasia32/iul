@@ -139,7 +139,7 @@ const SHARED_TYPE_NAMES: &[&str] = &[
 /// and the list being wrong.
 ///
 /// Paths from the repository root, not from `src/`, for that reason.
-const SOURCES: [&str; 23] = [
+const SOURCES: [&str; 24] = [
     "crates/kernel/abi/src/abi.rs",
     "crates/kernel/abi/src/tty_types.rs",
     "crates/kernel/abi/src/filesystem_types.rs",
@@ -148,6 +148,7 @@ const SOURCES: [&str; 23] = [
     "crates/kernel/abi/src/memory_types.rs",
     "crates/kernel/abi/src/network_types.rs",
     "crates/kernel/abi/src/register_types.rs",
+    "crates/kernel/abi/src/reservations.rs",
     "crates/kernel/siginfo/src/lib.rs",
     "crates/kernel/abi/src/stat_types.rs",
     "crates/kernel/abi/src/system_types.rs",

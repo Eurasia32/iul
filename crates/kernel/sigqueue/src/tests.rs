@@ -289,6 +289,26 @@ fn a_shared_signal_is_taken_by_a_thread_that_was_told() {
     assert!(!t.deliverable(&shared), "told again only by the next one");
 }
 
+/// The thread that sent its process a signal passes by here on its way out of `kill`, and
+/// again after the next call, and the one that was chosen may not have run yet.
+#[test]
+fn a_pass_leaves_another_threads_signal_to_it() {
+    let (mut sender, mut chosen) = (Signals::default(), Signals::default());
+    let mut shared = Pending::default();
+    for t in [&mut sender, &mut chosen] {
+        t.recalc(&shared);
+    }
+    shared.push(SIGINT, info(SIGINT, 1));
+    assert!(chosen.chosen_for(SIGINT, true));
+    for _ in 0..3 {
+        assert!(!sender.deliverable(&shared) && !sender.interrupts_a_wait(&shared));
+        assert!(sender.take_next(!0, &mut shared).is_none());
+        assert_eq!(sender.recalc(&shared), 0);
+    }
+    assert!(chosen.deliverable(&shared));
+    assert_eq!(chosen.take_next(!0, &mut shared).map(|i| i.sig), Some(SIGINT));
+}
+
 /// Unblocking is a reason to look, as Linux's `set_current_blocked` ends in
 /// `recalc_sigpending`: a signal every thread blocked goes to whichever
 /// unblocks it.

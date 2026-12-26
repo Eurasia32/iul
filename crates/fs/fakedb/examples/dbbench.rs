@@ -38,7 +38,7 @@ fn main() {
         let _ = d.lookup_inode(&path);
     });
     bench("begin + select + commit", n, || {
-        let tx = d.read();
+        let mut tx = d.read();
         let _ = tx.path_stat(&path);
         tx.commit();
     });

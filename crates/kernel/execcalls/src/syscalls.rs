@@ -1,6 +1,7 @@
 //! Guest exec syscall entrypoints and their ABI-specific argument handling.
 
 use super::*;
+use guest_errno::c_int_::ENOEXEC;
 
 // ---------------------------------------------------------------------------
 // The syscall
@@ -54,9 +55,9 @@ pub fn sys_execve(
     // were.
     if let Some(native) = offloadexec::native_offload_lookup(&path) {
         let err = offloadexec::native_offload_exec(native, &path, argv.count, &argv.buf, &envp.buf);
-        if err == 0 {
-            // Should not be reached: do_exit does not return.
-            return Ok(());
+        if err != ENOEXEC {
+            // The host could not take it, which running it here would not mend.
+            return Err(Errno::from_negative_or_eio(err));
         }
         let msg = format!(
             "native_offload: fallback to emulated exec for {}",

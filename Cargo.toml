@@ -26,6 +26,7 @@ members = [
     "crates/util/currentpid",
     "crates/util/ioctlarg",
     "crates/util/plain",
+    "crates/util/pollnow",
     "crates/util/locks",
     "crates/util/synctypes",
     "crates/util/identity",

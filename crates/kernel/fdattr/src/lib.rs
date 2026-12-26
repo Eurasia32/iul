@@ -75,6 +75,13 @@ impl Fd {
     fn kind(&self) -> c_uint {
         self.type_ as c_uint
     }
+
+    /// Linux's `FMODE_WRITE`. Asked here because not every filesystem has a
+    /// host descriptor to refuse in its place: through one opened for reading,
+    /// tmpfs changed the file.
+    fn for_writing(&self) -> bool {
+        matches!(self.flags() & ffi::O_ACCMODE_, ffi::O_WRONLY_ | ffi::O_RDWR_)
+    }
 }
 
 /// The file-type bits of a mode.
@@ -94,11 +101,6 @@ const S_IFIFO: c_uint = 0o10000;
 /// The rules are `crates/kernel/creds`, reached through `setattr_check`, which
 /// reads the caller's ids off the task. There was no check of any kind here
 /// once, which with set-id exec working was a local root.
-/// Whether `fd` was opened with write access (`O_WRONLY` or `O_RDWR`).
-fn fd_writable(fd: &Fd) -> bool {
-    fd.flags() & ffi::O_ACCMODE_ != ffi::O_RDONLY_
-}
-
 fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
     let Some(fs) = fd.fs() else {
         return Err(Errno::EPERM);
@@ -117,26 +119,23 @@ fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
         done(fs_generic::remove_privs(fd))?;
     }
     done(fs.fsetattr(fd, a))?;
-    let what = if matches!(a, ffi::Attr::Size(_)) { inotify::IN_MODIFY } else { inotify::IN_ATTRIB };
-    fs_fdobj::watch::fd_touched(fd, what);
-    if !matches!(a, ffi::Attr::Size(_)) {
-        fs_generic::privs_changed(fd);
-    }
     if let Some(st) = stat
-        && matches!(a, ffi::Attr::Uid(_) | ffi::Attr::Gid(_))
+        && matches!(a, ffi::Attr::Owner(_))
     {
-        // A change of ownership takes the set-id bits with it -- see
-        // creds::mode_after_chown for which ones and why S_IXGRP decides
-        // the setgid half -- and the file's capabilities, `ATTR_KILL_PRIV`.
+        // A change of ownership takes the set-id bits (carried in `Owner::mode`
+        // and applied atomically with ownership above) and the file's
+        // capabilities, `ATTR_KILL_PRIV`.
         // Best effort: the ownership change has already happened and
         // reporting a failure here would be reporting the wrong thing.
         if st.mode & 0o170000 != 0o040000 {
             fs.fxattr(fd, ffi::XattrCall::Remove { name: c"security.capability" });
         }
-        if let Some(reduced) = kernel_creds::mode_after_chown(st.mode) {
-            // The mode bits fit: `mode_after_chown` only clears.
-            fs.fsetattr(fd, ffi::Attr::Mode(reduced as ffi::mode_t_));
-        }
+    }
+    if !matches!(a, ffi::Attr::Size(_)) {
+        fs_generic::privs_changed(fd);
+    }
+    if let Some(what) = fs_generic::event_of(a) {
+        fs_fdobj::watch::fd_touched(fd, what);
     }
     Ok(())
 }
@@ -163,25 +162,25 @@ pub fn sys_fchmod(num: c_int, mode: c_uint) -> Result<(), Errno> {
 pub fn sys_fchown32(num: c_int, owner: c_uint, group: c_uint) -> Result<(), Errno> {
     strace!("fchown({num}, {owner}, {group})");
     let fd = Fd::get(num)?;
-    if owner != u32::MAX {
-        set_attr(&fd, ffi::Attr::Uid(owner))?;
-    }
-    if group != u32::MAX {
-        set_attr(&fd, ffi::Attr::Gid(group))?;
-    }
-    Ok(())
+    set_attr(&fd, ffi::Attr::Owner(ffi::Owner::of_call(owner, group)))
 }
 
 pub fn sys_ftruncate64(num: c_int, size: i64) -> Result<(), Errno> {
     strace!("ftruncate64({num}, {size})");
+    if size < 0 {
+        return Err(Errno::EINVAL);
+    }
     let fd = Fd::get(num)?;
+    if fd.is_path_only() {
+        return Err(Errno::EBADF);
+    }
     // Only a regular file has a length to set. A directory already answered
     // `EINVAL` because no `fs_ops` would take the attribute, but a character
     // device answered **0** and did nothing -- so `ftruncate` on `/dev/null`
     // reported that it had truncated it. Linux is `EINVAL` for every one of
     // these, where the *path* form is `EISDIR` for a directory; that asymmetry
     // is real and is measured by `tests/guest/src/bin/atcall_probe.rs`.
-    if fd.kind() & S_IFMT != S_IFREG || !fd_writable(&fd) {
+    if fd.kind() & S_IFMT != S_IFREG || !fd.for_writing() {
         return Err(Errno::EINVAL);
     }
     set_attr(&fd, ffi::Attr::Size(size))
@@ -246,7 +245,7 @@ fn zero_range(fd: &Fd, mut offset: i64, end: i64) -> Result<(), Errno> {
 pub fn sys_fallocate(num: c_int, mode: c_uint, offset: i64, len: i64) -> Result<(), Errno> {
     strace!("fallocate({num}, {mode:#x}, {offset}, {len})");
     let fd = Fd::get(num)?;
-    if !fd_writable(&fd) {
+    if fd.is_path_only() {
         return Err(Errno::EBADF);
     }
     if offset < 0 || len <= 0 {
@@ -269,6 +268,15 @@ pub fn sys_fallocate(num: c_int, mode: c_uint, offset: i64, len: i64) -> Result<
         return Err(Errno::EOPNOTSUPP);
     }
 
+    // `vfs_fallocate`'s order: how it was opened, then what it is.
+    if !fd.for_writing() {
+        return Err(Errno::EBADF);
+    }
+    match fd.kind() & S_IFMT {
+        S_IFREG | S_IFBLK => {}
+        S_IFIFO => return Err(Errno::ESPIPE),
+        _ => return Err(Errno::ENODEV),
+    }
     if fd.mount().is_some_and(ffi::mount::read_only) {
         return Err(Errno::EROFS);
     }

@@ -358,8 +358,9 @@ make_lane 64, ldr,  str,  x, 2d
  * bytes from the end was read past the page it had translated.
  *
  * An access that crosses a sixteen-byte granule is an alignment fault, as it is
- * in `emu_tlb::access`'s `atomic_aligned`, which has the measurement. That also
- * covers a page crossing, so the miss's cross-page arm is never taken here.
+ * in `emu_tlb::access`'s `atomic_aligned`, which has the measurement; one that
+ * is unaligned inside a granule is not. That also covers a page crossing, so
+ * the miss's cross-page arm is never taken here.
  */
 .macro make_ldxr bits, load, w
 .gadget ldxr\bits

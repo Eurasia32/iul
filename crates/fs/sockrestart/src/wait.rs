@@ -137,19 +137,16 @@ fn lock_accepting(w: &Waiter) -> std::sync::MutexGuard<'_, Option<ffi::FdId>> {
     w.accepting.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Wake every thread blocked in a host `accept` on `sock`.
+/// Wake every thread waiting in an `accept` on `sock`.
 ///
 /// For `shutdown(SHUT_RD)` on a listener, which on Linux ends such a wait
 /// with `EINVAL` -- measured by `sock_probe`. The host's `shutdown` does not
-/// wake an `accept` blocked on a Darwin listening socket, so a guest thread
+/// wake a thread waiting on a Darwin listening socket, so a guest thread
 /// stayed there for good: `sock_race` hung on its own teardown on 2026-09-30.
-/// The punt is what makes the woken thread go round its loop, where it finds
-/// the socket shut down, rather than take the `EINTR` as an answer.
 ///
-/// **A narrow window is left**, and it is the one a guest signal has as well:
-/// a thread that has looked at the flag and not yet entered `accept` takes the
-/// `SIGUSR1` in between and then blocks. Closing it needs the host wait to
-/// be bounded, which this crate's accept is not.
+/// The caller has marked the socket shut down first, which is what the thread
+/// looks at once it is registered here and once more with the signal held off:
+/// see `util_hostsig::park`.
 pub fn sockrestart_wake_accepting(sock: &ffi::fd) {
     let id = ffi::FdId::of(sock);
     let r = registry().lock().unwrap();

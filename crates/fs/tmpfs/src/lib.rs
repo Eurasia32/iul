@@ -391,6 +391,24 @@ impl ffi::FdOps for TmpfsFd {
     fn readdir(&self, fd: &ffi::fd) -> std::result::Result<Option<ffi::dir_entry>, c_int> {
         tmpfs_readdir(fd)
     }
+    /// The entry is the description's to share: unlinking takes the name out of
+    /// the tree and leaves the inode to whoever has it open.
+    fn reopen(&self, fd: &ffi::fd, flags: c_int) -> std::result::Result<ffi::FdOwned, c_int> {
+        let state = fd_state(fd).ok_or(EBADF)?;
+        let mut new = fs_fdobj::another_of(fd, flags)?;
+        new.set_fs_data(FdState {
+            dirent: Arc::clone(&state.dirent),
+            dir_pos: Mutex::new(DirPos::Dot),
+        });
+        // Still a file in no directory, which `linkat` may yet put in one.
+        new.unnamed = fd.unnamed.as_ref().map(|u| {
+            Box::new(ffi::Unnamed { dir: u.dir.clone(), linkable: u.linkable, ..Default::default() })
+        });
+        Ok(new.into_owned())
+    }
+    fn reopens_nameless(&self) -> bool {
+        true
+    }
     fn telldir(&self, fd: &ffi::fd) -> c_ulong {
         tmpfs_telldir(fd)
     }

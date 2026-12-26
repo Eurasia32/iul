@@ -69,18 +69,23 @@ pub fn flock_generic(fd: &ffi::fd, operation: c_int) -> c_int {
             }
             return 0;
         };
-        match locks.bsd.acquire(owner, mode, taskview::current_pid()) {
+        match locks.bsd.acquire(owner, mode, taskview::current_tgid()) {
             bsd::Applied::Granted { released } => {
                 if released {
                     guard.notify();
                 }
                 return 0;
             }
-            bsd::Applied::Blocked => {
+            bsd::Applied::Blocked { released } => {
                 // acquire() dropped the old lock before finding out, which is
                 // what flock(2) specifies, so a waiter may be able to proceed
-                // even though this call did not.
-                guard.notify();
+                // even though this call did not. Only then: a waiter comes
+                // round here every time it is woken, and one that woke the
+                // others each time kept two of them running for as long as a
+                // third held the lock.
+                if released {
+                    guard.notify();
+                }
                 if !blocking {
                     return EAGAIN;
                 }
@@ -107,7 +112,7 @@ pub fn flock_granted_by_host(fd: &ffi::fd, operation: c_int) {
     if mode.is_none() && !guard.has_locks() {
         return;
     }
-    guard.locks().bsd.record(Owner::of_description(fd), mode, taskview::current_pid());
+    guard.locks().bsd.record(Owner::of_description(fd), mode, taskview::current_tgid());
 }
 
 /// The locks `/proc/<pid>/fdinfo/<n>` lists for `fd`, in Linux's

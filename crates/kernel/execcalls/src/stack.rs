@@ -195,14 +195,14 @@ pub(super) fn finish_stack(
     // First the strings the pointers will point at: the filename, then the
     // environment, then the arguments.
     let file_addr = push_bytes(&mut sp, path.to_bytes_with_nul()).map_err(fatal)?;
-    let envp_addr = push_bytes(&mut sp, envp.bytes()).map_err(fatal)?;
+    let envp_addr = push_bytes(&mut sp, envp.strings()).map_err(fatal)?;
     // The environment block runs from where the copy left the stack pointer up
     // to where it started, which is just below the filename. Recorded because
     // /proc/<pid>/environ is that range and nothing else knows where it is --
     // these two fields existed in `struct mm` and were never written, so the
     // file read back empty. Stored below, with the rest, under the lock.
     let env = (sp, file_addr);
-    let argv_addr = push_bytes(&mut sp, argv.bytes()).map_err(fatal)?;
+    let argv_addr = push_bytes(&mut sp, argv.strings()).map_err(fatal)?;
     let argv_range = (sp, env.0);
     sp &= !0xf;
 
@@ -336,7 +336,7 @@ pub(super) fn string_addrs(args: &Args, base: u64) -> Vec<u64> {
     let mut at = 0usize;
     for _ in 0..args.count {
         out.push(base + at as u64);
-        match args.bytes()[at..].iter().position(|&b| b == 0) {
+        match args.strings()[at..].iter().position(|&b| b == 0) {
             Some(end) => at += end + 1,
             None => break,
         }
@@ -348,5 +348,21 @@ pub(super) fn basename(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|&b| b == b'/') {
         Some(i) => &path[i + 1..],
         None => path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_goes_on_the_stack_ends_with_the_last_string() {
+        let two = Args { buf: b"sh\0-c\0\0".to_vec(), count: 2 };
+        assert_eq!(two.strings(), b"sh\0-c\0");
+        assert_eq!(string_addrs(&two, 0x1000), [0x1000, 0x1003]);
+        // An empty last argument is a string, and its NUL stays.
+        let last_empty = Args { buf: b"sh\0\0\0".to_vec(), count: 2 };
+        assert_eq!(last_empty.strings(), b"sh\0\0");
+        assert_eq!(string_addrs(&last_empty, 0x1000), [0x1000, 0x1003]);
     }
 }

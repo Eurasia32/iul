@@ -20,13 +20,7 @@
 //! it has to be reproduced rather than improved on: a program that opens the
 //! same file twice and closes one copy expects its locks gone.
 
-use guest_tests::{Harness, check, sys};
-
-fn cstr(s: &str) -> Vec<u8> {
-    let mut v = s.as_bytes().to_vec();
-    v.push(0);
-    v
-}
+use guest_tests::{Harness, check, cpath as cstr, sys};
 
 const F_OFD_GETLK: i32 = 36;
 const F_OFD_SETLK: i32 = 37;
@@ -391,6 +385,85 @@ fn t_mechanisms_are_independent(h: &mut Harness, dir: &str) {
     unsafe { libc::unlink(cstr(&path).as_ptr()) };
 }
 
+/// Two waiters for one lock, and nobody giving it up: they sleep.
+///
+/// On a mount with no host file each waiter woke every other one each time it
+/// looked and found the lock still held, until 2026-12-25, so two of them kept
+/// each other running for as long as a third held it.
+fn t_flock_waiters_sleep(h: &mut Harness, dir: &str) {
+    h.group("flock waiters");
+    let path = format!("{dir}/lock-wait");
+    let fd = make(&path);
+    check!(h, unsafe { libc::flock(fd, libc::LOCK_EX) } == 0, "taking it");
+    let waiters: Vec<i32> = (0..2)
+        .map(|_| unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                let own = libc::open(cstr(&path).as_ptr(), libc::O_RDWR, 0);
+                libc::_exit(i32::from(libc::flock(own, libc::LOCK_EX) != 0));
+            }
+            pid
+        })
+        .collect();
+    check!(h, waiters.iter().all(|&p| p > 0), "forked waiters: {waiters:?}");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    check!(h, unsafe { libc::flock(fd, libc::LOCK_UN) } == 0, "giving it up");
+    for pid in waiters {
+        if pid <= 0 {
+            continue;
+        }
+        let (mut st, mut ru) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+        let w = loop {
+            let r = unsafe { libc::wait4(pid, &mut st, 0, &mut ru) };
+            if r < 0 && guest_tests::sys::errno() == libc::EINTR {
+                continue;
+            }
+            break r;
+        };
+        let ms = |t: libc::timeval| t.tv_sec as i64 * 1000 + t.tv_usec as i64 / 1000;
+        let cpu = ms(ru.ru_utime) + ms(ru.ru_stime);
+        check!(h, w == pid && st == 0, "each waiter gets it in turn: wait4={w} status={st:#x}");
+        check!(h, w == pid && cpu < 100, "and used {cpu} ms of processor over 600 ms of waiting");
+    }
+    sys::close(fd);
+    unsafe { libc::unlink(cstr(&path).as_ptr()) };
+}
+
+/// Who `F_GETLK` names, and what it answers about an unlock.
+fn t_getlk_answers(h: &mut Harness, dir: &str) {
+    h.group("F_GETLK");
+    let path = format!("{dir}/lock-who");
+    let fd = make(&path);
+    let taken = std::thread::spawn(move || setlk(fd, libc::F_SETLK, libc::F_WRLCK as i16, 0, 10)).join().unwrap();
+    check!(h, taken == 0, "a record lock taken by a second thread");
+    let me = unsafe { libc::getpid() };
+    let p = path.clone();
+    let code = in_child(move || {
+        let own = unsafe { libc::open(cstr(&p).as_ptr(), libc::O_RDWR, 0) };
+        match getlk(own, libc::F_GETLK, libc::F_WRLCK as i16, 0, 10) {
+            Some((t, pid)) if t == libc::F_WRLCK as i16 && pid == me => 0,
+            _ => 1,
+        }
+    });
+    check!(h, code == 0, "is the process's, and its pid is what is reported");
+
+    check!(h, setlk(fd, F_OFD_SETLK, libc::F_RDLCK as i16, 100, 50) == 0, "a description's own lock");
+    let mut f = flock_arg(libc::F_UNLCK as i16, 0, 0);
+    f.l_start = 120;
+    f.l_len = 1;
+    let r = unsafe { libc::fcntl(fd, F_OFD_GETLK, &mut f) };
+    check!(
+        h,
+        r == 0 && f.l_type == libc::F_RDLCK as i16 && f.l_start == 100 && f.l_len == 50,
+        "F_OFD_GETLK of an unlock says what the description holds there: {r} type {} at {}+{}", f.l_type, f.l_start, f.l_len
+    );
+    check!(h, getlk(fd, F_OFD_GETLK, libc::F_UNLCK as i16, 200, 1) == Some((libc::F_UNLCK as i16, 0)), "and that it holds nothing elsewhere");
+    let r = getlk(fd, libc::F_GETLK, libc::F_UNLCK as i16, 0, 1);
+    check!(h, r.is_none() && sys::errno() == libc::EINVAL, "F_GETLK of one is no question: errno {}", sys::errno());
+    sys::close(fd);
+    unsafe { libc::unlink(cstr(&path).as_ptr()) };
+}
+
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp".into());
     unsafe { libc::mkdir(cstr(&dir).as_ptr(), 0o755) };
@@ -399,5 +472,7 @@ fn main() {
     t_record_locks_between_processes(&mut h, &dir);
     t_ofd_locks(&mut h, &dir);
     t_mechanisms_are_independent(&mut h, &dir);
+    t_flock_waiters_sleep(&mut h, &dir);
+    t_getlk_answers(&mut h, &dir);
     std::process::exit(h.finish());
 }

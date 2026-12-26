@@ -75,13 +75,24 @@ static LINKS: [ffi::proc_dir_entry; 4] = [link(0o400), link(0o200), link(0o600),
 pub(crate) fn map_files_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ffi::proc_entry> {
     let i = *index as usize;
     let (start, end, fd) = crate::pidmem::file_regions(entry).into_iter().nth(i)?;
-    let access = (fd.flags() & ffi::O_ACCMODE_) as usize;
     *index += 1;
-    Some(ffi::proc_entry {
+    Some(region_entry(entry, i, start, end, &fd))
+}
+
+/// The region called `name`, from one walk of the address space.
+pub(crate) fn map_files_lookup(entry: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
+    let regions = crate::pidmem::file_regions(entry);
+    let (i, (start, end, fd)) = regions.into_iter().enumerate().find(|(_, (s, e, _))| name_of(*s, *e).as_bytes() == name)?;
+    Some(region_entry(entry, i, start, end, &fd))
+}
+
+fn region_entry(entry: &ffi::proc_entry, i: usize, start: u64, end: u64, fd: &ffi::fd) -> ffi::proc_entry {
+    let access = (fd.flags() & ffi::O_ACCMODE_) as usize;
+    ffi::proc_entry {
         meta: Some(&LINKS[access]),
         name: CString::new(name_of(start, end)).ok(),
         pid: entry.pid,
         fd: i as i32,
         ..ffi::proc_entry::default()
-    })
+    }
 }

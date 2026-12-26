@@ -6,7 +6,7 @@
 //! system's when there is something to say.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// `DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL`. The third is that
 /// everything is normal again.
@@ -21,12 +21,14 @@ unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
 }
 
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static GIVE_BACK: OnceLock<fn()> = OnceLock::new();
 
 /// Call `give_back` whenever the host is short of memory, on a thread of its own that has
-/// no task. The first call wins.
+/// no task. The first successful installation wins.
 pub fn on_shortage(give_back: fn()) {
-    if GIVE_BACK.set(give_back).is_err() {
+    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if GIVE_BACK.get().is_some() {
         return;
     }
     // SAFETY: the calls libdispatch documents, in their order: a new source is suspended,
@@ -37,19 +39,21 @@ pub fn on_shortage(give_back: fn()) {
         if source.is_null() {
             return;
         }
+        let _ = GIVE_BACK.set(give_back);
         dispatch_source_set_event_handler_f(source, Some(short));
         dispatch_resume(source);
     }
 }
 
-/// Whether [`on_shortage`] has been called, for the test of whoever has to.
+/// Whether [`on_shortage`] has been installed, for the test of whoever has to.
 pub fn installed() -> bool {
     GIVE_BACK.get().is_some()
 }
 
 extern "C" fn short(_context: *mut c_void) {
-    if let Some(give_back) = GIVE_BACK.get() {
-        give_back();
+    if let Some(&give_back) = GIVE_BACK.get() {
+        // Never unwind across an `extern "C"` libdispatch callback.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(give_back));
     }
     // What was freed is the allocator's until it is asked. It hears of the shortage itself,
     // and may have done so before this.

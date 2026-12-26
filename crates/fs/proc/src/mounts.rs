@@ -17,38 +17,54 @@ fn fs_name(mount: &ffi::mount) -> &'static [u8] {
     }
 }
 
-/// `\t`, ` ` and `\\` are the separators of the mounts format, so a path
-/// containing one is escaped rather than allowed to split a field.
-pub(crate) fn escaped(bytes: &[u8]) -> String {
-    let mut s = String::new();
+/// A path or a source, as one field of the mounts format: Linux's `seq_escape`
+/// of ` \t\n\\`, which separate fields and lines, and of `#` in a source,
+/// which would begin a comment in an `fstab`.
+///
+/// Bytes in and bytes out: a name is not text, and one that was UTF-8 was
+/// encoded a second time here until 2026-12-25, so nothing that reads this file
+/// could find a mount point with an accent in its name again.
+pub(crate) fn escaped(out: &mut Vec<u8>, bytes: &[u8], also: &[u8]) {
     for &b in bytes {
-        match b {
-            b'\t' | b' ' | b'\\' => s += &format!("\\{b:03o}"),
-            _ => s.push(b as char),
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\\') || also.contains(&b) {
+            out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+        } else {
+            out.push(b);
         }
     }
-    s
 }
 
-/// The mount table `/proc/<pid>/mounts` lists: the task's namespace's. The
-/// ones at the top of `/proc` are the reader's, as `self/mounts` is.
+/// What [`escaped`] escapes in a source besides.
+const SOURCE: &[u8] = b"#";
+
+/// The mount table `/proc/<pid>/mounts` lists: the task's namespace's, and `EINVAL` for a
+/// task that has left it. The ones at the top of `/proc` are the reader's.
 ///
 /// The namespaces are cloned under `pids_lock` and the guard is dropped
 /// before the table is read: the task can exit meanwhile, and then this
 /// reader holds the last reference, so it -- and any filesystem teardown it
-/// leads to -- must drop without the lock (`map` consumes `found` first).
-fn with_table<T>(e: &mut ffi::proc_entry, f: impl FnOnce(&[&ffi::mount]) -> T) -> T {
-    let theirs = (e.pid != 0)
-        .then(|| crate::pidsnap::Found::get(e).map(|found| found.task().task().nsproxy()))
-        .flatten();
-    match theirs {
-        Some(ns) => fs_mounttable::with_mounts_in(&fs_mounttable::mounts_of(&ns.mnt), f),
-        None => fs_mounttable::with_mounts(f),
+/// leads to -- must drop without the lock (`and_then` consumes `found` first).
+///
+/// By id, which is the order they were mounted in and Linux's: the root comes
+/// first and what covers a mount after it, which is how `umount -a` and `df`
+/// read the file. The table's own order is longest point first, for lookups,
+/// and is what both files listed until 2026-12-26.
+fn with_table<T>(e: &mut ffi::proc_entry, f: impl FnOnce(&[&ffi::mount]) -> T) -> Result<T, c_int> {
+    let in_order = |mounts: &[&ffi::mount]| {
+        let mut mounts = mounts.to_vec();
+        mounts.sort_unstable_by_key(|m| m.id);
+        f(&mounts)
+    };
+    if e.pid == 0 {
+        return Ok(fs_mounttable::with_mounts(in_order));
     }
+    let theirs = crate::pidsnap::Found::get(e).and_then(|found| found.task().task().nsproxy_of_other());
+    let ns = theirs.ok_or(guest_errno::c_int_::EINVAL)?;
+    Ok(fs_mounttable::with_mounts_in(&fs_mounttable::mounts_of(&ns.mnt), in_order))
 }
 
 pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -> c_int {
-    let mut s = String::new();
+    let mut s = Vec::new();
     // The table is crates/fs/mounttable and it owns its own lock, held across
     // the whole walk -- so the listing is one snapshot and, more importantly,
     // a mount this is halfway through formatting cannot be freed under it.
@@ -58,16 +74,16 @@ pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data
     // read inside and *used* outside: `mount_race` aborted on a null
     // dereference within seconds. Holding it across the walk is what the C list
     // walk did and is the reason that one was safe.
-    with_table(e, |mounts| {
+    let listed = with_table(e, |mounts| {
         for mount in mounts {
             let point = mount.point.to_bytes();
             let point: &[u8] = if point.is_empty() { b"/" } else { point };
-            s += &escaped(mount.source.to_bytes());
-            s.push(' ');
-            s += &escaped(point);
-            s.push(' ');
-            s += &String::from_utf8_lossy(fs_name(mount));
-            s.push(' ');
+            escaped(&mut s, mount.source.to_bytes(), SOURCE);
+            s.push(b' ');
+            escaped(&mut s, point, b"");
+            s.push(b' ');
+            s.extend_from_slice(fs_name(mount));
+            s.push(b' ');
 
             let flags = mount.flags as u32;
             let mut opts = vec![
@@ -91,11 +107,14 @@ pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data
             if !info.is_empty() {
                 opts.push(String::from_utf8_lossy(info).into_owned());
             }
-            s += &opts.join(",");
-            s += " 0 0\n";
+            s.extend_from_slice(opts.join(",").as_bytes());
+            s.extend_from_slice(b" 0 0\n");
         }
     });
-    out(buf, &s);
+    if let Err(err) = listed {
+        return err;
+    }
+    buf.append(&s);
     0
 }
 
@@ -128,7 +147,7 @@ pub(crate) fn proc_mountinfo_show(
     // is read out of each mount is copied into a `Mount` here, so the
     // formatting below is a pure function of plain values and can be tested
     // without a mount table.
-    let rows: Vec<MountRow> = with_table(e, |mounts| {
+    let rows: Result<Vec<MountRow>, c_int> = with_table(e, |mounts| {
         mounts
             .iter()
             .map(|mount| {
@@ -149,7 +168,10 @@ pub(crate) fn proc_mountinfo_show(
             })
             .collect()
     });
-    out(buf, &mountinfo(&rows));
+    match rows {
+        Ok(rows) => buf.append(&mountinfo(&rows)),
+        Err(err) => return err,
+    }
     0
 }
 
@@ -165,20 +187,19 @@ pub(crate) struct MountRow {
 }
 
 /// The whole file, as a pure function of the table.
-pub(crate) fn mountinfo(rows: &[MountRow]) -> String {
-    let mut s = String::new();
-    for row in rows {
-        let parent = parent_of(&row.point, rows).unwrap_or(row.id);
+pub(crate) fn mountinfo(rows: &[MountRow]) -> Vec<u8> {
+    let mut s = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let parent = parent_of(&row.point, &rows[..idx]).unwrap_or(row.id);
         let opts = options(row.flags);
-        s += &format!(
-            "{} {parent} {}:{} / {} {opts} - {} {} {opts}\n",
-            row.id,
-            fs_devices::dev_major(row.dev),
-            fs_devices::dev_minor(row.dev),
-            escaped(&row.point),
-            String::from_utf8_lossy(&row.fstype),
-            escaped(&row.source),
-        );
+        let (major, minor) = (fs_devices::dev_major(row.dev), fs_devices::dev_minor(row.dev));
+        s.extend_from_slice(format!("{} {parent} {major}:{minor} / ", row.id).as_bytes());
+        escaped(&mut s, &row.point, b"");
+        s.extend_from_slice(format!(" {opts} - ").as_bytes());
+        s.extend_from_slice(&row.fstype);
+        s.push(b' ');
+        escaped(&mut s, &row.source, SOURCE);
+        s.extend_from_slice(format!(" {opts}\n").as_bytes());
     }
     s
 }
@@ -203,17 +224,21 @@ pub(crate) fn options(flags: u32) -> String {
     opts.join(",")
 }
 
-/// The id of the mount `point` sits under: the longest *proper* prefix of it
-/// that ends on a component boundary. `None` for the root, which has none.
-pub(crate) fn parent_of(point: &[u8], all: &[MountRow]) -> Option<u32> {
+/// The id of the mount `point` sits under among the mounts that already
+/// existed before it (`earlier`): the longest prefix on a component boundary
+/// (including an exact-match overmount), and the latest such mount when
+/// several share a point. `None` for the root, which has none.
+pub(crate) fn parent_of(point: &[u8], earlier: &[MountRow]) -> Option<u32> {
     let mut best: Option<(usize, u32)> = None;
-    for other in all {
-        if other.point.len() >= point.len() || !point.starts_with(&other.point) {
+    for other in earlier {
+        if other.point.len() > point.len() || !point.starts_with(&other.point) {
             continue;
         }
-        // "/a" is under "/", and "/ab" is not under "/a".
-        let boundary = other.point == b"/" || point.get(other.point.len()) == Some(&b'/');
-        if boundary && best.is_none_or(|(len, _)| other.point.len() > len) {
+        // "/a" is under "/" or overmounted onto "/a"; "/ab" is not under "/a".
+        let boundary = other.point == point
+            || other.point == b"/"
+            || point.get(other.point.len()) == Some(&b'/');
+        if boundary && best.is_none_or(|(len, _)| other.point.len() >= len) {
             best = Some((other.point.len(), other.id));
         }
     }

@@ -92,7 +92,7 @@ pub(crate) fn syscall_show(entry: &mut ffi::proc_entry, buf: &mut ffi::proc_data
     if !task.may_ptrace(PtraceMode::AttachFs) {
         return EPERM;
     }
-    let zombie = task.is_zombie();
+    let zombie = task.has_left();
     let now = task.task().syscall.get();
     drop(found);
     let mut text = String::new();

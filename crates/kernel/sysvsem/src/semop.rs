@@ -63,6 +63,11 @@ fn semop_inner(
     let nowait = ops.iter().any(|o| o.flags & plan::IPC_NOWAIT_OP != 0);
     let pid = taskview::current_tgid();
 
+    // The call's timeout is one deadline. Handing the whole of it to each wait
+    // started it again whenever *any* semaphore of the set changed, so on a
+    // busy set it never ran out. A length past the end of time is no deadline.
+    let deadline = timeout.and_then(|t| util_timeabi::monotonic_ns().checked_add(u64::try_from(t.as_nanos()).ok()?));
+
     let mut s = set.state.lock();
     // The counters this caller adds to while it is parked, so the right one is
     // taken off again on every exit from the loop.
@@ -109,7 +114,8 @@ fn semop_inner(
                     count(&mut s, &ops);
                     counted = true;
                 }
-                match s.wait(CHANGED, timeout) {
+                let left = deadline.map(|d| Duration::from_nanos(d.saturating_sub(util_timeabi::monotonic_ns())));
+                match s.wait(CHANGED, left) {
                     Woke::Notified => {}
                     Woke::Interrupted => {
                         uncount(&mut s, &ops);

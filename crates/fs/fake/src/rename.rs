@@ -3,7 +3,7 @@
 use std::ffi::{CStr, c_int};
 
 use crate::{
-    EBUSY, EINVAL, ENOENT, EROFS, EXDEV, fakefs_paths_changed_pub, ffi,
+    EBUSY, EINVAL, EIO, ENOENT, EROFS, EXDEV, fakefs_paths_changed_pub, ffi,
     inspect_bind_pair, is_hook_root, mount_db, point_refusal, translate,
 };
 
@@ -119,27 +119,45 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
 
     let db = mount_db(mount);
     let mut tx = db.write();
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     let via_bind = src_info.host_path.is_some();
     // Two names of one file: the host's rename does nothing and answers 0, and
     // moving the row all the same left the source a host file with no row --
     // not there to the guest, and in the way of making it again.
     // `RENAME_NOREPLACE` still fails with `EEXIST` when `dst` exists.
     let inode = tx.path_inode(src_c.to_bytes());
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
     if !via_bind && inode == 0 {
         tx.rollback();
         return ENOENT;
     }
-    if inode != 0 && inode == tx.path_inode(dst_c.to_bytes()) {
+    let over = tx.path_inode(dst_c.to_bytes());
+    if !tx.sound() {
+        tx.rollback();
+        return EIO;
+    }
+    if inode != 0 && inode == over {
         tx.rollback();
         if flags & ffi::RENAME_NOREPLACE_ != 0 {
             return guest_errno::c_int_::EEXIST;
         }
         return 0;
     }
-    if exchange {
-        tx.exchange(src_c.to_bytes(), dst_c.to_bytes());
+    let written = if exchange {
+        tx.exchange(src_c.to_bytes(), dst_c.to_bytes())
     } else {
-        tx.rename(src_c.to_bytes(), dst_c.to_bytes());
+        tx.rename(src_c.to_bytes(), dst_c.to_bytes())
+    };
+    // Before the host's names move, or the file would be at one the guest cannot see.
+    if !written {
+        tx.rollback();
+        return EIO;
     }
     let err = match (src_info.host_path.as_deref(), dst_info.host_path.as_deref()) {
         (Some(a), Some(b)) => host_rename(a, b),
@@ -149,9 +167,20 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
         tx.rollback();
         return err;
     }
-    tx.commit();
+    if !tx.commit() {
+        // The host's file goes back to where its row still is. What it replaced is gone.
+        match (src_info.host_path.as_deref(), dst_info.host_path.as_deref()) {
+            (Some(a), Some(b)) => host_rename(b, a),
+            _ => realfs::realfs_rename(mount, dst, src, flags),
+        };
+        return EIO;
+    }
     if via_bind {
         record_rename(dst_c);
+    }
+    // The last name of the file that was there has gone, as an unlink's does.
+    if over != 0 && !exchange {
+        fs_inode::inode_check_orphaned(mount, over);
     }
     0
 }

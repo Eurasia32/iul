@@ -166,9 +166,19 @@ fn set_filter(flags: c_uint, prog_addr: u64) -> Result<i64, Errno> {
                 return if flags & flag::TSYNC_ESRCH != 0 { Err(Errno::ESRCH) } else { Ok(t.pid() as i64) };
             }
         }
+        // A thread that is given the filter is given `no_new_privs` with it.
+        // Without, a thread could set the bit, synchronise and end, and leave
+        // another that may still run a set-user-ID program -- under a filter
+        // an unprivileged caller wrote, which can lie to it about whether
+        // `setuid` worked. Linux's `seccomp_sync_threads`.
+        let nnp = me.attr().no_new_privs();
         for t in group.threads() {
             if t.raw() != me.raw() {
                 t.task().seccomp.install(Arc::clone(&filter))?;
+                if nnp {
+                    // The arguments a `prctl` that succeeds has.
+                    let _ = t.with_attr_mut(|a| a.set_no_new_privs(1, 0, 0, 0));
+                }
             }
         }
     }

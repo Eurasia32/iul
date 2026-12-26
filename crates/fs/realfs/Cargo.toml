@@ -11,6 +11,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 util-errno = { path = "../../util/errno" }
+util-pollnow = { path = "../../util/pollnow" }
 # The bind-mount table, which a host path has to be looked up in before the
 # mount source is tried. `fs/fake` wraps the same function; this crate calls it
 # directly, which is not a cycle because that crate depends on one leaf.

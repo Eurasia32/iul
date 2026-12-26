@@ -177,10 +177,12 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
         (TCFLSH, Arg::Value(what)) => match what {
             // Only input flushing is currently useful: there is no output
             // buffer to drop.
+            //
+            // The input of the end that was named, unlike the settings: on a
+            // master that is what the slave wrote. It dropped the slave's.
             TCIFLUSH | TCIOFLUSH => {
-                let settings = tty_.settings_side();
-                settings.lock().ldisc.buffer.clear();
-                settings.notify_consumed();
+                tty_.lock().ldisc.buffer.clear();
+                tty_.made_room();
                 0
             }
             TCOFLUSH => 0,
@@ -203,7 +205,11 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
             Err(e) => e,
         },
         (FIONREAD, Arg::Word(out)) => {
-            *out = tty_.settings_side().lock().ldisc.buffer.len() as u32;
+            // The queue of the end that was named, as with TCFLSH.
+            let state = tty_.lock();
+            let lines = state.termios.lflags & tty::ICANON != 0;
+            let queue = &state.ldisc.buffer;
+            *out = if lines { queue.lines_len() } else { queue.len() } as u32;
             0
         }
         (TIOCOUTQ, Arg::Word(out)) => {
@@ -237,7 +243,7 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
                 state.ldisc.buffer.clear();
                 state.termios = *new;
             }
-            settings.notify_consumed();
+            settings.made_room();
             0
         }
         // TCSETSW drains the output first; there is no output buffer here.
@@ -260,7 +266,7 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
                 state.ldisc.buffer.clear();
                 state.set_termios2(new);
             }
-            settings.notify_consumed();
+            settings.made_room();
             0
         }
         (TCSETS2 | TCSETSW2, Arg::Termios2(new)) => {

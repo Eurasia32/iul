@@ -46,7 +46,7 @@ use crate::ffi;
 use crate::pidsnap::{Found, general_of};
 use pagetable::memlock::Held;
 
-use guest_errno::c_int_::{EINVAL, EIO, ENOMEM, ESRCH};
+use guest_errno::c_int_::{EACCES, EINVAL, EIO, ENOMEM, ESRCH};
 
 /// The most `auxv`, `cmdline` or `environ` will report.
 ///
@@ -70,6 +70,35 @@ const RANGE_MAX: usize = 1024 * 1024;
 pub enum Missing {
     Task,
     Memory,
+    /// The space this was opened on has been let go: its process has exited,
+    /// or runs another program now. Every reader answers end of file, as
+    /// Linux's do when `mmget_not_zero` fails.
+    Gone,
+}
+
+/// What an open of a memory file was granted: the address space the task had
+/// then, or that it had none, being a zombie. It never becomes another one.
+#[derive(Clone, Debug)]
+pub struct Pinned(Option<mmapcalls::mm::MmWeak>);
+
+/// The open of `mem`, `maps`, `smaps`, `smaps_rollup`, `environ` and `auxv`:
+/// Linux's `proc_mem_open`. `EACCES` without ptrace access to the task.
+///
+/// **The question and the space are one hold of the locks**, and the
+/// descriptor is about that space from here on. Until 2026-12-25 the access was
+/// asked here and the space looked up by pid at every read and write, so a
+/// descriptor opened on a process of one's own went on working once that
+/// process had run a set-user-ID program -- and a write through it is let past
+/// the page protections (`proc_mem_exec`).
+pub(crate) fn open_space(entry: &mut ffi::proc_entry) -> c_int {
+    let Some(found) = Found::get(entry) else {
+        return ESRCH;
+    };
+    if !crate::pidentry::may_read(&found) {
+        return EACCES;
+    }
+    entry.space = Some(Pinned(general_of(&found).mm_weak()));
+    0
 }
 
 /// A retained address space.
@@ -82,7 +111,13 @@ impl Space {
     /// reached zero and `mm_release` be inside `mem_destroy`. Reproduced as
     /// `mm_release -> mem_destroy -> wrlock_destroy` on a probe reading
     /// `/proc/<pid>/statm` while other threads fork and exec.
-    fn take(entry: &mut ffi::proc_entry) -> Result<Space, Missing> {
+    ///
+    /// A descriptor's own, when it was opened on one: see [`open_space`].
+    fn take(entry: &ffi::proc_entry) -> Result<Space, Missing> {
+        if let Some(Pinned(space)) = &entry.space {
+            let space = space.as_ref().ok_or(Missing::Memory)?;
+            return space.get().map(Space).ok_or(Missing::Gone);
+        }
         let found = Found::get(entry).ok_or(Missing::Task)?;
         let mm = general_of(&found).mm();
         // The pid table is given back here, before any walk: see `collect`.
@@ -125,44 +160,36 @@ pub(crate) fn vm_counts(entry: &mut ffi::proc_entry) -> Result<VmCounts, Missing
     // For identity: compared, never dereferenced.
     let exefile: *mut ffi::fd =
         held.image().exefile.as_ref().map_or(std::ptr::null_mut(), |f| f.as_ptr());
-    let mut page: u64 = 0;
-    while page < ffi::MEM_PAGES {
-        if let Some(pt) = held.pt(page) {
-            c.total += 1;
-            let data = pt.data();
-            let flags = pt.flags();
-            // Backed by real data, rather than a PROT_NONE reservation or a
-            // lazy anonymous page, is what counts as resident.
-            if let Some(data) = data {
-                c.resident += 1;
-                if flags & ffi::P_SHARED != 0 {
-                    c.shared += 1;
-                    // Shared first, because a shared file mapping is shmem to a
-                    // reader and counting it as file as well would make the
-                    // three overshoot the total.
-                    c.rss_shmem += 1;
-                } else if data.fd().is_some() {
-                    c.rss_file += 1;
-                } else {
-                    c.rss_anon += 1;
-                }
-            }
-            // See the module comment on the classification.
-            if flags & ffi::P_GROWSDOWN != 0 {
-                c.stack += 1;
-            } else if flags & ffi::P_EXEC != 0 {
-                let is_exe = data
-                    .is_some_and(|d| d.fd().is_some_and(|fd| fd.as_ptr() == exefile));
-                if is_exe {
-                    c.exe += 1;
-                } else {
-                    c.lib += 1;
-                }
-            } else if flags & ffi::P_WRITE != 0 {
-                c.data += 1;
+    for x in held.extents(0, ffi::MEM_PAGES) {
+        c.total += x.pages;
+        // Backed by real data, rather than reserved, is what counts as resident.
+        if let Some(data) = x.data() {
+            c.resident += x.pages;
+            if x.flags & ffi::P_SHARED != 0 {
+                c.shared += x.pages;
+                // Shared first, because a shared file mapping is shmem to a
+                // reader and counting it as file as well would make the
+                // three overshoot the total.
+                c.rss_shmem += x.pages;
+            } else if data.fd().is_some() {
+                c.rss_file += x.pages;
+            } else {
+                c.rss_anon += x.pages;
             }
         }
-        held.next_page(&mut page);
+        // See the module comment on the classification.
+        if x.flags & ffi::P_GROWSDOWN != 0 {
+            c.stack += x.pages;
+        } else if x.flags & ffi::P_EXEC != 0 {
+            let fd = x.data().and_then(|d| d.fd());
+            if fd.is_some_and(|fd| fd.as_ptr() == exefile) {
+                c.exe += x.pages;
+            } else {
+                c.lib += x.pages;
+            }
+        } else if x.flags & ffi::P_WRITE != 0 {
+            c.data += x.pages;
+        }
     }
     Ok(c)
 }
@@ -178,7 +205,7 @@ pub(crate) fn proc_pid_statm_counts(entry: &mut ffi::proc_entry) -> Option<VmCou
         Ok(c) => Some(c),
         // A task with no address space reports zeroes; a task that is gone
         // reports nothing, which is `ESRCH` at the caller.
-        Err(Missing::Memory) => Some(VmCounts::default()),
+        Err(Missing::Memory | Missing::Gone) => Some(VmCounts::default()),
         Err(Missing::Task) => None,
     }
 }
@@ -193,6 +220,50 @@ enum Range {
     Environ,
 }
 
+/// What a process has written over its own arguments, when it has:
+/// `get_mm_cmdline`'s special case for `setproctitle(3)`.
+///
+/// `sshd`, `nginx` and PostgreSQL say what each worker is doing by writing it
+/// where `argv` was and on into the environment behind it. The last byte of
+/// the arguments is a terminator until somebody does that, so one that is not
+/// zero says that this is a title: a string from the first argument on, of at
+/// most a page, that ends where the environment does at the latest.
+fn proctitle(space: &Space, argv: (u64, u64), env: (u64, u64)) -> Option<Vec<u8>> {
+    let (start, end) = argv;
+    let mut last = [0u8];
+    if end <= start || mmapcalls::usermem::read_held(&mut space.read(), end - 1, &mut last) != 0 || last[0] == 0 {
+        return None;
+    }
+    let page = u64::from(ffi::PAGE_SIZE);
+    let limit = if env.0 == end { env.1.max(end) } else { end };
+    let max_len = (limit - start).min(page) as usize;
+    let mut title = Vec::new();
+    let mut at = start;
+    while title.len() < max_len {
+        let left = max_len - title.len();
+        let in_page = (page - (at & (page - 1))) as usize;
+        let step = left.min(in_page);
+        let prev = title.len();
+        title.resize(prev + step, 0);
+        if mmapcalls::usermem::read_held(&mut space.read(), at, &mut title[prev..]) != 0 {
+            title.truncate(prev);
+            break;
+        }
+        let chunk_len = title_len(&title[prev..]);
+        if chunk_len < step || title[prev + chunk_len - 1] == 0 {
+            title.truncate(prev + chunk_len);
+            return Some(title);
+        }
+        at += step as u64;
+    }
+    if title.is_empty() { None } else { Some(title) }
+}
+
+/// A string and its terminator, or all of what has none.
+fn title_len(bytes: &[u8]) -> usize {
+    bytes.iter().position(|&b| b == 0).map_or(bytes.len(), |nul| nul + 1)
+}
+
 /// One range of the address space, copied out whole.
 ///
 /// A zombie has no address space, and Linux answers the three files
@@ -204,6 +275,7 @@ fn range_show(entry: &mut ffi::proc_entry, buf: &mut ffi::proc_data, which: Rang
     let space = match Space::take(entry) {
         Ok(space) => space,
         Err(Missing::Memory) if matches!(which, Range::Cmdline) => return 0,
+        Err(Missing::Gone) => return 0,
         Err(_) => return ESRCH,
     };
     // `space` holds a reference to the address space, so it cannot be freed
@@ -224,15 +296,22 @@ fn range_show(entry: &mut ffi::proc_entry, buf: &mut ffi::proc_data, which: Rang
     //
     // `Space::take` has already released `general_lock`, so this nests inside
     // nothing; see `read_mm_fields` in `pidsnap` for why that matters.
-    let (start, end) = {
+    let ((start, end), env) = {
         let held = space.read();
         let image = held.image();
-        match which {
+        let range = match which {
             Range::Cmdline => image.argv,
             Range::Environ => image.env,
             Range::Auxv => image.auxv,
-        }
+        };
+        (range, image.env)
     };
+    if matches!(which, Range::Cmdline)
+        && let Some(title) = proctitle(&space, (start, end), env)
+    {
+        buf.append(&title);
+        return 0;
+    }
     // `end < start` would underflow to something enormous. With the read lock
     // above it should no longer be reachable -- both pairs are written together
     // under the write lock when the stack is laid out at execve -- but it stays,
@@ -340,8 +419,10 @@ pub(crate) fn proc_pid_mem_pread(
     // 2026-10-17, which is the resurrection `Space::take` describes. A zombie
     // has no address space, and Linux's `mm_access` answers ESRCH for it
     // rather than a short read.
-    let Ok(space) = Space::take(entry) else {
-        return ESRCH as isize;
+    let space = match Space::take(entry) {
+        Ok(space) => space,
+        Err(Missing::Gone) => return 0,
+        Err(_) => return ESRCH as isize,
     };
     let mut held = space.read();
     by_page(offset as u64, len, |at, range| {
@@ -376,8 +457,10 @@ pub(crate) fn proc_pid_mem_pwrite(
 ) -> isize {
     let len = buf.len();
     // As the read.
-    let Ok(space) = Space::take(entry) else {
-        return ESRCH as isize;
+    let space = match Space::take(entry) {
+        Ok(space) => space,
+        Err(Missing::Gone) => return 0,
+        Err(_) => return ESRCH as isize,
     };
     let mut held = space.read();
     by_page(offset as u64, len, |at, range| {
@@ -393,6 +476,15 @@ pub(crate) use pidmaps::file_regions;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title is a string and its terminator; one that fills the page has
+    /// none, and is all of it.
+    #[test]
+    fn a_title_ends_with_its_terminator() {
+        assert_eq!(title_len(b"nginx: worker\0PATH=/bin\0"), 14);
+        assert_eq!(title_len(b"no end"), 6);
+        assert_eq!(title_len(b"\0"), 1);
+    }
 
     #[test]
     fn the_range_cap_is_a_bound_and_not_a_guess() {

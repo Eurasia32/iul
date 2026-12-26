@@ -143,6 +143,26 @@ impl Fd {
         Ok(fd)
     }
 
+    /// The same, refusing one that was not opened to be read, or `writing`: before the
+    /// guest's memory is looked at, so `EBADF` and not `EFAULT` for two things wrong.
+    fn get_for(num: c_int, writing: bool) -> Result<Fd, Errno> {
+        let fd = Fd::get_io(num)?;
+        if descriptor::opened_for(&fd, writing) { Ok(fd) } else { Err(Errno::EBADF) }
+    }
+
+    /// The same for a positional call: `ESPIPE` for what has no position comes
+    /// before `EBADF` (wrong access mode) and before guest-memory `EFAULT`.
+    fn get_at(num: c_int, writing: bool) -> Result<Fd, Errno> {
+        let fd = Fd::get_io(num)?;
+        if !descriptor::has_position(&fd, fd.caps(), writing) {
+            return Err(Errno::ESPIPE);
+        }
+        if !descriptor::opened_for(&fd, writing) {
+            return Err(Errno::EBADF);
+        }
+        Ok(fd)
+    }
+
     /// The descriptor's driver.
     ///
     /// Every caller here has already been through `f_get`, which cannot answer

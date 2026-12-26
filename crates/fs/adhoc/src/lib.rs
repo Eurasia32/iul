@@ -311,8 +311,14 @@ fn adhoc_fstat(fd: &ffi::fd) -> Result<ffi::statbuf, c_int> {
 /// copies whole.
 fn adhoc_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
     match attr {
-        ffi::Attr::Uid(uid) => fd.set_attr_uid(uid),
-        ffi::Attr::Gid(gid) => fd.set_attr_gid(gid),
+        ffi::Attr::Owner(to) => {
+            if let Some(mode) = to.mode {
+                let old = fd.attr_mode();
+                fd.set_attr_mode((old & ffi::S_IFMT) | (u32::from(mode) & !ffi::S_IFMT));
+            }
+            to.uid.into_iter().for_each(|uid| fd.set_attr_uid(uid));
+            to.gid.into_iter().for_each(|gid| fd.set_attr_gid(gid));
+        }
         // The type bits are the object's and not the caller's: a chmod
         // changes permission, not what the thing is.
         ffi::Attr::Mode(mode) => {
@@ -498,8 +504,9 @@ mod layout {
         // until the socket member shrank, 120 until `ops` became fat, 128
         // until `change_path` did, 136 until `inotify_path` did, 144 until
         // `fs_data` did, 160 until `dir` did, 168 until `driver_state` did,
-        // 176 until `unnamed` did, 184 until `inotify_path` went.
-        assert_eq!(std::mem::offset_of!(ffi::fd, stat), 168);
+        // 176 until `unnamed` did, 184 until `inotify_path` went, 168 until
+        // `opened_as` came on 2026-12-26.
+        assert_eq!(std::mem::offset_of!(ffi::fd, stat), 184);
         // Before `ops`, so this one did not move.
         assert_eq!(std::mem::offset_of!(ffi::fd, type_), 12);
         // Also after the union: 104 until 2026-09-04, 112 until 2026-09-05,

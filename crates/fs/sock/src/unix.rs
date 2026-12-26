@@ -2,6 +2,7 @@
 
 use std::ffi::{c_char, c_int, c_uint};
 
+use sockabi::guest;
 use strace::strace;
 use usercopy::GuestMem;
 
@@ -133,28 +134,9 @@ fn unix_socket_id(
     Ok((id, held))
 }
 
-/// Reads the guest's address into a host one.
-///
-/// One buffer, read as the guest's shape and written back as the host's. They
-/// agree on everything but the first two bytes, and how they disagree is worth
-/// writing down because it works on both hosts for *different* reasons — so a
-/// migration that "cleans it up" can break one of them without failing a test
-/// on the other.
-///
-/// The guest's family is a 16-bit field at offset 0. Linux's `struct sockaddr`
-/// is the same, so writing the family writes both bytes and there is nothing
-/// more to say. Darwin's is `{ uint8_t sa_len; sa_family_t sa_family; }`, so it
-/// writes byte *1* and leaves byte 0 holding the low byte of whatever family
-/// the guest asked for — a `sa_len` of 2 for `AF_INET`. That does not matter
-/// because XNU's `sockargs()` overwrites `sa_len` with the addrlen the syscall
-/// was given, and the reverse direction cancels out the same way.
-///
-/// `bind_sock` is the socket being bound, or `None` for every other caller. A
-/// bind is the only one that may create a name, autobind an unnamed address, or
-/// record what it bound.
-/// What an address is being read for. A `bind` records the name on the
-/// socket and may autobind; a `connect` records who the peer will be; a send
-/// does neither.
+/// What an address is being read for. A `bind` creates the name, records it on
+/// the socket and may autobind; a `connect` records who the peer will be; a
+/// send does neither.
 #[derive(Clone, Copy)]
 pub(crate) enum AddrFor<'a> {
     Bind(&'a Sock<'a>),
@@ -171,11 +153,34 @@ impl<'a> AddrFor<'a> {
     }
 }
 
+/// An address the host can be given.
+pub(crate) struct HostAddr {
+    pub(crate) bytes: Vec<u8>,
+    /// The socket id a unix address resolved to, by which `crates/fs/unixpeer`
+    /// knows the socket bound there.
+    pub(crate) unix_id: Option<u64>,
+}
+
+/// Reads the guest's address into a host one.
+///
+/// One buffer, read as the guest's shape and written back as the host's. They
+/// agree on everything but the first two bytes, and how they disagree is worth
+/// writing down because it works on both hosts for *different* reasons — so a
+/// migration that "cleans it up" can break one of them without failing a test
+/// on the other.
+///
+/// The guest's family is a 16-bit field at offset 0. Linux's `struct sockaddr`
+/// is the same, so writing the family writes both bytes and there is nothing
+/// more to say. Darwin's is `{ uint8_t sa_len; sa_family_t sa_family; }`, so it
+/// writes byte *1* and leaves byte 0 holding the low byte of whatever family
+/// the guest asked for — a `sa_len` of 2 for `AF_INET`. That does not matter
+/// because XNU's `sockargs()` overwrites `sa_len` with the addrlen the syscall
+/// was given, and the reverse direction cancels out the same way.
 pub(crate) fn read_addr_for(
     addr: u64,
     len: u32,
     purpose: AddrFor<'_>,
-) -> Result<(Vec<u8>, u32), Errno> {
+) -> Result<HostAddr, Errno> {
     let bind_sock = purpose.bind_sock();
     // The length rules are `crates/fs/sockaddr`. The bound here is what makes
     // the read safe; the per-family minimum comes after the family is known.
@@ -230,7 +235,7 @@ pub(crate) fn read_addr_for(
             write_family(&mut buf, real_family);
             buf.truncate(want.max(len as usize));
             buf.resize(want, 0);
-            Ok((buf, want as u32))
+            Ok(HostAddr { bytes: buf, unix_id: None })
         }
         libc::PF_LOCAL => read_unix_addr(&buf, len, purpose),
         _ => Err(Errno::EINVAL),
@@ -247,7 +252,7 @@ fn read_unix_addr(
     buf: &[u8],
     len: u32,
     purpose: AddrFor<'_>,
-) -> Result<(Vec<u8>, u32), Errno> {
+) -> Result<HostAddr, Errno> {
     let bind_sock = purpose.bind_sock();
     // The socket's address, locked for the whole claim below.
     //
@@ -354,7 +359,8 @@ fn read_unix_addr(
         // client in `unix_stream_connect`. A client asking SO_PEERCRED or
         // getpeername before the accept used to be told nobody.
         AddrFor::Connect(sock) => unixpeer::with_table(|t| {
-            t.expect_peer(sock.peer(), id as u64, &recorded[..name_len]);
+            let datagram = !matches!(sock.ty(), guest::SOCK_STREAM | guest::SOCK_SEQPACKET);
+            t.expect_peer(sock.peer(), id as u64, &recorded[..name_len], datagram);
         }),
         AddrFor::Other => {}
     }
@@ -378,7 +384,8 @@ fn read_unix_addr(
         // previous run. The guest-side name was just checked not to exist.
         let _ = std::fs::remove_file(&host);
     }
-    Ok((bytes, (SUN_PATH_AT + host.len()) as u32))
+    bytes.truncate(SUN_PATH_AT + host.len());
+    Ok(HostAddr { bytes, unix_id: Some(id as u64) })
 }
 
 /// Where the host sockets live.

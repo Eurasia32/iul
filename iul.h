@@ -117,7 +117,8 @@ struct poll_watchers;
 
 #define RLIMIT_NOFILE_ 7
 typedef uint64_t rlim_t_;
-/* The calling task's soft limit. `RLIM_INFINITY` is `~0`. */
+/* The calling task's soft limit. `RLIM_INFINITY` is `~0`. On a thread with no
+ * task, or for a number that is no resource, this aborts the application. */
 rlim_t_ rlimit(int resource);
 
 /* The directory a relative path resolves against, when it is the caller's. */
@@ -164,6 +165,10 @@ struct termios_ {
 /* `oflags` */
 #define OPOST_ (1 << 0)
 
+/* `write` answers how many of the `len` bytes it took, or a negative errno --
+ * `_EAGAIN` for none, when `blocking` is false. Fewer than `len` is a short
+ * write to the program, which sends the rest again; until 2026-12-25 any answer
+ * that was not negative meant all of them, and 0 still does. */
 struct tty_driver_ops {
     int (*init)(struct tty *tty);
     int (*open)(struct tty *tty);
@@ -173,6 +178,10 @@ struct tty_driver_ops {
     void (*cleanup)(struct tty *tty);
 };
 
+/* Of all this the engine reads `ops`, and of that `write`: the rest is here so
+ * that what was written against it still compiles, and none of it is called.
+ * There is one `write` for every terminal: a later `pty_open_fake` with another
+ * driver changes it for those that are open. */
 struct tty_driver {
     const struct tty_driver_ops *ops;
     int major;
@@ -236,15 +245,19 @@ int fakefs_bind_unmount(const char *linux_path);
 void fakefs_set_rootfs_data_path(const char *abs_host_path);
 
 /* The change-event ring an app consumes to know a guest wrote something. */
+#define FAKEFS_CHANGE_OP_WRITE 0
+#define FAKEFS_CHANGE_OP_UNLINK 1
+#define FAKEFS_CHANGE_OP_RENAME 2
+#define FAKEFS_CHANGE_OP_TRUNCATE 3
 struct fakefs_change_event {
     char linux_path[1024];
-    int op;
+    int op; /* FAKEFS_CHANGE_OP_* */
     /* Monotonic nanoseconds, from the clock that does not run while the device
      * is asleep. This held `mach_absolute_time()` -- raw ticks of a 24 MHz
      * counter on Apple Silicon -- in a field named `_ns`, so an embedder
      * computing an age from it was 41.67x low. */
     int64_t timestamp_ns;
-    uint64_t fs_context;
+    uint64_t fs_context; /* see iul_set_fs_context */
 };
 void fakefs_record_change(const char *linux_path, int op);
 
@@ -267,11 +280,12 @@ uint64_t fakefs_change_dropped_count(void);
  * bind-mount table for every path operation: open, stat, readdir, unlink,
  * rename, rmdir and the rest.
  *
- * `fs_context` is the calling thread group's opaque value, so the host can
- * route the same guest path to different host directories per context; this
- * engine assigns it no meaning. `guest_path` has a leading slash and is already
- * normalised. Write up to `out_size - 1` bytes and a NUL into `out_host_path`
- * and return true to override, or return false to fall through.
+ * `fs_context` is the calling thread group's opaque value, which
+ * `iul_set_fs_context` gives it, so the host can route the same guest path to
+ * different host directories per context; this engine assigns it no meaning.
+ * `guest_path` has a leading slash and is already normalised. Write up to
+ * `out_size - 1` bytes and a NUL into `out_host_path` and return true to
+ * override, or return false to fall through.
  *
  * **Reentrant and non-blocking**: it is called on the hot filesystem path. */
 typedef bool (*fakefs_path_translate_hook_t)(const char *guest_path, uint64_t fs_context,
@@ -316,19 +330,52 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
 ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize);
 
 /* Put `count` descriptors into `table` starting at `first`, displacing what was
- * there. This is how a session's stdio is attached to a pty. */
+ * there. This is how a session's stdio is attached to a pty.
+ *
+ * On success the reference `source` carries is the table's, and each entry of
+ * `displaced` is NULL or a descriptor to `fd_close`. On an error nothing has
+ * changed: `source` is still the caller's to close, and `displaced` is not
+ * written. An error closed `source` as well until 2026-12-26, so that a caller
+ * who did too, as both known ones do, freed it twice. */
 int fdtable_replace_range(struct fdtable *table, void *source, int first,
         size_t count, int cloexec, size_t limit, void **displaced);
 
 /* ---- processes ---------------------------------------------------------- */
 
-/* The first guest process. `umask(0)` is applied to the *host* process here,
- * because the engine applies the guest's umask itself and the host's must not
- * also participate; files the host application creates after this are
- * unmasked. Nothing else in the engine changes process-wide state. */
+/* The first guest process. The engine runs in the application's own process, and
+ * this changes it for good:
+ *
+ * - `umask(0)`, because the engine applies the guest's umask itself and the
+ *   host's must not also participate. Files the application creates after this
+ *   are unmasked.
+ * - SIGPIPE is ignored, and SIGUSR1 has a handler that does nothing: the engine
+ *   sends it to its threads to end a call they wait in. An application that
+ *   takes SIGUSR1 back must leave SA_RESTART off.
+ * - The soft limit on open files is raised to 8448, or as near as the host lets
+ *   it.
+ * - Descriptor 666 is the log's; see "logging".
+ *
+ * And the working directory is another while a native handler runs, and for a
+ * moment when a guest binds a unix socket or makes a FIFO. This said that the
+ * umask was all until 2026-12-26.
+ *
+ * **It installs no handler for SIGSEGV or SIGBUS.** A guest's bad access needs
+ * none: the engine finds it in its own page tables. But a page can go from under
+ * an access that has passed them -- another guest thread unmaps it, or a file
+ * that is mapped shared is made shorter, which anything on the host can do too --
+ * and then the host's signal ends the application. The `iul` command has a
+ * handler that makes such a fault the guest's (crates/tools/iul/src/crash.rs). It
+ * is not in this library, since these signals are usually a crash reporter's. */
 int become_first_process(void);
-/* A second init, for a session that is not the first. */
+/* A child of init, for a session of its own, and `current` on this thread until
+ * `task_start`. `_ESRCH` once init has ended, or before there is one; it aborted
+ * the application until 2026-12-25. */
 int become_new_init_child(void);
+/* The `fs_context` that path hooks and change events carry for the process of
+ * the calling thread and for what it forks from now on: call it between
+ * `become_new_init_child` and `task_start`. 0 without it, and for every process
+ * until 2026-12-26, when there was no call to change it. */
+void iul_set_fs_context(uint64_t context);
 /* Open `file` on the calling task's descriptors 0, 1 and 2. */
 int create_stdio(const char *file, int major, int minor);
 
@@ -350,7 +397,22 @@ void task_start(struct task *task);
 
 /* Called as a guest process ends, with its pid and the raw wait(2) status it
  * ended with. An embedder installs one to learn that the command it started
- * has finished. Install it before booting; a second call is ignored. */
+ * has finished. Install it before booting; a second call is ignored.
+ *
+ * It runs on the thread that ended, with none of the engine's locks held, so it
+ * may close the session from there: `iul_leave_terminal`, `iul_kill_session`,
+ * `tty_hangup`. `current` is NULL in it, and the process may already have been
+ * waited for by its parent. Until 2026-12-25 it ran under the engine's process
+ * lock, where any of those three stopped every session for good, and was given
+ * the last thread's status, which is not `wait`'s for every process.
+ *
+ * **Pid 1 is the guest.** When it ends, whatever is still running is killed once
+ * the hook has returned, and the hook hears of each. The application goes on:
+ * its mounts are there for `do_umount`, `become_new_init_child` answers
+ * `_ESRCH`, and there is no second boot in one process. The engine was to end
+ * the application itself with `_exit(0)` until 2026-12-25, and hung instead. So
+ * give the first process a program that does not end while there are sessions,
+ * and a hook that wants the application gone with it has to say so. */
 void set_exit_hook(void (*hook)(int pid, int code));
 
 int do_execve(const char *file, size_t argc, const char *argv, const char *envp);
@@ -377,7 +439,8 @@ void iul_set_hostname(const char *hostname);
 void iul_set_uname_version(const char *version);
 
 /* Refuse a `fork` the embedder's own runtime could not survive. Returning
- * non-zero makes the guest's fork fail with EAGAIN. */
+ * non-zero makes the guest's fork fail with EAGAIN. Until 2026-12-25 only a
+ * negative number refused, and the guest was given it as the errno. */
 typedef int (*iul_fork_guard_t)(void);
 void iul_set_fork_guard(iul_fork_guard_t guard);
 /* Drive the embedder's periodic work off the guest's timer tick. */
@@ -393,8 +456,8 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
  * The first is the one an embedder normally wants. When a guest `execve()`'s
  * basename matches a registered name, execution is intercepted and routed to
  * an in-process handler function, which runs on the guest thread and receives
- * argc/argv with guest absolute paths already translated to host paths, plus
- * pipe-backed stdio descriptors. Output written to `stdout_fd`/`stderr_fd` is
+ * argc/argv with guest paths already translated to host paths, plus pipe-backed
+ * stdio descriptors. Output written to `stdout_fd`/`stderr_fd` is
  * forwarded through the guest TTY driver, so it appears in the terminal.
  *
  *     static int my_tool_main(int argc, char **argv,
@@ -408,8 +471,47 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
  *
  * Then a guest `execve("/usr/bin/mytool", ...)` calls `my_tool_main` instead of
  * emulating the ELF. Notes for handler authors: the working directory is the
- * host equivalent of the guest's; `stdin_fd` may be -1 when the guest's stdin
- * is not readable; and a handler takes priority over host-binary lookup.
+ * host equivalent of the guest's; and a handler takes priority over host-binary
+ * lookup.
+ *
+ * That working directory is the application's own while a handler runs, so
+ * another thread's relative path means something else then. Handlers the guest
+ * started in one directory run at the same time; one from another directory waits
+ * for them, or for the signal that kills it. Until 2026-12-25 only one handler
+ * ran at a time, wherever it was started.
+ *
+ * `stdin_fd` is the host descriptor behind the guest's stdin, when that is a
+ * file or a socket, and it is -1 when there is none: **the guest's
+ * pipes and terminals have none**, so `cat x | mytool` gives the handler -1. This
+ * said "may be -1 when the guest's stdin is not readable" until 2026-12-26. An
+ * engine that read ahead for the handler would take what it leaves unread from
+ * whoever reads next, as in `while read x; do mytool $x; done`. A host program
+ * has `/dev/null` in the same place.
+ *
+ * `stdout_fd` and `stderr_fd` are pipes, or -1 for a stream the guest has
+ * closed. All three are the engine's: use them until the handler returns, and do
+ * not close them. A write fails with EPIPE once the guest's reader has gone.
+ *
+ * The other threads of the process are gone when the handler is called, as
+ * `execve` says, and the status is the low 8 bits of what it returns.
+ *
+ * An argument that is a path comes as the host path of the file the guest's own
+ * `open` would reach: through its symlinks, the root `fs_chroot` gave the session,
+ * bind mounts, and no further up than that root. A relative one comes as it was
+ * typed when it means that file in the working directory too, and so does what is
+ * no path. When an argument or the working directory is somewhere the host has no
+ * file for, such as a tmpfs, or a link that only the host could follow, the
+ * handler is not called and the guest's own program of that name runs. Until
+ * 2026-12-25 the path was joined to the root filesystem's directory as it was
+ * typed, which did none of this, and let `/../x` name a file of the application's.
+ *
+ * **That is a translation and does not confine the handler**, which runs as the
+ * application does. A path in an option (`--out=/x`, a filter's `movie=/x`), in a
+ * file the handler reads (a playlist, an archive), or in a name that only the handler
+ * can read (ffmpeg's `concat:/x|/y`, `cache:/x` and `subfile,,:/x`, a `{file:/x}` that
+ * curl expands) is not seen, and is the host's unless the handler sees to it. Of the
+ * URLs only `file:` is read, and one that programs read differently is refused: with a
+ * host name, or with a `%`, `?`, `#` or `\` in the path.
  *
  * The macOS CLI also offloads to a host binary through `posix_spawn`:
  *
@@ -419,12 +521,16 @@ void iul_set_timer_tick_hook(iul_timer_tick_hook_t hook);
 struct cpu_state;
 struct tlb;
 typedef void (*prebuilt_fn)(struct cpu_state *cpu, struct tlb *tlb);
-typedef void (*native_abort_func)(const char *reason);
+/* Asks a running handler to stop; see `native_offload_set_abort_handler`. `sig`
+ * is the guest signal that wants it gone, and the answer is whether it will go.
+ * This said `void (*)(const char *reason)` until 2026-12-25 while the engine
+ * called what is here, so `reason` was never a string: 9 for a SIGKILL. */
+typedef bool (*native_abort_func)(int sig);
 typedef int (*native_handler_func)(int argc, char **argv,
         int stdin_fd, int stdout_fd, int stderr_fd);
 
-/* Register an in-process handler for a guest binary name. Answers 0, or -1 if
- * the registry is full. */
+/* Register an in-process handler for a guest binary name. Answers 0; there is
+ * no limit, and nothing takes one back. */
 int native_offload_add_handler(const char *guest_name, native_handler_func handler);
 /* A host binary through posix_spawn (macOS only). `spec` is "name" or
  * "name=/host/path". Answers 0 on success. */
@@ -450,6 +556,8 @@ int native_offload_add(const char *spec);
  *         return NSYM_HANDLED;
  *     }
  *     native_offload_add_symbol("libc.so", "memcpy", my_memcpy, NULL);
+ *     // ... and once it is known where memcpy is:
+ *     native_offload_bind_symbol("libc.so", "memcpy", address);
  *
  * The context wraps the guest CPU and its TLB. Arguments follow AAPCS64 —
  * integers in x0..x7, the return value in x0 — and every memory access is a
@@ -461,16 +569,24 @@ struct nsym_ctx;
 enum nsym_result { NSYM_HANDLED = 0, NSYM_DECLINED = 1 };
 typedef enum nsym_result (*nsym_handler)(struct nsym_ctx *ctx, void *user);
 
-/* Register by name, to be bound when the loader maps a matching binary.
- * Answers an id >= 0, or -1. */
+/* Register by name, to be bound with `native_offload_bind_symbol`: until it has
+ * an address a registration matches nothing. Nothing in the engine binds one --
+ * this said that the loader did, until 2026-12-25 -- so the embedder has to know
+ * the address. Answers an id >= 0, or -1. The names are copied, here and in the
+ * three below; they were kept as given until 2026-12-25. */
 int native_offload_add_symbol(const char *binary, const char *symbol,
         nsym_handler handler, void *user);
 /* The same with the entry address already known, which it is when the guest is
- * loaded without ASLR. Prefer add_symbol followed by bind_symbol wherever
- * symbol resolution is available. */
+ * loaded without ASLR.
+ *
+ * **An address is matched in every guest process**, whatever program that
+ * process is running. Give one that holds this function wherever it holds code
+ * at all: a program with something else there runs the handler instead of it. */
 int native_offload_add_symbol_hinted(const char *binary, const char *symbol,
         addr_t guest_addr, nsym_handler handler, void *user);
-/* Bind a registration to a runtime entry address. Idempotent. */
+/* Bind the registrations of `symbol` in `binary` -- in any, for NULL -- that
+ * have no address yet, and answer how many there were. Idempotent. It answered
+ * whatever was in the register until 2026-12-25. */
 int native_offload_bind_symbol(const char *binary, const char *symbol, addr_t guest_addr);
 
 uint64_t nsym_arg(struct nsym_ctx *ctx, int n);
@@ -492,10 +608,23 @@ int native_offload_add_prebuilt(const char *binary, const char *symbol,
  * thread's own `current` and ends in `pthread_exit`, so only that thread can
  * reap it. The only workable shape is to ask the handler to stop and return.
  *
+ * It is asked when a signal ends the handler's process, whichever signal that is:
+ * `sig`. One the guest blocks or ignores ends nothing and asks nothing. Until
+ * 2026-12-26 it was asked for five signals, those included, and for no other.
+ *
+ * It is asked once, and the process has its status by then, so what the handler
+ * returns is not seen. A handler that declines, or that has no callback, runs on
+ * as a process that cannot be killed, and what the guest sends it later is
+ * dropped.
+ *
  * The callback is invoked from the **signalling** thread while the handler is
  * still running, so it must be async-safe with respect to the handler body:
- * signal an event, do not take a lock the handler holds. Before it existed,
- * `kill` on a wedged handler queued a signal nobody would ever read. */
+ * signal an event, do not take a lock the handler holds. Nor call anything in
+ * this header from it: the signalling thread holds the engine's process lock.
+ * Before it existed, `kill` on a wedged handler queued a signal nobody would ever
+ * read.
+ *
+ * Answers 0, or -1 for a name with no handler registered. */
 int native_offload_set_abort_handler(const char *guest_name, native_abort_func abort_fn);
 
 /* ---- /proc/iul ---------------------------------------------------------- */
@@ -523,7 +652,14 @@ void iul_set_proc_host(const struct iul_proc_host *host);
 
 /* Where a `TRACE()` or a `printk` goes is decided at build time by a
  * `LOG_HANDLER_*` define; these are the entry points an embedder's own wrapper
- * calls. `die` formats, hands the line to the die handler, and aborts. */
+ * calls. `die` formats, hands the line to the die handler, and aborts.
+ *
+ * A build that names no handler, which the released library is, writes each line
+ * to **descriptor 666**. `dup2` a descriptor there to have the log. Booting puts
+ * `/dev/null` there if the number is free, so keep nothing else of your own at
+ * it; until 2026-12-25 it was left free, and the log went into whatever file or
+ * socket was the 666th to be opened. The lines name programs and their
+ * arguments, which are the guest's. */
 void iul_printk(const char *msg, ...);
 void iul_vprintk(const char *msg, va_list args);
 _Noreturn void die(const char *msg, ...);

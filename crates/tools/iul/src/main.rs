@@ -50,8 +50,15 @@ fn main() -> std::process::ExitCode {
         // `printk` writes to descriptor 666 under `LOG_HANDLER_DPRINTF`, which
         // is a number rather than a stream so that a guest cannot reach it by
         // opening one. Point it at stderr; without this the kernel's own log
-        // goes nowhere in that build.
-        libc::dup2(libc::STDERR_FILENO, 666);
+        // goes nowhere in that build. The limit first: a shell on a Mac starts
+        // a program with 256, where there is no 666, and this failed without a
+        // word until 2026-12-25.
+        kernel_boot::raise_nofile();
+        if libc::dup2(libc::STDERR_FILENO, 666) < 0 {
+            eprintln!("iul: no kernel log: {}", std::io::Error::last_os_error());
+        } else {
+            let _ = libc::fcntl(666, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
     }
 
     let args: Vec<String> = std::env::args().collect();

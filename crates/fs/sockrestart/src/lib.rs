@@ -153,7 +153,7 @@ struct Waiter {
     task: Option<NonNull<ffi::task>>,
     /// Set by a resume, taken by the thread's next look at it.
     punt: AtomicBool,
-    /// The listener this thread is blocked in a host `accept` on, if it is --
+    /// The listener this thread is waiting in an `accept` on, if it is --
     /// so that shutting that listener down can wake exactly these threads.
     /// See [`wait::sockrestart_wake_accepting`].
     accepting: Mutex<Option<ffi::FdId>>,

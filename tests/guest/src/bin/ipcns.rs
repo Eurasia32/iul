@@ -113,6 +113,42 @@ fn main() {
         }
     }
 
+    // A child that dies holding, in the namespace its parent was already in.
+    // Its end of a pipe goes after its semaphores do, so whoever hears it close
+    // finds them given back.
+    for own in [false, true] {
+        in_child(&mut h, "a child that dies holding", |h| {
+            let mut sem = sem;
+            if own {
+                unsafe { libc::unshare(NEWIPC) };
+                sem = unsafe { libc::semget(KEY, 1, libc::IPC_CREAT | 0o600) };
+                unsafe { libc::semctl(sem, 0, libc::SETVAL, 5) };
+            }
+            let (mut at_eof, mut reaped) = (Vec::new(), Vec::new());
+            for _ in 0..50 {
+                let mut p = [0i32; 2];
+                unsafe { libc::pipe(p.as_mut_ptr()) };
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    let mut op = libc::sembuf { sem_num: 0, sem_op: -2, sem_flg: libc::SEM_UNDO as i16 };
+                    let took = unsafe { libc::semop(sem, &mut op, 1) } == 0 && semval(sem) == 3;
+                    unsafe { libc::_exit(if took { 0 } else { 1 }) };
+                }
+                unsafe { libc::close(p[1]) };
+                let (mut b, mut status) = (0u8, 0);
+                unsafe { libc::read(p[0], (&raw mut b).cast(), 1) };
+                at_eof.push(semval(sem));
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                reaped.push(if status == 0 { semval(sem) } else { -1 });
+                unsafe { libc::semctl(sem, 0, libc::SETVAL, 5) };
+                unsafe { libc::close(p[0]) };
+            }
+            let other = |seen: &[i32]| seen.iter().filter(|&&v| v != 5).count();
+            check!(h, other(&reaped) == 0, "own namespace {own}: 5 once it is reaped: {reaped:?}");
+            check!(h, other(&at_eof) == 0, "own namespace {own}: 5 once its pipe closes: {at_eof:?}");
+        });
+    }
+
     h.group("setns and clone");
     in_child(&mut h, "back through the ns file", |h| {
         let back = unsafe {

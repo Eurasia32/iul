@@ -238,9 +238,9 @@ pub fn sys_clock_adjtime(clock: c_uint, buf: u64) -> Result<i64, Errno> {
 /// another guest thread, the host scheduler — came out of the far end.
 ///
 /// The re-read is not only about that first gap. macOS has no
-/// `clock_nanosleep`, so an absolute sleep is host `nanosleep` either way, and
-/// a host `nanosleep` that returns early for any reason would otherwise be
-/// taken for the deadline having arrived.
+/// `clock_nanosleep`, so an absolute sleep is a relative host wait either way,
+/// and one that returns early for any reason would otherwise be taken for the
+/// deadline having arrived.
 ///
 /// A CPU-time clock is the same loop with a different clock and shorter
 /// naps: the process's CPU time cannot advance faster than wall time on every
@@ -266,23 +266,18 @@ fn sleep_until(clock: Source, deadline_sec: i64, deadline_nsec: i64) -> Result<(
                 (left / cpus).clamp(50_000, 10_000_000)
             }
         };
-        let (sec, nsec) = timeabi::nsec_to_timespec(nap);
-        let req = rustix::fs::Timespec {
-            tv_sec: sec,
-            tv_nsec: nsec as _,
-        };
-        // `rustix`'s rather than `std::thread::sleep`, which retries an
-        // interrupted sleep: here an interruption is how a signal for the
-        // guest ends the wait, and it has to come back as `EINTR`.
+        // Not a host `nanosleep`: a guest signal ends the wait with one host
+        // signal to this thread, and one sent as the sleep began -- after the
+        // syscall's last look at what was pending -- ended nothing, so a
+        // `SIGTERM` waited the sleep out. See `util_hostsig::park`.
         taskview::set_blocking(true);
-        let slept = rustix::thread::nanosleep(&req);
+        let nap = std::time::Duration::from_nanos(nap as u64);
+        let ended = util_hostsig::park(None, Some(nap), libc::SIGUSR1, taskview::current_signal_pending);
         taskview::set_blocking(false);
-        match slept {
-            rustix::thread::NanosleepRelativeResult::Ok => {}
-            rustix::thread::NanosleepRelativeResult::Interrupted(_) => return Err(Errno::EINTR),
-            rustix::thread::NanosleepRelativeResult::Err(e) => {
-                return Err(Errno::from_negative_or_eio(kernel_errno::raised(e.raw_os_error())));
-            }
+        // Whatever sent it: the syscall is restarted if it was no signal of
+        // the guest's.
+        if ended == util_hostsig::Parked::Interrupted {
+            return Err(Errno::EINTR);
         }
     }
 }

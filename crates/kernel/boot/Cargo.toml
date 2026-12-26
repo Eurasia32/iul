@@ -12,6 +12,7 @@ crate-type = ["rlib"]
 [dependencies]
 util-locks = { path = "../../util/locks" }
 util-errno = { path = "../../util/errno" }
+util-logline = { path = "../../util/logline" }
 util-hostsig = { path = "../../util/hostsig" }
 util-mempressure = { path = "../../util/mempressure" }
 # `realfs_fdops`, which this used to reach through a bindgen-generated

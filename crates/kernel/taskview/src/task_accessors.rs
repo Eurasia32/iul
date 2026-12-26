@@ -133,7 +133,7 @@ pub fn current_fsids() -> (u32, u32) {
 /// differently per process. 0 when there is no group.
 #[inline]
 pub fn current_fs_context() -> u64 {
-    crate::with_current_group(|g| g.fs_context).unwrap_or(0)
+    crate::with_current_group(|g| g.fs_context.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0)
 }
 
 /// Run `f` with the accumulators this thread group's exited threads and reaped

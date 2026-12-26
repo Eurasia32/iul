@@ -90,8 +90,13 @@ pub(crate) fn futex_read_word(held: &mut ReadGuard<'_>, addr: u64) -> Option<u32
 /// What backs this guest address, for a futex key: the file's page or the host
 /// address, and only for a shared page. See the module comment.
 pub(crate) fn futex_backing(held: &mut ReadGuard<'_>, addr: u64) -> kernel_futex::Backing {
-    let Some(entry) = held.pt(addr >> ffi::PAGE_BITS) else {
-        return kernel_futex::Backing::Unmapped;
+    let page = addr >> ffi::PAGE_BITS;
+    let Some(entry) = held.pt(page) else {
+        // What is reserved is private memory that nothing has touched yet.
+        return match held.find_reservation(page) {
+            Some(_) => kernel_futex::Backing::Private,
+            None => kernel_futex::Backing::Unmapped,
+        };
     };
     if entry.flags() & ffi::P_SHARED == 0 {
         return kernel_futex::Backing::Private;

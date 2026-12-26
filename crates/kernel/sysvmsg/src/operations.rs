@@ -86,6 +86,9 @@ pub fn sys_msgrcv(
             s.rtime = now();
             s.lrpid = pid;
             drop(s);
+            // A send may have been waiting for the room this made, which is
+            // there whether or not the copy below succeeds.
+            q.state.notify(CHANGED);
             let n = msg.text.len().min(want);
             let mut out = Vec::with_capacity(8 + n);
             out.extend_from_slice(&msg.mtype.to_le_bytes());
@@ -96,8 +99,6 @@ pub fn sys_msgrcv(
                 // without putting it back.
                 return Err(Errno::EFAULT);
             }
-            // A send may have been waiting for the room this made.
-            q.state.notify(CHANGED);
             return Ok(n as i64);
         }
         if nowait {

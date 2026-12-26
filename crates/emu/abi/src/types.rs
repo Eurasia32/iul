@@ -230,7 +230,7 @@ pub struct asbestos {
 /// instructions a guest has run, so it is as small as what it says allows: 32 bytes,
 /// where it was 64 until 2026-12-26.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct fiber_block {
     pub addr: addr_t,
     /// Where each exit goes, from `addr` on: see [`fiber_block::set_exit`]. A branch
@@ -253,6 +253,21 @@ pub struct fiber_block {
     /// write: undefined behaviour however harmless the hint it reads.
     pub is_jetsam: std::sync::atomic::AtomicBool,
     pub code: [std::ffi::c_ulong; 0],
+}
+
+impl Default for fiber_block {
+    fn default() -> Self {
+        Self {
+            addr: 0,
+            exit_to: [0; 2],
+            exit_at: [0; 2],
+            node: u32::MAX,
+            used: 0,
+            last: 0,
+            is_jetsam: std::sync::atomic::AtomicBool::new(false),
+            code: [],
+        }
+    }
 }
 const _: () = {
     assert!(std::mem::size_of::<fiber_block>() == 32, "32 bytes a block, for every block there is");
@@ -308,6 +323,7 @@ impl fiber_block {
 
     /// Say that the word at `at` is one of the two exits, and goes to `target`.
     pub fn set_exit(&mut self, exit: usize, at: usize, target: addr_t) {
+        assert!(at != 0, "exit slot cannot be at offset 0");
         // Of 48 bits, as an address has, and is taken out of the word again with. A
         // branch at one end of the address space may name the other.
         let to = (target.wrapping_sub(self.addr) << 16) as i64 >> 16;

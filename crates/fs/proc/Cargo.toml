@@ -42,6 +42,8 @@ kernel-taskview = { path = "../../kernel/taskview" }
 # `PidsGuard`: the one hold of pids_lock every `/proc/<pid>` reader works
 # under, which a `&task` is borrowed from.
 kernel-pids = { path = "../../kernel/pids" }
+# The CPU time `/proc/<pid>/stat` reports, as the group keeps it.
+kernel-grouprusage = { path = "../../kernel/grouprusage" }
 kernel-procattr = { path = "../../kernel/procattr" }
 # `/proc/sys/kernel/seccomp/actions_avail`.
 kernel-seccomp = { path = "../../kernel/seccomp" }

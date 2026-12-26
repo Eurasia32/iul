@@ -455,6 +455,13 @@ pub trait FsOps: Send + Sync + 'static {
         None
     }
 
+    /// As [`FsOps::stat`], for a walk that comes by: only the mode and the owner of the
+    /// answer are looked at. A filesystem that knows those without the host leaves the
+    /// rest at zero, for a path of six names asks six times.
+    fn stat_on_the_way(&self, mount: &mount, path: &CStr) -> Option<Result<statbuf, c_int>> {
+        self.stat(mount, path)
+    }
+
     /// Whether this filesystem grants `want` (`AC_*` bits) on `path` although
     /// the mode [`FsOps::stat`] reported refused it. Asked only after that
     /// refusal, so a filesystem pays nothing for the ordinary case.

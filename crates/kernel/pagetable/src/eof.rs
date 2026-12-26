@@ -113,7 +113,7 @@ pub fn give_back() -> usize {
             bytes += asbestos.give_back(|| unsafe { emu_tlb::give_back(mmu) });
         }
     });
-    emu_tlb::give_back_spares();
+    bytes += emu_tlb::give_back_spares();
     bytes
 }
 

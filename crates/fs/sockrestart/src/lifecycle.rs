@@ -72,8 +72,8 @@ pub fn sockrestart_on_resume() {
         rebuild(s);
     }
     // Everyone inside a wait is told to make it again. The signal is what ends
-    // a blocking host `accept`; the flag is what stops the thread treating the
-    // resulting EINTR as an answer.
+    // the host's wait, which is on the socket that was replaced; the flag is
+    // what stops the thread treating the resulting EINTR as an answer.
     for w in &r.waiting {
         w.punt.store(true, Ordering::SeqCst);
         // A waiter with no task has nothing to signal -- its flag above is
@@ -121,6 +121,12 @@ fn rebuild(s: &Saved) {
     }
     if let Err(e) = rustix::net::listen(&new, s.backlog) {
         printk(&format!("sockrestart: listen({}) failed: {e}", s.backlog));
+        return;
+    }
+    // As `listen` left the one it replaces: `crates/fs/sock`'s accept waits for
+    // a connection and never blocks taking it.
+    if let Err(e) = rustix::fs::fcntl_setfl(&new, rustix::fs::OFlags::NONBLOCK) {
+        printk(&format!("sockrestart: making it non-blocking failed: {e}"));
         return;
     }
     if let Some(real) = s.fd.host() {

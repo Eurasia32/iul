@@ -208,16 +208,16 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
         // `struct fiber_frame`, so an offset into the frame is an offset from
         // it too.
         let cpu = ss.__x[1];
-        // x7 is `_addr`, the guest's address and maybe its tag; x10 is `_host`,
+        // x7 is `_addr`, the guest's address and maybe its tag; x11 is `_host`,
         // where the lookup said that is.
-        let (x7, x10) = (ss.__x[7], ss.__x[10]);
+        let (x7, host) = (ss.__x[7], ss.__x[11]);
         let guest_addr = x7 & 0xffff_ffff_ffff;
 
         // SAFETY: `info` was checked non-null above; the kernel's contract for
         // an `SA_SIGINFO` handler makes `si_addr` readable.
         jit_last_host_fault.store(unsafe { (*info).si_addr } as u64, Ordering::Relaxed);
         jit_last_x7.store(x7, Ordering::Relaxed);
-        jit_last_x10.store(x10, Ordering::Relaxed);
+        jit_last_x10.store(host, Ordering::Relaxed);
         jit_crash_count.fetch_add(1, Ordering::Relaxed);
 
         // The host's ESR says which it was. Bit 6 (WnR): 0 read, 1 write.

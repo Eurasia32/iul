@@ -136,6 +136,7 @@ const KNOWN_FLAGS: c_int = guest::MSG_OOB
     | guest::MSG_EOR
     | guest::MSG_WAITALL
     | guest::MSG_NOSIGNAL
+    | guest::MSG_WAITFORONE
     | guest::MSG_CMSG_CLOEXEC;
 
 pub fn flags_to_real(fake: c_int) -> Flags {
@@ -154,7 +155,10 @@ pub fn flags_to_real(fake: c_int) -> Flags {
             real |= to;
         }
     }
-    // Two flags are handled by this kernel rather than translated.
+    // Three flags are handled by this kernel rather than translated.
+    //
+    // MSG_WAITFORONE is `recvmmsg`'s own: that call turns it into MSG_DONTWAIT
+    // after the first message. Darwin numbers MSG_NEEDSA the same.
     //
     // MSG_NOSIGNAL suppresses the *guest's* SIGPIPE, which `errno_map`
     // synthesises -- the host's own is ignored process-wide -- so `sock.c`

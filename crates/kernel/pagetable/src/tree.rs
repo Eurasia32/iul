@@ -6,53 +6,83 @@ use std::sync::Arc;
 use crate::PtEntry;
 use taskview::ffi;
 
-/// Nine bits per level, four levels.
-pub(crate) const PT_BITS: u32 = 9;
-pub(crate) const PT_ENTRIES: usize = 1 << PT_BITS;
+/// How many bits of the 36 of a page number each level takes, from the root down.
+///
+/// The two lowest nodes and the leaf are small, because a program has its pages in many
+/// places and few in each: a leaf is 256 KB of addresses. It was 2 MB, 12.5 KB of entries,
+/// until 2026-12-26. A shell had a hundred kilobytes of them, mostly empty, written for each
+/// `fork` and each `execve`, and `node` 5 MB. A walk is one step longer for it, and is
+/// what a TLB miss does.
+const BITS: [u32; 5] = [9, 9, 6, 6, 6];
+const _: () = {
+    let mut bits = 0;
+    let mut level = 0;
+    while level < BITS.len() {
+        bits += BITS[level];
+        level += 1;
+    }
+    assert!(1 << bits == ffi::MEM_PAGES);
+};
 
-pub(crate) fn index(page: u64, level: u32) -> usize {
-    ((page >> (PT_BITS * (3 - level))) & (PT_ENTRIES as u64 - 1)) as usize
+/// The level of the leaves.
+const LEAF: usize = BITS.len() - 1;
+pub(crate) const LEAF_PAGES: usize = 1 << BITS[LEAF];
+
+/// How many bits are below the ones a level takes: a child of that level has as many
+/// pages as they count.
+pub(crate) const fn below(level: usize) -> u32 {
+    let mut bits = 0;
+    let mut l = level + 1;
+    while l < BITS.len() {
+        bits += BITS[l];
+        l += 1;
+    }
+    bits
+}
+
+pub(crate) const fn index(page: u64, level: usize) -> usize {
+    (page >> below(level)) as usize & ((1 << BITS[level]) - 1)
 }
 
 // ---------------------------------------------------------------------------
 // The tree
 // ---------------------------------------------------------------------------
 
-/// An interior node: L0, L1 or L2.
-///
-/// `Option<Box<_>>` is a null pointer when it is `None`, which is what makes
-/// this the same shape in memory as the C's `void *children[512]` — and the
-/// C's `calloc` produced exactly that.
-pub(crate) struct Interior<T> {
-    pub(crate) children: [Option<Box<T>>; PT_ENTRIES],
+/// An interior node: L0 to L2. An `Option<Box<_>>` that is `None` is a null pointer, so an
+/// empty one is zeroes.
+pub(crate) struct Interior<T, const N: usize> {
+    pub(crate) children: [Option<Box<T>>; N],
 }
 
-impl<T> Interior<T> {
-    pub(crate) fn new() -> Box<Interior<T>> {
-        Box::new(Interior {
-            children: [const { None }; PT_ENTRIES],
-        })
+impl<T, const N: usize> Interior<T, N> {
+    pub(crate) fn new() -> Box<Interior<T, N>> {
+        Box::new(Interior { children: [const { None }; N] })
     }
 }
 
-/// The leaves: 512 entries, allocated together.
-pub(crate) struct Leaf {
-    entries: [PtEntry; PT_ENTRIES],
-    /// How many of them are mapped, so that a walk can pass over a leaf that
+/// The entries of 64 pages, allocated together: a kilobyte, and nothing beside them, for
+/// the host's allocator has the next size at one and a half.
+pub(crate) type Leaf = [PtEntry; LEAF_PAGES];
+
+/// The node that has the leaves.
+pub(crate) struct L3 {
+    leaves: [Option<Box<Leaf>>; 1 << BITS[3]],
+    /// How many pages of each are mapped, so that a walk can pass over a leaf that
     /// is empty -- one stays allocated once its pages are unmapped -- and the
     /// search for a hole over one that is full. [`put`] and [`entry_del`] keep
     /// it, and are the only two that fill or empty an entry.
-    mapped: usize,
+    mapped: [u8; 1 << BITS[3]],
 }
+const _: () = assert!(LEAF_PAGES <= u8::MAX as usize);
 
-pub(crate) type L2 = Interior<Leaf>;
-pub(crate) type L1 = Interior<L2>;
-pub(crate) type L0 = Interior<L1>;
+pub(crate) type L2 = Interior<L3, { 1 << BITS[2] }>;
+pub(crate) type L1 = Interior<L2, { 1 << BITS[1] }>;
+pub(crate) type L0 = Interior<L1, { 1 << BITS[0] }>;
 
 /// The slot for `page` in an allocated leaf, mapped or not.
 ///
-/// **`None` above the address space.** The index takes nine bits a level, so a
-/// page number of 2^36 or more selects the slot its low 36 bits name: a guest
+/// **`None` above the address space.** The index takes only its bits, so a page number of
+/// 2^36 or more selects the slot its low 36 bits name: a guest
 /// load from 0x0001_xxxx_xxxx_xxxx read the page at 0x0000_xxxx_xxxx_xxxx
 /// rather than faulting, as it does on a real kernel, and a branch there was
 /// judged fetchable. Until 2026-10-18 (`tests/guest` bad_pc_addr).
@@ -62,12 +92,13 @@ fn slot(l0: &L0, page: u64) -> Option<&PtEntry> {
     }
     let l1 = l0.children[index(page, 0)].as_deref()?;
     let l2 = l1.children[index(page, 1)].as_deref()?;
-    let leaf = l2.children[index(page, 2)].as_deref()?;
-    Some(&leaf.entries[index(page, 3)])
+    let l3 = l2.children[index(page, 2)].as_deref()?;
+    let leaf = l3.leaves[index(page, 3)].as_deref()?;
+    Some(&leaf[index(page, LEAF)])
 }
 
-/// The leaf `page` is in, for writing; `None` as [`slot`].
-fn leaf_mut(l0: &mut L0, page: u64) -> Option<&mut Leaf> {
+/// The node over the leaf `page` is in, for writing; `None` as [`slot`].
+fn l3_mut(l0: &mut L0, page: u64) -> Option<&mut L3> {
     if page >= ffi::MEM_PAGES {
         return None;
     }
@@ -107,14 +138,12 @@ pub(crate) fn put(
     // produced, while keeping the leaf allocation typed and safe. `from_fn`
     // rather than a repeated `Default`: an entry holds an atomic and so is not
     // `Copy`.
-    let leaf = l2.children[index(page, 2)].get_or_insert_with(|| {
-        Box::new(Leaf {
-            entries: std::array::from_fn(|_| PtEntry::default()),
-            mapped: 0,
-        })
-    });
-    let was = leaf.entries[index(page, 3)].put(data, offset, flags);
-    leaf.mapped += usize::from(was.is_none());
+    let l3 = l2.children[index(page, 2)]
+        .get_or_insert_with(|| Box::new(L3 { leaves: [const { None }; _], mapped: [0; _] }));
+    let at = index(page, 3);
+    let leaf = l3.leaves[at].get_or_insert_with(|| Box::new(std::array::from_fn(|_| PtEntry::default())));
+    let was = leaf[index(page, LEAF)].put(data, offset, flags);
+    l3.mapped[at] += u8::from(was.is_none());
     was
 }
 
@@ -126,27 +155,31 @@ pub(crate) fn put(
 /// can run [`crate::Data::drop`].
 #[must_use = "this is the entry's reference; dropping it is the unmap"]
 pub(crate) fn entry_del(l0: &mut L0, page: u64) -> Option<Arc<crate::Data>> {
-    let leaf = leaf_mut(l0, page)?;
-    let was = leaf.entries[index(page, 3)].take_data();
-    leaf.mapped -= usize::from(was.is_some());
+    let l3 = l3_mut(l0, page)?;
+    let at = index(page, 3);
+    let was = l3.leaves[at].as_deref_mut()?[index(page, LEAF)].take_data();
+    l3.mapped[at] -= u8::from(was.is_some());
     was
 }
 
 /// The leaf holding `page`, if there is one with anything mapped in it, or the
-/// first page past the empty subtree it is in -- an L0 child covers 2^27
-/// pages, an L1 child 2^18, an L2 child 512.
+/// first page past the empty subtree it is in: 512 GB of addresses for a child of
+/// the root, 1 GB, 16 MB, 256 KB.
 fn leaf_of(l0: &L0, page: u64) -> Result<&Leaf, u64> {
-    leaf_at(l0, page).map_err(|level| {
-        let bits = PT_BITS * (3 - level);
-        ((page >> bits) + 1) << bits
-    })
+    leaf_at(l0, page).map(|(leaf, _)| leaf).map_err(|level| ((page >> below(level)) + 1) << below(level))
 }
 
-/// [`leaf_of`], answering the level the subtree hangs from: 0 to 2.
-fn leaf_at(l0: &L0, page: u64) -> Result<&Leaf, u32> {
-    let l1 = l0.children[index(page, 0)].as_deref().ok_or(0u32)?;
-    let l2 = l1.children[index(page, 1)].as_deref().ok_or(1u32)?;
-    l2.children[index(page, 2)].as_deref().filter(|leaf| leaf.mapped != 0).ok_or(2)
+/// [`leaf_of`] with how many pages of it are mapped, or the level the empty subtree hangs
+/// from: 0 to 3.
+fn leaf_at(l0: &L0, page: u64) -> Result<(&Leaf, usize), usize> {
+    if page >= ffi::MEM_PAGES {
+        return Err(0);
+    }
+    let l1 = l0.children[index(page, 0)].as_deref().ok_or(0usize)?;
+    let l2 = l1.children[index(page, 1)].as_deref().ok_or(1usize)?;
+    let l3 = l2.children[index(page, 2)].as_deref().ok_or(2usize)?;
+    let at = index(page, 3);
+    l3.leaves[at].as_deref().map(|leaf| (leaf, l3.mapped[at] as usize)).filter(|&(_, mapped)| mapped != 0).ok_or(3)
 }
 
 /// Scan **downward** from `start` for `size` free pages above `floor`,
@@ -163,16 +196,13 @@ pub(crate) fn find_hole_below(root: Option<&L0>, start: u64, size: u64, floor: u
     while page > floor {
         // What is free from `page` down, or full: the lowest page of it.
         let (from, free) = match root.map_or(Err(0), |l0| leaf_at(l0, page)) {
-            Err(level) => {
-                let bits = PT_BITS * (3 - level);
-                ((page >> bits) << bits, true)
-            }
-            Ok(leaf) => {
-                let slots = &leaf.entries[..=index(page, 3)];
+            Err(level) => ((page >> below(level)) << below(level), true),
+            Ok((leaf, pages)) => {
+                let slots = &leaf[..=index(page, LEAF)];
                 let base = page - (slots.len() as u64 - 1);
                 let mapped = slots[slots.len() - 1].data().is_some();
                 // The run of slots like this one, unless the leaf is full.
-                let run = if leaf.mapped == PT_ENTRIES {
+                let run = if pages == LEAF_PAGES {
                     slots.len()
                 } else {
                     slots.iter().rev().take_while(|e| e.data().is_some() == mapped).count()
@@ -196,6 +226,43 @@ pub(crate) fn find_hole_below(root: Option<&L0>, start: u64, size: u64, floor: u
     None
 }
 
+/// The last mapped page of `[from, to)`, an empty subtree or leaf at a time.
+pub(crate) fn last_mapped(root: Option<&L0>, from: u64, to: u64) -> Option<u64> {
+    let l0 = root?;
+    let mut end = to;
+    while end > from {
+        let page = end - 1;
+        end = match leaf_at(l0, page) {
+            Err(level) => (page >> below(level)) << below(level),
+            Ok((leaf, _)) => {
+                let base = page - index(page, LEAF) as u64;
+                if let Some(at) = leaf[..=index(page, LEAF)].iter().rposition(|entry| entry.data().is_some()) {
+                    return Some(base + at as u64).filter(|&page| page >= from);
+                }
+                base
+            }
+        };
+    }
+    None
+}
+
+/// The first page from `page` on that is not mapped, a full leaf at a time.
+pub(crate) fn first_free(root: Option<&L0>, mut page: u64) -> u64 {
+    while page < ffi::MEM_PAGES {
+        let Some(Ok((leaf, mapped))) = root.map(|l0| leaf_at(l0, page)) else {
+            break;
+        };
+        let rest = &leaf[index(page, LEAF)..];
+        if mapped != LEAF_PAGES
+            && let Some(at) = rest.iter().position(|entry| entry.data().is_none())
+        {
+            return page + at as u64;
+        }
+        page += rest.len() as u64;
+    }
+    page
+}
+
 /// Step to the next page that could hold a mapping, skipping whole unallocated
 /// subtrees.
 pub(crate) fn next_page(root: Option<&L0>, page: &mut u64) {
@@ -216,8 +283,8 @@ pub(crate) fn next_page(root: Option<&L0>, page: &mut u64) {
 
 /// The mapped pages of a range, in order.
 ///
-/// Leaf by leaf: the tree is descended once per 512 pages and an absent
-/// subtree is skipped whole. A [`lookup`] per page descends all four levels
+/// Leaf by leaf: the tree is descended once per 64 pages and an absent
+/// subtree is skipped whole. A [`lookup`] per page descends all the levels
 /// every time, and `mprotect` asked that of every page of its range four
 /// times over -- 7 ns a page in a release build, where the call itself costs
 /// 450 ns (`tests/guest/src/bin/mprotect_scaling.rs`).
@@ -246,9 +313,9 @@ impl Mapped<'_> {
         while self.page < self.end {
             match leaf_of(l0, self.page) {
                 Ok(leaf) => {
-                    let at = index(self.page, 3);
-                    let len = (PT_ENTRIES - at).min((self.end - self.page) as usize);
-                    self.slots = leaf.entries[at..at + len].iter();
+                    let at = index(self.page, LEAF);
+                    let len = (LEAF_PAGES - at).min((self.end - self.page) as usize);
+                    self.slots = leaf[at..at + len].iter();
                     return true;
                 }
                 Err(past) => self.page = past,
@@ -277,15 +344,26 @@ impl<'a> Iterator for Mapped<'a> {
     }
 }
 
-/// Consecutive mapped pages that point at one mapping with one set of flags:
-/// the nearest thing this page table has to a Linux VMA, and the unit a check
+/// Consecutive pages that point at one mapping with one set of flags, or that are reserved
+/// with one: the nearest thing this page table has to a Linux VMA, and the unit a check
 /// that Linux makes per VMA is made over.
 #[derive(Clone, Copy)]
 pub struct Extent<'a> {
     pub start: u64,
     pub pages: u64,
     pub flags: u32,
-    pub data: &'a Arc<crate::Data>,
+    /// The entry of the first page. `None` where nothing has touched what is reserved.
+    pub entry: Option<&'a PtEntry>,
+}
+
+impl<'a> Extent<'a> {
+    pub fn end(&self) -> u64 {
+        self.start + self.pages
+    }
+
+    pub fn data(&self) -> Option<&'a Arc<crate::Data>> {
+        self.entry?.data()
+    }
 }
 
 /// The extents of a range, in order. The walk is per page, inside this crate
@@ -293,11 +371,30 @@ pub struct Extent<'a> {
 /// extent.
 pub struct Extents<'a> {
     pages: Mapped<'a>,
+    /// The next mapped one. What is reserved before it comes first.
+    mapped: Option<Extent<'a>>,
+    reservations: &'a [ffi::Reservation],
+    /// Everything before this has been answered.
+    at: u64,
 }
 
 impl<'a> Extents<'a> {
-    pub(crate) fn new(pages: Mapped<'a>) -> Extents<'a> {
-        Extents { pages }
+    pub(crate) fn new(mut pages: Mapped<'a>, reservations: &'a [ffi::Reservation]) -> Extents<'a> {
+        let at = pages.page;
+        Extents { mapped: pages.extent(), pages, reservations: ffi::ending_after(reservations, at), at }
+    }
+
+    /// What is reserved between what has been answered and the next mapped extent.
+    fn reserved(&mut self) -> Option<Extent<'a>> {
+        let end = self.mapped.map_or(self.pages.end, |x| x.start);
+        while let Some((first, rest)) = self.reservations.split_first() {
+            if first.end() > self.at {
+                let r = first.within(self.at, end)?;
+                return Some(Extent { start: r.start, pages: r.pages, flags: r.flags, entry: None });
+            }
+            self.reservations = rest;
+        }
+        None
     }
 }
 
@@ -305,21 +402,33 @@ impl<'a> Iterator for Extents<'a> {
     type Item = Extent<'a>;
 
     fn next(&mut self) -> Option<Extent<'a>> {
-        let (start, first) = self.pages.next()?;
+        let x = match self.reserved() {
+            Some(x) => x,
+            None => std::mem::replace(&mut self.mapped, self.pages.extent())?,
+        };
+        self.at = x.end();
+        Some(x)
+    }
+}
+
+impl<'a> Mapped<'a> {
+    /// The next pages that are one extent.
+    fn extent(&mut self) -> Option<Extent<'a>> {
+        let (start, first) = self.next()?;
         let data = first.data()?;
-        let mut extent = Extent { start, pages: 1, flags: first.flags(), data };
+        let mut extent = Extent { start, pages: 1, flags: first.flags(), entry: Some(first) };
         loop {
-            let rest = self.pages.slots.as_slice();
+            let rest = self.slots.as_slice();
             // An empty slot has no data and ends the extent as a different
             // mapping does; `Mapped` then skips it.
             let same = rest
                 .iter()
                 .take_while(|e| e.flags() == extent.flags && e.data().is_some_and(|d| Arc::ptr_eq(d, data)))
                 .count();
-            self.pages.slots = rest[same..].iter();
-            self.pages.page += same as u64;
+            self.slots = rest[same..].iter();
+            self.page += same as u64;
             extent.pages += same as u64;
-            if same < rest.len() || !self.pages.refill() || self.pages.page != extent.start + extent.pages {
+            if same < rest.len() || !self.refill() || self.page != extent.end() {
                 return Some(extent);
             }
         }

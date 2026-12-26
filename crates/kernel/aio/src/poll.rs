@@ -61,16 +61,23 @@ pub(crate) struct PollReq {
 }
 
 /// What a descriptor reports, as Linux's `vfs_poll` would see it.
-fn readiness(fd: &ffi::fd) -> u32 {
-    match fd.ops.and_then(|ops| ops.poll(fd)) {
-        None => DEFAULT_MASK,
-        Some(types) => fs_poll::poll_add_aliases(types).max(0) as u32,
+fn readiness(fd: &ffi::fd, events: u32) -> u32 {
+    let Some(ops) = fd.ops else {
+        return DEFAULT_MASK;
+    };
+    let Some(types) = ops.poll(fd) else {
+        return DEFAULT_MASK;
+    };
+    let mut ready = fs_poll::poll_add_aliases(types).max(0) as u32;
+    if events & fs_poll::bits::PRI as u32 != 0 && types >= 0 && ops.urgent(fd) {
+        ready |= fs_poll::bits::PRI as u32;
     }
+    ready
 }
 
 impl PollReq {
     fn ready(&self) -> u32 {
-        readiness(&self.fd) & self.events
+        readiness(&self.fd, self.events) & self.events
     }
 
     fn as_watcher(self: &Arc<Self>) -> Arc<dyn Watcher> {

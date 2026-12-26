@@ -81,6 +81,9 @@ pub struct Piece {
     pub len: u64,
 }
 
+/// The guest's page.
+const PAGE_SIZE: u64 = 1 << taskview::ffi::PAGE_BITS;
+
 /// Walk the two lists together, cutting each at the other's boundaries.
 ///
 /// The transfer is `min(local total, remote total)` bytes, gathered: two remote
@@ -120,6 +123,12 @@ pub fn pairs(local: &[Iov], remote: &[Iov]) -> Vec<Piece> {
         done += n;
     }
     out
+}
+
+/// How many bytes from `addr` to the end of its page, which is as far as one
+/// mapping can be relied on.
+pub fn to_page_end(addr: u64) -> u64 {
+    PAGE_SIZE - addr % PAGE_SIZE
 }
 
 #[cfg(test)]

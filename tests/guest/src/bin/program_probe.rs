@@ -440,16 +440,23 @@ fn prepare(n: u64) -> (usize, Vec<u32>, State, Vec<u64>) {
 /// Run program `n`, and answer what it leaves.
 fn run(n: u64) -> (usize, Vec<u32>, State, u64) {
     let (start, words, mut state, data) = prepare(n);
+    assert!(start + words.len() <= 0x3000 / 4, "program {n} overflows CODE mapping");
     // SAFETY: the mappings `main` made, which nothing else uses, and a program that
     // stays in them.
     unsafe {
+        let ctr: u64;
+        std::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
+        let dline = 4usize << ((ctr >> 16) & 0xf);
+        let iline = 4usize << (ctr & 0xf);
         let at = (CODE as *mut u32).add(start);
+        let start_addr = at as usize;
+        let end_addr = at.add(words.len()) as usize;
         std::ptr::copy_nonoverlapping(words.as_ptr(), at, words.len());
-        for line in (at as usize & !63..at.add(words.len()) as usize).step_by(64) {
+        for line in (start_addr & !(dline - 1)..end_addr).step_by(dline) {
             std::arch::asm!("dc cvau, {0}", in(reg) line);
         }
         std::arch::asm!("dsb ish");
-        for line in (at as usize & !63..at.add(words.len()) as usize).step_by(64) {
+        for line in (start_addr & !(iline - 1)..end_addr).step_by(iline) {
             std::arch::asm!("ic ivau, {0}", in(reg) line);
         }
         std::arch::asm!("dsb ish", "isb");
@@ -477,7 +484,7 @@ fn main() {
         (DATA, DATA_LEN, libc::PROT_READ | libc::PROT_WRITE),
         (STACK, 0x10000, libc::PROT_READ | libc::PROT_WRITE),
     ] {
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
         // SAFETY: addresses nothing in a static program is at.
         let got = unsafe { libc::mmap(at as *mut _, len, prot, flags, -1, 0) };
         assert_eq!(got as usize, at, "a fixed mapping");

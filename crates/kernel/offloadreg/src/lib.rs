@@ -228,12 +228,11 @@ fn push(e: Entry) {
     with(|r| r.push(Box::leak(Box::new(e))));
 }
 
-/// Attach an abort callback to a registered in-process handler.
+/// Attach (or clear, when `None`) an abort callback on a registered in-process handler.
 ///
 /// `-1` for a name that is not registered, and for one registered as a host
 /// binary — signals to those already go through `kill`.
-///
-pub fn offload_set_abort_handler(name: &CStr, abort_fn: AbortFn) -> c_int {
+pub fn offload_set_abort_handler(name: &CStr, abort_fn: Option<AbortFn>) -> c_int {
     with(|r| {
         for e in r.iter() {
             if e.guest_name.as_c_str() != name {
@@ -242,11 +241,13 @@ pub fn offload_set_abort_handler(name: &CStr, abort_fn: AbortFn) -> c_int {
             if e.handler.is_none() {
                 return -1;
             }
-            *e.abort_fn.lock().unwrap_or_else(|p| p.into_inner()) = Some(abort_fn);
-            eprintln!(
-                "native_offload: {} abort handler registered",
-                name.to_string_lossy()
-            );
+            *e.abort_fn.lock().unwrap_or_else(|p| p.into_inner()) = abort_fn;
+            if abort_fn.is_some() {
+                eprintln!(
+                    "native_offload: {} abort handler registered",
+                    name.to_string_lossy()
+                );
+            }
             return 0;
         }
         -1
@@ -353,11 +354,13 @@ mod tests {
         }
         let name = c"test-offload-abort";
         assert_eq!(offload_add_handler(name, h), 0);
-        assert_eq!(offload_set_abort_handler(name, a), 0);
+        assert_eq!(offload_set_abort_handler(name, Some(a)), 0);
         assert!(find(name.to_bytes()).and_then(Entry::abort).is_some());
+        assert_eq!(offload_set_abort_handler(name, None), 0);
+        assert!(find(name.to_bytes()).and_then(Entry::abort).is_none());
 
         assert_eq!(
-            offload_set_abort_handler(c"test-offload-absent", a),
+            offload_set_abort_handler(c"test-offload-absent", Some(a)),
             -1,
             "a name nothing registered"
         );

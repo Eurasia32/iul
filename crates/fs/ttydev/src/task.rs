@@ -23,8 +23,9 @@ fn held(_pids: &fs_tty::ops::PidsHeld) -> &kernel_pids::PidsHeld {
 
 // ------------------------------------------------------------- the task side
 
+/// 0 for a caller that is no process: see [`is_controlling`].
 fn caller_pgid() -> c_int {
-    group(ffi::tgroup::pgid)
+    taskview::with_current_group(ffi::tgroup::pgid).unwrap_or(0)
 }
 
 fn caller_sid() -> c_int {
@@ -43,8 +44,13 @@ fn caller_has_tty() -> bool {
     group(|g| g.ctty.has())
 }
 
+/// Not every write is made by a process: what a native program puts out is
+/// written by a host thread of the engine's (`crates/kernel/offloadexec`). No
+/// terminal controls that one, so it writes as one that another session's
+/// process may. Until 2026-12-26 it panicked on a terminal with `TOSTOP` set,
+/// and what the program had to say was lost.
 fn is_controlling(tty: fs_tty::ops::TtyId) -> bool {
-    group(|g| g.ctty.is(tty))
+    taskview::with_current_group(|g| g.ctty.is(tty)).unwrap_or(false)
 }
 
 /// `CAP_SYS_ADMIN`, which `TIOCSCTTY` asks before stealing a terminal.

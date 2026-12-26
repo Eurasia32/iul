@@ -10,9 +10,12 @@ pub(super) fn format_stat(st: &crate::pidsnap::PidStat, comm: &str) -> String {
     );
     // 10-13: page faults, minor and major, self and children. Not counted.
     s += "0 0 0 0 ";
-    // 14-17: user and system time, self and children. These would come from
-    // getrusage, which is not tracked per task here.
-    s += "0 0 0 0 ";
+    // 14-17: user and system time, its own and its reaped children's, in
+    // hundredths of a second. Four zeroes until 2026-12-25, so `ps` and `top`
+    // showed every process as having used nothing.
+    for t in [st.own, st.children] {
+        s += &format!("{} {} ", ticks(t.utime_us), ticks(t.stime_us));
+    }
     // 18-22: priority, nice, threads, itimer (deprecated), start time. The
     // last is hundredths since boot; zero made every process as old as the
     // machine, because `ps -o etime` and `top` compute an age by subtracting
@@ -68,6 +71,12 @@ pub(super) fn format_stat(st: &crate::pidsnap::PidStat, comm: &str) -> String {
     );
     s
 }
+
+/// Microseconds in `USER_HZ`, which is 100 on every architecture.
+fn ticks(us: i64) -> i64 {
+    us / 10_000
+}
+
 fn limit_value(v: u64) -> String {
     if v == RLIM_INFINITY {
         "unlimited".to_string()
@@ -101,6 +110,9 @@ fn state_name(state: u8) -> &'static str {
         b'S' => "S (sleeping)",
         b'D' => "D (disk sleep)",
         b'T' => "T (stopped)",
+        // A ptrace stop, which `gdb` tells from the other by this line. It
+        // fell through to the last arm until 2026-12-25.
+        b't' => "t (tracing stop)",
         b'Z' => "Z (zombie)",
         _ => "R (running)",
     }
@@ -129,11 +141,18 @@ pub(super) fn cpu_list(mask: u64) -> String {
     parts.join(",")
 }
 
+/// A thread's name on a line of its own: `proc_task_name`, which spells a
+/// newline `\n` and a backslash `\\`. A thread names itself and may put
+/// anything in there, and fifteen bytes are enough for a `Uid:` line.
+fn name_line(comm: &str) -> String {
+    comm.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
 pub(super) fn format_status(st: &crate::pidsnap::PidStatus, comm: &str) -> String {
     let groups: Vec<String> = st.groups[..].iter().map(|g| g.to_string()).collect();
     let mut s = String::new();
     // Tabs after the colon, which is what every parser of this file expects.
-    s.push_str(&format!("Name:\t{comm}\n"));
+    s.push_str(&format!("Name:\t{}\n", name_line(comm)));
     // Only for a task that still has filesystem state: a zombie has given its
     // up, and Linux's `task_umask` prints nothing for it.
     if st.has_fs {
@@ -266,11 +285,12 @@ fn push_memory_block(s: &mut String, st: &crate::pidsnap::PidStatus) {
     // the same for every arm64 process.
     s.push_str("untag_mask:\t0xffffffffffffff\n");
 }
-/// size, resident, shared, text, lib, data, dirty.
+/// size, resident, shared, text, lib, data, dirty, in pages.
 ///
-/// `lib` and `dirty` have been zero on Linux since 2.6; `text` is not tracked
-/// here, and `data` is reported as the resident count for want of a better
-/// answer.
-pub(super) fn format_statm(total: u64, resident: u64, shared: u64) -> String {
-    format!("{total} {resident} {shared} 0 0 {resident} 0 \n")
+/// `lib` and `dirty` have been zero on Linux since 2.6. `data` has the stack in
+/// it (`data_vm + stack_vm`), and is a size: what is mapped, resident or not.
+/// Those two were zero and the resident count until 2026-12-25, though the walk
+/// that counts the others has long counted them.
+pub(super) fn format_statm(c: &crate::pidmem::VmCounts) -> String {
+    format!("{} {} {} {} 0 {} 0\n", c.total, c.resident, c.shared, c.exe, c.data + c.stack)
 }

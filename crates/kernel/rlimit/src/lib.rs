@@ -31,9 +31,19 @@ pub fn resource_valid(resource: u32) -> bool {
     resource < NLIMITS
 }
 
-/// May `new` replace `old`?
+/// `fs.nr_open`, at Linux's default: no process may be allowed more
+/// descriptors than this, whoever asks.
 ///
-/// Two independent refusals, and Linux reports them differently:
+/// A descriptor table is a slot per number up to the highest in use, so the
+/// limit is also what bounds one table. Without it a root guest could raise
+/// its own to infinity and `dup2` to `INT_MAX`, which is a table of 32 GiB --
+/// and a daemon that closes every descriptor up to its limit, having been let
+/// have an infinite one, never got to the end.
+pub const NR_OPEN: u64 = 1 << 20;
+
+/// May `new` replace `old`, for `resource`?
+///
+/// Three independent refusals, and Linux reports them differently:
 ///
 /// * A soft limit above the hard one is not a permission question — it is an
 ///   incoherent rlimit, and the answer is `EINVAL` **even for root**. Nothing
@@ -42,9 +52,14 @@ pub fn resource_valid(resource: u32) -> bool {
 /// * Raising the hard limit needs `CAP_SYS_RESOURCE`: `EPERM`. Lowering it is always
 ///   allowed, and is irreversible for an unprivileged caller — that is the
 ///   point of a hard limit.
-pub fn check_set(sys_resource: bool, new: Rlimit, old: Rlimit) -> Result<(), i32> {
+/// * More than [`NR_OPEN`] descriptors is `EPERM` with every capability there
+///   is.
+pub fn check_set(resource: u32, sys_resource: bool, new: Rlimit, old: Rlimit) -> Result<(), i32> {
     if new.cur > new.max {
         return Err(EINVAL);
+    }
+    if resource == NOFILE && new.max > NR_OPEN {
+        return Err(EPERM);
     }
     if !sys_resource && new.max > old.max {
         return Err(EPERM);

@@ -167,13 +167,8 @@ impl TimerFd {
     }
 }
 
-/// An absolute deadline `late_ns` in the past, on a timer with this interval:
-/// how many expirations that already is, and how long until the next one --
-/// 0 for a timer with no interval, which then has nothing left to do.
-///
-/// Linux's answer, from `hrtimer_forward`: the deadline itself is one, every
-/// whole interval since is another, and the next fire is the next interval
-/// boundary after now -- a whole interval away when now is on one.
+/// How many expirations a deadline already in the past is, and how long until
+/// the next; see [`util_timer::overdue`].
 ///
 /// **Counted here, at `settime`, and not left to the host timer.** An already
 /// expired deadline was armed as a zero-or-negative delay and counted when the
@@ -181,14 +176,7 @@ impl TimerFd {
 /// run first and answer `EAGAIN`, where Linux answers the count: `timer_probe`
 /// saw it under load. A deadline of exactly now was worse, and armed nothing
 /// at all, because a zero value is how a timer is *disarmed*.
-pub fn overdue(late_ns: u128, interval_ns: u128) -> (u64, u128) {
-    if interval_ns == 0 {
-        return (1, 0);
-    }
-    let whole = late_ns / interval_ns;
-    let count = u64::try_from(whole.saturating_add(1)).unwrap_or(u64::MAX);
-    (count, interval_ns - late_ns % interval_ns)
-}
+pub use util_timer::overdue;
 
 /// Are these `timerfd_create` flags ones this implements?
 pub fn create_flags_valid(flags: u32) -> bool {
@@ -227,8 +215,8 @@ pub static LIVE: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::
 /// an untyped payload leaves that decision to each caller. There is no null
 /// here to check.
 impl util_timer::Expire for Descriptor {
-    fn expired(&self) {
-        self.fire();
+    fn expired(&self, count: u64) {
+        self.fire_n(count);
     }
 }
 
@@ -346,35 +334,6 @@ mod blocking_tests;
 mod tests {
     use super::*;
 
-    const S: u128 = 1_000_000_000;
-
-    /// A deadline in the past with no interval is one expiration, and then
-    /// nothing is left armed.
-    #[test]
-    fn an_overdue_one_shot_is_one_expiration_and_done() {
-        assert_eq!(overdue(10 * S, 0), (1, 0));
-        assert_eq!(overdue(0, 0), (1, 0), "a deadline of exactly now has expired");
-    }
-
-    /// With an interval, every whole interval since the deadline is another,
-    /// and the next fire is at the next boundary.
-    #[test]
-    fn an_overdue_interval_counts_what_went_by() {
-        // 10.5 s late on a 1 s interval: the deadline, and ten more.
-        assert_eq!(overdue(10 * S + S / 2, S), (11, S / 2));
-        // Exactly on a boundary: that boundary is counted and the next is a
-        // whole interval away.
-        assert_eq!(overdue(3 * S, S), (4, S));
-        // Less than one interval late.
-        assert_eq!(overdue(S / 4, S), (1, 3 * S / 4));
-    }
-
-    /// A count too large for the read is the largest one, not a wrapped one.
-    #[test]
-    fn an_overdue_count_saturates() {
-        assert_eq!(overdue(u128::MAX, 1).0, u64::MAX);
-    }
-
     /// Arming again throws away what has already expired.
     ///
     /// This is what makes rescheduling safe, and nothing did it: an event loop
@@ -393,6 +352,16 @@ mod tests {
         // A fire after the re-arm is the new timer's and is kept.
         t.fire();
         assert_eq!(t.try_read(), Some(1));
+    }
+
+    /// The timer service says how many expirations went by, and a read reports
+    /// that many -- not one per call.
+    #[test]
+    fn an_expiry_that_stands_for_several_counts_as_several() {
+        let state = Descriptor::new(Arc::new(Watchers::default()));
+        util_timer::Expire::expired(&*state, 5);
+        util_timer::Expire::expired(&*state, 1);
+        assert_eq!(state.ticks(), 6);
     }
 
     #[test]

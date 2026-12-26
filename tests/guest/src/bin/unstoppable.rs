@@ -13,6 +13,9 @@ use guest_tests::{Harness, check, sys};
 /// A child that runs `f` for ever, and whether SIGKILL ends it.
 fn ends(f: fn()) -> bool {
     let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
     if pid == 0 {
         f();
         unsafe { libc::_exit(1) };
@@ -33,6 +36,9 @@ fn ends(f: fn()) -> bool {
 /// Whether a thread that runs `f` for ever lets another of its process map memory.
 fn lets_others_map(f: fn()) -> bool {
     let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
     if pid == 0 {
         std::thread::spawn(f);
         std::thread::sleep(Duration::from_millis(50));
@@ -53,6 +59,13 @@ fn lets_others_map(f: fn()) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
     unsafe { libc::kill(pid, libc::SIGKILL) };
+    let reap = Instant::now();
+    while reap.elapsed() < Duration::from_secs(2) {
+        if unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) } == pid {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     false
 }
 

@@ -115,8 +115,9 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
                 return None;
             }
             let long = VECTORS.index.find(0x0f00_a400 | u << 29 | q << 30 | bits << 16)?;
+            let step = VECTORS.index.by_amount(sized(shift, size + 1, 1))?;
             VECTORS.run(g, long, n, 0, slot::VECTOR_TEMP, 0);
-            shifted(g, size + 1, 1, false, slot::VECTOR_TEMP, d)?;
+            VECTORS.run(g, step, slot::VECTOR_TEMP, 0, d, by as u16);
         }
         // A scalar is a doubleword, but for the saturating ones.
         _ if scalar && size != 3 && !matches!(shift, SQSHL | UQSHL) => return None,

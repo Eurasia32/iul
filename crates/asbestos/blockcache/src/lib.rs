@@ -200,7 +200,7 @@ impl Asbestos {
     /// is impossible, because a block is indexed before anything can reach it
     /// and the bit is set with it.
     pub fn page_has_blocks(&self, page: u64) -> bool {
-        self.occupied[cache::bucket(page)].load(Ordering::Relaxed)
+        self.occupied[cache::bucket(page)].load(Ordering::Acquire)
     }
 
     /// Throw away every block of a page in `start .. end`. The caller
@@ -236,12 +236,11 @@ impl Asbestos {
         self.retire_range(&mut cache, page, page + 1);
         unmark();
     }
-
     /// Say that a block starting on `page` is about to be compiled. Held until
     /// the block is in the index, or is given up; `_cache` is the proof that the
     /// lock is held for as long.
     pub fn compiling(&self, _cache: &mut Cache, page: u64) -> Compiling<'_> {
-        self.compiling.store(page, Ordering::Relaxed);
+        self.compiling.store(page, Ordering::Release);
         // Before the first instruction is read: see `code_changed`.
         fence(Ordering::SeqCst);
         Compiling(&self.compiling)
@@ -278,11 +277,15 @@ impl Asbestos {
         let Some(_quiet) = locks::write_tryguard!(&self.jetsam_lock) else {
             return 0;
         };
-        let mut cache = self.cache();
-        self.invalidate_gen.fetch_add(1, Ordering::Relaxed);
+        let Some(mut cache) = self.try_cache() else {
+            return 0;
+        };
+        self.invalidate_gen.fetch_add(1, Ordering::Release);
         // SAFETY: the write side of `jetsam_lock` is held, so no thread is inside a block,
         // and each looks at the generation before it uses a pointer it kept.
         let blocks = unsafe { cache.give_back() };
+        // Release the cache lock before `also()` acquires any other locks.
+        drop(cache);
         blocks + also()
     }
 
