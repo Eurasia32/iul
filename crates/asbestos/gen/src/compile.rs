@@ -14,7 +14,11 @@
 
 use crate::ffi;
 
-/// Compile the block starting at `ip`, or `None` if the allocation failed.
+/// Compile the block starting at `ip`, or `None` if the allocation failed or nothing
+/// can be read there.
+///
+/// Which is not a block that faults: nothing would throw one away when something is
+/// mapped at `ip`.
 ///
 /// # Safety
 /// `tlb` is this thread's, and the caller holds `asbestos->lock` — the W^X
@@ -56,6 +60,9 @@ pub unsafe fn compile(ip: u64, tlb: *mut ffi::tlb) -> Option<*mut ffi::fiber_blo
     loop {
         // SAFETY: the caller's contract.
         if unsafe { crate::step::gen_step(&mut b, tlb) } == crate::BLOCK_ENDS {
+            if b.ip() == ip {
+                return None;
+            }
             break;
         }
         // No block may span two pages: the invalidation index records one page
@@ -84,11 +91,10 @@ pub unsafe fn compile_raw(ip: u64, tlb: *mut ffi::tlb) -> *mut ffi::fiber_block 
 ///
 /// # Why this exists
 ///
-/// The JIT reports a fault with `cpu->pc` at the **start of the block**:
-/// `inline_chain` stores `block->addr` there on entry and nothing writes it
-/// again until the block ends. So a `SIGSEGV` delivered to the guest named the
-/// wrong instruction, and `rt_sigreturn` resumed at the block's start — every
-/// store in it before the fault ran a second time.
+/// Nothing keeps `cpu->pc` up inside a block, so a fault could name only the
+/// block's start. A `SIGSEGV` delivered to the guest then named the wrong
+/// instruction, and `rt_sigreturn` resumed at the block's start — every store in
+/// it before the fault ran a second time.
 ///
 /// What the gadget knows is the threaded-code cursor, `cpu->fault_code_pc`.
 /// Turning that into a guest pc needs a map from code offset to instruction,

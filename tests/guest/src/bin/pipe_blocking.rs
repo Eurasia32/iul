@@ -179,17 +179,40 @@ fn t_a_writer_and_an_epoll_waiter(h: &mut Harness) {
             }
         });
         let ep = unsafe { libc::epoll_create1(0) };
+        if ep < 0 {
+            DONE.store(true, Ordering::Relaxed);
+            writer.join().ok();
+            unsafe { libc::_exit(1) };
+        }
         let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 1 };
-        unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, r, &mut ev) };
+        if unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, r, &mut ev) } != 0 {
+            DONE.store(true, Ordering::Relaxed);
+            writer.join().ok();
+            unsafe { libc::_exit(2) };
+        }
         let (start, mut buf) = (Instant::now(), [0u8; 4096]);
+        let (mut events, mut bytes) = (0usize, 0usize);
+        let mut wait_err = false;
         while start.elapsed() < Duration::from_secs(2) {
-            if unsafe { libc::epoll_wait(ep, &mut ev, 1, 100) } == 1 {
-                sys::read(r, &mut buf);
+            let n = unsafe { libc::epoll_wait(ep, &mut ev, 1, 100) };
+            if n < 0 {
+                if sys::errno() == libc::EINTR {
+                    continue;
+                }
+                wait_err = true;
+                break;
+            }
+            if n == 1 {
+                events += 1;
+                let k = sys::read(r, &mut buf);
+                if k > 0 {
+                    bytes += k as usize;
+                }
             }
         }
         DONE.store(true, Ordering::Relaxed);
         writer.join().ok();
-        unsafe { libc::_exit(0) };
+        unsafe { libc::_exit(if !wait_err && events > 0 && bytes > 0 { 0 } else { 3 }) };
     }
     let (start, mut status) = (Instant::now(), 0);
     let mut reaped = 0;

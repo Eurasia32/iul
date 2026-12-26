@@ -80,9 +80,13 @@ fn t_overrun(h: &mut Harness) {
         // Nothing queued up behind it: the next signal is the next expiration.
         let next = take(&set);
         check!(h, next.is_some_and(|(_, o)| o < 450), "{name}: the next one starts from nothing: {next:?}");
-        // One expiration, taken as it comes, overran nothing.
+        // Disarm and drain the periodic timer first, then arm a single shot
+        // and require it to actually arrive with zero overruns.
+        timer.set(itimerspec(0, 0));
+        while take(&set).is_some() {}
         timer.set(itimerspec(20_000_000, 0));
-        while take(&set).is_some_and(|(_, o)| o != 0) {}
+        let oneshot = take(&set);
+        check!(h, oneshot == Some((sig, 0)), "{name}: single shot delivered with zero overrun: {oneshot:?}");
         check!(h, timer.overrun() == 0, "{name}: a single shot overruns nothing: {}", timer.overrun());
         drop(timer);
         while take(&set).is_some() {}

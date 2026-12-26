@@ -78,14 +78,22 @@ pub fn sys_connect(sock_fd: c_int, addr: u64, len: c_uint) -> Result<(), Errno> 
     // ENOTCONN after it and `send` without an address EDESTADDRREQ. The
     // address translation refused the family, so it was EINVAL and the socket
     // stayed connected (`tests/guest` udp_probe).
-    if sock.ty() == guest::SOCK_DGRAM && matches!(sock.domain(), guest::PF_INET | guest::PF_INET6) && len >= 2 {
+    if sock.ty() == guest::SOCK_DGRAM
+        && (matches!(sock.domain(), guest::PF_INET | guest::PF_INET6) || sock.is_unix())
+        && len >= 2
+    {
         let mut family = [0u8; 2];
         if GuestMem.read(addr, &mut family) != 0 {
             return Err(Errno::EFAULT);
         }
         // Linux's AF_UNSPEC, 0 in every family table.
         if u16::from_le_bytes(family) == 0 {
-            return host::disconnect(sock.real()?).map_err(rx_err);
+            host::disconnect(sock.real()?).map_err(rx_err)?;
+            sock.state().refused.store(false, Ordering::Release);
+            if sock.is_unix() {
+                unixpeer::with_table(|t| t.clear_expected(sock.peer()));
+            }
+            return Ok(());
         }
     }
     let name = read_addr_for(addr, len, AddrFor::Connect(&sock))?;
@@ -96,7 +104,12 @@ pub fn sys_connect(sock_fd: c_int, addr: u64, len: c_uint) -> Result<(), Errno> 
     let waits = !sock.nonblocking()
         && sock.ty() == guest::SOCK_STREAM
         && matches!(sock.domain(), guest::PF_INET | guest::PF_INET6);
-    let started = if waits { host::connect_now(real, &name.bytes) } else { host::connect(real, &name.bytes) };
+    let started = if waits {
+        let _guard = sock.state().connect_lock.lock().unwrap_or_else(|p| p.into_inner());
+        host::connect_now(real, &name.bytes)
+    } else {
+        host::connect(real, &name.bytes)
+    };
     let in_progress = &sock.state().connect_in_progress;
     let connected = match started {
         // `ALREADY` is a connect that a signal interrupted and that is being

@@ -132,6 +132,10 @@ pub struct State {
     /// the last close, which is what stops a process that set it and died
     /// from making the terminal unusable.
     pub exclusive: bool,
+    /// True when an external/console driver accepted the leading `\r` of an
+    /// `OPOST | ONLCR` `\r\n` expansion without taking the trailing `\n`, so a
+    /// caller retrying from `\n` emits only `\n` rather than `\r\r\n`.
+    pub split_nl: bool,
     pub winsize: Winsize,
     pub termios: Termios,
     /// `c_ispeed` and `c_ospeed`, which only `TCGETS2`/`TCSETS2` carry.
@@ -174,6 +178,7 @@ impl State {
             // usable as soon as it exists.
             locked: kind == Kind::PtySlave,
             exclusive: false,
+            split_nl: false,
             winsize: Winsize::default(),
             termios: default_termios(kind),
             // 38400, which is what `INIT_C_CFLAG`'s `B38400` names and what
@@ -660,11 +665,16 @@ pub(crate) fn pty_set_attrs(num: c_int, uid: u32, gid: u32, perms: u32) -> bool 
     })
 }
 
-pub(crate) fn pty_set_attr(num: c_int, which: c_int, value: u32) -> bool {
+pub(crate) fn pty_update_attrs(
+    num: c_int,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    perms: Option<u32>,
+) -> bool {
     with_terminals(|terminals| {
         terminals
             .registry(Kind::PtySlave)
-            .set_attr(num, which, value)
+            .update_attrs(num, uid, gid, perms)
     })
 }
 

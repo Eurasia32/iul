@@ -125,16 +125,25 @@ fn protocol(raw: c_int) -> Option<Protocol> {
 /// `domain`, `ty` and `protocol` are the host's, already translated; `ty` may
 /// carry the host's type flags.
 pub(crate) fn socket(domain: c_int, ty: c_int, proto: c_int) -> HostResult<OwnedFd> {
-    rustix::net::socket(AddressFamily::from_raw(domain as _), SocketType::from_raw(ty as u32), protocol(proto))
+    let fd = rustix::net::socket(
+        AddressFamily::from_raw(domain as _),
+        SocketType::from_raw(ty as u32),
+        protocol(proto),
+    )?;
+    let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
+    Ok(fd)
 }
 
 pub(crate) fn socketpair(domain: c_int, ty: c_int, proto: c_int) -> HostResult<(OwnedFd, OwnedFd)> {
-    rustix::net::socketpair(
+    let (a, b) = rustix::net::socketpair(
         AddressFamily::from_raw(domain as _),
         SocketType::from_raw(ty as u32),
         SocketFlags::empty(),
         protocol(proto),
-    )
+    )?;
+    let _ = rustix::io::fcntl_setfd(&a, rustix::io::FdFlags::CLOEXEC);
+    let _ = rustix::io::fcntl_setfd(&b, rustix::io::FdFlags::CLOEXEC);
+    Ok((a, b))
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +181,7 @@ pub(crate) fn connect_now(fd: BorrowedFd<'_>, addr: &[u8]) -> HostResult<()> {
     let flags = fcntl_getfl(fd)?;
     fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
     let answer = connect(fd, addr);
-    fcntl_setfl(fd, flags)?;
+    let _ = fcntl_setfl(fd, flags);
     answer
 }
 
@@ -205,6 +214,7 @@ pub(crate) fn accept(fd: BorrowedFd<'_>) -> HostResult<(OwnedFd, AddrBuf)> {
     let n = check(unsafe { libc::accept(fd.as_raw_fd(), addr, len) } as isize)?;
     // SAFETY: `accept` just made it, and nothing else has the number.
     let client = unsafe { OwnedFd::from_raw_fd(n as c_int) };
+    let _ = rustix::io::fcntl_setfd(&client, rustix::io::FdFlags::CLOEXEC);
     rustix::fs::fcntl_setfl(&client, rustix::fs::OFlags::empty())?;
     Ok((client, peer))
 }
@@ -268,7 +278,10 @@ pub(crate) fn setsockopt_int(fd: BorrowedFd<'_>, level: c_int, name: c_int, valu
 /// `sys/socket.h`, where it has been since before iOS 13 (xnu-6153), and passed
 /// through by `sendto` and `sendmsg` as every flag is. The alternative is two
 /// `fcntl`s around each send.
+#[cfg(target_vendor = "apple")]
 const SEND_NOW: c_int = 0x20000;
+#[cfg(not(target_vendor = "apple"))]
+const SEND_NOW: c_int = libc::MSG_DONTWAIT;
 
 /// `sendmsg`, without waiting for room: `bufs` to `name` if one is given,
 /// carrying `rights` as the one descriptor of an `SCM_RIGHTS` message if one is
@@ -391,6 +404,11 @@ pub(crate) fn at_mark(fd: BorrowedFd<'_>) -> HostResult<bool> {
     // SAFETY: the request writes one `int`, and `at` is one.
     check(unsafe { libc::ioctl(fd.as_raw_fd(), SIOCATMARK, &raw mut at) } as isize)?;
     Ok(at != 0)
+}
+
+/// Whether `SO_OOBINLINE` is enabled on the socket.
+pub(crate) fn oobinline(fd: BorrowedFd<'_>) -> bool {
+    getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_OOBINLINE).is_ok_and(|v| v != 0)
 }
 
 /// The urgent byte, **taken**: a host `MSG_PEEK` is no gentler. Never waits.
@@ -518,10 +536,13 @@ pub(crate) fn recv_msg(
             return false;
         }
         for raw in m.data.as_chunks::<4>().0 {
-            // SAFETY: a descriptor the host just installed in this process for
-            // this message, which nothing else has seen.
-            let fd = unsafe { OwnedFd::from_raw_fd(c_int::from_ne_bytes(*raw)) };
-            rights.get_or_insert(fd);
+            let raw_fd = c_int::from_ne_bytes(*raw);
+            if raw_fd >= 0 {
+                // SAFETY: a descriptor the host just installed in this process for
+                // this message, which nothing else has seen.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                rights.get_or_insert(fd);
+            }
         }
         false
     });

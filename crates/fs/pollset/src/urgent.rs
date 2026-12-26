@@ -37,7 +37,6 @@ impl UrgentWatch {
     /// On these sockets. `None` when the host has no descriptor or memory for
     /// it, and the wait is then its slice late for an urgent byte.
     pub(crate) fn new(sockets: impl Iterator<Item = c_int>) -> Option<UrgentWatch> {
-        let kq = rustix::event::kqueue::kqueue().ok()?;
         let mut changes = Vec::new();
         for fd in sockets {
             changes.try_reserve(1).ok()?;
@@ -45,7 +44,12 @@ impl UrgentWatch {
             // the rest.
             changes.push(urgent_filter(fd, libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT, 0));
         }
-        let (changes, n) = (changes.as_mut_ptr(), changes.len() as c_int);
+        if changes.is_empty() {
+            return None;
+        }
+        let n = c_int::try_from(changes.len()).ok()?;
+        let kq = rustix::event::kqueue::kqueue().ok()?;
+        let changes = changes.as_mut_ptr();
         // SAFETY: `n` changes, which the receipts replace.
         let done = unsafe { libc::kevent64(kq.as_raw_fd(), changes, n, changes, n, libc::KEVENT_FLAG_NONE, ptr::null()) };
         (done >= 0).then_some(UrgentWatch(kq))

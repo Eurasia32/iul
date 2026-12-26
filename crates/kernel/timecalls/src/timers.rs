@@ -285,10 +285,18 @@ fn notify_process(n: &Notification) {
     }
 }
 
-/// How the two kinds send, for the table. `amend` is the half that makes
-/// `timer_getoverrun` mean anything; see `Overrun` there.
-pub(crate) const TO_THREAD: Notify = Notify { send: notify_thread, amend: |n| amend(n, Whose::Thread) };
-pub(crate) const TO_PROCESS: Notify = Notify { send: notify_process, amend: |n| amend(n, Whose::Process) };
+/// How the two kinds send, for the table. `pending` and `amend` are the halves
+/// that make `timer_getoverrun` mean anything; see `Overrun` there.
+pub(crate) const TO_THREAD: Notify = Notify {
+    send: notify_thread,
+    pending: |n| is_pending(n, Whose::Thread),
+    amend: |n| amend(n, Whose::Thread),
+};
+pub(crate) const TO_PROCESS: Notify = Notify {
+    send: notify_process,
+    pending: |n| is_pending(n, Whose::Process),
+    amend: |n| amend(n, Whose::Process),
+};
 
 /// Which pending set a timer's signal waits in.
 #[derive(Clone, Copy)]
@@ -297,38 +305,44 @@ enum Whose {
     Process,
 }
 
-/// If this timer's last signal is still pending, give it this overrun.
-///
-/// Taken out and put back rather than written in place, which is what a
-/// pending set offers, under the one lock a taker needs. That moves it behind
-/// others of its own number -- a real-time signal some other sender queued
-/// since -- which is where Linux's order puts nothing in particular.
+fn matches_timer(n: &Notification, info: &ffi::siginfo_) -> bool {
+    info.sig == n.signal && info.code == ffi::SI_TIMER_ && timer_id(info) == n.timer_id
+}
+
+/// Read-only check for whether this timer's last signal is still pending.
+fn is_pending(n: &Notification, whose: Whose) -> bool {
+    let pids = PidsGuard::take();
+    let Some(queue) = pids.find_by_ref(n.target).and_then(|task| task.signal_queue()) else {
+        return false;
+    };
+    let mut guard = queue.lock();
+    let (own, shared) = guard.both_mut();
+    let pred = |info: &ffi::siginfo_| matches_timer(n, info);
+    match whose {
+        Whose::Thread => own.has_own(pred),
+        Whose::Process => shared.has(pred),
+    }
+}
+
+/// If this timer's last signal is still pending, update its `si_overrun` in
+/// place without altering RT signal queue order.
 fn amend(n: &Notification, whose: Whose) -> bool {
     let pids = PidsGuard::take();
     let Some(queue) = pids.find_by_ref(n.target).and_then(|task| task.signal_queue()) else {
         return false;
     };
-    let found = std::cell::Cell::new(false);
-    let others = |info: &ffi::siginfo_| {
-        let mine = info.sig == n.signal && info.code == ffi::SI_TIMER_ && timer_id(info) == n.timer_id;
-        found.set(found.get() || mine);
-        !mine
-    };
     let mut guard = queue.lock();
     let (own, shared) = guard.both_mut();
-    match whose {
-        Whose::Thread => own.retain(others),
-        Whose::Process => shared.retain(others),
-    }
-    if found.get() {
-        let info = notification_info(n);
-        match whose {
-            // The thread was woken, or not, when it was first sent.
-            Whose::Thread => drop(own.arrive(n.signal, info, true)),
-            Whose::Process => drop(shared.push(n.signal, info)),
-        }
-    }
-    found.get()
+    let pred = |info: &ffi::siginfo_| matches_timer(n, info);
+    let slot = match whose {
+        Whose::Thread => own.find_own_mut(pred),
+        Whose::Process => shared.find_mut(pred),
+    };
+    let Some(info) = slot else {
+        return false;
+    };
+    info.__bindgen_anon_1.timer.overrun = n.overrun;
+    true
 }
 
 fn timer_id(info: &ffi::siginfo_) -> c_int {

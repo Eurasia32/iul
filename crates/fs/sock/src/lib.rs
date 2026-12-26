@@ -64,7 +64,6 @@ pub use buffer::{sys_recvfrom, sys_sendto};
 mod receive;
 
 mod urgent;
-
 mod send;
 
 mod rights;
@@ -324,14 +323,23 @@ pub fn sys_listen(sock_fd: c_int, backlog: c_int) -> Result<(), Errno> {
     strace!("listen({sock_fd}, {backlog})");
     let sock = Sock::get(sock_fd)?;
     let host = sock.host().ok_or(Errno::EBADF)?;
-    rustix::net::listen(host, backlog).map_err(rx_err)?;
+    // On Linux, `listen(fd, 1)` accepts two queued connections (`backlog + 1`).
+    // On Darwin, passing `backlog == 1` for TCP leaves `so_qlimit == 1`, whose
+    // passive-open path intermittently drops the first `MSG_OOB` urgent byte
+    // (~50% on loopback). Raising 1 to 2 matches Linux's queue allowance and
+    // avoids the Darwin kernel bug.
+    #[cfg(target_vendor = "apple")]
+    let host_backlog = if sock.is_tcp() && backlog == 1 { 2 } else { backlog };
+    #[cfg(not(target_vendor = "apple"))]
+    let host_backlog = backlog;
+    rustix::net::listen(host, host_backlog).map_err(rx_err)?;
     sock.state().listening.store(true, Ordering::Relaxed);
     // From here the host's side never blocks, whatever the guest's flag says.
     // `accept` waits for a connection and then takes it, and another thread may
     // take it in between. `SocketFd::setflags` keeps it so.
     ffi::FdOps::setflags(&lifecycle::SocketFd, &sock, sock.flags());
     if let Some(owned) = sock.retain() {
-        sockrestart::sockrestart_begin_listen(&owned, backlog, sock.protocol());
+        sockrestart::sockrestart_begin_listen(&owned, host_backlog, sock.protocol());
     }
     Ok(())
 }
@@ -351,10 +359,11 @@ pub fn sys_shutdown(sock_fd: c_int, how: c_uint) -> Result<(), Errno> {
     let writing = matches!(how, rustix::net::Shutdown::Write | rustix::net::Shutdown::Both);
     let shut = rustix::net::shutdown(host, how);
     if writing && shut.is_ok() {
-        sock.state().write_shut.store(true, Ordering::Relaxed);
+        sock.state().write_shut.store(true, Ordering::Release);
     }
     if reading && (shut.is_ok() || shut == Err(rustix::io::Errno::NOTCONN)) {
-        sock.state().read_shut.store(true, Ordering::Relaxed);
+        sock.state().read_shut.store(true, Ordering::Release);
+        sock.state().urgent.shutdown_read();
         sockrestart::sockrestart_wake_accepting(&sock);
     }
     // A thread waiting for a hangup may have been waiting for this half of it,

@@ -15,7 +15,7 @@
 //! `slow_call`s into `asbestos_features::slow`.
 
 use crate::gadgets::gadgets;
-use crate::ldst::{load_gadget, store_gadget};
+use crate::ldst::plain;
 use crate::{DECODED, Gen};
 use std::ffi::c_int;
 
@@ -81,11 +81,8 @@ fn lrcpc(g: &mut Gen, insn: u32) -> Option<c_int> {
 
     // LDAPR Wt/Xt, [Xn]: `size 111000 1 0 1 11111 1 100 00 Rn Rt`.
     if insn & 0x3fff_fc00 == 0x38bf_c000 {
-        let load = load_gadget(size, false, false)?;
-        g.addr_imm(rn, 0);
-        g.gadget(load);
+        plain(g, size, 1, rn, rt, 0);
         g.barrier();
-        g.store_reg(rt);
         return Some(DECODED);
     }
 
@@ -101,19 +98,13 @@ fn lrcpc(g: &mut Gen, insn: u32) -> Option<c_int> {
         }
         if opc == 0 {
             // STLUR: release, so the barrier comes first.
-            let store = store_gadget(size)?;
-            g.load_reg(rt);
-            g.addr_imm(rn, offset);
             g.barrier();
-            g.gadget(store);
+            plain(g, size, 0, rn, rt, offset);
             g.barrier(); // a release is also ordered before a later LDAR
         } else {
             // LDAPUR, then the sign-extending forms to 64 and to 32 bits.
-            let load = load_gadget(size, opc >= 2, opc == 2)?;
-            g.addr_imm(rn, offset);
-            g.gadget(load);
+            plain(g, size, opc, rn, rt, offset);
             g.barrier();
-            g.store_reg(rt);
         }
         return Some(DECODED);
     }

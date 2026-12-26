@@ -6,7 +6,9 @@ use super::{addr_t, cpu_state, page_t};
 #[derive(Debug, Default)]
 pub struct mmu {
     pub asbestos: *mut asbestos,
-    /// Every mapping change, counted. Written by the thread that changes the
+    /// The generation: a new number for every mapping change, from
+    /// `emu_tlb::next_generation`, so never one that another address space has
+    /// had, and never 0. Written by the thread that changes the
     /// mapping and read by every thread's TLB, so atomic -- an `AtomicU64`
     /// since 2026-10-16, where it was a `u64` that every Rust access reached
     /// through `AtomicU64::from_ptr`. The gadgets read it with a plain `ldr`.
@@ -22,9 +24,12 @@ pub struct mmu {
     /// quantum at the next block. One shared, almost-never-written word against
     /// a lock release and re-acquire on every quantum.
     pub writers_waiting: *const std::sync::atomic::AtomicI32,
+    /// Which address space this is: a number no other has had or will have, where the
+    /// address of this is the next one's after it is freed. Never 0.
+    pub space: u64,
 }
 const _: () = {
-    assert!(std::mem::size_of::<mmu>() == 24, "Size of mmu");
+    assert!(std::mem::size_of::<mmu>() == 32, "Size of mmu");
     assert!(std::mem::align_of::<mmu>() == 8, "Alignment of mmu");
     assert!(
         std::mem::offset_of!(mmu, asbestos) == 0,
@@ -39,42 +44,35 @@ const _: () = {
         "Offset of field: mmu::writers_waiting"
     );
 };
+/// One cached translation. The order is the lookup's: a read takes `page` and
+/// `gen_` in one load, a write `gen_` and `page_if_writable`. Thirty-two bytes,
+/// because the assembly indexes entries by a shift of five.
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct tlb_entry {
     pub page: page_t,
-    pub page_if_writable: page_t,
-    pub data_minus_addr: usize,
     /// The coherence generation: a snapshot of `mmu.changes` when this entry
     /// was populated, which is how a stale entry is detected — a page remapped
     /// by copy-on-write, `mmap` or `munmap` on another thread while this one
     /// was mid-block.
-    ///
-    /// It sits in what used to be the 32-byte padding slot, because the
-    /// assembly indexes entries by `lsl #5`.
     pub gen_: usize,
+    pub page_if_writable: page_t,
+    /// Where the page is in the host, a multiple of the guest's page size: the
+    /// gadgets put the low twelve bits of the address in it.
+    pub host: usize,
 }
 const _: () = {
     assert!(std::mem::size_of::<tlb_entry>() == 32, "Size of tlb_entry");
+    assert!(std::mem::align_of::<tlb_entry>() == 8, "Alignment of tlb_entry");
+    assert!(std::mem::offset_of!(tlb_entry, page) == 0, "Offset of field: tlb_entry::page");
+    assert!(std::mem::offset_of!(tlb_entry, gen_) == 8, "Offset of field: tlb_entry::gen_");
     assert!(
-        std::mem::align_of::<tlb_entry>() == 8,
-        "Alignment of tlb_entry"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, page) == 0,
-        "Offset of field: tlb_entry::page"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, page_if_writable) == 8,
+        std::mem::offset_of!(tlb_entry, page_if_writable) == 16,
         "Offset of field: tlb_entry::page_if_writable"
     );
     assert!(
-        std::mem::offset_of!(tlb_entry, data_minus_addr) == 16,
-        "Offset of field: tlb_entry::data_minus_addr"
-    );
-    assert!(
-        std::mem::offset_of!(tlb_entry, gen_) == 24,
-        "Offset of field: tlb_entry::gen_"
+        std::mem::offset_of!(tlb_entry, host) == 24,
+        "Offset of field: tlb_entry::host"
     );
 };
 /// No `Copy` since 2026-10-01: it owns its frame, and a 288 KB `Copy` was
@@ -82,13 +80,17 @@ const _: () = {
 #[repr(C)]
 pub struct tlb {
     pub mmu: *mut mmu,
-    pub dirty_page: page_t,
-    pub mem_changes: std::ffi::c_uint,
+    /// The generation of `mmu` this thread last noted, all of it: thirty-two
+    /// bits until 2026-12-26, beside four of padding.
+    pub mem_changes: u64,
     /// One of the return values of `tlb_handle_miss`, `tlb_read`/`tlb_write`
     /// and the two cross-page helpers, carried in the struct because the
     /// assembly's calling convention has nowhere else to put it. `emu/tlb.h`
     /// said "yes, this sucks" and it is still true.
     pub segfault_addr: addr_t,
+    /// Nothing: `entries` starts at a multiple of 32, so that an entry is in one
+    /// cache line, the allocation being page-aligned.
+    pub _pad: u64,
     pub entries: [tlb_entry; 8192usize],
     /// A block cache that survives a syscall, so the dispatch loop does not
     /// look a block up again after every interrupt. Its size must match
@@ -105,24 +107,23 @@ pub struct tlb {
     /// and `tlb_refresh` each `libc::free`d by hand. `None` is the all-zero
     /// bit pattern, which is what `tlb_new`'s zeroed allocation relies on.
     pub frame: Option<Box<fiber_frame>>,
+    /// The address space ([`mmu::space`]) that [`tlb::block_cache`] and the frame's
+    /// return cache are of, and 0 for a table that has had none.
+    pub space: u64,
 }
 const _: () = {
-    assert!(std::mem::size_of::<tlb>() == 294960, "Size of tlb");
+    assert!(std::mem::size_of::<tlb>() == 294968, "Size of tlb");
     assert!(std::mem::align_of::<tlb>() == 8, "Alignment of tlb");
     assert!(
         std::mem::offset_of!(tlb, mmu) == 0,
         "Offset of field: tlb::mmu"
     );
     assert!(
-        std::mem::offset_of!(tlb, dirty_page) == 8,
-        "Offset of field: tlb::dirty_page"
-    );
-    assert!(
-        std::mem::offset_of!(tlb, mem_changes) == 16,
+        std::mem::offset_of!(tlb, mem_changes) == 8,
         "Offset of field: tlb::mem_changes"
     );
     assert!(
-        std::mem::offset_of!(tlb, segfault_addr) == 24,
+        std::mem::offset_of!(tlb, segfault_addr) == 16,
         "Offset of field: tlb::segfault_addr"
     );
     assert!(
@@ -226,14 +227,16 @@ pub struct asbestos {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct fiber_block {
     pub addr: addr_t,
     pub end_addr: addr_t,
     pub used: usize,
     pub jump_ip: [*mut std::ffi::c_ulong; 2usize],
     pub old_jump_ip: [std::ffi::c_ulong; 2usize],
-    pub hash_next: *mut fiber_block,
+    /// Which node of its cache is this block's, or `u32::MAX` for one that is in
+    /// none. The cache's alone, under its lock.
+    pub node: u32,
     /// Set under the cache lock when the block is invalidated, and read
     /// **without** it by the dispatch loop before it tries to chain -- so an
     /// atomic since 2026-10-17. It was a `bool`, and that read raced the
@@ -241,9 +244,24 @@ pub struct fiber_block {
     pub is_jetsam: std::sync::atomic::AtomicBool,
     pub code: [std::ffi::c_ulong; 0],
 }
+
+impl Default for fiber_block {
+    fn default() -> Self {
+        Self {
+            addr: 0,
+            end_addr: 0,
+            used: 0,
+            jump_ip: [std::ptr::null_mut(); 2],
+            old_jump_ip: [0; 2],
+            node: u32::MAX,
+            is_jetsam: std::sync::atomic::AtomicBool::new(false),
+            code: [],
+        }
+    }
+}
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_block>() == 72,
+        std::mem::size_of::<fiber_block>() == 64,
         "Size of fiber_block"
     );
     assert!(
@@ -271,15 +289,15 @@ const _: () = {
         "Offset of field: fiber_block::old_jump_ip"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, hash_next) == 56,
-        "Offset of field: fiber_block::hash_next"
+        std::mem::offset_of!(fiber_block, node) == 56,
+        "Offset of field: fiber_block::node"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, is_jetsam) == 64,
+        std::mem::offset_of!(fiber_block, is_jetsam) == 60,
         "Offset of field: fiber_block::is_jetsam"
     );
     assert!(
-        std::mem::offset_of!(fiber_block, code) == 72,
+        std::mem::offset_of!(fiber_block, code) == 64,
         "Offset of field: fiber_block::code"
     );
     // The code follows the header with no padding, which `fiber_block::layout`
@@ -312,7 +330,7 @@ impl fiber_block {
     /// the allocation fails.
     pub fn alloc(mut header: Self, code: &[std::ffi::c_ulong]) -> Option<std::ptr::NonNull<Self>> {
         header.used = code.len();
-        // SAFETY: the layout is never zero-sized: the header is 72 bytes.
+        // SAFETY: the layout is never zero-sized: the header is 64 bytes.
         let b = std::ptr::NonNull::new(unsafe { std::alloc::alloc(Self::layout(code.len())) }.cast::<Self>())?;
         // SAFETY: `b` is fresh, sized for the header and `code.len()` words.
         unsafe {
@@ -325,6 +343,14 @@ impl fiber_block {
     /// The first code word of `b`.
     pub fn code(b: *mut Self) -> *mut std::ffi::c_ulong {
         b.wrapping_byte_add(std::mem::offset_of!(Self, code)).cast()
+    }
+
+    /// The block whose first code word `code` is, and null for null.
+    pub fn of_code(code: *mut std::ffi::c_ulong) -> *mut Self {
+        if code.is_null() {
+            return std::ptr::null_mut();
+        }
+        code.wrapping_byte_sub(std::mem::offset_of!(Self, code)).cast()
     }
 
     /// # Safety
@@ -340,18 +366,21 @@ impl fiber_block {
 #[repr(align(16))]
 pub struct fiber_frame {
     pub cpu: cpu_state,
-    /// What a pre-indexed access writes back to its base register: the address
-    /// the gadgets computed, before the top byte is dropped for the access.
-    /// `value_addr` cannot be it, because an access that crosses a page keeps
-    /// the address it translates there.
-    pub indexed_addr: addr_t,
-    pub value_addr: addr_t,
+    /// An access that straddles two pages goes through here.
     pub value: [u64; 4usize],
-    pub last_block: *mut fiber_block,
+    /// The code of the block that is running, or ran last: every way into a block
+    /// stores it. The only record of which one it is -- `cpu.pc` is not kept up
+    /// between blocks -- so a fault finds its block here. [`fiber_block::of_code`].
+    pub last_code: *mut std::ffi::c_ulong,
     pub jit_exit_sp: u64,
     /// Zero, always: what a gadget that takes its operands as offsets reads for
     /// `XZR`. Nothing writes it.
     pub zero: u64,
+    /// Where such a gadget puts what is loaded into `XZR`. Nothing reads it.
+    pub sink: u64,
+    /// What one gadget of an instruction leaves for the next, where the decoder
+    /// makes one out of two. Never live from one instruction to another.
+    pub temp: u64,
     /// The address space's count of invalidations, which the indirect branches
     /// compare with [`tlb::block_cache_gen`] before they take a block out of
     /// [`tlb::block_cache`], or null when every indirect branch must go through
@@ -384,27 +413,19 @@ const _: () = {
         "Offset of field: fiber_frame::cpu"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, indexed_addr) == 896,
-        "Offset of field: fiber_frame::indexed_addr"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_frame, value_addr) == 904,
-        "Offset of field: fiber_frame::value_addr"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_frame, value) == 912,
+        std::mem::offset_of!(fiber_frame, value) == 896,
         "Offset of field: fiber_frame::value"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, last_block) == 944,
-        "Offset of field: fiber_frame::last_block"
+        std::mem::offset_of!(fiber_frame, last_code) == 928,
+        "Offset of field: fiber_frame::last_code"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, jit_exit_sp) == 952,
+        std::mem::offset_of!(fiber_frame, jit_exit_sp) == 936,
         "Offset of field: fiber_frame::jit_exit_sp"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, zero) == 960,
+        std::mem::offset_of!(fiber_frame, zero) == 944,
         "Offset of field: fiber_frame::zero"
     );
     assert!(

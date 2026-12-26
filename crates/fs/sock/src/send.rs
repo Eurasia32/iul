@@ -114,19 +114,22 @@ fn deliver(
     let mut wait = Wait::new(real, Timeout::Send);
     let mut rest = bufs;
     let mut sent = 0;
+    let mut msgsize_streak = 0u8;
     loop {
         // The descriptors go with the first of the bytes, and once.
         let ticket = with.ticket.filter(|_| sent == 0);
-        let went = host::send_msg(real, rest, with.name, ticket, flags);
-        let went = went.map_err(|e| {
+        let raw = host::send_msg(real, rest, with.name, ticket, flags);
+        let msgsize_with_rights = matches!(raw, Err(HostErrno::MSGSIZE)) && unix && stream && ticket.is_some();
+        let went = raw.map_err(|e| {
             if unix && full_unix_socket(e, stream, ticket.is_some()) { HostErrno::AGAIN } else { e }
         });
         let failed = match went {
             Ok(n) => {
                 sent += n;
-                if sent >= total || !stream {
+                if n == 0 || sent >= total || !stream {
                     return Ok(sent);
                 }
+                msgsize_streak = 0;
                 IoSlice::advance_slices(&mut rest, n);
                 continue;
             }
@@ -140,7 +143,22 @@ fn deliver(
                 // A message goes when there is room for all of it. The host says
                 // a socket is writable when there is room for some, so asking it
                 // about a message can answer yes and refuse for ever.
-                let ready = if stream { wait.until(For::Writing) } else { wait.pause(Duration::from_millis(5)) };
+                // Likewise, a stream socket carrying `SCM_RIGHTS` with a small
+                // `SO_SNDLOWAT` can report writable while still refusing with
+                // `EMSGSIZE`: back off briefly after a repeat.
+                let ready = if msgsize_with_rights {
+                    msgsize_streak = msgsize_streak.saturating_add(1);
+                    if msgsize_streak >= 2 {
+                        wait.pause(Duration::from_millis(1))
+                    } else {
+                        wait.until(For::Writing)
+                    }
+                } else if stream {
+                    msgsize_streak = 0;
+                    wait.until(For::Writing)
+                } else {
+                    wait.pause(Duration::from_millis(5))
+                };
                 match ready {
                     Ok(()) => continue,
                     Err(e) => Failed::Waiting(e),

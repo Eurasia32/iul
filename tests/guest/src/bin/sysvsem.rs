@@ -230,9 +230,9 @@ fn main() {
             let held = semctl(id, 0, GETVAL, 0);
             unsafe { libc::_exit(held as i32) };
         }
-        unsafe { libc::waitpid(pid, &mut st, 0) };
+        let w = unsafe { libc::waitpid(pid, &mut st, 0) };
         let (seen, now) = (libc::WEXITSTATUS(st), semctl(id, 0, GETVAL, 0));
-        check!(h, seen == during, "{name}: with the child gone and its parent not, the value is {seen}, wanted {during}");
+        check!(h, w == pid && libc::WIFEXITED(st) && seen == during, "{name}: with the child gone and its parent not, the value is {seen}, wanted {during} (w={w}, st={st:#x})");
         check!(h, now == after, "{name}: and with both gone {now}, wanted {after}");
     }
 
@@ -246,8 +246,8 @@ fn main() {
         std::thread::spawn(move || semop(id, &[op(0, 1, SEM_UNDO)])).join().ok();
         unsafe { libc::_exit(held as i32) };
     }
-    unsafe { libc::waitpid(pid, &mut st, 0) };
-    check!(h, libc::WEXITSTATUS(st) == 0, "a thread's exit gives nothing back: {}", libc::WEXITSTATUS(st));
+    let w = unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, w == pid && libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "a thread's exit gives nothing back: w={w} st={st:#x}");
     check!(h, semctl(id, 0, GETVAL, 0) == 1, "and the process's has nothing left to: {}", semctl(id, 0, GETVAL, 0));
 
     // `unshare(CLONE_SYSVSEM)` leaves the list, and with nobody else in it
@@ -259,8 +259,8 @@ fn main() {
         let r = unsafe { libc::unshare(libc::CLONE_SYSVSEM) };
         unsafe { libc::_exit(if r == 0 { semctl(id, 0, GETVAL, 0) as i32 } else { 100 }) };
     }
-    unsafe { libc::waitpid(pid, &mut st, 0) };
-    check!(h, libc::WEXITSTATUS(st) == 1, "unshare applies a list of one's own: {}", libc::WEXITSTATUS(st));
+    let w = unsafe { libc::waitpid(pid, &mut st, 0) };
+    check!(h, w == pid && libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 1, "unshare applies a list of one's own: w={w} st={st:#x}");
     semctl(gate, 0, IPC_RMID, 0);
 
     // ------------------------------------------------------------- timeout

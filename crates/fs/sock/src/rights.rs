@@ -27,6 +27,9 @@ use crate::host::HostResult;
 
 /// A descriptor to send with the message whose descriptors are entry `id`.
 pub(crate) fn ticket(id: ScmId) -> HostResult<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    let fd = rustix::fs::memfd_create(c"scm-ticket", rustix::fs::MemfdFlags::CLOEXEC)?;
+    #[cfg(not(target_os = "linux"))]
     let fd = rustix::fs::open(c"/dev/null", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     // A device that did not keep it would hand out another message's.
     match rustix::fs::seek(&fd, SeekFrom::Start(id.number()))? {

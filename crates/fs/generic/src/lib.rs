@@ -37,7 +37,7 @@ pub use killpriv::{privs_changed, remove_privs};
 #[path = "ops.rs"]
 mod ops;
 pub use ops::{
-    generic_mkdirat, generic_mknodat, generic_readlinkat, generic_renameat, generic_rmdirat,
+    event_of, generic_mkdirat, generic_mknodat, generic_readlinkat, generic_renameat, generic_rmdirat,
     generic_seek, generic_setattrat, generic_symlinkat, generic_utime,
 };
 // The Rust halves of the three `iul.h` declarations. A Rust caller uses these;

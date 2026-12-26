@@ -1,9 +1,8 @@
 //! What inotify_add_watch and inotify_rm_watch accept and refuse.
 //!
-//! Nothing in this emulator generates inotify events, so a watch never fires.
-//! That is a gap rather than a lie — but answering with a watch descriptor for
-//! a path that does not exist, a pointer that cannot be read or a mask that
-//! names no event is a lie, and it is what this used to do.
+//! Answering with a watch descriptor for a path that does not exist, a pointer
+//! that cannot be read or a mask that names no event is a lie, and it is what
+//! this used to do. What a watch then reports is `inotify_events`.
 
 use guest_tests::{Harness, check, check_fails, cpath};
 
@@ -54,6 +53,43 @@ fn main() -> std::process::ExitCode {
         unsafe { libc::inotify_rm_watch(ifd, wd) } == 0,
         "removing the one that was"
     );
+
+    // A watch says what is made in a directory, which reading it would: so it
+    // takes read permission on it, and being able to pass through is not enough.
+    let unreadable = cpath("/tmp/inotify-args-unreadable");
+    unsafe {
+        libc::rmdir(unreadable.as_ptr());
+        libc::mkdir(unreadable.as_ptr(), 0o755);
+        libc::chmod(unreadable.as_ptr(), 0o311);
+    }
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::setresgid(1000, 1000, 1000);
+            libc::setresuid(1000, 1000, 1000);
+            let r = libc::inotify_add_watch(ifd, unreadable.as_ptr(), libc::IN_CREATE);
+            let refused = r == -1 && guest_tests::sys::errno() == libc::EACCES;
+            libc::_exit(if refused { 0 } else { 1 });
+        }
+    }
+    let mut st = 0;
+    let w = if pid > 0 {
+        loop {
+            let r = unsafe { libc::waitpid(pid, &mut st, 0) };
+            if r < 0 && guest_tests::sys::errno() == libc::EINTR {
+                continue;
+            }
+            break r;
+        }
+    } else {
+        -1
+    };
+    check!(
+        h,
+        pid > 0 && w == pid && libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+        "a watch on a directory of mode 0311, as somebody else, is EACCES: pid={pid} wait={w} st={st:#x}"
+    );
+    unsafe { libc::rmdir(unreadable.as_ptr()) };
 
     // Not an inotify descriptor at all.
     let f = unsafe { libc::open(tmp.as_ptr(), libc::O_RDONLY) };

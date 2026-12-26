@@ -40,6 +40,7 @@ bindpath = { path = "../bindpath" }
 # All of them depend on this crate, so a normal edge either way is a cycle; a
 # dev-dependency may point back.
 [dev-dependencies]
+kernel-fsinfo = { path = "../../kernel/fsinfo" }
 iul = { path = "../../iul" }
 kernel-boot = { path = "../../kernel/boot" }
 fs-generic = { path = "../generic" }

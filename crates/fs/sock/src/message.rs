@@ -262,6 +262,16 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     // A peek at a message with descriptors is given duplicates of them on Linux.
     // The host does not say which they are, so this says that there are some.
     let mut ctrunc = got.rights_unseen;
+    struct InstalledFds(Vec<c_int>);
+    impl Drop for InstalledFds {
+        fn drop(&mut self) {
+            for fd in self.0.drain(..) {
+                let _ = fs_fdobj::f_close(fd);
+            }
+        }
+    }
+    let mut installed_guard = InstalledFds(Vec::new());
+
     let mut wrote_controllen = 0u32;
     // The descriptors the message brought. Whatever is not installed below is
     // closed as it goes out of scope, on every path.
@@ -279,7 +289,7 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
         // thread in that window leaks it into the child.
         let install_flags = if flags & MSG_CMSG_CLOEXEC != 0 { O_CLOEXEC_GUEST } else { 0 };
         let sent = passed.len();
-        let mut installed = Vec::with_capacity(sent.min(room));
+        installed_guard.0.reserve(sent.min(room));
         for fd in passed.into_iter().take(room) {
             // `f_install` consumes the reference **however it ends**: it
             // installs, or it releases and answers a negative errno.
@@ -292,11 +302,11 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
                 break;
             }
             strace!(" receiving fd {n}");
-            installed.push(n);
+            installed_guard.0.push(n);
         }
-        ctrunc |= installed.len() < sent;
-        if !installed.is_empty() {
-            let whole = cmsg::build_rights(&installed);
+        ctrunc |= installed_guard.0.len() < sent;
+        if !installed_guard.0.is_empty() {
+            let whole = cmsg::build_rights(&installed_guard.0);
             let write_len = whole.len().min(hdr.controllen as usize);
             if GuestMem.write(hdr.control, &whole[..write_len]) != 0 {
                 return Err(Errno::EFAULT);
@@ -370,6 +380,8 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     }
     put_u32(msghdr_addr + msghdr::CONTROLLEN_OFFSET, wrote_controllen)?;
     put_u32(msghdr_addr + msghdr::FLAGS_OFFSET, out_flags as u32)?;
+    // Guest has been given the descriptors; keep them open.
+    installed_guard.0.clear();
     // The received count, or the whole datagram's length under `MSG_TRUNC`.
     Ok(got.full_len as i64)
 }

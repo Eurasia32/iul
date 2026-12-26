@@ -23,13 +23,13 @@ impl Task<'_> {
     /// `ptrace_may_access(task, mode)` for the calling task: its own thread
     /// group always, anyone else by [`kernel_creds::Creds::may_ptrace`].
     ///
-    /// Dumpable is the process's; a zombie has no address space to be
+    /// Dumpable is the process's; a task that has left has no address space to be
     /// dumpable about, and Linux does not ask (`task->mm` is NULL).
     pub fn may_ptrace(&self, mode: PtraceMode) -> bool {
         if self.is_in_callers_group() {
             return true;
         }
-        let dumpable = self.is_zombie()
+        let dumpable = self.has_left()
             || self.group().is_none_or(|g| g.tgroup().attr.dumpable() == SUID_DUMP_USER);
         taskview::with_current_creds(|mine| mine.may_ptrace(self.creds(), dumpable, mode)).unwrap_or(false)
     }

@@ -610,7 +610,6 @@ mod host {
             libc::select(fd + 1, ptr::null_mut(), ptr::null_mut(), &mut set, &mut now) > 0
         }
     }
-
     struct Set {
         epoll: Arc<Epoll>,
         member: Arc<Socket>,
@@ -725,7 +724,6 @@ mod host {
             sender.join().unwrap();
         }
     }
-
     /// What it goes back to wanting, it is told about for as long as it holds.
     #[test]
     fn wanting_input_again_finds_it() {

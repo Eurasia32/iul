@@ -144,8 +144,7 @@ pub unsafe fn map_host(fd: &ffi::fd,
     prot: c_int,
     flags: c_int,
 ) -> c_int {
-    // `do_mmap`'s `path_noexec`. `mprotect` asking for it later is the page
-    // table's to refuse and is not refused yet.
+    // `do_mmap`'s `path_noexec`. `mprotect` refuses to add it later.
     if prot as u32 & ffi::P_EXEC != 0 && fd.mount().is_some_and(ffi::mount::noexec) {
         return errno::EPERM;
     }

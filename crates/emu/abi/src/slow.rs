@@ -14,11 +14,11 @@ use crate::{cpu_state, tlb};
 /// reads the registers it needs from `cpu`, writes the ones it answers. That is
 /// what each family's gadget did by hand in assembly until 2026-10-17: decode
 /// `rs`/`rt` out of the operand, load them, `save_c`, call, `restore_c`, store
-/// the result, and carry a `segfault_exit` of its own. See CLAUDE.md, Assembly.
+/// the result, and carry a fault exit of its own. See CLAUDE.md, Assembly.
 ///
 /// The answer is [`SLOW_OK`] or a fault, with `tlb->segfault_addr` set (which
 /// `read_ptr`/`write_ptr` and the alignment check already do); the gadget's
-/// one `segfault_exit` reports it.
+/// one fault exit reports it.
 pub type SlowFn = unsafe extern "C" fn(cpu: *mut cpu_state, tlb: *mut tlb, addr: u64, arg: u64) -> std::ffi::c_int;
 
 pub const SLOW_OK: std::ffi::c_int = 0;

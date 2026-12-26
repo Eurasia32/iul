@@ -1008,17 +1008,28 @@ fn ten_at_a_time(_: &Tty, buf: &[u8], _: bool) -> c_int {
 
 #[test]
 fn a_driver_that_takes_part_of_a_write_is_believed() {
+    static CAPTURED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    fn capture_ten(_: &Tty, buf: &[u8], _: bool) -> c_int {
+        let take = buf.len().min(10);
+        CAPTURED.lock().unwrap().extend_from_slice(&buf[..take]);
+        take as c_int
+    }
     let _serial = setup();
-    let raw = super::abi::tty_open_external(ten_at_a_time).expect("external tty");
+    CAPTURED.lock().unwrap().clear();
+    let raw = super::abi::tty_open_external(capture_ten).expect("external tty");
     let terminal = unsafe { &*raw };
     terminal.lock().termios.oflags = tty::OPOST | tty::ONLCR;
-    // The tenth byte out would be half of a newline.
+    // The tenth byte out would be half of a newline; retrying the unaccepted
+    // suffix must emit `\n` once, not `\r\r\n`.
     let shared = tty::User::get(Kind::PtySlave, terminal.num).expect("it is listed");
     let open = tty::Open::of(shared.tty());
     assert_eq!(tty::write(&open, b"123456789\nabc", false), 9);
+    assert_eq!(tty::write(&open, b"\nabc", false), 4);
+    assert_eq!(&*CAPTURED.lock().unwrap(), b"123456789\r\nabc");
     assert_eq!(tty::write(&open, b"12345678\nabc", false), 9, "ten bytes out are nine in");
     assert_eq!(tty::write(&open, b"short", false), 5);
     unsafe { super::abi::tty_release(raw) };
+    let _ = ten_at_a_time;
 }
 
 #[test]
