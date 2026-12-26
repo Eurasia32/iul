@@ -7,8 +7,15 @@ use super::*;
 // What `crates/fs/pollset` needs to know about a member descriptor. It holds
 // member handles through the typed trait and asks through here.
 
-fn member_poll(fd: &ffi::fd) -> c_int {
-    fd_poll_types(fd)
+fn member_poll(fd: &ffi::fd, wanted: c_int) -> c_int {
+    with_urgent(fd, wanted, fd_poll_types(fd))
+}
+
+/// `types`, and `POLLPRI` if it is wanted and there is an urgent byte, which is
+/// not among what a socket says of itself: see [`ffi::FdOps::urgent`].
+fn with_urgent(fd: &ffi::fd, wanted: c_int, types: c_int) -> c_int {
+    let urgent = wanted & bits::PRI != 0 && types >= 0 && fd.ops.is_some_and(|ops| ops.urgent(fd));
+    if urgent { types | bits::PRI } else { types }
 }
 
 fn member_host_fd(fd: &ffi::fd) -> c_int {
@@ -40,16 +47,16 @@ fn host_wanted(types: c_int) -> c_short {
         | any(bits::PRI, libc::POLLPRI)
 }
 
-fn member_host_fixup(fd: &ffi::fd, revents: c_short) -> c_int {
+fn member_host_fixup(fd: &ffi::fd, revents: c_short, wanted: c_int) -> c_int {
     if is_realfs(fd) {
-        return poll_add_aliases(realfs::map::realfs_poll_fixup(fd, revents as c_int));
+        return with_urgent(fd, wanted, poll_add_aliases(realfs::map::realfs_poll_fixup(fd, revents as c_int)));
     }
     // An epoll set, and the host's word is not an answer either way. A quiet
     // backend: a ready queue filled by a member with no host descriptor -- an
     // eventfd, a timerfd, a tty -- moves nothing on the host. A readable one:
     // what moved may be nothing the set was asked about, and a program told
     // that the set is ready asks it, is told nothing is, and comes back.
-    epoll_member_poll(fd)
+    epoll_member_poll(fd, wanted)
 }
 
 fn member_is_socket(fd: &ffi::fd) -> bool {
@@ -90,8 +97,8 @@ pub struct Fd;
 impl pollset::Members for Fd {
     type Fd = Member;
 
-    fn poll(fd: &Member) -> c_int {
-        member_poll(fd.get())
+    fn poll(fd: &Member, wanted: c_int) -> c_int {
+        member_poll(fd.get(), wanted)
     }
     fn host_fd(fd: &Member) -> c_int {
         member_host_fd(fd.get())
@@ -102,8 +109,11 @@ impl pollset::Members for Fd {
     fn host_wanted(types: c_int) -> c_short {
         host_wanted(types)
     }
-    fn host_fixup(fd: &Member, revents: c_short) -> c_int {
-        member_host_fixup(fd.get(), revents)
+    fn host_fixup(fd: &Member, revents: c_short, wanted: c_int) -> c_int {
+        member_host_fixup(fd.get(), revents, wanted)
+    }
+    fn carries_urgent(fd: &Member) -> bool {
+        fd.get().ops.is_some_and(|ops| ops.carries_urgent(fd.get()))
     }
     fn is_socket(fd: &Member) -> bool {
         member_is_socket(fd.get())
@@ -183,7 +193,7 @@ pub fn set_epoll_fd_hook(ops: EpollFd) {
     let _ = EPOLL_FD.set(ops);
 }
 
-fn epoll_member_poll(fd: &ffi::fd) -> c_int {
+fn epoll_member_poll(fd: &ffi::fd, wanted: c_int) -> c_int {
     // An outer backend reports the inner backend fd becoming readable. Transfer
     // those host transitions into the inner durable queue before asking whether
     // the epoll description itself is readable.
@@ -192,7 +202,7 @@ fn epoll_member_poll(fd: &ffi::fd) -> c_int {
     {
         return if (e.is_ready)(fd) { bits::READ } else { 0 };
     }
-    member_poll(fd)
+    member_poll(fd, wanted)
 }
 
 // `epoll_member_is_socket` was here, and was `member_is_socket` with a
@@ -219,8 +229,8 @@ pub struct EpollMember;
 impl kernel_epoll::Members for EpollMember {
     type Member = ffi::fd;
 
-    fn poll(fd: &ffi::fd) -> c_int {
-        epoll_member_poll(fd)
+    fn poll(fd: &ffi::fd, wanted: u32) -> c_int {
+        epoll_member_poll(fd, wanted as c_int)
     }
     fn host_fd(fd: &ffi::fd) -> c_int {
         member_host_fd(fd)

@@ -123,15 +123,11 @@ impl Backend {
     }
 
     fn change(filter: i16, flags: u16, host_fd: RawFd, token: DescriptionId) -> libc::kevent {
-        libc::kevent {
-            ident: host_fd as usize,
-            filter,
-            flags,
-            fflags: 0,
-            data: 0,
-            udata: ((u64::from(token.generation) << 32) | u64::from(token.slot)) as usize
-                as *mut c_void,
+        let udata = ((u64::from(token.generation) << 32) | u64::from(token.slot)) as usize as *mut c_void;
+        if filter == libc::EVFILT_EXCEPT {
+            return pollset::urgent_filter(host_fd, flags, udata);
         }
+        libc::kevent { ident: host_fd as usize, filter, flags, fflags: 0, data: 0, udata }
     }
 
     /// Change what is watched on `host_fd` from `had` to `want`.

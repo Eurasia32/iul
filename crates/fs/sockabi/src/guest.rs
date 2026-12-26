@@ -63,6 +63,8 @@ pub const SO_SNDBUF: c_int = 7;
 pub const SO_RCVBUF: c_int = 8;
 pub const SO_KEEPALIVE: c_int = 9;
 pub const SO_OOBINLINE: c_int = 10;
+/// Whether the socket has been read up to the urgent byte's mark.
+pub const SIOCATMARK: c_int = 0x8905;
 pub const SO_PRIORITY: c_int = 12;
 pub const SO_LINGER: c_int = 13;
 pub const SO_REUSEPORT: c_int = 15;

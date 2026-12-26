@@ -53,14 +53,21 @@ pub(crate) fn receive(
     bufs: &mut [IoSliceMut<'_>],
     ask: Ask,
 ) -> Result<(host::Received, Vec<fs_fdobj::Owned>), Errno> {
+    if ask.flags & libc::MSG_OOB != 0 && sock.is_tcp() {
+        return urgent(sock, bufs, ask.flags & libc::MSG_PEEK != 0).map(|got| (got, Vec::new()));
+    }
     let ask = Ask { control: ask.control || sock.is_unix(), ..ask };
     let stream = sock.ty() == guest::SOCK_STREAM;
+    let urgent_gen = if sock.is_tcp() { sock.state().urgent.held_gen() } else { 0 };
     let got = collect(sock.real()?, stream, sock.nonblocking(), bufs, ask)?;
     if sock.is_unix() && !stream && ask.flags & libc::MSG_PEEK == 0 {
         // There is room for a sender that found none.
         for then in unixpeer::with_table(|t| t.read(sock.peer())) {
             then();
         }
+    }
+    if sock.is_tcp() && got.bytes > 0 && ask.flags & libc::MSG_PEEK == 0 {
+        sock.state().urgent.read_on(sock.real()?, urgent_gen);
     }
     let id = got.rights.as_ref().and_then(rights::redeem);
     let fds = match id {
@@ -73,6 +80,18 @@ pub(crate) fn receive(
         None => Vec::new(),
     };
     Ok((got, fds))
+}
+
+/// `MSG_OOB`: one byte, or an error, and never a wait -- Linux's is `EAGAIN`
+/// for a blocking caller too. With nowhere to put it, it is taken all the same.
+fn urgent(sock: &Sock<'_>, bufs: &mut [IoSliceMut<'_>], peek: bool) -> Result<host::Received, Errno> {
+    let byte = sock.state().urgent.take(sock.real()?, peek).map_err(rx_err)?;
+    let room = bufs.iter_mut().find(|b| !b.is_empty());
+    let (bytes, flags) = if room.is_some() { (1, libc::MSG_OOB) } else { (0, libc::MSG_OOB | libc::MSG_TRUNC) };
+    if let Some(room) = room {
+        room[0] = byte;
+    }
+    Ok(host::Received { flags, ..host::Received::of(bytes) })
 }
 
 /// [`receive`], given what it asks a socket.

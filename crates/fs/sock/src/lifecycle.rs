@@ -66,14 +66,30 @@ impl ffi::FdOps for SocketFd {
     fn holds_back_writable(&self, fd: &ffi::fd) -> bool {
         Sock::of(fd).is_some_and(|s| s.is_unix() && s.ty() != guest::SOCK_STREAM)
     }
+    fn carries_urgent(&self, fd: &ffi::fd) -> bool {
+        Sock::of(fd).is_some_and(|s| s.is_tcp())
+    }
+    fn urgent(&self, fd: &ffi::fd) -> bool {
+        Sock::of(fd).is_some_and(|s| s.is_tcp() && s.real().is_ok_and(|real| s.state().urgent.pending(real)))
+    }
     /// Yes: readiness is the host's answer about the socket's `real_fd`.
     fn poll_follows_host_fd(&self) -> bool {
         realfs::REALFS_FDOPS.poll_follows_host_fd()
     }
     fn ioctl_size(&self, cmd: c_int) -> isize {
-        realfs::REALFS_FDOPS.ioctl_size(cmd)
+        if cmd == guest::SIOCATMARK { size_of::<c_int>() as isize } else { realfs::REALFS_FDOPS.ioctl_size(cmd) }
     }
-    fn ioctl(&self, fd: &ffi::fd, cmd: c_int, arg: ffi::IoctlArg<'_>) -> c_int {
+    fn ioctl(&self, fd: &ffi::fd, cmd: c_int, mut arg: ffi::IoctlArg<'_>) -> c_int {
+        if cmd == guest::SIOCATMARK {
+            let Some(sock) = Sock::of(fd).filter(|s| s.is_tcp()) else {
+                return Errno::ENOTTY.as_c_int();
+            };
+            return match sock.real().and_then(|real| sock.state().urgent.at_mark(real).map_err(crate::rx_err)) {
+                Ok(at) if arg.write(c_int::from(at)) => 0,
+                Ok(_) => Errno::EFAULT.as_c_int(),
+                Err(e) => e.as_c_int(),
+            };
+        }
         realfs::REALFS_FDOPS.ioctl(fd, cmd, arg)
     }
     fn close(&self, fd: &mut ffi::fd) -> c_int {

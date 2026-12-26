@@ -10,6 +10,7 @@
 //! Everything that has to look inside one is a method of that trait, which
 //! `crates/fs/poll` implements; this crate never dereferences a member.
 
+use crate::urgent::UrgentWatch;
 use crate::waiter::{Waiter, Watchers};
 use std::ffi::{c_int, c_short};
 use std::sync::Arc;
@@ -38,8 +39,9 @@ pub trait Members {
     /// The member, opaque here: an owned reference, released when dropped.
     type Fd;
 
-    /// The descriptor's own readiness, in guest `POLL_*` terms.
-    fn poll(fd: &Self::Fd) -> c_int;
+    /// The descriptor's own readiness, in guest `POLL_*` terms, for a caller
+    /// that asked about `wanted`: some of it costs a host call of its own.
+    fn poll(fd: &Self::Fd, wanted: c_int) -> c_int;
     /// A host descriptor that answers for this one, or -1.
     fn host_fd(fd: &Self::Fd) -> c_int;
     /// Every host `poll(2)` event this descriptor can answer about, which is
@@ -50,8 +52,11 @@ pub trait Members {
     /// listens for those unasked.
     fn host_wanted(types: c_int) -> c_short;
     /// Turn host `revents` into guest `POLL_*` bits, or -1 to ask
-    /// [`Members::poll`] instead.
-    fn host_fixup(fd: &Self::Fd, revents: c_short) -> c_int;
+    /// [`Members::poll`] instead. `wanted` is as there.
+    fn host_fixup(fd: &Self::Fd, revents: c_short, wanted: c_int) -> c_int;
+    /// Whether `POLLPRI` on this descriptor is an urgent byte, which the host's
+    /// `poll` does not wake for.
+    fn carries_urgent(fd: &Self::Fd) -> bool;
     fn is_socket(fd: &Self::Fd) -> bool;
 
     /// The guest errno for the current host `errno`. The implementor's,
@@ -83,6 +88,8 @@ struct Member<M: Members> {
     /// Where this member's answer is in the host array for the current pass,
     /// or -1 if it has no host descriptor or the array could not hold it.
     slot: i32,
+    /// It wants to hear of an urgent byte, and one can come.
+    urgent: bool,
 }
 
 pub struct PollSet<M: Members> {
@@ -102,6 +109,9 @@ pub struct PollSet<M: Members> {
     active: usize,
     waiter: Arc<Waiter>,
     sockets: usize,
+    /// What wakes the wait for an urgent byte. Made by the first one with a
+    /// member that wants it, and kept: it reports each once.
+    urgent: Option<UrgentWatch>,
 }
 
 const EMPTY: libc::pollfd = libc::pollfd {
@@ -119,6 +129,7 @@ impl<M: Members> PollSet<M> {
             active: 0,
             waiter: Waiter::new(),
             sockets: 0,
+            urgent: None,
         }
     }
 
@@ -144,6 +155,12 @@ impl<M: Members> PollSet<M> {
         if M::is_socket(&fd) {
             self.sockets += 1;
         }
+        let urgent = M::host_wanted(types) & libc::POLLPRI != 0 && M::carries_urgent(&fd);
+        if urgent {
+            // Rebuild the kqueue watcher before the next block so the new
+            // socket is registered.
+            self.urgent = None;
+        }
         self.members.push(Member {
             fd,
             watchers,
@@ -151,6 +168,7 @@ impl<M: Members> PollSet<M> {
             info,
             host_fd: -1,
             slot: -1,
+            urgent,
         });
         0
     }
@@ -206,10 +224,10 @@ impl<M: Members> PollSet<M> {
             let mut types = -1;
             if member.slot >= 0 {
                 let revents = self.host[member.slot as usize].revents;
-                types = M::host_fixup(&member.fd, revents);
+                types = M::host_fixup(&member.fd, revents, member.types);
             }
             if types < 0 {
-                types = M::poll(&member.fd);
+                types = M::poll(&member.fd, member.types);
             }
             types &= member.types | self.always_reported;
             if types != 0 {
@@ -230,8 +248,9 @@ impl<M: Members> PollSet<M> {
                 wanted += 1;
             }
         }
-        // One spare for the wake pipe the blocking wait appends.
-        if !self.reserve(wanted + 1) && !self.reserve(1) {
+        // Two spare, for the wake pipe and the urgent watch the blocking wait
+        // appends.
+        if !self.reserve(wanted + 2) && !self.reserve(1) {
             // Out of memory. Every member falls back to its own poll operation
             // and the wait below runs on the wake pipe alone, or on nothing.
             return;
@@ -316,6 +335,21 @@ impl<M: Members> PollSet<M> {
             };
             count += 1;
         }
+        if self.urgent.is_none() && self.members.iter().any(|m| m.urgent) {
+            self.urgent = UrgentWatch::new(self.members.iter().filter(|m| m.urgent && m.host_fd >= 0).map(|m| m.host_fd));
+        }
+        let mut urgent_slot = None;
+        if let Some(watch) = &self.urgent
+            && count < self.host.len()
+        {
+            self.host[count] = libc::pollfd {
+                fd: watch.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            urgent_slot = Some(count);
+            count += 1;
+        }
         let bracketed = self.sockets != 0;
         if bracketed {
             M::begin_listen_wait();
@@ -344,6 +378,13 @@ impl<M: Members> PollSet<M> {
         };
         if bracketed {
             M::end_listen_wait();
+        }
+        // Before the scan this wakes, so that what comes after it is news.
+        if let (Some(watch), Some(slot)) = (&self.urgent, urgent_slot)
+            && result > 0
+            && self.host[slot].revents != 0
+        {
+            watch.drain();
         }
         result
     }
@@ -444,7 +485,7 @@ mod tests {
     impl Members for Fakes {
         type Fd = Handle;
 
-        fn poll(fd: &Handle) -> c_int {
+        fn poll(fd: &Handle, _wanted: c_int) -> c_int {
             fake_poll(fd.0)
         }
         fn host_fd(fd: &Handle) -> c_int {
@@ -456,7 +497,10 @@ mod tests {
         fn host_wanted(types: c_int) -> c_short {
             types as c_short & (libc::POLLIN | libc::POLLOUT | libc::POLLPRI)
         }
-        fn host_fixup(fd: &Handle, revents: c_short) -> c_int {
+        fn carries_urgent(fd: &Handle) -> bool {
+            fake_is_socket(fd.0)
+        }
+        fn host_fixup(fd: &Handle, revents: c_short, _wanted: c_int) -> c_int {
             fake_host_fixup(fd.0, revents)
         }
         fn is_socket(fd: &Handle) -> bool {
@@ -548,6 +592,48 @@ mod tests {
         assert_eq!(set.add(Handle::new(&raw mut ready), Arc::clone(&waiters), 1, 1), 0);
         assert_eq!(set.add(Handle::new(&raw mut quiet), Arc::clone(&waiters), 1, 2), 0);
         assert_eq!(collected(&mut set), vec![(1, 1)]);
+    }
+
+    /// An urgent byte is not input, so the host's `poll` slept through one that
+    /// came alone. The mark of one that is there already ends one wait and not
+    /// the next, and input none.
+    #[test]
+    fn an_urgent_byte_alone_ends_a_wait() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let _serial = retain_serial();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut theirs = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mine = listener.accept().unwrap().0;
+        let urgent = |to: &std::net::TcpStream| {
+            // SAFETY: one byte from a local.
+            assert_eq!(unsafe { libc::send(to.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) }, 1);
+        };
+        let mut fake = Fake { host: mine.as_raw_fd(), types: 0, socket: true };
+        let mut set = set();
+        let pri = c_int::from(libc::POLLPRI);
+        assert_eq!(set.add(Handle::new(&raw mut fake), Arc::new(Watchers::default()), pri, 1), 0);
+        assert_eq!(set.acquire(), 0);
+        let mut wait = |ms: c_int| {
+            assert!(collected(&mut set).is_empty());
+            let start = Instant::now();
+            (set.block(ms, &mut 0), start.elapsed())
+        };
+        assert_eq!(wait(50).0, 0, "nothing yet");
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            urgent(&theirs);
+            theirs
+        });
+        let (woken, took) = wait(5000);
+        assert!(woken > 0 && took < Duration::from_secs(2), "{woken} after {took:?}");
+        theirs = sender.join().unwrap();
+        assert_eq!(wait(100).0, 0, "the same one is not news");
+        theirs.write_all(b"input").unwrap();
+        // Heard through the read filter, once, and left out from then on.
+        wait(100);
+        assert_eq!(wait(100).0, 0, "input");
     }
 
     /// The host answering "nothing" is not the same as the descriptor being
