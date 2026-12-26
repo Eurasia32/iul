@@ -167,7 +167,10 @@ fn beside_a_mapper(calls: u64, every: Option<Duration>) -> (f64, u64) {
 
 fn main() {
     let millions: u64 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(8);
-    let n = millions * 1_000_000;
+    let Some(n) = (millions > 0).then(|| millions.checked_mul(1_000_000)).flatten() else {
+        eprintln!("gadget_bench: iterations (in millions) must be a positive integer without overflow");
+        std::process::exit(2);
+    };
     bench!("add x (control)", n, "add x8, x9, x10");
     bench!("add v.4s (control)", n, "add v1.4s, v1.4s, v0.4s");
     bench!("movz", n, "movz x8, #0x1234, lsl #16");

@@ -96,6 +96,7 @@
     add x12, x12, #(TLB_block_cache_gen - TLB_block_cache)
     ldr w11, [x12]
     ldr x12, [_cpu, #LOCAL_invalidate_gen]
+    cbz x12, \miss
     ldr w12, [x12]
     cmp w11, w12
     b.ne \miss

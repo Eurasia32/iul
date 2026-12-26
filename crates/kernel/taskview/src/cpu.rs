@@ -132,6 +132,32 @@ pub fn fp_sync_to_host(cpu: &ffi::cpu_state) {
     }
 }
 
+/// Sync `cpu`'s masked `fpcr`/`fpsr` to the host registers and read `fpcr` back
+/// into `cpu.fpcr`, matching `gadget_msr_fpcr`: bits the host does not support
+/// are cleared, while software-emulated `FZ16` (`0x80000`) is preserved.
+///
+/// # Safety
+/// `cpu` is live and belongs to the calling host thread.
+#[inline]
+pub unsafe fn fp_sync_and_readback(cpu: *mut ffi::cpu_state) {
+    // SAFETY: caller guarantees `cpu` is live on this thread.
+    unsafe {
+        let masked = ((*cpu).fpcr & ffi::FPCR_GUEST_BITS) as u64;
+        let fpsr = (*cpu).fpsr as u64;
+        let readback: u64;
+        core::arch::asm!(
+            "msr fpcr, {fpcr}",
+            "mrs {out}, fpcr",
+            "msr fpsr, {fpsr}",
+            fpcr = in(reg) masked,
+            out = out(reg) readback,
+            fpsr = in(reg) fpsr,
+            options(nomem, nostack),
+        );
+        (*cpu).fpcr = (readback as u32 & ffi::FPCR_GUEST_BITS) | ((masked as u32) & 0x80000);
+    }
+}
+
 /// What an `execve` does: the default rounding mode, in `cpu_state` *and* in
 /// the hardware.
 ///

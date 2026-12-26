@@ -222,7 +222,7 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
 
         // The host's ESR says which it was. Bit 6 (WnR): 0 read, 1 write.
         let esr = unsafe { (*mc).__es.__esr };
-        let was_write = i32::from(esr & 0x40 != 0);
+        let was_write = esr & 0x40 != 0;
 
         // SAFETY: `cpu` is the `struct cpu_state` the faulting gadget was
         // running with, and every offset is `offset_of!` on the generated
@@ -233,8 +233,11 @@ unsafe extern "C" fn crash_handler(sig: i32, info: *mut libc::siginfo_t, ctx: *m
                 .cast::<u64>()
                 .write(guest_addr);
             at(offset_of!(ffi::cpu_state, segfault_was_write))
-                .cast::<i32>()
+                .cast::<bool>()
                 .write(was_write);
+            at(offset_of!(ffi::cpu_state, segfault_was_align))
+                .cast::<bool>()
+                .write(false);
             // `pc` is left alone: it is the start of the block that faulted, which
             // is where to go on from. The gadgets store it on every way into a
             // block. This wrote back the pc `fiber_enter` was given until
@@ -305,11 +308,12 @@ mod tests {
             offset_of!(ffi::cpu_state, pc),
             offset_of!(ffi::cpu_state, segfault_addr),
             offset_of!(ffi::cpu_state, segfault_was_write),
+            offset_of!(ffi::cpu_state, segfault_was_align),
         ];
         let mut sorted = offs.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), offs.len(), "three fields, three offsets");
+        assert_eq!(sorted.len(), offs.len(), "four fields, four offsets");
         // `struct cpu_state` begins a `struct fiber_frame`, which is what makes
         // an offset from `_cpu` reach the frame's own fields.
         assert_eq!(offset_of!(ffi::fiber_frame, cpu), 0);
@@ -318,23 +322,15 @@ mod tests {
 
     /// A fault in Rust while a block is running -- a TLB miss, a `slow_call` --
     /// is the emulator's: it is reported, and nothing is written through what
-    /// happened to be in `x1`. In a process of its own, which it ends.
+    /// happened to be in `x1`. Re-execs this test binary instead of calling
+    /// `fork()` in a multithreaded test harness.
     #[test]
     fn a_fault_in_a_helper_is_reported_and_not_recovered() {
-        use std::io::Read;
-        use std::os::fd::{AsRawFd, FromRawFd};
-        let mut ends = [0; 2];
-        // SAFETY: two descriptors, each owned once below.
-        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
-        let (mut from, to) = unsafe { (std::fs::File::from_raw_fd(ends[0]), std::fs::File::from_raw_fd(ends[1])) };
-        // SAFETY: the child does what is below and exits.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0);
-        if pid == 0 {
+        const CHILD_ENV: &str = "IUL_CRASH_TEST_HELPER_FAULT";
+        if std::env::var_os(CHILD_ENV).is_some() {
             let frame = 0u64;
             // SAFETY: the handlers are this process's, and address 8 is the fault.
             unsafe {
-                libc::dup2(to.as_raw_fd(), libc::STDERR_FILENO);
                 install_handlers();
                 let jit = &*jitstate::install();
                 jit.tlb.store(&raw const frame as usize + 24, Ordering::Relaxed);
@@ -343,14 +339,15 @@ mod tests {
                 libc::_exit(0);
             }
         }
-        drop(to);
-        let mut said = String::new();
-        from.read_to_string(&mut said).unwrap();
-        let mut status = 0;
-        // SAFETY: the child above.
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let exe = std::env::current_exe().expect("current test executable");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "crash::tests::a_fault_in_a_helper_is_reported_and_not_recovered", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn crash test child");
+        let said = String::from_utf8_lossy(&out.stderr);
         assert!(said.contains("=== HOST CRASH: signal "), "{said:?}");
-        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 139, "{status:#x}: {said}");
+        assert_eq!(out.status.code(), Some(139), "{:?}: {said}", out.status);
     }
 
     /// The hex formatter, which runs where nothing may allocate.
