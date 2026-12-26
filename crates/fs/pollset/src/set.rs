@@ -216,11 +216,12 @@ impl<M: Members> PollSet<M> {
     pub fn scan(&mut self, mut callback: impl FnMut(c_int, u64) -> c_int) -> c_int {
         self.gather();
         // The level check, not the wait. It has the use of the first spare entry.
-        pollnow::poll_now(&mut self.host, self.active);
+        // On error, fall back to each member's own `poll` so readiness is never dropped.
+        let host_ok = self.active == 0 || pollnow::poll_now(&mut self.host, self.active) >= 0;
         let mut ready = 0;
         for member in &self.members {
             let mut types = -1;
-            if member.slot >= 0 {
+            if host_ok && member.slot >= 0 {
                 let revents = self.host[member.slot as usize].revents;
                 types = M::host_fixup(&member.fd, revents, member.types);
             }

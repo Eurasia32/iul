@@ -86,7 +86,7 @@ pub fn realfs_interrupted_before_blocking(fd: &ffi::fd, events: c_int) -> bool {
         Ok(flags) if !flags.contains(OFlags::NONBLOCK) => {}
         _ => return false,
     }
-    pollnow::ready_now(host, events as libc::c_short) == 0
+    pollnow::try_ready_now(host, events as libc::c_short) == Some(0)
 }
 
 /// The host descriptor, or `EBADF` for a description with none -- which a

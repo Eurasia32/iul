@@ -212,11 +212,13 @@ impl Backend {
     /// as a timeout it took 19 us to find nothing, and as this flag 0.3.
     pub(crate) fn drain(&self, timeout: std::time::Duration) -> Result<TransitionBatch, c_int> {
         let mut raw = [NO_EVENT; 32];
-        let flags = if timeout.is_zero() { libc::KEVENT_FLAG_IMMEDIATE } else { libc::KEVENT_FLAG_NONE };
-        let timeout = libc::timespec {
+        let immediate = timeout.is_zero();
+        let flags = if immediate { libc::KEVENT_FLAG_IMMEDIATE } else { libc::KEVENT_FLAG_NONE };
+        let timeout_spec = libc::timespec {
             tv_sec: timeout.as_secs().min(i64::MAX as u64) as i64,
             tv_nsec: i64::from(timeout.subsec_nanos()),
         };
+        let timeout_ptr = if immediate { ptr::null() } else { &timeout_spec };
         let count = unsafe {
             libc::kevent64(
                 self.fd.as_raw_fd(),
@@ -225,7 +227,7 @@ impl Backend {
                 raw.as_mut_ptr(),
                 raw.len() as c_int,
                 flags,
-                &timeout,
+                timeout_ptr,
             )
         };
         if count < 0 {

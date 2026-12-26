@@ -397,12 +397,15 @@ fn main() {
     bench("a byte there and back, by epoll_wait", 5000, || {
         turn(&mut || _ = unsafe { libc::epoll_wait(ep, &mut event, 1, -1) });
     });
+    // Close the epoll instance before benchmarking plain `poll` so its kqueue
+    // registration does not add wake-path overhead to `poll`.
+    unsafe { libc::close(ep) };
     bench("a byte there and back, by poll", 5000, || {
         turn(&mut || _ = unsafe { libc::poll(&mut idle, 1, -1) });
     });
     unsafe { libc::shutdown(sock[0], libc::SHUT_WR) };
     echo.join().unwrap();
-    for fd in [ep, sock[0], sock[1]] {
+    for fd in [sock[0], sock[1]] {
         unsafe { libc::close(fd) };
     }
 
