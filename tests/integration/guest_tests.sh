@@ -404,6 +404,7 @@ run "interval timers" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/itimer_abi'
 run "the clocks" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/clock_abi'
 run "POSIX timers across fork and exec" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/posix_timer_fork'
 run "signals interrupt blocking calls" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/signal_interrupt'
+run "signals against send, connect, accept and sleep" "$IUL" -r "$ROOTFS" /tmp/interrupted_calls
 run "/proc file shapes" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/proc_files'
 run "sysinfo" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/sysinfo_abi'
 run "getrandom accepts what Linux accepts and delivers a count" "$IUL" -r "$ROOTFS" /tmp/getrandom_abi
@@ -424,6 +425,8 @@ run "shared pending signals" "$IUL" -r "$ROOTFS" /tmp/signal_shared
 run "dup, dup2 and dup3" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/dup_semantics'
 run "every fcntl command" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/fcntl_abi'
 run "blocking poll and select" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/poll_blocking'
+# The CPU time a wait uses while it has nothing to say.
+run "what a wait costs" "$IUL" -r "$ROOTFS" /tmp/wait_cost
 run "epoll and poll semantics" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -f /tmp/epoll-probe; /tmp/epoll_semantics /tmp'
 # epoll_pwait2's nanosecond timeout, its temporary mask, and the busy-poll ioctls.
@@ -440,6 +443,8 @@ run "signalfd closed while a signal is sent" env MallocScribble=1 "$IUL" -r "$RO
 run "pselect and ppoll ABI" "$IUL" -r "$ROOTFS" /tmp/pselect_abi
 run "nested epoll" "$IUL" -r "$ROOTFS" /tmp/epoll_nested
 run "pipes, eventfd and timerfd" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/pipe_eventfd'
+run "blocking pipe writes, POLLOUT, and epoll against them" "$IUL" -r "$ROOTFS" /tmp/pipe_blocking
+run "timers whose expirations nobody took" "$IUL" -r "$ROOTFS" /tmp/timer_overrun
 run "ABI struct sizes" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/abi_structs'
 run "sleeping and timers" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/time_semantics'
 # getdents64 is a wire format too, and a stream of variable-length records
@@ -876,6 +881,9 @@ run "umask: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
 # this way throughout and never checked that any arrived.
 run "descriptor passing" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /tmp/fdpass; /tmp/fd_passing /tmp/fdpass'
+run "which message a descriptor came with" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'rm -rf /tmp/unixmsg; /tmp/unix_messages /tmp/unixmsg'
+run "MSG_WAITALL, MSG_PEEK and MSG_WAITFORONE" "$IUL" -r "$ROOTFS" /tmp/recv_flags
 
 # Timestamps, access checks, filesystem statistics and the rename flags -- what
 # a build system compares to decide what to rebuild, and what an atomic write

@@ -5,7 +5,10 @@ use std::ffi::{c_int, c_uint};
 use strace::strace;
 use usercopy::GuestMem;
 
-use crate::{Errno, Sock, put_u32, sys_recvmsg, sys_sendmsg};
+use sockabi::guest;
+
+use crate::message::sendmsg;
+use crate::{Errno, Sock, put_u32, sys_recvmsg};
 
 // ---------------------------------------------------------------------------
 // The batched forms
@@ -21,7 +24,7 @@ pub fn sys_recvmmsg(
     sock_fd: c_int,
     msg_vec: u64,
     vec_len: c_uint,
-    flags: c_int,
+    mut flags: c_int,
     timeout_addr: u64,
 ) -> Result<i64, Errno> {
     // Clamped, not refused: `if (vlen > UIO_MAXIOV) vlen = UIO_MAXIOV;` is what
@@ -81,19 +84,18 @@ pub fn sys_recvmmsg(
     for i in 0..vec_len as u64 {
         let hdr = msg_vec + i * msghdr::MMSG_SIZE as u64;
         let res = sys_recvmsg(sock_fd, hdr, flags)
-            .and_then(|n| put_u32(hdr + msghdr::MMSG_LEN_OFFSET as u64, n as u32).map(|()| n));
-        let res = match res {
-            Ok(n) => n,
-            Err(e) => {
-                if num_recv > 0 {
-                    break;
-                }
-                return Err(e);
+            .and_then(|n| put_u32(hdr + msghdr::MMSG_LEN_OFFSET as u64, n as u32));
+        if let Err(e) = res {
+            if num_recv > 0 {
+                break;
             }
-        };
+            return Err(e);
+        }
+        // Whatever its length: an empty datagram is one of them, and this ended
+        // the batch at it with the rest still queued.
         num_recv += 1;
-        if res == 0 {
-            break;
+        if flags & guest::MSG_WAITFORONE != 0 {
+            flags |= guest::MSG_DONTWAIT;
         }
         if let Some(deadline) = deadline_ns
             && now_ns() >= deadline
@@ -120,10 +122,10 @@ pub fn sys_sendmmsg(
     let mut num_sent = 0;
     for i in 0..vec_len as u64 {
         let hdr = msg_vec + i * msghdr::MMSG_SIZE as u64;
-        let res = sys_sendmsg(sock_fd, hdr, flags)
-            .and_then(|n| put_u32(hdr + msghdr::MMSG_LEN_OFFSET as u64, n as u32).map(|()| n));
-        let res = match res {
-            Ok(n) => n,
+        let res = sendmsg(sock_fd, hdr, flags)
+            .and_then(|(n, all)| put_u32(hdr + msghdr::MMSG_LEN_OFFSET as u64, n as u32).map(|()| all));
+        let all = match res {
+            Ok(all) => all,
             Err(e) => {
                 // From the man page: if an error occurs after at least one
                 // message has been sent, the call succeeds and returns the
@@ -135,8 +137,9 @@ pub fn sys_sendmmsg(
             }
         };
         num_sent += 1;
-        if res == 0 {
-            // The socket is non-blocking and cannot be written to any more.
+        if !all {
+            // Cut short, so there is no room for the next. Not "nothing went":
+            // that is an empty datagram, which stopped the batch here.
             break;
         }
     }

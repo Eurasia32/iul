@@ -13,21 +13,21 @@ fn sock_close(fd: &mut ffi::fd) -> c_int {
     // The kernel's end of a netlink pair closes with the state, below.
     // Without that every `ip addr` in a guest leaked a host descriptor,
     // which is the shape `eventfd_leak` exists for.
-    // Everything still in flight: what this socket never received, and what
-    // it sent to a connection nobody accepted. Nothing will collect either
-    // now, and the queued objects hold retained descriptors, so they are
-    // drained before the endpoint goes.
-    let peer = state_of(fd).map_or(0, SocketState::peer);
-    sock_rs_drain_scm(peer);
-    // And the endpoint, which takes the peer's edge back to us with it and
+    // The endpoint, which takes the peer's edge back to us with it and
     // withdraws any handshake still outstanding. A peer that reads the edge
     // afterwards gets a handle that is not in the table, which is what makes
     // the raw `struct fd *` this used to hold unnecessary.
-    // Empty by now: the drain above took everything. `Table::close` gives
-    // back whatever is left, and anything left would be a caller that did
-    // not drain.
-    let left = unixpeer::with_table(|t| t.close(peer));
-    debug_assert!(left.is_empty(), "drained before close");
+    //
+    // What comes back is what nothing will collect now: messages this socket
+    // never received, and those it sent to a connection nobody will accept.
+    // They hold descriptors, one of which may be a unix socket and close
+    // through here, so they go once the table is unlocked.
+    let peer = state_of(fd).map_or(0, SocketState::peer);
+    //
+    // And senders waiting for this one to read, who are to ask the host again.
+    let (senders, left) = unixpeer::with_table(|t| (t.read(peer), t.close(peer)));
+    drop(left);
+    senders.into_iter().for_each(|then| then());
     // The state itself, last: everything above reads it.
     drop(fd.take_driver_state::<SocketState>());
     realfs::realfs_close(fd)
@@ -62,6 +62,10 @@ impl ffi::FdOps for SocketFd {
     fn host_revents(&self, fd: &ffi::fd, revents: c_int) -> c_int {
         crate::state::host_revents(fd, revents)
     }
+    /// See `SocketState::refused`.
+    fn holds_back_writable(&self, fd: &ffi::fd) -> bool {
+        Sock::of(fd).is_some_and(|s| s.is_unix() && s.ty() != guest::SOCK_STREAM)
+    }
     /// Yes: readiness is the host's answer about the socket's `real_fd`.
     fn poll_follows_host_fd(&self) -> bool {
         realfs::REALFS_FDOPS.poll_follows_host_fd()
@@ -76,7 +80,9 @@ impl ffi::FdOps for SocketFd {
         sock_close(fd)
     }
     fn setflags(&self, fd: &ffi::fd, flags: u32) -> c_int {
-        realfs::REALFS_FDOPS.setflags(fd, flags)
+        // See `sys_listen`.
+        let listening = state_of(fd).is_some_and(|s| s.listening.load(Ordering::Relaxed));
+        realfs::REALFS_FDOPS.setflags(fd, if listening { flags | O_NONBLOCK_GUEST } else { flags })
     }
     /// `unix_show_fdinfo`, for a unix socket: the descriptors queued for it
     /// to receive. Linux counts a *listening* socket's pending connections
