@@ -179,12 +179,41 @@ fn a_touch_makes_as_much_as_was_said_would_be_used() {
     space.write().set_flags(START + 0x1000, PAGES - 0x1000, (RW | ffi::P_EXEC) as i32).unwrap();
     assert!(space.touch(START + 0x1001, ffi::MEM_READ));
     assert_eq!(made(&space), [(START + 1000, 4), (START + 0x1000, 64)]);
-    // And what a mapping of more than sixteen megabytes is, which is not said to be little.
+    // And what a mapping of more than four megabytes is, which is not said to be little.
     let other = START + 2 * PAGES;
-    space.write().map_private(other, 0x1001, RW).unwrap();
-    space.write().map_private(other + PAGES, 0x1000, RW).unwrap();
+    space.write().map_private(other, 0x401, RW).unwrap();
+    space.write().map_private(other + PAGES, 0x400, RW).unwrap();
     assert!(space.touch(other, ffi::MEM_READ));
-    assert_eq!(made(&space)[2..], [(other, 64), (other + PAGES, 0x1000)]);
+    assert_eq!(made(&space)[2..], [(other, 64), (other + PAGES, 0x400)]);
+}
+
+/// A program that fills a range has it in a few steps, whichever way it goes, and never
+/// more than twice what it has used, or a leaf of the page table.
+#[test]
+fn what_is_filled_is_made_in_larger_and_larger_steps() {
+    let last = START + PAGES - 1;
+    for (name, page) in [("up", &(|i| START + i) as &dyn Fn(u64) -> u64), ("down", &|i| last - i)] {
+        let space = Space::opened();
+        let mut steps = Vec::new();
+        for i in 0..0x4000 {
+            if space.read().pt(page(i)).is_none() {
+                assert!(space.touch(page(i), ffi::MEM_WRITE), "{name} {i}");
+                steps.push((i, space.list().into_iter().filter(|x| x.3).map(|x| x.1).sum::<u64>()));
+            }
+        }
+        for &(used, made) in &steps {
+            assert!(made <= (2 * used).max(64) + 64, "{name}: {made} made with {used} used");
+        }
+        assert!(steps.len() < 14, "{name}: {steps:?}");
+    }
+    // Not over the end of the reservation, nor over what is there already.
+    let space = Space::opened();
+    space.write().map_nothing(START + 0x108, 1, ffi::P_READ).unwrap();
+    for page in [START, START + 0x40, START + 0x80] {
+        assert!(space.touch(page, ffi::MEM_READ));
+    }
+    let all: Vec<_> = space.list().into_iter().map(|x| (x.0 - START, x.1, x.3)).collect();
+    assert_eq!(all[..5], [(0, 0x40, true), (0x40, 0x80, true), (0xc0, 0x48, false), (0x108, 1, true), (0x109, PAGES - 0x109, false)]);
 }
 
 #[test]
