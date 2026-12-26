@@ -213,6 +213,26 @@ fn a_copy_shares_the_filesystem_and_not_the_id() {
     drop(held);
 }
 
+/// A listing is in the order of the ids, and the table is longest point first:
+/// the copies are numbered as their originals were, so a new namespace lists
+/// the root first as the old one does.
+#[test]
+fn copies_are_numbered_in_the_order_of_their_originals() {
+    let _g = fresh();
+    for point in ["", "/a", "/a/longer", "/b"] {
+        // SAFETY: just inserted, and nothing else has seen it.
+        unsafe { (*insert(point)).id = next_mount_id() };
+    }
+    let by_id = |mounts: &Mounts| {
+        let mut points: Vec<(u32, Vec<u8>)> = mounts.with(|t| t.mounts.iter().map(|m| (m.id, point_of(m).to_vec())).collect());
+        points.sort();
+        points.into_iter().map(|(_, point)| point).collect::<Vec<_>>()
+    };
+    let ours = by_id(&current_mounts());
+    assert_eq!(ours, [&b""[..], b"/a", b"/a/longer", b"/b"]);
+    assert_eq!(by_id(&taskview::nsproxy::Inherit::inherit(&*current_mounts())), ours);
+}
+
 /// A table dropped with a mount still in use parks it until nothing is.
 #[test]
 fn a_busy_mount_of_a_dropped_table_is_parked_until_idle() {

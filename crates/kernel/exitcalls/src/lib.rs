@@ -590,7 +590,7 @@ fn release_guest_memory() {
     // The initial namespaces are always alive, so swapping to them drops
     // nothing that matters later; the descriptors and working directory that
     // pointed into the old namespace are already gone above.
-    taskview::with_current_task(|t| t.set_nsproxy(taskview::nsproxy::NsProxy::initial()));
+    taskview::with_current_task(|t| t.set_nsproxy(taskview::nsproxy::NsProxy::left()));
 }
 
 // ---------------------------------------------------------------------------

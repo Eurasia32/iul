@@ -45,6 +45,9 @@ use guest_errno::Errno;
 
 const POLL_READ: c_int = fs_poll::bits::READ as c_int;
 
+/// `MAY_READ`, as `fs_perm::access_check` takes it.
+const READ: c_int = 4;
+
 // ---------------------------------------------------------------------------
 // The registry
 // ---------------------------------------------------------------------------
@@ -292,6 +295,10 @@ pub fn sys_inotify_add_watch(
     if mask & inotify::IN_ONLYDIR != 0 && stat.mode & ffi::S_IFMT != ffi::S_IFDIR {
         return Err(Errno::ENOTDIR);
     }
+    // A watch tells what is in a directory as reading it does, so it takes the
+    // same permission: Linux's `inotify_find_inode`. Without it a user was told
+    // every name made in a directory it could not list.
+    fs_perm::access_check(&stat, READ).map_err(Errno::from_negative_or_eio)?;
 
     with_registry(|entries| {
         let Some(entry) = entries.iter_mut().find(|e| e.names(fd)) else {
