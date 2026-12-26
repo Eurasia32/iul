@@ -76,6 +76,10 @@ pub fn fd_touched(fd: &ffi::fd, mask: u32) {
 /// leaves alone. A rename by somebody else on the host is not noticed: its
 /// writer goes on under the name this kernel knows, as it does on Linux for a
 /// network filesystem that another client renames on.
+///
+/// Not of a file with a second name. An event is by the name the description was
+/// opened by, and the inode does not say which that is: what was written through
+/// `d2/b` was reported as `d1/a`, to `d1`'s watch.
 fn known_name(fd: &ffi::fd, mount: &ffi::mount, inode: &ffi::inode_data) -> Arc<ffi::KnownName> {
     // Before looking: see `inotify::name_era`.
     let era = inotify::name_era();
@@ -90,7 +94,8 @@ fn known_name(fd: &ffi::fd, mount: &ffi::mount, inode: &ffi::inode_data) -> Arc<
     let known = Arc::new(ffi::KnownName { era, dir: at.dir.map(|d| d.ino), name: at.name.into() });
     // Having no name is an answer too. A name in a directory that could not be
     // asked is none: it may be the next time.
-    if at.dir.is_some() || at.name.is_empty() {
+    let one_name = || crate::fd_fstat(fd).is_ok_and(|st| st.nlink <= 1);
+    if at.name.is_empty() || at.dir.is_some() && one_name() {
         *slot() = Some(Arc::clone(&known));
     }
     known
@@ -110,6 +115,7 @@ mod tests {
 
     static ASKED: AtomicU32 = AtomicU32::new(0);
     static PATH: Mutex<Option<&str>> = Mutex::new(Some("/d/f"));
+    static LINKS: AtomicU32 = AtomicU32::new(1);
     const DIR: u64 = 3;
     const FILE: u64 = 7;
 
@@ -131,6 +137,10 @@ mod tests {
             ASKED.fetch_add(1, Ordering::Relaxed);
             assert_eq!(path, c"/d");
             Some(Ok(ffi::statbuf { inode: DIR, mode: ffi::S_IFDIR | 0o755, ..Default::default() }))
+        }
+        fn fstat(&self, _: &ffi::fd) -> Option<Result<ffi::statbuf, c_int>> {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            Some(Ok(ffi::statbuf { inode: FILE, nlink: LINKS.load(Ordering::Relaxed), ..Default::default() }))
         }
     }
 
@@ -180,14 +190,22 @@ mod tests {
         inotify::set_wanted(wants(&[(9, inotify::IN_MODIFY), (DIR, inotify::IN_CREATE)]));
         assert_eq!(told(write), (vec![(None, String::new(), FILE)], 0), "a file's watch needs no name");
         inotify::set_wanted(wants(&[(DIR, inotify::IN_MODIFY)]));
-        assert_eq!(told(write), (vec![(Some(DIR), "f".into(), FILE)], 2), "a directory's does");
+        assert_eq!(told(write), (vec![(Some(DIR), "f".into(), FILE)], 3), "a directory's does");
 
         // And then it is known, until a name moves.
         let named = |name: &str| (Some(DIR), String::from(name), FILE);
         assert_eq!(told(|| (0..10).for_each(|_| write())), (vec![named("f"); 10], 0));
         *PATH.lock().unwrap() = Some("/d/g");
         inotify::names_moved();
-        assert_eq!(told(|| (0..10).for_each(|_| write())), (vec![named("g"); 10], 2));
+        assert_eq!(told(|| (0..10).for_each(|_| write())), (vec![named("g"); 10], 3));
+        // Or the file has a second one, and is written by either.
+        LINKS.store(2, Ordering::Relaxed);
+        inotify::names_moved();
+        let by = |name| {
+            *PATH.lock().unwrap() = Some(name);
+            write();
+        };
+        assert_eq!(told(|| [by("/d/g"), by("/d/h"), by("/d/g")].into_iter().collect()).0, [named("g"), named("h"), named("g")]);
         // Or goes: that there is none is remembered as well.
         *PATH.lock().unwrap() = None;
         inotify::names_moved();

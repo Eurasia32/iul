@@ -250,6 +250,10 @@ fn last_name(mount: &Mount, st: &ffi::statbuf) -> (inotify::File, bool) {
 
 /// `path` was made, or made another name (`linked`) of a file that had one.
 fn notify_made(mount: &ffi::mount, path: &PathBuf, linked: bool) {
+    if linked {
+        // Whether or not anybody watches: a file with one name is asked for it once.
+        inotify::names_moved();
+    }
     if !inotify::wanted(inotify::IN_CREATE | inotify::IN_ATTRIB) {
         return;
     }

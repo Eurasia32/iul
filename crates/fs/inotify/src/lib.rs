@@ -94,16 +94,17 @@ pub fn wanted_by_name(mask: u32) -> bool {
     WANTED_BY_NAME.load(Ordering::Relaxed) & mask != 0
 }
 
-/// How many times a name was taken away or moved. See [`name_era`].
+/// How many times a name was taken away or moved, or a file given another. See
+/// [`name_era`].
 static NAME_ERA: AtomicU64 = AtomicU64::new(0);
 
-/// The VFS, once a rename, an `unlink` or an `rmdir` is done and before it is
+/// The VFS, once a rename, a `link`, an `unlink` or an `rmdir` is done and before it is
 /// answered, whether or not anybody watches.
 pub fn names_moved() {
     NAME_ERA.fetch_add(1, Ordering::Release);
 }
 
-/// While this number is the same, a file has the name it had. Whoever looks one
+/// While this number is the same, a file has the name it had, or the names. Whoever looks one
 /// up to keep it asks for the number **first**: a rename that comes in between
 /// then makes what was kept old, whichever name was found.
 pub fn name_era() -> u64 {
