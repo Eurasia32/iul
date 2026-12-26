@@ -65,12 +65,9 @@ pub(crate) fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
 
 /// `LDAPR`, `LDAPUR*` and `STLUR*`.
 ///
-/// The host has none of them, so each is the plain access and a barrier, which
-/// is what `LDAR` and `STLR` are here too (`atomics.rs` explains why a release
-/// carries a trailing barrier as well; an RCpc load stays at one): guest threads are host threads, and
-/// `dmb ish` after a load (before a store) is at least as strong as the
-/// acquire (release) the instruction asks for. RCpc is the *weaker* of the two
-/// orderings, so the stronger one is a correct implementation.
+/// Not every host has them, so `LDAPR` and `LDAPUR` are `LDAR`, which is the stronger of
+/// the two orderings, and `STLUR` is `STLR` (`atomics.rs`). The sign-extending ones are
+/// the plain access and `dmb ish` behind it.
 ///
 /// A fault goes through the same load and store gadgets as any other access, so
 /// `fault_code_pc` is recorded by the shared exit.
@@ -81,30 +78,28 @@ fn lrcpc(g: &mut Gen, insn: u32) -> Option<c_int> {
 
     // LDAPR Wt/Xt, [Xn]: `size 111000 1 0 1 11111 1 100 00 Rn Rt`.
     if insn & 0x3fff_fc00 == 0x38bf_c000 {
-        plain(g, size, 1, rn, rt, 0);
-        g.barrier();
+        g.load_acquire(size, rn, rt, 0);
         return Some(DECODED);
     }
 
     // LDAPUR/STLUR: `size 011001 opc 0 imm9 00 Rn Rt`.
     if insn & 0x3f20_0c00 == 0x1900_0000 {
         let opc = (insn >> 22) & 3;
-        let offset = ((insn as i64 >> 12) & 0x1ff) << 55 >> 55;
+        let offset = (((insn >> 12) & 0x1ff) as i16) << 7 >> 7;
         // Which (size, opc) are allocated: the sign-extending loads exist for
         // bytes and halfwords to either width and for a word to 64 only, and a
         // doubleword has just the store and the load.
         if size == 3 && opc > 1 || size == 2 && opc == 3 {
             return None;
         }
-        if opc == 0 {
-            // STLUR: release, so the barrier comes first.
-            g.barrier();
-            plain(g, size, 0, rn, rt, offset);
-            g.barrier(); // a release is also ordered before a later LDAR
-        } else {
-            // LDAPUR, then the sign-extending forms to 64 and to 32 bits.
-            plain(g, size, opc, rn, rt, offset);
-            g.barrier();
+        match opc {
+            0 => g.store_release(size, rn, rt, offset),
+            1 => g.load_acquire(size, rn, rt, offset),
+            // The sign-extending loads to 64 and to 32 bits.
+            _ => {
+                plain(g, size, opc, rn, rt, i64::from(offset));
+                g.barrier();
+            }
         }
         return Some(DECODED);
     }

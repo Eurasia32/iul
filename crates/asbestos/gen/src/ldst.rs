@@ -271,16 +271,39 @@ impl Gen<'_, '_> {
         self.op(gadget_add_imm_64, rn, 0, rn, bytes as u16);
     }
 
-    /// A barrier. It moves nothing.
+    /// `DMB ISH`. It moves nothing.
     pub(crate) fn barrier(&mut self) {
+        self.barrier_of(gadget_dmb);
+    }
+
+    /// One of the three.
+    pub(crate) fn barrier_of(&mut self, gadget: Gadget) {
         let value = self.s().in_value;
-        self.start(gadget_dmb, 0);
+        self.start(gadget, 0);
         self.left_in_value(value);
+    }
+
+    /// `LDAR` and its relatives, at `rn + offset`: an acquire of `1 << size` bytes.
+    pub(crate) fn load_acquire(&mut self, size: u32, rn: u32, rt: u32, offset: i16) {
+        let gadget = [gadget_ldar8, gadget_ldar16, gadget_ldar32, gadget_ldar64][size as usize];
+        self.ordered(gadget, moved(0, true, rt), rn, offset);
+    }
+
+    /// `STLR` and its relatives: a release.
+    pub(crate) fn store_release(&mut self, size: u32, rn: u32, rt: u32, offset: i16) {
+        let gadget = [gadget_stlr8, gadget_stlr16, gadget_stlr32, gadget_stlr64][size as usize];
+        self.ordered(gadget, moved(0, false, rt), rn, offset);
+    }
+
+    fn ordered(&mut self, gadget: Gadget, moved: Moved, rn: u32, offset: i16) {
+        let at = slot::base(rn);
+        self.start(gadget, moved.ops(at, 0, offset as u16));
+        self.left_in_value(moved.left(at, false));
     }
 }
 
-/// A load or a store of a general register at `Xn + offset`, for the ordered forms.
-/// `opc` as in the encodings of the plain ones.
+/// A load or a store of a general register at `Xn + offset`, for the ordered forms that
+/// have no gadget of their own. `opc` as in the encodings of the plain ones.
 pub(super) fn plain(g: &mut Gen, size: u32, opc: u32, rn: u32, rt: u32, offset: i64) {
     let (access, _) = access(size, 0, opc);
     g.access_at(access, Mode::Offset, slot::base(rn), offset, moved(0, opc != 0, rt));

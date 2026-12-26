@@ -32,6 +32,79 @@ static FAULT_PC: AtomicU64 = AtomicU64::new(0);
 static FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
 static DATA: AtomicU64 = AtomicU64::new(0);
 
+/// What [`misaligned`] was told: the signal, the address and the pc.
+static TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Notes the signal and goes on behind the instruction.
+extern "C" fn pass_over(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    unsafe {
+        let pc = &raw mut (*ctx.cast::<libc::ucontext_t>()).uc_mcontext.pc;
+        for (told, value) in TOLD.iter().zip([sig as u64, (*info).si_addr() as u64, *pc]) {
+            told.store(value, Ordering::SeqCst);
+        }
+        *pc += 4;
+    }
+}
+
+/// An ordered access of `size` bytes anywhere in a granule of sixteen bytes is made
+/// (FEAT_LSE2), and one that is in two is an alignment fault with nothing done.
+fn misaligned(h: &mut Harness) {
+    h.group("ordered-accesses-out-of-line");
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = pass_over as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO;
+        libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
+        let map = |prot| libc::mmap(std::ptr::null_mut(), PAGE, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        let code = map(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC).cast::<u32>();
+        let data = map(libc::PROT_READ | libc::PROT_WRITE).cast::<u8>();
+        let old: Vec<u8> = (1..=64).collect();
+        let new = 0xa8a7_a6a5_a4a3_a2a1u64;
+        // Each of x1, by x0.
+        for (name, insn, size, load) in [
+            ("ldar x", 0xc8df_fc01u32, 8usize, true),
+            ("ldar w", 0x88df_fc01, 4, true),
+            ("ldarh", 0x48df_fc01, 2, true),
+            ("ldaxr x", 0xc85f_fc01, 8, true),
+            ("ldaxr w", 0x885f_fc01, 4, true),
+            ("ldapur x", 0xd940_0001, 8, true),
+            ("stlr x", 0xc89f_fc01, 8, false),
+            ("stlr w", 0x889f_fc01, 4, false),
+            ("stlrh", 0x489f_fc01, 2, false),
+            ("stlur x", 0xd900_0001, 8, false),
+        ] {
+            // And what it left in x1.
+            let words = [insn, 0xaa01_03e0, 0xd65f_03c0];
+            std::ptr::copy_nonoverlapping(words.as_ptr(), code, words.len());
+            core::arch::asm!("dc cvau, {p}", "dsb ish", "ic ivau, {p}", "dsb ish", "isb", p = in(reg) code);
+            let f: extern "C" fn(*mut u8, u64) -> u64 = std::mem::transmute(code);
+            let mut wrong = Vec::new();
+            for at in 16..32usize {
+                std::ptr::copy_nonoverlapping(old.as_ptr(), data, old.len());
+                TOLD[0].store(0, Ordering::SeqCst);
+                let got = f(data.add(at), new);
+                let told: [u64; 3] = std::array::from_fn(|i| TOLD[i].load(Ordering::SeqCst));
+                let mut memory = old.clone();
+                let mut x1 = new;
+                let fits = at % 16 + size <= 16;
+                if fits && load {
+                    x1 = (0..size).map(|i| u64::from(old[at + i]) << (8 * i)).sum();
+                } else if fits {
+                    memory[at..at + size].copy_from_slice(&new.to_le_bytes()[..size]);
+                }
+                let signal = if fits { told[0] == 0 } else { told == [libc::SIGBUS as u64, data as u64 + at as u64, code as u64] };
+                if !signal || got != x1 || std::slice::from_raw_parts(data, old.len()) != memory {
+                    wrong.push(at % 16);
+                }
+            }
+            check!(h, wrong.is_empty(), "{name}: wrong at {wrong:?} of the granule");
+        }
+        libc::signal(libc::SIGBUS, libc::SIG_DFL);
+        libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+    }
+}
+
 extern "C" fn on_segv(_sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     unsafe {
         FAULT_PC.store((*ctx.cast::<libc::ucontext_t>()).uc_mcontext.pc, Ordering::SeqCst);
@@ -142,6 +215,9 @@ fn main() {
         // [x0]; stlur x1, [x0]; stlurb w1, [x0]. Never at a page seam: an
         // ordered access that crosses a 16-byte granule raises SIGBUS on a
         // kernel with FEAT_LSE2.
+        Case { name: "ldar", insn: 0xc8df_fc01, offset: 0 },
+        Case { name: "stlr", insn: 0xc89f_fc01, offset: 0 },
+        Case { name: "ldaxr", insn: 0xc85f_fc01, offset: 0 },
         Case { name: "ldapr", insn: 0xf8bf_c001, offset: 0 },
         Case { name: "ldapur", insn: 0xd940_0001, offset: 0 },
         Case { name: "ldapursw", insn: 0x9980_0001, offset: 0 },
@@ -152,5 +228,6 @@ fn main() {
         let ok = run(c);
         check!(h, ok, "{}: resumes at the faulting instruction, earlier stores once, si_addr exact", c.name);
     }
+    misaligned(&mut h);
     std::process::exit(h.finish());
 }

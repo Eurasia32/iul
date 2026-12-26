@@ -446,3 +446,32 @@ fn an_encoding_that_is_not_allocated_is_refused() {
         assert_eq!(refused(insn), reserved, "{insn:#010x}");
     }
 }
+
+/// An ordered access is one gadget, and an atomic has no barrier beside it: what it is made
+/// of orders it.
+#[test]
+fn an_ordered_access_has_no_barrier_beside_it() {
+    let (at_x2, x1) = (crate::slot::base(2), crate::slot::dest(1));
+    let one = |gadget, ops: u64| vec![at(gadget), ops];
+    for (insn, want) in [
+        (0xc8df_fc41, one(gadget_ldar64, crate::slot::ops(at_x2, 0, x1, 0))), // ldar x1, [x2]
+        (0x38bf_c041, one(gadget_ldar8, crate::slot::ops(at_x2, 0, x1, 0))),  // ldaprb w1, [x2]
+        (0xd95f_8041, one(gadget_ldar64, crate::slot::ops(at_x2, 0, x1, -8i16 as u16))), // ldapur x1, [x2, #-8]
+        (0x889f_fc41, one(gadget_stlr32, crate::slot::ops(crate::slot::source(1), 0, at_x2, 0))), // stlr w1, [x2]
+        (0x485f_fc41, one(gadget_ldaxr16, crate::slot::ops(at_x2, 0, x1, 0))), // ldaxrh w1, [x2]
+    ] {
+        let decode = if insn & 0x3f00_0000 == 0x0800_0000 { super::decode } else { ordered_feature };
+        assert_eq!(words(decode, insn), want, "{insn:#010x}");
+    }
+    let barrier = at(gadget_dmb);
+    for insn in [0xf8e0_0041u32, 0xc8e0_fc41, 0x4860_fc42, 0xc800_fc41] {
+        // ldaddal, casal, caspal, stlxr
+        assert!(!words(super::decode, insn).contains(&barrier), "{insn:#010x}");
+    }
+    // ldaxp and stlxp are made of loads and of a swap that is a loop on some hosts.
+    assert_eq!(words(super::decode, 0xc87f_8c41).iter().filter(|&&w| w == barrier).count(), 2);
+}
+
+fn ordered_feature(g: &mut crate::Gen<'_, '_>, insn: u32) -> std::ffi::c_int {
+    crate::features::decode(g, insn).expect("LRCPC")
+}

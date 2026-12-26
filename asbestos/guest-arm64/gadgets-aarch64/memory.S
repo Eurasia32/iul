@@ -339,13 +339,96 @@ make_lane 64, ldr,  str,  x, 2d
     b store_fault
 
 /*
- * Memory barrier gadget for DMB/DSB/ISB and acquire/release semantics.
- * Since guest threads run as real host threads sharing the same physical
- * memory, guest memory ordering must be enforced with real host barriers.
+ * DMB, DSB and ISB. Guest threads are host threads and their memory is the host's, so
+ * it takes a barrier of the host's. A guest that asks for less gets less: loads before
+ * against what comes after, which is what an acquire fence is, or stores against stores.
  */
 .gadget dmb
     dmb ish
     gret
+.gadget dmb_ld
+    dmb ishld
+    gret
+.gadget dmb_st
+    dmb ishst
+    gret
+
+/*
+ * LDAR and STLR, and LDAPR, LDAPUR and STLUR: the same instruction of the host's, or for
+ * the RCpc ones, which not every host has, the stronger LDAR. It orders itself against
+ * the plain accesses around it, which are plain accesses here, and a later LDAR against
+ * an earlier STLR. They were a plain access with `dmb ish` on one side of a load and on
+ * both of a store until 2026-12-26.
+ *
+ * An address that is not a multiple of the size is slower. A host that has no
+ * FEAT_LSE2 refuses these there, and so did the guest's CPU, but the guest is told that
+ * it has it: then it is the plain access between two barriers, if it is in one granule
+ * of sixteen bytes, and otherwise an alignment fault, for the guest as here.
+ *
+ * None of them can straddle two pages, so there is no `store_done`.
+ */
+.macro in_a_granule bits
+    and _addr, _addr, #0x00ffffffffffffff
+    and x8, _addr, #15
+    cmp x8, #(16 - \bits / 8)
+    b.hi ldxr_misaligned
+.endm
+.macro make_ordered bits, load, store, load_acquire, store_release, reg
+.gadget ldar\bits
+    sources x10
+    address imm, x10
+    .if \bits > 8
+        tst _addr, #(\bits / 8 - 1)
+        b.ne unaligned_ldar\bits
+    .endif
+    load_prep \bits, ldar\bits
+    whole_host
+    \load_acquire \reg, [_host]
+    put_value
+    gret
+    load_slow \bits, ldar\bits
+
+.gadget stlr\bits
+    sources x12
+    address imm, x12
+    .if \bits > 8
+        tst _addr, #(\bits / 8 - 1)
+        b.ne unaligned_stlr\bits
+    .endif
+    store_prep \bits, stlr\bits
+    whole_host
+    \store_release \reg, [_host]
+    gret
+miss_stlr\bits:
+    bl store_miss_\bits
+    b found_stlr\bits
+
+    .if \bits > 8
+unaligned_ldar\bits:
+    in_a_granule \bits
+    dmb ish
+    load_prep \bits, unaligned_ldar\bits
+    \load \reg, [_host, _offset]
+    dmb ish
+    put_value
+    gret
+    load_slow \bits, unaligned_ldar\bits
+unaligned_stlr\bits:
+    in_a_granule \bits
+    dmb ish
+    store_prep \bits, unaligned_stlr\bits
+    \store \reg, [_host, _offset]
+    dmb ish
+    gret
+miss_unaligned_stlr\bits:
+    bl store_miss_\bits
+    b found_unaligned_stlr\bits
+    .endif
+.endm
+make_ordered  8, ldrb, strb, ldarb, stlrb, w10
+make_ordered 16, ldrh, strh, ldarh, stlrh, w10
+make_ordered 32, ldr,  str,  ldar,  stlr,  w10
+make_ordered 64, ldr,  str,  ldar,  stlr,  x10
 
 /*
  * LDXR -- load exclusive, arming the monitor with the address and the value.
@@ -360,9 +443,11 @@ make_lane 64, ldr,  str,  x, 2d
  * An access that crosses a sixteen-byte granule is an alignment fault, as it is
  * in `emu_tlb::access`'s `atomic_aligned`, which has the measurement. That also
  * covers a page crossing, so the miss's cross-page arm is never taken here.
+ *
+ * LDAXR loads as LDAR does: see `make_ordered`.
  */
-.macro make_ldxr bits, load, w
-.gadget ldxr\bits
+.macro make_ldxr name, bits, load, reg, acquire
+.gadget \name\bits
     first
     address imm, x10
     and _addr, _addr, #0x00ffffffffffffff
@@ -371,17 +456,39 @@ make_lane 64, ldr,  str,  x, 2d
     cmp x8, #(16 - \bits / 8)
     b.hi ldxr_misaligned
 .endif
-    load_prep \bits, ldxr\bits
-    \load \w\()10, [_host, _offset]
+    load_prep \bits, \name\bits
+.ifnb \acquire
+    whole_host
+    .if \bits > 8
+        tst _host, #(\bits / 8 - 1)
+        b.ne 1f
+    .endif
+    \acquire \reg, [_host]
+2:
+.else
+    \load \reg, [_host, _offset]
+.endif
     str _addr, [_cpu, #CPU_excl_addr]
     str _value, [_cpu, #CPU_excl_val]
     result
-    load_slow \bits, ldxr\bits
+.ifnb \acquire
+    .if \bits > 8
+1:  dmb ish
+    \load \reg, [_host]
+    dmb ish
+    b 2b
+    .endif
+.endif
+    load_slow \bits, \name\bits
 .endm
-make_ldxr  8, ldrb, w
-make_ldxr 16, ldrh, w
-make_ldxr 32, ldr,  w
-make_ldxr 64, ldr,  x
+make_ldxr ldxr,  8, ldrb, w10
+make_ldxr ldxr, 16, ldrh, w10
+make_ldxr ldxr, 32, ldr,  w10
+make_ldxr ldxr, 64, ldr,  x10
+make_ldxr ldaxr,  8, ldrb, w10, ldarb
+make_ldxr ldaxr, 16, ldrh, w10, ldarh
+make_ldxr ldaxr, 32, ldr,  w10, ldar
+make_ldxr ldaxr, 64, ldr,  x10, ldar
 
 // SIGBUS at the address the instruction named, which the miss handler has not
 // been asked about: `segfault_was_align` is what says so to the fault handler.

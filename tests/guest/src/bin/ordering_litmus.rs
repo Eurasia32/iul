@@ -7,6 +7,10 @@
 //! pair on arm64, so Dekker-style locks break when it happens. The expected
 //! count is 0 on a real arm64 kernel and is asserted here.
 //!
+//! And of message passing: T0 stores a value and then says so, T1 sees that it was said
+//! and loads the value. `said && value == 0` is forbidden for a release and an acquire,
+//! and for plain accesses with a barrier of stores and one of loads.
+//!
 //! `stlr -> ldapr` is the control: LDAPR is RCpc and may pass an earlier STLR,
 //! so the count is printed and not asserted (hardware may or may not show it).
 
@@ -55,6 +59,27 @@ side!(stlxp_ldaxp, "mov x9, #1",
     "2: ldxp x12, x14, [x10]", "stlxp w13, x9, x9, [x10]", "cbnz w13, 2b",
     "ldaxp x15, x14, [x11]");
 
+// An access that is not aligned to its size, in one granule: another way through here. The
+// value has a bit in every byte.
+side!(stlr_ldar_unaligned, "mov x9, #0x0101010101010101", "stlr x9, [x10]", "add x12, x11, #1", "ldar w15, [x12]");
+side!(unaligned_stlr_ldar, "mov w9, #0x01010101", "add x12, x10, #1", "stlr w9, [x12]", "ldar x15, [x11]");
+side!(stlr_ldaxr_unaligned, "mov x9, #0x0101010101010101", "stlr x9, [x10]", "add x12, x11, #1", "ldaxr w15, [x12]");
+
+// Message passing: `a` is what is passed and `b` where it is said. The writers answer
+// nothing; the readers a bit for what was said and one for a value that was missing.
+macro_rules! reader {
+    ($name:ident, $($asm:literal),+) => {
+        side!($name, $($asm),+, "cmp x9, #0", "cset x15, ne", "cmp x12, #0", "cinc x15, x15, eq", "cmp x9, #0", "csel x15, x15, xzr, ne");
+    };
+}
+side!(say_stlr, "mov x9, #1", "str x9, [x10]", "stlr x9, [x11]", "mov x15, #0");
+side!(say_swpl, "mov x9, #1", "str x9, [x10]", "swpl x9, xzr, [x11]", "mov x15, #0");
+side!(say_dmb, "mov x9, #1", "str x9, [x10]", "dmb ishst", "str x9, [x11]", "mov x15, #0");
+reader!(hear_ldar, "ldar x9, [x11]", "ldr x12, [x10]");
+reader!(hear_ldapr, "ldapr x9, [x11]", "ldr x12, [x10]");
+reader!(hear_ldaxr, "ldaxr x9, [x11]", "ldr x12, [x10]");
+reader!(hear_dmb, "ldr x9, [x11]", "dmb ishld", "ldr x12, [x10]");
+
 fn spin_until(v: &AtomicU32, want: u32) {
     while v.load(Acquire) != want {
         std::hint::spin_loop();
@@ -63,6 +88,21 @@ fn spin_until(v: &AtomicU32, want: u32) {
 
 /// Runs `n` rounds and returns how many ended with both loads reading 0.
 fn litmus(f: Side, n: u32) -> u64 {
+    let other = move |a: *mut u64, b: *mut u64| unsafe { f(b, a) };
+    rounds(move |a, b| unsafe { f(a, b) }, other, |r0, r1| r0 == 0 && r1 == 0, n)
+}
+
+/// How many of `n` rounds of `say` beside `hear` end with word of a value that is missing.
+fn message(say: Side, hear: Side, n: u32) -> u64 {
+    rounds(move |a, b| unsafe { say(a, b) }, move |a, b| unsafe { hear(a, b) }, |_, heard| heard == 2, n)
+}
+
+fn rounds(
+    first: impl Fn(*mut u64, *mut u64) -> u64,
+    second: impl Fn(*mut u64, *mut u64) -> u64 + Send + 'static,
+    is_forbidden: impl Fn(u64, u64) -> bool,
+    n: u32,
+) -> u64 {
     let go = Arc::new(AtomicU32::new(0));
     let done = Arc::new(AtomicU32::new(0));
     let r1s = Arc::new(AtomicU64::new(0));
@@ -70,7 +110,7 @@ fn litmus(f: Side, n: u32) -> u64 {
     let t = std::thread::spawn(move || {
         for round in 1..=n {
             spin_until(&g2, round);
-            let r1 = unsafe { f(Y.0.as_ptr(), X.0.as_ptr()) };
+            let r1 = second(X.0.as_ptr(), Y.0.as_ptr());
             rr.store(r1, Release);
             d2.store(round, Release);
         }
@@ -82,9 +122,9 @@ fn litmus(f: Side, n: u32) -> u64 {
             c.1.store(0, SeqCst);
         }
         go.store(round, Release);
-        let r0 = unsafe { f(X.0.as_ptr(), Y.0.as_ptr()) };
+        let r0 = first(X.0.as_ptr(), Y.0.as_ptr());
         spin_until(&done, round);
-        if r0 == 0 && r1s.load(Acquire) == 0 {
+        if is_forbidden(r0, r1s.load(Acquire)) {
             forbidden += 1;
         }
     }
@@ -96,7 +136,7 @@ fn main() {
     let n: u32 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(100_000);
     let mut h = Harness::new();
     h.group("ordering");
-    let cases: [(&str, Side); 8] = [
+    let cases: [(&str, Side); 11] = [
         ("stlr -> ldar", stlr_ldar),
         ("stlur -> ldar", stlur_ldar),
         ("stlxr -> ldaxr", stlxr_ldaxr),
@@ -105,11 +145,26 @@ fn main() {
         ("stlr -> swpa", stlr_swpa),
         ("ldaddl -> ldar", ldaddl_ldar),
         ("stlxp -> ldaxp", stlxp_ldaxp),
+        ("stlr -> unaligned ldar", stlr_ldar_unaligned),
+        ("unaligned stlr -> ldar", unaligned_stlr_ldar),
+        ("stlr -> unaligned ldaxr", stlr_ldaxr_unaligned),
     ];
     for (name, f) in cases {
         let bad = litmus(f, n);
         println!("{name}: rounds={n} forbidden={bad}");
         check!(h, bad == 0, "{name}: {bad} of {n} rounds read both old values");
+    }
+    let messages: [(&str, Side, Side); 5] = [
+        ("stlr, ldar", say_stlr, hear_ldar),
+        ("stlr, ldapr", say_stlr, hear_ldapr),
+        ("stlr, ldaxr", say_stlr, hear_ldaxr),
+        ("swpl, ldar", say_swpl, hear_ldar),
+        ("dmb ishst, dmb ishld", say_dmb, hear_dmb),
+    ];
+    for (name, say, hear) in messages {
+        let bad = message(say, hear, n);
+        println!("message by {name}: rounds={n} forbidden={bad}");
+        check!(h, bad == 0, "{name}: {bad} of {n} messages came before what they were about");
     }
     let bad = litmus(stlr_ldapr, n);
     println!("control stlr -> ldapr (RCpc, allowed): rounds={n} both-old={bad}");

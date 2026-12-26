@@ -32,4 +32,16 @@ fn main() {
         asm!("2: stlr {n}, [{p}]", "ldar {t}, [{p}]", "subs {n}, {n}, #1", "b.ne 2b",
             p = in(reg) p, n = inout(reg) n => _, t = out(reg) _)
     });
+    time("ldaddal", n, |n, p| unsafe {
+        asm!(".arch_extension lse", "2: ldaddal {n}, {t}, [{p}]", "subs {n}, {n}, #1", "b.ne 2b",
+            p = in(reg) p, n = inout(reg) n => _, t = out(reg) _)
+    });
+    time("ldaxr+stlxr", n, |n, p| unsafe {
+        asm!("2: ldaxr {t}, [{p}]", "stlxr {t:w}, {n}, [{p}]", "cbnz {t:w}, 2b", "subs {n}, {n}, #1", "b.ne 2b",
+            p = in(reg) p, n = inout(reg) n => _, t = out(reg) _)
+    });
+    time("dmb ishld", n, |n, p| unsafe {
+        asm!("2: ldr {t}, [{p}]", "dmb ishld", "subs {n}, {n}, #1", "b.ne 2b",
+            p = in(reg) p, n = inout(reg) n => _, t = out(reg) _)
+    });
 }
