@@ -219,7 +219,10 @@ fn a_frame_may_end_after_its_last_record() {
     let written = encode(&mut buf, &[0u8; INFO_SIZE], Stack::default(), 5, &sample());
     let frame: &[u8; FRAME_SIZE] = buf.as_slice().try_into().unwrap();
     assert_eq!(decode(frame, written), decode(frame, FRAME_SIZE));
+    assert_eq!(decode(frame, FRAME_SIZE + 64), decode(frame, FRAME_SIZE));
     assert!(decode(frame, written).valid);
+    assert!(!needs_more(frame, written), "complete frame needs no further pages");
+    assert!(needs_more(frame, written - 1), "missing terminator byte still needs next page");
     assert!(!decode(frame, written - 1).valid, "the end is not there");
     for there in [UC_OFFSET + UC_MCONTEXT + SC_RESERVED, 512, UC_OFFSET, 0] {
         let mut cut = buf.clone();

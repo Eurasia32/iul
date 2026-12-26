@@ -355,7 +355,7 @@ pub trait Held {
 
     /// Whether anything is mapped or reserved at `page` or above.
     fn mapped_from(&self, page: u64) -> bool {
-        !self.space().is_hole(page, ffi::MEM_PAGES)
+        !self.space().is_hole(page, ffi::MEM_PAGES.saturating_sub(page))
     }
 
     /// Step to the next page that could hold a mapping.

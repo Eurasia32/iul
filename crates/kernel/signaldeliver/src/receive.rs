@@ -577,17 +577,29 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
     // ARM64 keeps sp pointing at the start of the frame.
     let sp = unsafe { (*cpu).sp };
 
-    if !sp.is_multiple_of(16) {
+    if !sp.is_multiple_of(16) || !usercopy::range_ok(sp, FRAME_SIZE, ffi::USER_ADDR_MAX_PAGE) {
         return no_frame(sp);
     }
+    // Read forward one page at a time and stop as soon as the fixed header and
+    // extension record chain are decided (or a page is unreadable), avoiding
+    // faulting or materializing lazy reservations / stack growth past a valid
+    // short frame.
     let mut frame = [0u8; FRAME_SIZE];
-    // Up to the first page that cannot be read.
-    let mut there = FRAME_SIZE;
-    while there > 0 && GuestMem::current().read(sp, &mut frame[..there]) != 0 {
-        let last_page = (sp.saturating_add(there as u64) - 1) & !(ffi::PAGE_SIZE as u64 - 1);
-        there = last_page.saturating_sub(sp) as usize;
+    let mut there = 0usize;
+    let page_size = ffi::PAGE_SIZE as u64;
+    while there < FRAME_SIZE {
+        let addr = sp + there as u64;
+        let in_page = (page_size - (addr & (page_size - 1))) as usize;
+        let step = in_page.min(FRAME_SIZE - there);
+        if GuestMem::current().read(addr, &mut frame[there..there + step]) != 0 {
+            frame[there..there + step].fill(0);
+            break;
+        }
+        there += step;
+        if !sigframe::needs_more(&frame, there) {
+            break;
+        }
     }
-    frame[there..].fill(0);
     let decoded = sigframe::decode(&frame, there);
 
     // SAFETY: this thread's own CPU, and no gadget is running.

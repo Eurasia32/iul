@@ -269,6 +269,7 @@ const PSTATE_NOT_USER: u64 = 0b11_1101_1111;
 /// word by word, and only as far as the records go. A frame that a program has made may end
 /// where a mapping does.
 pub fn decode(frame: &[u8; FRAME_SIZE], there: usize) -> Frame {
+    let there = there.min(FRAME_SIZE);
     let uc = UC_OFFSET;
     let sc = uc + UC_MCONTEXT;
 
@@ -303,6 +304,46 @@ pub fn decode(frame: &[u8; FRAME_SIZE], there: usize) -> Frame {
     }
 
     Frame { regs, stack, sigmask, valid: fpsimd.is_some() }
+}
+
+/// Whether reading more bytes beyond `there` could still change the outcome of
+/// [`decode`]. Allows a page-by-page reader to stop as soon as the fixed header
+/// and extension chain reach `{0, 0}` or fail validation, avoiding touching
+/// pages (such as lazy reservations or stack growth regions) beyond the frame.
+pub fn needs_more(frame: &[u8; FRAME_SIZE], there: usize) -> bool {
+    let there = there.min(FRAME_SIZE);
+    if there >= FRAME_SIZE {
+        return false;
+    }
+    let rec_start = UC_OFFSET + UC_MCONTEXT + SC_RESERVED;
+    if there < rec_start + RECORD_HEADER {
+        return true;
+    }
+    let pstate = get_u64(frame, UC_OFFSET + UC_MCONTEXT + SC_PSTATE);
+    if pstate & PSTATE_NOT_USER != 0 {
+        return false;
+    }
+    let mut fpsimd = false;
+    let mut rest = &frame[rec_start..there];
+    loop {
+        if rest.len() < RECORD_HEADER {
+            return true;
+        }
+        let (magic, size) = (get_u32(rest, 0), get_u32(rest, 4) as usize);
+        match magic {
+            0 if size == 0 => return false,
+            FPSIMD_MAGIC if !fpsimd && size == FPSIMD_SIZE => fpsimd = true,
+            ESR_MAGIC => {}
+            _ => return false,
+        }
+        if size < RECORD_HEADER || !size.is_multiple_of(16) {
+            return false;
+        }
+        match rest.get(size..) {
+            Some(next) => rest = next,
+            None => return true,
+        }
+    }
 }
 
 /// The FPSIMD record of the `{magic, size}` chain in a reserved area, or `None` for a chain
