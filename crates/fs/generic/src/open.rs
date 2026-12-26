@@ -234,9 +234,12 @@ fn open_inner(
     // the caller was found to have write permission for this one. Only a file: a FIFO
     // opened for both does not wait for its writer.
     let for_the_truncation = truncating
+        && !creating
         && flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
-        // One that is not there any more is a file once `O_CREAT` has made it again.
-        && mount.stat(&path).map_or(true, |st| is(st.mode, S_IFREG));
+        // If `O_CREAT` was requested and the file was just unlinked, the open
+        // will create a regular file; without `O_CREAT`, a missing path must
+        // stay `O_RDONLY` so read-only bind mounts report `ENOENT`, not `EROFS`.
+        && mount.stat(&path).map_or(create, |st| is(st.mode, S_IFREG));
     let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
     let fd = mount.fs().open(
         mount.get(),

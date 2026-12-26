@@ -64,6 +64,9 @@ pub(crate) fn no_method(fd: &Fd, writing: bool) -> i64 {
 /// could read a set-user-ID program could make it an ordinary one. And the host's
 /// descriptor may be one for more than the guest's (`O_RDONLY | O_TRUNC`).
 pub(crate) fn opened_for(fd: &ffi::fd, writing: bool) -> bool {
+    if fd.is_path_only() {
+        return false;
+    }
     match fd.flags() & ffi::O_ACCMODE_ {
         ffi::O_RDWR_ => true,
         ffi::O_WRONLY_ => writing,
@@ -143,7 +146,7 @@ pub(crate) fn fd_pread_slice(fd: &ffi::fd, buf: &mut [u8], off: i64) -> i64 {
     let ops = crate::driver(fd);
     let caps = ops.caps();
     // What has no position is `ESPIPE` whatever it was opened for, as on Linux.
-    if !has_position(caps, false) {
+    if !has_position(fd, caps, false) {
         return guest_errno::i64_::ESPIPE;
     }
     if !opened_for(fd, false) {
@@ -169,8 +172,14 @@ pub(crate) fn fd_pread_slice(fd: &ffi::fd, buf: &mut [u8], off: i64) -> i64 {
     res
 }
 
-/// Whether a file with these operations can be read, or written, at an offset.
-pub(crate) fn has_position(caps: ffi::Caps, writing: bool) -> bool {
+/// Whether `fd` can be read, or written, at an offset. Pipes, named FIFOs, and
+/// sockets never have a seekable position (even when backed by realfs/fakefs
+/// whose `Caps::FILE` advertises `seek`).
+pub(crate) fn has_position(fd: &ffi::fd, caps: ffi::Caps, writing: bool) -> bool {
+    let kind = u32::from(fd.type_) & ffi::S_IFMT;
+    if kind == ffi::S_IFIFO || kind == ffi::S_IFSOCK {
+        return false;
+    }
     if writing { caps.write_at || caps.seek && caps.write } else { caps.read_at || caps.seek && caps.read }
 }
 
@@ -192,7 +201,7 @@ pub fn fd_pwrite(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
 pub(crate) fn fd_pwrite_slice(fd: &ffi::fd, buf: &[u8], off: i64) -> i64 {
     let ops = crate::driver(fd);
     let caps = ops.caps();
-    if !has_position(caps, true) {
+    if !has_position(fd, caps, true) {
         return guest_errno::i64_::ESPIPE;
     }
     if !opened_for(fd, true) {

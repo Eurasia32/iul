@@ -68,29 +68,48 @@ pub fn sys_getcwd(buf_addr: u64, size: u64) -> Result<i64, Errno> {
 /// this opens it `O_PATH`, which asks nothing: opened for reading, a home
 /// directory of mode 0711 could not be entered and one of 0444 could.
 fn open_dir(path: &Path) -> Result<fs_fdobj::Owned, Errno> {
-    let mut st = ffi::statbuf::default();
-    done(fs_generic::generic_statat(ffi::At::Pwd, path.as_cstr(), &mut st, true))?;
-    if st.mode & ffi::S_IFDIR == 0 {
-        return Err(Errno::ENOTDIR);
-    }
-    done(fs_generic::generic_accessat(ffi::At::Pwd, path.as_cstr(), ffi::AC_X as c_int, true))?;
-    // `generic_openat`, not the `iul.h` entry point beside it: this is a Rust
-    // caller and the layer below answers a `Result`.
-    fs_generic::generic_openat(ffi::At::Pwd, path.as_cstr(), (ffi::O_PATH_ | ffi::O_DIRECTORY_) as c_int, 0)
+    // Open once with `O_PATH | O_DIRECTORY` so symlink resolution, `ENOENT`,
+    // and full `S_IFMT == S_IFDIR` (`ENOTDIR`) checks happen atomically on the
+    // exact descriptor we then verify search permission on (avoiding TOCTOU).
+    let dir = fs_generic::generic_openat(
+        ffi::At::Pwd,
+        path.as_cstr(),
+        (ffi::O_PATH_ | ffi::O_DIRECTORY_) as c_int,
+        0,
+    )?;
+    may_search(&dir)?;
+    Ok(dir)
 }
 
 /// Whether the caller may search the directory `dir` is open on, as it is now:
 /// what the descriptor was opened for says nothing about that.
 ///
 /// By the descriptor, since a directory that was removed can still be entered.
-/// What grants a search despite the mode goes by name, so that is asked second.
+/// Only filesystems that override `FsOps::permits_despite_mode` (such as
+/// procfs) may grant search access when the mode bits refuse it.
 fn may_search(dir: &ffi::fd) -> Result<(), Errno> {
-    let Some(Ok(st)) = dir.mount().and_then(|m| m.fs).and_then(|fs| fs.fstat(dir)) else {
+    let Some(mount) = dir.mount() else {
         return Ok(());
     };
+    let Some(fs) = mount.fs else {
+        return Ok(());
+    };
+    let Some(st_res) = fs.fstat(dir) else {
+        return Ok(());
+    };
+    let st = st_res.map_err(Errno::from_negative_or_eio)?;
     match fs_perm::access_check(&st, ffi::AC_X as c_int) {
-        Err(_) if fs_generic::generic_accessat(ffi::At::Fd(dir), c".", ffi::AC_X as c_int, true) == 0 => Ok(()),
-        answer => answer.map_err(Errno::from_negative_or_eio),
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let mut buf = [0u8; ffi::MAX_PATH as usize + 1];
+            if fs.getpath(dir, &mut buf) >= 0
+                && let Ok(path) = std::ffi::CStr::from_bytes_until_nul(&buf)
+                && fs.permits_despite_mode(mount, path, ffi::AC_X as c_int)
+            {
+                return Ok(());
+            }
+            Err(Errno::from_negative_or_eio(e))
+        }
     }
 }
 

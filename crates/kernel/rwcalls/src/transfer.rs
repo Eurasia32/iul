@@ -207,8 +207,8 @@ fn copy_ends(
     need_out_write: bool,
     opened: bool,
 ) -> Result<(Fd, Fd), Errno> {
-    let in_fd = Fd::get(in_no)?;
-    let out_fd = Fd::get(out_no)?;
+    let in_fd = Fd::get_io(in_no)?;
+    let out_fd = Fd::get_io(out_no)?;
     if opened {
         opened_for_copy(&in_fd, &out_fd)?;
     }
@@ -452,7 +452,6 @@ pub fn sys_splice(
     if !in_fifo && !out_fifo {
         return Err(Errno::EINVAL);
     }
-    refuse_appending(&out_fd)?;
     // An offset for the pipe side is ESPIPE: a pipe has no position to seek.
     if (in_fifo && in_off_addr != 0) || (out_fifo && out_off_addr != 0) {
         return Err(Errno::ESPIPE);
@@ -460,6 +459,9 @@ pub fn sys_splice(
     // Both ends being pipes is what tee() is for; splice refuses it.
     if in_fifo && out_fifo {
         return Err(Errno::EINVAL);
+    }
+    if !out_fifo {
+        refuse_appending(&out_fd)?;
     }
 
     let (mut in_off, mut out_off) = (read_off_arg(in_off_addr)?, read_off_arg(out_off_addr)?);

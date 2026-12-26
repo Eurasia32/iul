@@ -150,11 +150,14 @@ impl Fd {
         if descriptor::opened_for(&fd, writing) { Ok(fd) } else { Err(Errno::EBADF) }
     }
 
-    /// The same for a positional call, which has `ESPIPE` for what has no position, and
-    /// later.
+    /// The same for a positional call: `ESPIPE` for what has no position comes
+    /// before `EBADF` (wrong access mode) and before guest-memory `EFAULT`.
     fn get_at(num: c_int, writing: bool) -> Result<Fd, Errno> {
         let fd = Fd::get_io(num)?;
-        if descriptor::has_position(fd.caps(), writing) && !descriptor::opened_for(&fd, writing) {
+        if !descriptor::has_position(&fd, fd.caps(), writing) {
+            return Err(Errno::ESPIPE);
+        }
+        if !descriptor::opened_for(&fd, writing) {
             return Err(Errno::EBADF);
         }
         Ok(fd)
