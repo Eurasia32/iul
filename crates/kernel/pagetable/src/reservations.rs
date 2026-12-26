@@ -110,14 +110,23 @@ impl SpaceMut<'_> {
         self.reservations.change(start, pages, f).map_err(NO_ROOM)
     }
 
-    /// Make `[start, end)`, all of it reserved and none of it made. `map_nothing` charges
-    /// what it maps. A refusal leaves the pages reserved, which is what they were.
-    pub(crate) fn make_reserved(&mut self, start: u64, end: u64) {
-        let mut at = start;
-        while let Some(r) = self.space().find_reservation(at).and_then(|r| r.within(at, end)) {
+    /// Make `[start, end)`, all of it reserved and none of it made, with the flags it has.
+    /// Whether there is a page at `start` now: a refusal of the host's leaves what it is of
+    /// reserved, to be made when it is touched.
+    ///
+    /// And the rest of the leaves of the page table that it begins and ends in, as far as
+    /// they are reserved too. A heap that grows into its reservation a page at a time, as
+    /// one of glibc's does, was a host mapping for each page until 2026-12-26.
+    pub(crate) fn make_reserved(&mut self, start: u64, end: u64) -> bool {
+        let space = self.space();
+        let to_make = |p: &u64| space.pt(*p).is_none() && space.find_reservation(*p).is_some();
+        let mut at = (start - start % DENSE..start).rev().take_while(to_make).last().unwrap_or(start);
+        let last = (end..end.next_multiple_of(DENSE)).take_while(to_make).last().map_or(end, |p| p + 1);
+        while let Some(r) = self.space().find_reservation(at).and_then(|r| r.within(at, last)) {
             let _ = self.map_nothing(at, r.pages, r.flags & !ffi::P_NORESERVE);
             at = r.end();
         }
+        self.space().pt(start).is_some()
     }
 
     /// Make the reserved page `page`, which something has touched, and with it as many of

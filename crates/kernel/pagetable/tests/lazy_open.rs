@@ -65,3 +65,35 @@ fn a_large_reservation_that_is_opened_is_made_as_it_is_touched() {
     // SAFETY: nothing else has it.
     unsafe { pagetable::mem_destroy(mem) };
 }
+
+/// What glibc does for the heap of a thread: an `mprotect` for each 4 KB it grows by.
+#[test]
+fn a_reservation_that_is_opened_page_by_page_is_made_in_leaves() {
+    let mem: *mut ffi::mem = Box::into_raw(Box::new(ffi::mem::default()));
+    // SAFETY: just made; destroyed at the end, when nothing else has it.
+    unsafe { pagetable::mem_init(mem) };
+    // SAFETY: this test's address space, of which one guard is held at a time.
+    let (reading, writing) = (|| unsafe { memlock::ReadGuard::new(mem) }, || unsafe { memlock::WriteGuard::new(mem) });
+    let (start, pages) = (0x10_0000 + 10, 0x8000);
+    let rw = ffi::P_READ | ffi::P_WRITE;
+    writing().map_lazy(start, pages, NONE).unwrap();
+    for page in start..start + 1000 {
+        writing().set_flags(page, 1, rw as i32).unwrap();
+        let at = reading().resolve(page << ffi::PAGE_BITS, ffi::MEM_WRITE as i32);
+        assert!(!at.is_null());
+        // SAFETY: a page of the guest's, made and opened above.
+        unsafe { at.write(1) };
+    }
+    let next = (start + 1000) << ffi::PAGE_BITS;
+    assert!(reading().resolve(next, ffi::MEM_READ as i32).is_null(), "made and not opened");
+    // To the end of the leaf the last one is in, and from where the reservation begins.
+    assert_eq!(made(&reading(), start, pages), [(start, 1014)]);
+    let held = reading();
+    let mappings: std::collections::HashSet<_> =
+        (start..start + 1000).map(|page| std::sync::Arc::as_ptr(held.pt(page).unwrap().data().unwrap())).collect();
+    assert_eq!(mappings.len(), 1014_usize.div_ceil(64));
+    drop(held);
+
+    // SAFETY: nothing else has it.
+    unsafe { pagetable::mem_destroy(mem) };
+}
