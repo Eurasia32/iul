@@ -97,6 +97,7 @@ fn holes(h: &mut Harness) {
 /// A child that checks `f` and says so with its exit status.
 fn child(f: impl FnOnce() -> bool) -> libc::pid_t {
     let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: {}", sys::errno());
     if pid == 0 {
         let ok = f();
         unsafe { libc::_exit(i32::from(!ok)) };

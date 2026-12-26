@@ -51,13 +51,21 @@ fn store(at: usize, v: u8) {
 /// How a child that runs `f` ends: the signal that killed it, or 0.
 fn ends(f: impl FnOnce()) -> i32 {
     let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: {}", sys::errno());
     if pid == 0 {
         f();
         unsafe { libc::_exit(0) };
     }
     let mut st = 0;
-    unsafe { libc::waitpid(pid, &mut st, 0) };
-    if libc::WIFSIGNALED(st) { libc::WTERMSIG(st) } else { 0 }
+    let got = unsafe { libc::waitpid(pid, &mut st, 0) };
+    assert_eq!(got, pid, "waitpid({pid}): {}", sys::errno());
+    if libc::WIFSIGNALED(st) {
+        libc::WTERMSIG(st)
+    } else if libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0 {
+        0
+    } else {
+        -1
+    }
 }
 
 /// A free range of `len` bytes, nothing mapped in it.

@@ -96,7 +96,13 @@ fn a_thread_locals_destructor_runs_through_pthread_exit() {
 /// ends. Two threads at most, one after the other: see [`THREADS_MAX`].
 #[test]
 fn a_guest_thread_has_a_place_until_it_ends() {
-    let limit = set_thread_limit(2);
+    struct RestoreLimit(usize);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            set_thread_limit(self.0);
+        }
+    }
+    let _restore = RestoreLimit(set_thread_limit(2));
     let (a, b) = (Place::take(), Place::take());
     assert!(a.is_some() && b.is_some());
     assert!(Place::take().is_none(), "a third of two");
@@ -119,7 +125,6 @@ fn a_guest_thread_has_a_place_until_it_ends() {
         }
     }
     drop(b);
-    set_thread_limit(limit);
 }
 
 // `a_negative_errno_survives_the_round_trip_through_a_pointer` was here until

@@ -96,6 +96,11 @@ fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
     if kind == ffi::MEM_WRITE as c_int && !writable(entry.flags()) {
         return std::ptr::null_mut();
     }
+    if kind == ffi::MEM_WRITE_PTRACE as c_int
+        && entry.flags() & (ffi::P_COW | ffi::P_GUARD | ffi::P_SHARED) != 0
+    {
+        return std::ptr::null_mut();
+    }
     entry
         .host()
         .unwrap()

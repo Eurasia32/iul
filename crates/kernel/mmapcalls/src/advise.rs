@@ -192,9 +192,11 @@ fn refusal(advice: c_uint, flags: u32) -> Option<Errno> {
         return Some(Errno::EPERM);
     }
     match advice {
-        // Locked memory may not be discarded; DONTNEED_LOCKED is the advice
-        // that exists to do it anyway.
-        MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL if flags & ffi::P_LOCKED != 0 => Some(Errno::EINVAL),
+        // Locked memory may not be discarded or hole-punched; DONTNEED_LOCKED
+        // is the advice that exists to discard it anyway.
+        MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL | MADV_REMOVE if flags & ffi::P_LOCKED != 0 => {
+            Some(Errno::EINVAL)
+        }
         // `madvise_free_single_vma`: anonymous memory only, and a shared
         // anonymous mapping is shmem.
         MADV_FREE | MADV_WIPEONFORK if !private_anon(flags) => Some(Errno::EINVAL),
@@ -260,17 +262,21 @@ fn meta(first: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
 /// `P_READ` is not asked: the stack and the brk carry write alone and are read
 /// constantly; `P_NOACCESS` is what says a page cannot be read.
 fn populate(first: u64, pages: u64, write: bool) -> Result<(), Errno> {
-    let held = mem_read();
+    let mut held = mem_read();
+    let kind = if write { ffi::MEM_WRITE } else { ffi::MEM_READ } as c_int;
     for page in first..first + pages {
         // A reservation has the protection it was made with; it was taken to
         // be PROT_NONE until 2026-12-25.
-        let flags = held.pt(page).map(|entry| entry.flags());
-        let flags = flags.or_else(|| held.find_reservation(page).map(|r| r.flags)).ok_or(Errno::ENOMEM)?;
+        let mapped = held.pt(page).map(|entry| entry.flags());
+        let flags = mapped.or_else(|| held.find_reservation(page).map(|r| r.flags)).ok_or(Errno::ENOMEM)?;
         if flags & ffi::P_NOACCESS != 0 || (write && flags & ffi::P_WRITE == 0) {
             return Err(Errno::EINVAL);
         }
         if flags & ffi::P_GUARD != 0 {
             return Err(Errno::EFAULT);
+        }
+        if mapped.is_none() && held.resolve(page << PAGE_BITS, kind).is_null() {
+            return Err(Errno::ENOMEM);
         }
     }
     Ok(())

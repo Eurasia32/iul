@@ -48,6 +48,9 @@ impl SpaceMut<'_> {
         // which still answers `errno_map()`.
         let data = Data::new(memory, pages as usize * ffi::PAGE_SIZE as usize + offset);
 
+        if pages > 0 {
+            self.remove_reservations(start, pages);
+        }
         let mut replaced = false;
         for page in start..start + pages {
             // Replaced, and not given back to the address space, so the hole
