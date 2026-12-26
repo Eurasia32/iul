@@ -129,6 +129,11 @@ impl Room {
 fn write_all(sink: &Sink, room: Room, mut bytes: &[u8], left: &AtomicBool) -> bool {
     use guest_errno::isize_::{EAGAIN, EINTR};
     let Sink::Guest(fd) = sink;
+    // The guest's own flags, as its `write` asks them: a file that it opened to read may be
+    // open for more on the host.
+    if fd.flags() & ffi::O_ACCMODE_ == ffi::O_RDONLY_ {
+        return false;
+    }
     let Some(ops) = fd.ops.filter(|ops| ops.caps().write) else {
         return false;
     };

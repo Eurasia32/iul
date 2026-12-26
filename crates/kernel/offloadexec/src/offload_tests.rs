@@ -82,12 +82,45 @@ fn a_packed_list_is_read_within_its_buffer() {
     assert_eq!(super::unpack(b"", Some(3)), Vec::<Vec<u8>>::new());
 }
 
+/// A guest's descriptor that it opened to write.
+fn to_write(ops: Option<&'static dyn ffi::FdOps>) -> fs_fdobj::Owned {
+    let fd = fs_fdobj::NewFd::new(ops);
+    fd.set_flags(ffi::O_WRONLY_);
+    fd.into_owned()
+}
+
+/// What the guest opened to read is not written, whatever the host has it open for.
+#[test]
+fn a_descriptor_opened_to_read_takes_nothing() {
+    struct Never;
+    impl ffi::FdOps for Never {
+        fn caps(&self) -> ffi::Caps {
+            ffi::Caps::STREAM
+        }
+        fn write(&self, _: &ffi::fd, buf: &[u8]) -> isize {
+            WRITTEN.fetch_add(buf.len(), std::sync::atomic::Ordering::SeqCst);
+            buf.len() as isize
+        }
+    }
+    static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    for (flags, taken) in [(ffi::O_RDONLY_, 0), (ffi::O_RDWR_, 4)] {
+        let fd = fs_fdobj::NewFd::new(Some(&Never));
+        fd.set_flags(flags);
+        let stdio = Stdio { stdin: None, stdout: Some(fd.into_owned()), stderr: None };
+        let (pipe, ended) = pipes::outputs(&stdio, pipes::host_thread).unwrap().0.unwrap();
+        assert_eq!(rustix::io::write(&pipe, b"four"), Ok(4));
+        drop(pipe);
+        ended.wait(|| false);
+        assert_eq!(WRITTEN.load(std::sync::atomic::Ordering::SeqCst), taken);
+    }
+}
+
 /// The host has no thread for one of the two that carry a program's output. The
 /// `execve` is told, and what was made for the other goes: its thread ends, and
 /// gives back the guest's descriptor.
 #[test]
 fn a_refused_thread_is_eagain_and_leaves_nothing() {
-    let fd = || Some(fs_fdobj::NewFd::new(None).into_owned());
+    let fd = || Some(to_write(None));
     let stdio = Stdio { stdin: None, stdout: fd(), stderr: fd() };
     let holders = |fd: &Option<fs_fdobj::Owned>| std::sync::Weak::strong_count(&fd.as_ref().unwrap().downgrade());
 
@@ -150,8 +183,7 @@ impl ffi::FdOps for &'static Reluctant {
 #[test]
 fn output_waits_for_room_and_stops_when_nobody_reads() {
     static OPS: &Reluctant = &RELUCTANT;
-    let out = Some(fs_fdobj::NewFd::new(Some(&OPS)).into_owned());
-    let stdio = Stdio { stdin: None, stdout: out, stderr: None };
+    let stdio = Stdio { stdin: None, stdout: Some(to_write(Some(&OPS))), stderr: None };
     let (out, _) = pipes::outputs(&stdio, pipes::host_thread).unwrap();
     let (pipe, ended) = out.unwrap();
 
@@ -186,6 +218,7 @@ fn a_datagram_is_not_cut() {
     let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
     ours.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
     let mut fd = fs_fdobj::NewFd::new(Some(&Host));
+    fd.set_flags(ffi::O_RDWR_);
     fd.real_fd = Some(theirs.into());
     let stdio = Stdio { stdin: None, stdout: Some(fd.into_owned()), stderr: None };
     let (out, _) = pipes::outputs(&stdio, pipes::host_thread).unwrap();
@@ -201,7 +234,7 @@ fn a_datagram_is_not_cut() {
 /// behind in the write.
 #[test]
 fn only_a_killed_process_leaves_its_output_behind() {
-    let fd = Some(fs_fdobj::NewFd::new(None).into_owned());
+    let fd = Some(to_write(None));
     let stdio = Stdio { stdin: None, stdout: fd, stderr: None };
     // Work that is not done: it is kept here instead.
     let mut kept = None;
