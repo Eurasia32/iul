@@ -56,7 +56,7 @@ mod reverse_edge {
     impl Members for Quiet {
         type Member = u8;
 
-        fn poll(_: &u8) -> c_int {
+        fn poll(_: &u8, _wanted: u32) -> c_int {
             0
         }
         fn host_fd(_: &u8) -> c_int {
@@ -116,7 +116,7 @@ mod reverse_edge {
     impl Members for Closing {
         type Member = Closing;
 
-        fn poll(member: &Closing) -> c_int {
+        fn poll(member: &Closing, _wanted: u32) -> c_int {
             member.elsewhere.lock().unwrap().take();
             READ as c_int
         }
@@ -240,7 +240,7 @@ mod reverse_edge {
     impl Members for Ready {
         type Member = u8;
 
-        fn poll(_: &u8) -> c_int {
+        fn poll(_: &u8, _wanted: u32) -> c_int {
             READ as c_int
         }
         fn host_fd(_: &u8) -> c_int {
@@ -357,12 +357,12 @@ mod core_tests {
         core.notify(a.description, READ);
         core.notify(b.description, READ);
 
-        let first = core.take_ready(1, |_| READ).unwrap();
-        let second = core.take_ready(1, |_| READ).unwrap();
+        let first = core.take_ready(1, |_, _| READ).unwrap();
+        let second = core.take_ready(1, |_, _| READ).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(second.len(), 1);
         assert_ne!(first[0].event.data, second[0].event.data);
-        assert!(core.take_ready(1, |_| READ).unwrap().is_empty());
+        assert!(core.take_ready(1, |_, _| READ).unwrap().is_empty());
     }
 
     /// What fdinfo prints for each item: ERR and HUP added, as `epoll_ctl`
@@ -380,7 +380,7 @@ mod core_tests {
             [(3, WRITE | EDGE | ERR | HUP, 0xb), (7, READ | ONESHOT | ERR | HUP, 0xa)]
         );
         core.notify(a.description, READ);
-        assert_eq!(core.take_ready(4, |_| READ).unwrap().len(), 1);
+        assert_eq!(core.take_ready(4, |_, _| READ).unwrap().len(), 1);
         assert_eq!(shown(&core)[1], (7, ONESHOT, 0xa));
     }
 
@@ -392,12 +392,12 @@ mod core_tests {
         core.notify(a.description, READ);
         core.notify(b.description, READ);
 
-        let first = core.take_ready(1, |_| READ).unwrap();
-        let second = core.take_ready(1, |_| READ).unwrap();
+        let first = core.take_ready(1, |_, _| READ).unwrap();
+        let second = core.take_ready(1, |_, _| READ).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(second.len(), 1);
         assert_ne!(first[0].event.data, second[0].event.data);
-        assert!(core.take_ready(2, |_| READ).unwrap().is_empty());
+        assert!(core.take_ready(2, |_, _| READ).unwrap().is_empty());
     }
 
     #[test]
@@ -408,11 +408,11 @@ mod core_tests {
         core.notify(a.description, READ);
         core.notify(b.description, READ);
 
-        let first = core.take_ready(1, |_| READ).unwrap();
-        let second = core.take_ready(1, |_| READ).unwrap();
+        let first = core.take_ready(1, |_, _| READ).unwrap();
+        let second = core.take_ready(1, |_, _| READ).unwrap();
         assert_eq!(first[0].event.data, 1);
         assert_eq!(second[0].event.data, 2);
-        assert_eq!(core.take_ready(2, |_| READ).unwrap().len(), 2);
+        assert_eq!(core.take_ready(2, |_, _| READ).unwrap().len(), 2);
     }
 
     #[test]
@@ -420,13 +420,13 @@ mod core_tests {
         let mut core = Core::default();
         let added = core.add(DescriptionKey::of(slot(1)), 1, READ | ONESHOT, 1, false, None).unwrap();
         core.notify(added.description, READ);
-        assert_eq!(core.take_ready(1, |_| READ).unwrap().len(), 1);
-        assert!(core.take_ready(1, |_| READ).unwrap().is_empty());
+        assert_eq!(core.take_ready(1, |_, _| READ).unwrap().len(), 1);
+        assert!(core.take_ready(1, |_, _| READ).unwrap().is_empty());
 
         let (id, _, _) = core.modify(DescriptionKey::of(slot(1)), 1, READ | ONESHOT, 2).unwrap();
         core.queue_registration(id);
         assert_eq!(
-            core.take_ready(1, |_| READ).unwrap(),
+            core.take_ready(1, |_, _| READ).unwrap(),
             vec![Delivery {
                 event: Event {
                     events: READ,
@@ -560,9 +560,11 @@ mod busy_poll {
 #[cfg(test)]
 mod host {
     use super::*;
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
+    use std::ptr;
     use std::time::{Duration, Instant};
 
     /// A socket whose readiness is what the host says of it, as
@@ -575,7 +577,7 @@ mod host {
     impl Members for Socket {
         type Member = Socket;
 
-        fn poll(member: &Socket) -> c_int {
+        fn poll(member: &Socket, wanted: u32) -> c_int {
             let all = libc::POLLIN | libc::POLLOUT;
             let mut p = libc::pollfd { fd: member.0.as_raw_fd(), events: all, revents: 0 };
             // SAFETY: one live `pollfd`.
@@ -583,6 +585,7 @@ mod host {
             let hup = if p.revents & libc::POLLHUP != 0 { HUP | RDHUP } else { 0 };
             let full = member.1.load(Ordering::SeqCst);
             let ready = p.revents as u32 & (READ | if full { 0 } else { WRITE } | ERR) | hup;
+            let ready = if wanted & PRI != 0 && urgent(member.0.as_raw_fd()) { ready | PRI } else { ready };
             (ready | (ready & READ) << 6 | (ready & WRITE) << 6) as c_int
         }
         fn host_fd(member: &Socket) -> c_int {
@@ -596,6 +599,17 @@ mod host {
         }
     }
 
+    /// What `poll` leaves out and `crates/fs/sock` asks `select`.
+    fn urgent(fd: c_int) -> bool {
+        // SAFETY: `fd` is open and below `FD_SETSIZE`, as this process's few
+        // are; the set and the timeout are locals.
+        unsafe {
+            let mut set: libc::fd_set = std::mem::zeroed();
+            libc::FD_SET(fd, &mut set);
+            let mut now = libc::timeval { tv_sec: 0, tv_usec: 0 };
+            libc::select(fd + 1, ptr::null_mut(), ptr::null_mut(), &mut set, &mut now) > 0
+        }
+    }
     struct Set {
         epoll: Arc<Epoll>,
         member: Arc<Socket>,
@@ -684,6 +698,32 @@ mod host {
         }
     }
 
+    /// An urgent byte is not input, so the host has to be asked about it by
+    /// name: a set waiting for one that came with nothing else slept on. And
+    /// input is not one, however much of it there is.
+    #[test]
+    fn an_urgent_byte_alone_ends_a_wait() {
+        for events in [PRI, PRI | EDGE] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut theirs = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mine = UnixStream::from(OwnedFd::from(listener.accept().unwrap().0));
+            let set = Set { epoll: epoll_state_new().unwrap(), member: Arc::new(Socket(mine, false.into())), list: Arc::default() };
+            set.add(3, events);
+            theirs.write_all(b"input").unwrap();
+            let (ready, passes) = set.wait(200);
+            assert_eq!(ready, []);
+            assert!(passes < 20, "{passes} passes in 0.2 s");
+            assert_eq!((&set.member.0).read(&mut [0; 8]).unwrap(), 5);
+            let sender = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                // SAFETY: one byte from a local, on a socket this closure owns.
+                assert_eq!(unsafe { libc::send(theirs.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) }, 1);
+                theirs
+            });
+            assert_eq!(set.wait(5000).0, [PRI], "wanting {events:#x}");
+            sender.join().unwrap();
+        }
+    }
     /// What it goes back to wanting, it is told about for as long as it holds.
     #[test]
     fn wanting_input_again_finds_it() {

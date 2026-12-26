@@ -488,7 +488,7 @@ impl Core {
         mut readiness: F,
     ) -> Result<Vec<Delivery>, Error>
     where
-        F: FnMut(&MemberRef) -> u32,
+        F: FnMut(&MemberRef, u32) -> u32,
     {
         let mut events = Vec::new();
         // A level-triggered registration is put back at the tail. Only inspect
@@ -515,7 +515,7 @@ impl Core {
                 .expect("a registration's description must be live")
                 .member;
             let wanted = (registration.state.events & !CONTROL) | HUP | ERR;
-            let mut ready = readiness(member) & wanted;
+            let mut ready = readiness(member, wanted) & wanted;
             if registration.state.events & EDGE != 0 {
                 ready &= !registration.state.triggered;
             }
