@@ -223,7 +223,7 @@ pub struct iul_env {
     /// `IUL_POLL_ADDR`
     pub poll_addr: u64,
     /// Dump the pc histogram and trace on SIGTERM/SIGINT and _exit, for a
-    /// microbenchmark killed from outside rather than left to halt_system.
+    /// microbenchmark killed from outside rather than left to exit.
     ///
     /// `IUL_DUMP_ON_SIGTERM`
     pub dump_on_sigterm: bool,

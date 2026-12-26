@@ -120,7 +120,12 @@ pub fn fakefs_close_unnamed(fd: &ffi::fd) {
 /// at mount time, so every file goes. The `stats` rows, of inodes no path names,
 /// went when the database was opened.
 pub fn clear_unnamed(root: BorrowedFd<'_>) {
-    let Ok(dir) = rustix::fs::openat(root, DIR, rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY, rustix::fs::Mode::empty()) else {
+    let Ok(dir) = rustix::fs::openat(
+        root,
+        DIR,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) else {
         return;
     };
     let Ok(mut entries) = rustix::fs::Dir::read_from(&dir) else {

@@ -57,7 +57,17 @@ fn a_walk_asks_the_host_only_about_what_is_the_hosts() {
     // Such a name is free: what makes one is told that it is there only if it is.
     assert_eq!(fs_generic::mkdir_at(PWD, c"/d", 0o700), 0);
     assert_eq!(stat(c"/d").map(|s| s.mode), Ok(ffi::S_IFDIR | 0o700));
+    // Replacing a missing directory clears any stale subtree rows under it.
+    assert_eq!(fs_generic::mkdir_at(PWD, c"/d/sub", 0o700), 0);
+    std::fs::remove_dir_all(root.join("data/d")).unwrap();
+    assert_eq!(fs_generic::mkdir_at(PWD, c"/d", 0o755), 0);
+    assert_eq!(walk(c"/d/sub").err(), Some(ENOENT));
     let create = (ffi::O_CREAT_ | ffi::O_WRONLY_) as c_int;
+    // Direct O_CREAT over a missing symlink replaces the stale row without ELOOP.
+    assert_eq!(fs_generic::symlink_at(c"d", PWD, c"/stale_link"), 0);
+    std::fs::remove_file(root.join("data/stale_link")).unwrap();
+    drop(fs_generic::generic_openat(PWD, c"/stale_link", create, 0o600).unwrap_or_else(|e| panic!("{}", e.as_c_int())));
+    assert_eq!(stat(c"/stale_link").map(|s| s.mode), Ok(ffi::S_IFREG | 0o600));
     std::fs::remove_file(root.join("data/l")).unwrap();
     // And what removes one takes away what is left of it.
     assert!(db.lookup_path(b"/l").is_some());

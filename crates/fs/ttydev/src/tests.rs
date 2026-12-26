@@ -29,3 +29,15 @@ fn a_terminals_ioctl_is_reachable() {
 fn the_console_defaults_to_tty1() {
     assert_eq!(console_device(), (ffi::TTY_CONSOLE_MAJOR as c_int, 1));
 }
+
+/// The two questions a write asks of its caller when the terminal has `TOSTOP`,
+/// from a thread that is no process, as the ones are that carry a native
+/// program's output.
+#[test]
+fn a_thread_that_is_no_process_may_ask_about_a_terminal() {
+    use fs_tty::ops::TaskOps as _;
+    // An identity is only compared.
+    let any = fs_tty::ops::TtyId::from_ptr(std::ptr::dangling_mut()).unwrap();
+    assert!(!task::TASK_OPS.is_controlling(any));
+    assert_eq!(task::TASK_OPS.pgid(), 0);
+}

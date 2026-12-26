@@ -26,9 +26,10 @@ mod oflags {
     pub const WRITING: c_int = WRONLY | RDWR | CREAT | TRUNC | APPEND;
 }
 
-/// The guest's open flags as the host's.
+/// The guest's open flags as the host's, and `O_CLOEXEC`, for the reason
+/// `realfs::flags` has.
 fn host_open_flags(flags: c_int) -> c_int {
-    let mut out = 0;
+    let mut out = libc::O_CLOEXEC;
     for (guest, host) in [
         (oflags::WRONLY, libc::O_WRONLY),
         (oflags::RDWR, libc::O_RDWR),
@@ -65,6 +66,8 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
 
     let bind = translate(mount, path_c);
     let via_hook = matches!(bind, Some((_, true)));
+    let db = mount_db(mount);
+    let mut created_host = false;
     let mut fd = match &bind {
         // A bind-mounted path is opened by its host path directly rather than
         // by walking the graft symlink, which the iOS sandbox may refuse.
@@ -94,8 +97,30 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
             fd.change_path = Some(path.to_owned());
             fd
         }
-        None => realfs::realfs_open_at(mount, path, flags, 0o666)?
-            ,
+        None if flags & oflags::CREAT != 0 && flags & oflags::EXCL != 0 => {
+            let fd = realfs::realfs_open_at(mount, path, flags, 0o666)?;
+            created_host = true;
+            fd
+        }
+        None if flags & oflags::CREAT != 0 && db.lookup_path(path_c.to_bytes()).is_some() => {
+            // Fast path: when a meta.db row already exists, try opening without
+            // O_CREAT first (1 syscall for normal existing files). If the host
+            // file is missing (ENOENT — stale meta.db row), create it with
+            // O_CREAT|O_EXCL so we know atomically to replace the stale row.
+            match realfs::realfs_open_at(mount, path, flags & !oflags::CREAT, 0o666) {
+                Ok(fd) => fd,
+                Err(Errno::ENOENT) => match realfs::realfs_open_at(mount, path, flags | oflags::EXCL, 0o666) {
+                    Ok(fd) => {
+                        created_host = true;
+                        fd
+                    }
+                    Err(Errno::EEXIST) => realfs::realfs_open_at(mount, path, flags & !oflags::CREAT, 0o666)?,
+                    Err(e) => return Err(e),
+                },
+                Err(e) => return Err(e),
+            }
+        }
+        None => realfs::realfs_open_at(mount, path, flags, 0o666)?,
     };
     // Unpublished, so a refusal below drops it -- and the host descriptor
     // with it.
@@ -117,34 +142,49 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
     // but the one that makes it. All of them took a write transaction until
     // 2026-12-25: a write lock on the database, and an empty lookup cache for
     // whatever resolved a path next.
-    let db = mount_db(mount);
-    let known = db.lookup_path(path_c.to_bytes());
+    let known = if created_host { None } else { db.lookup_path(path_c.to_bytes()) };
     if bind.is_none() && known.is_some_and(|(row, _)| row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32) {
         fd.opened_as = Some(path.to_owned());
     }
     let mut inode = known.map_or(0, |(_, inode)| inode);
-    if inode == 0 && flags & oflags::CREAT != 0 {
+    if (inode == 0 && flags & oflags::CREAT != 0) || created_host {
         // Looked up again with the write lock held: two threads that open the
         // same new name both get here, and one file has one row.
         let mut tx = db.write();
-        // The create's own answer, rather than a third lookup: it returns the
-        // inode it made and 0 when it made none.
-        match tx.path_stat(path_c.to_bytes()) {
-            Some((_, existing)) => {
-                inode = existing;
-                tx.rollback();
-            }
-            None => {
-                inode = tx.path_create(
-                    path_c.to_bytes(),
-                    &new_row(mode as u32 | libc::S_IFREG as u32, 0),
-                );
-                // A commit that went back leaves no row, so the inode above names
-                // nothing and every later stat of this path answers ENOENT. Reported
-                // here instead.
-                if !tx.commit() {
-                    inode = 0;
+        if !tx.sound() {
+            tx.rollback();
+            return Err(Errno::EIO);
+        }
+        let mut stale_inode = 0;
+        let existing = tx.path_stat(path_c.to_bytes());
+        if !tx.sound() {
+            tx.rollback();
+            return Err(Errno::EIO);
+        }
+        if !created_host && let Some((_, existing_ino)) = existing {
+            inode = existing_ino;
+            tx.rollback();
+        } else {
+            if let Some((row, old_ino)) = existing {
+                stale_inode = old_ino;
+                if row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+                    tx.delete_tree(path_c.to_bytes());
+                } else {
+                    tx.unlink(path_c.to_bytes());
                 }
+            }
+            inode = tx.path_create(
+                path_c.to_bytes(),
+                &new_row(mode as u32 | libc::S_IFREG as u32, 0),
+            );
+            // A commit that went back leaves no row, so the inode above names
+            // nothing and every later stat of this path answers ENOENT. Reported
+            // here instead.
+            if !tx.commit() {
+                return Err(Errno::EIO);
+            }
+            if stale_inode != 0 {
+                fs_inode::inode_check_orphaned(mount, stale_inode);
             }
         }
     }

@@ -98,14 +98,12 @@ const MAX: usize = 4096;
 /// crates now share one alias and a registration is a type check.
 pub type SpecFn = unsafe extern "C" fn(*mut cpu_state, *mut tlb);
 
-/// One registration. The strings are the caller's and outlive the process,
-/// which the header says; they are only ever read, and only to report a hit.
+/// One registration. The strings are only ever read to report a hit.
 struct Target {
-    /// Read once at registration, where "they outlive the process" is the
-    /// caller's contract; `None` for a null. A `usize` read back through
-    /// `CStr::from_ptr` in the report until 2026-10-01.
-    binary: Option<&'static CStr>,
-    symbol: Option<&'static CStr>,
+    /// `None` for a null, or an owned copy held by the table entry (never leaked
+    /// if `TABLE.push` rejects an entry when full).
+    binary: Option<Box<CStr>>,
+    symbol: Option<Box<CStr>>,
     guest_addr: u64,
     spec_fn: SpecFn,
     hits: AtomicU64,
@@ -121,8 +119,10 @@ static INIT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Register one. Answers its id, or -1 if the table is full.
 ///
+/// The strings are copied.
+///
 /// # Safety
-/// `binary` and `symbol` are NUL-terminated and outlive the process.
+/// `binary` and `symbol` are each null or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn native_offload_add_prebuilt(
     binary: *const c_char,
@@ -133,8 +133,10 @@ pub unsafe extern "C" fn native_offload_add_prebuilt(
     let Some(spec_fn) = spec_fn else {
         return -1;
     };
-    // SAFETY: the caller's contract -- null, or NUL-terminated and static.
-    let [binary, symbol] = [binary, symbol].map(|p| (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }));
+    let [binary, symbol] = [binary, symbol].map(|p| {
+        // SAFETY: the caller's contract, and not null.
+        (!p.is_null()).then(|| Box::<CStr>::from(unsafe { CStr::from_ptr(p) }))
+    });
     let target = Target {
         binary,
         symbol,
@@ -165,8 +167,10 @@ pub fn native_offload_prebuilt_lookup(pc: u64) -> Option<SpecFn> {
 
 /// The first-hit line, out of line so the lookup stays small.
 fn report(t: &Target, pc: u64) {
-    let name = |n: Option<&'static CStr>| n.map_or("?".into(), CStr::to_string_lossy);
-    eprintln!("[offload:prebuilt] first hit: {}:{} @ {pc:x}", name(t.binary), name(t.symbol));
+    fn name(n: Option<&CStr>) -> std::borrow::Cow<'_, str> {
+        n.map_or("?".into(), CStr::to_string_lossy)
+    }
+    eprintln!("[offload:prebuilt] first hit: {}:{} @ {pc:x}", name(t.binary.as_deref()), name(t.symbol.as_deref()));
 }
 
 /// Whether anything is registered, running the shipped registrations first.

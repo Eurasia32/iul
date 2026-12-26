@@ -78,7 +78,7 @@ extern "C" fn sigterm_dump(_sig: i32) {
 
 /// `IUL_DUMP_ON_SIGTERM`: dump and leave on SIGTERM or SIGINT.
 ///
-/// The normal `halt_system` path does not run when `iul` is killed from
+/// init's own exit, which dumps them, does not happen when `iul` is killed from
 /// outside, which is how a microbenchmark on an infinite-loop guest ends.
 ///
 /// # Safety
