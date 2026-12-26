@@ -410,11 +410,54 @@ fn force_sigsegv(guard: &mut QueueGuard<'_>, sig: c_int) {
 // The entry points
 // ---------------------------------------------------------------------------
 
+/// Whether the calling thread can go back to the guest without a delivery
+/// pass and without looking at the group's stop. Takes no lock.
+///
+/// # Nothing is missed
+///
+/// Three words are read, and each is what the state behind it says whenever
+/// that state's lock is free: the task's `attention`, written as the queue's
+/// guard is dropped; the group's `engaged`, written as the stop's is; and
+/// `traced`, which *is* the state. So there is no protocol for clearing them
+/// and no order in which a change can be lost behind a clear. What is left is
+/// a change this read is too early for.
+///
+/// - **One this thread made itself** -- a mask, a signal to itself, a stop it
+///   took -- is sequenced before the read.
+/// - **A signal, from another thread.** The sender writes the queue, then the
+///   flag, then lets go of the lock, and only then pokes: a `SeqCst` store to
+///   the flag [`crate::poke`] names. The interpreter takes that with a `swap`,
+///   which reads the last value written, at the next block it leaves. Either
+///   the poke came before the `swap` that brought this thread here, whose
+///   `Acquire` makes the flag visible to the read; or it is still set when the
+///   guest runs, and brings the thread back after one block. The lock did no
+///   better: a sender could take it as soon as this thread let go.
+/// - **A signal that ended a wait.** `wait_for` asked under the queue's lock,
+///   so the flag was visible before the wait returned. A host call ended by
+///   `SIGUSR1` has only the host's word for that, and the guest would see its
+///   `EINTR` with no handler run and nothing to restart the call; so the
+///   caller does not ask here at all after an `EINTR`.
+/// - **`PTRACE_INTERRUPT`** sets its request and pokes, and a tracer that
+///   attaches sends `SIGSTOP`: as a signal. A traced thread always takes the
+///   long way, since what its tracer wants is in state of its own.
+/// - **A stop another thread took** was never announced: a running thread
+///   finds it on its next way through here, as it did.
+///
+/// A thread nobody has bound to a task, or whose group is gone, has nothing to
+/// take, which is what the long way finds too.
+#[inline]
+pub fn nothing_to_receive() -> bool {
+    let quiet = taskview::with_current_task(|t| {
+        !t.signal_mirror.attention() && !t.ptrace.as_deref().is_some_and(|p| p.is_traced())
+    });
+    quiet != Some(false) && taskview::with_current_group(|g| g.stop.engaged()) != Some(true)
+}
+
 /// Take every deliverable signal off the calling thread's queue, one at a time.
 ///
-/// Called by every interrupt on its way back to the guest, from
-/// `crates/kernel/syscalldispatch`. Must be called without `pids_lock` or
-/// sighand's lock held.
+/// Called by an interrupt on its way back to the guest, from
+/// `crates/kernel/syscalldispatch`, unless [`nothing_to_receive`]. Must be
+/// called without `pids_lock` or sighand's lock held.
 ///
 /// One at a time, taken off the queue as it is handled, rather than a list walk
 /// holding the next entry: the ptrace stop *releases* sighand's lock and can
@@ -521,8 +564,8 @@ unsafe fn deliver_pending(task: *mut ffi::task, queue: kernel_sighand::Queue<'_>
 /// `rt_sigreturn(2)`: put back what the frame on the guest's stack says.
 ///
 /// Every byte of the frame is untrusted -- the guest may hand this whatever it
-/// likes -- so the decoder answers `None` rather than trusting a length, and a
-/// frame that cannot be read or parsed is a `SIGSEGV`.
+/// likes -- and one that is none is a `SIGSEGV` for the address its `sp` says, with the
+/// registers it had: Linux has put those back by the time it finds out.
 ///
 /// Returns the **whole** restored `x0`: the dispatcher must not touch `x0`
 /// after this, because the register state came from the frame.
@@ -534,17 +577,44 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
     // ARM64 keeps sp pointing at the start of the frame.
     let sp = unsafe { (*cpu).sp };
 
-    let mut frame = [0u8; FRAME_SIZE];
-    if GuestMem::current().read(sp, &mut frame) != 0 {
-        crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, kernel_info());
-        return Err(Errno::EFAULT);
+    if !sp.is_multiple_of(16) || !usercopy::range_ok(sp, FRAME_SIZE, ffi::USER_ADDR_MAX_PAGE) {
+        return no_frame(sp);
     }
-    let Some(decoded) = sigframe::decode(&frame) else {
-        crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, kernel_info());
-        return Err(Errno::EFAULT);
-    };
+    // Read forward one page at a time and stop as soon as the fixed header and
+    // extension record chain are decided (or a page is unreadable), avoiding
+    // faulting or materializing lazy reservations / stack growth past a valid
+    // short frame.
+    let mut frame = [0u8; FRAME_SIZE];
+    let mut there = 0usize;
+    let page_size = ffi::PAGE_SIZE as u64;
+    while there < FRAME_SIZE {
+        let addr = sp + there as u64;
+        let in_page = (page_size - (addr & (page_size - 1))) as usize;
+        let step = in_page.min(FRAME_SIZE - there);
+        if GuestMem::current().read(addr, &mut frame[there..there + step]) != 0 {
+            frame[there..there + step].fill(0);
+            break;
+        }
+        there += step;
+        if !sigframe::needs_more(&frame, there) {
+            break;
+        }
+    }
+    let decoded = sigframe::decode(&frame, there);
 
-    unsafe { restore_regs(cpu, &decoded.regs, decoded.have_fpsimd) };
+    // SAFETY: this thread's own CPU, and no gadget is running.
+    unsafe { restore_regs(cpu, &decoded.regs, decoded.valid) };
+    let mask = |queue: &mut kernel_sigqueue::Signals| {
+        if let Some(mask) = decoded.sigmask {
+            // The two unblockable signals are dropped without an error, which is
+            // the other half of the rule sigdisp's may_change is the first half of.
+            queue.set_blocked(kernel_sigdisp::maskable(mask));
+        }
+    };
+    if !decoded.valid {
+        taskview::with_current_queue(|queue| mask(queue.lock().queue_mut()));
+        return no_frame(decoded.regs.sp);
+    }
 
     taskview::with_current_queue(|queue| {
         let mut guard = queue.lock();
@@ -558,15 +628,34 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
             decoded.stack.flags as u32,
             sp,
         );
-        // The two unblockable signals are dropped without an error, which is
-        // the other half of the rule sigdisp's may_change is the first half of.
-        guard.queue_mut().set_blocked(kernel_sigdisp::maskable(decoded.sigmask));
+        mask(guard.queue_mut());
     });
     // **The dispatcher discards this**, and has to: syscall 139 restores the
     // whole CPU from the signal frame, x0 included, so writing a return value
     // over it would corrupt what was restored. Both answers here are for a
     // reader rather than for the guest.
     Ok(unsafe { (*cpu).regs[0] as i64 })
+}
+
+/// What Linux's `arm64_notify_segfault` does about a frame that is none: a `SIGSEGV` for
+/// `addr`, which is what the program has for a stack. "Not mapped" is for an address with
+/// nothing above it either, which takes one above the stack.
+fn no_frame(addr: u64) -> Result<i64, Errno> {
+    // Match Linux `arm64_notify_segfault`: untag TBI bits (sign-extending bit 55)
+    // before classifying `SEGV_MAPERR` vs `SEGV_ACCERR`, while reporting the
+    // original address in `si_addr`.
+    let untagged = ((addr as i64) << 8 >> 8) as u64;
+    let above = untagged >> 48 != 0 || {
+        let held = pagetable::memlock::ReadGuard::current();
+        held.is_none_or(|held| !pagetable::memlock::Held::mapped_from(&held, untagged >> ffi::PAGE_BITS))
+    };
+    let mut info = ffi::siginfo_ {
+        code: if above { ffi::SEGV_MAPERR_ } else { ffi::SEGV_ACCERR_ } as c_int,
+        ..Default::default()
+    };
+    info.__bindgen_anon_1.fault.addr = addr;
+    crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, info);
+    Err(Errno::EFAULT)
 }
 
 #[cfg(test)]

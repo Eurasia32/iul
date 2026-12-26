@@ -35,15 +35,6 @@
 //! the AES state serialised row-major where a `q` register holds it
 //! column-major; they failed against the hardware before the emulator was ever
 //! reached.
-//!
-//! # Untested corners are marked
-//!
-//! `esize` and `Q` arguments select a lane width and a half-register mode.
-//! `crypto_probe` exercises the widths a guest actually emits; the rest are
-//! ported as they were. `SHL` on 8- and 16-bit elements stays inline in its
-//! gadget, so [`slow::slow_shl`] sees only the wider ones, although
-//! [`simd::shift_imm`] answers every width.
-
 
 mod tables;
 pub mod slow;
@@ -317,118 +308,6 @@ pub mod pmull {
                 }
             }
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The shifts and the table lookups
-// ---------------------------------------------------------------------------
-
-pub mod simd {
-    /// What a shift instruction does to one lane.
-    #[derive(Clone, Copy)]
-    pub enum Shift {
-        /// `SHL`.
-        Left,
-        /// `USHR`, and `SSHR` when `signed`.
-        Right,
-        /// `USRA`/`SSRA` — shift right and add to the destination.
-        RightAccumulate,
-        /// `SRI` — shift right and insert, keeping the destination's top bits.
-        RightInsert,
-        /// `SLI` — shift left and insert, keeping the destination's low bits.
-        LeftInsert,
-    }
-
-    /// One lane of any of the immediate shifts, at `bits` wide.
-    ///
-    /// A right shift may be by the full element width (`SSRA Vd.8H, Vn.8H,
-    /// #16`): every bit is shifted out and an arithmetic shift leaves the sign.
-    /// `x >> 64` is not a shift in Rust or in the host's `lsr`/`asr`, which take
-    /// the amount modulo the width, so the full-width case is written out; it
-    /// used to accumulate the lane unshifted.
-    #[inline(always)]
-    fn lane(op: Shift, signed: bool, d: u64, n: u64, shift: u32, bits: u32) -> u64 {
-        let mask = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        let shr = |x: u64| x.checked_shr(shift).unwrap_or(0);
-        let sra = |x: u64| {
-            if signed {
-                // Sign-extend to 64, shift arithmetically, mask back.
-                let sh = 64 - bits;
-                (((x << sh) as i64) >> (sh + shift).min(63)) as u64 & mask
-            } else {
-                shr(x & mask)
-            }
-        };
-        match op {
-            Shift::Left => (n << shift) & mask,
-            Shift::Right => sra(n),
-            Shift::RightAccumulate => d.wrapping_add(sra(n)) & mask,
-            Shift::RightInsert => {
-                // The bits that receive the shifted value are the low
-                // `bits - shift` ones; a shift by the whole width inserts
-                // nothing and leaves the destination as it was.
-                let ins = shr(mask);
-                (d & !ins & mask) | (shr(n & mask) & ins)
-            }
-            Shift::LeftInsert => {
-                let ins = (mask << shift) & mask;
-                (d & !ins) | ((n << shift) & ins)
-            }
-        }
-    }
-
-    /// Apply `op` to every lane. `size` is the log2 element width in bytes.
-    ///
-    /// The accumulate and insert forms read the destination, which is why `d`
-    /// is a parameter rather than an output only.
-    ///
-    /// Inlined, and the lane loop specialised per width, so each `slow_call`
-    /// entry is a loop over one operation on one width: with all four values
-    /// read at run time `USHR .4S` cost 28 ns, against 15 for `SHL .2D`.
-    #[inline]
-    pub fn shift_imm(
-        op: Shift,
-        signed: bool,
-        d: [u8; 16],
-        n: [u8; 16],
-        shift: u32,
-        size: u32,
-        q: bool,
-    ) -> [u8; 16] {
-        match size {
-            0 => lanes::<1>(op, signed, d, n, shift, q),
-            1 => lanes::<2>(op, signed, d, n, shift, q),
-            2 => lanes::<4>(op, signed, d, n, shift, q),
-            _ => lanes::<8>(op, signed, d, n, shift, q),
-        }
-    }
-
-    /// [`shift_imm`] over `E`-byte lanes.
-    #[inline(always)]
-    fn lanes<const E: usize>(op: Shift, signed: bool, d: [u8; 16], n: [u8; 16], shift: u32, q: bool) -> [u8; 16] {
-        // A 64-bit destination (`.8B`, `.4H`, `.2S`, or a scalar) is written
-        // as a whole register: its top half is zeroed for every form, the
-        // insert and accumulate ones included, although those *read* the whole
-        // of `d`. Keeping `d`'s top half was a defect the C had and this
-        // carried (`SLI Vd.8B` left bits 127:64), found against a real kernel.
-        let len = if q { 16 } else { 8 };
-        let widen = |b: &[u8; E]| {
-            let mut w = [0u8; 8];
-            w[..E].copy_from_slice(b);
-            u64::from_le_bytes(w)
-        };
-        let mut out = [0u8; 16];
-        let lanes = out[..len].as_chunks_mut::<E>().0.iter_mut();
-        for ((o, d), n) in lanes.zip(d[..len].as_chunks::<E>().0).zip(n[..len].as_chunks::<E>().0) {
-            let r = lane(op, signed, widen(d), widen(n), shift, (E * 8) as u32);
-            o.copy_from_slice(&r.to_le_bytes()[..E]);
-        }
-        out
     }
 }
 

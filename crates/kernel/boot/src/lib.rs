@@ -179,6 +179,7 @@ pub fn install_run_hooks() {
     taskcalls::set_run_hooks(taskcalls::RunHooks {
         leave_group: |status| unsafe { exitcalls::do_exit_group(status) },
         handle_interrupt: |interrupt| unsafe { syscalldispatch::handle_interrupt(interrupt) },
+        never_ran: exitcalls::never_ran,
     });
     signaldeliver::set_exit_group_hook(|status| unsafe { exitcalls::do_exit_group(status) });
     // `PTRACE_KILL` and `PTRACE_ATTACH` send a signal, from below the signal
