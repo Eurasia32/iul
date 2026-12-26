@@ -79,7 +79,9 @@ pub fn fd_touched(fd: &ffi::fd, mask: u32) {
 ///
 /// Not of a file with a second name. An event is by the name the description was
 /// opened by, and the inode does not say which that is: what was written through
-/// `d2/b` was reported as `d1/a`, to `d1`'s watch.
+/// `d2/b` was reported as `d1/a`, to `d1`'s watch. Nor a name that is not the file's any
+/// more, which a tmpfs answers for the description that was opened by it: there may be
+/// another description, opened by the one that is left.
 fn known_name(fd: &ffi::fd, mount: &ffi::mount, inode: &ffi::inode_data) -> Arc<ffi::KnownName> {
     // Before looking: see `inotify::name_era`.
     let era = inotify::name_era();
@@ -94,8 +96,12 @@ fn known_name(fd: &ffi::fd, mount: &ffi::mount, inode: &ffi::inode_data) -> Arc<
     let known = Arc::new(ffi::KnownName { era, dir: at.dir.map(|d| d.ino), name: at.name.into() });
     // Having no name is an answer too. A name in a directory that could not be
     // asked is none: it may be the next time.
-    let one_name = || crate::fd_fstat(fd).is_ok_and(|st| st.nlink <= 1);
-    if at.name.is_empty() || at.dir.is_some() && one_name() {
+    let only_name = || {
+        let path = std::ffi::CStr::from_bytes_until_nul(&buf).ok();
+        let there = path.and_then(|path| mount.fs?.stat(mount, path)?.ok());
+        there.is_some_and(|st| st.inode == inode.number && st.nlink <= 1)
+    };
+    if at.name.is_empty() || at.dir.is_some() && only_name() {
         *slot() = Some(Arc::clone(&known));
     }
     known
@@ -135,12 +141,13 @@ mod tests {
         }
         fn stat(&self, _: &ffi::mount, path: &CStr) -> Option<Result<ffi::statbuf, c_int>> {
             ASKED.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(path, c"/d");
-            Some(Ok(ffi::statbuf { inode: DIR, mode: ffi::S_IFDIR | 0o755, ..Default::default() }))
-        }
-        fn fstat(&self, _: &ffi::fd) -> Option<Result<ffi::statbuf, c_int>> {
-            ASKED.fetch_add(1, Ordering::Relaxed);
-            Some(Ok(ffi::statbuf { inode: FILE, nlink: LINKS.load(Ordering::Relaxed), ..Default::default() }))
+            let nlink = LINKS.load(Ordering::Relaxed);
+            Some(match path.to_str().unwrap() {
+                "/d" => Ok(ffi::statbuf { inode: DIR, mode: ffi::S_IFDIR | 0o755, ..Default::default() }),
+                "/d/gone" => Err(guest_errno::c_int_::ENOENT),
+                "/d/taken" => Ok(ffi::statbuf { inode: FILE + 1, nlink, ..Default::default() }),
+                _ => Ok(ffi::statbuf { inode: FILE, nlink, ..Default::default() }),
+            })
         }
     }
 
@@ -206,6 +213,14 @@ mod tests {
             write();
         };
         assert_eq!(told(|| [by("/d/g"), by("/d/h"), by("/d/g")].into_iter().collect()).0, [named("g"), named("h"), named("g")]);
+        // Or this was opened by one that has gone, or that is another file's now, and by
+        // the one that is left another was.
+        LINKS.store(1, Ordering::Relaxed);
+        inotify::names_moved();
+        let heard = told(|| ["/d/gone", "/d/g", "/d/g"].into_iter().for_each(by)).0;
+        assert_eq!(heard, [named("gone"), named("g"), named("g")]);
+        inotify::names_moved();
+        assert_eq!(told(|| ["/d/taken", "/d/g"].into_iter().for_each(by)).0, [named("taken"), named("g")]);
         // Or goes: that there is none is remembered as well.
         *PATH.lock().unwrap() = None;
         inotify::names_moved();
