@@ -403,7 +403,9 @@ pub(crate) fn map_file_pages(
 /// hole, and no uniformity check at all otherwise.
 ///
 pub(crate) fn uniform_flags(held: &impl Held, start: u64, pages: u64) -> Option<u32> {
-    remap::uniform((start..start + pages).map(|page| held.pt(page).map(|entry| entry.flags())))
+    let mut expect = start;
+    let flags = held.extents(start, pages).map(|x| (std::mem::replace(&mut expect, x.end()) == x.start).then_some(x.flags));
+    remap::uniform(flags).filter(|_| expect == start + pages)
 }
 
 /// What a growth of a range is made of: the decision from
@@ -414,6 +416,8 @@ pub(crate) struct Extension {
     /// 2026-10-17: it borrowed the mapping's, which made "the mapping is still
     /// mapped" part of [`extend`]'s contract.
     fd: Option<fs_fdobj::Owned>,
+    /// The range is a promise, and not counted until it is touched. So is what it grows by.
+    reserved: bool,
 }
 
 /// Read what backs the range that ends at `last`.
@@ -423,8 +427,13 @@ pub(crate) struct Extension {
 /// anonymous pages — so this is the case that says so rather than the one
 /// that hands out zeroes.
 ///
-/// `last` is a mapped page of a uniform range with `flags`.
+/// `last` is a page of a uniform range with `flags`, mapped or reserved.
 pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Extension> {
+    // Something else may have been mapped over a part of what is reserved.
+    let private = flags & (ffi::P_ANONYMOUS | ffi::P_SHARED) == ffi::P_ANONYMOUS;
+    if private && held.find_reservation(last).is_some() {
+        return Some(Extension { backing: remap::Backing::Anonymous, fd: None, reserved: true });
+    }
     let entry = held.pt(last).expect("`last` is a mapped page");
     // A private copy grows the file mapping it was copied from.
     let (data, offset_in_data) = entry
@@ -435,7 +444,7 @@ pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Ex
     if matches!(backing, remap::Backing::File { .. }) && fd.is_none() {
         return None;
     }
-    Some(Extension { backing, fd })
+    Some(Extension { backing, fd, reserved: false })
 }
 
 /// Map `pages` fresh pages at `at` as the continuation of the range `ext` was
@@ -453,6 +462,7 @@ pub(crate) fn extend(
     ext: &Extension,
 ) -> Result<(), guest_errno::Errno> {
     match ext.backing {
+        remap::Backing::Anonymous if ext.reserved => guard.map_lazy(at, pages, flags),
         remap::Backing::Anonymous => {
             // Asked first, as `mmap` asks: the budget is what stands between a
             // guest and the host running out. Only for pages it counts --
@@ -487,7 +497,7 @@ pub(crate) enum MsyncPage {
     /// Mapped, and a shared file mapping: flush the host page at this address.
     Flush(*mut u8),
     /// Mapped with nothing to flush -- a private or anonymous mapping has no
-    /// file behind it, exactly as on Linux.
+    /// file behind it, exactly as on Linux. Nor has what is reserved.
     Nothing,
 }
 
@@ -496,22 +506,13 @@ pub(crate) enum MsyncPage {
 ///
 pub(crate) fn mmap_msync_page(held: &impl Held, page: u64) -> MsyncPage {
     let Some(entry) = held.pt(page) else {
-        return MsyncPage::Unmapped;
+        return if held.find_reservation(page).is_some() { MsyncPage::Nothing } else { MsyncPage::Unmapped };
     };
     let flushable = entry.flags() & ffi::P_SHARED != 0 && entry.data().is_some_and(|d| d.fd().is_some());
     match entry.host() {
         Some(host) if flushable => MsyncPage::Flush(host),
         _ => MsyncPage::Nothing,
     }
-}
-
-/// Is this page part of a mapping at all? A lazy reservation counts: natively it
-/// would be a `PROT_NONE` VMA.
-///
-/// This is what `madvise` and the `mlock` family ask, and answering it wrongly
-/// is load-bearing.
-pub(crate) fn mmap_page_mapped(held: &impl Held, page: u64) -> bool {
-    held.pt(page).is_some() || held.find_reservation(page).is_some()
 }
 
 // ------------------------------------------------------------ diagnostics

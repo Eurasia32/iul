@@ -101,8 +101,7 @@ pub fn sys_mseal(addr: u64, len: u64, flags: u64) -> Result<(), Errno> {
     if !guard.covered(first, pages) {
         return Err(Errno::ENOMEM);
     }
-    guard.change_meta(first, pages, ffi::P_SEALED, 0);
-    Ok(())
+    guard.change_meta(first, pages, ffi::P_SEALED, 0)
 }
 
 /// `madvise(2)` on the calling task's own address space.
@@ -217,8 +216,7 @@ fn apply(first: u64, pages: u64, advice: c_uint) -> Result<(), Errno> {
 }
 
 fn meta(first: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
-    mem_write().change_meta(first, pages, set, clear);
-    Ok(())
+    mem_write().change_meta(first, pages, set, clear)
 }
 
 /// `MADV_POPULATE_*`: fault the range in, which here means asking each page
@@ -231,19 +229,22 @@ fn meta(first: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
 /// constantly; `P_NOACCESS` is what says a page cannot be read.
 fn populate(first: u64, pages: u64, write: bool) -> Result<(), Errno> {
     let held = mem_read();
-    for page in first..first + pages {
+    let mut expect = first;
+    for x in held.extents(first, pages) {
+        if x.start != expect {
+            break;
+        }
         // A reservation has the protection it was made with; it was taken to
         // be PROT_NONE until 2026-12-25.
-        let flags = held.pt(page).map(|entry| entry.flags());
-        let flags = flags.or_else(|| held.find_reservation(page).map(|r| r.flags)).ok_or(Errno::ENOMEM)?;
-        if flags & ffi::P_NOACCESS != 0 || (write && flags & ffi::P_WRITE == 0) {
+        if x.flags & ffi::P_NOACCESS != 0 || (write && x.flags & ffi::P_WRITE == 0) {
             return Err(Errno::EINVAL);
         }
-        if flags & ffi::P_GUARD != 0 {
+        if x.flags & ffi::P_GUARD != 0 {
             return Err(Errno::EFAULT);
         }
+        expect = x.end();
     }
-    Ok(())
+    if expect == first + pages { Ok(()) } else { Err(Errno::ENOMEM) }
 }
 
 /// Drop the contents of a range, as `MADV_DONTNEED` does. What that is for

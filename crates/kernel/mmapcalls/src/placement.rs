@@ -449,7 +449,7 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
         // -- so a move into free address space answered EFAULT until
         // 2026-11-11; mm_seal_guard's "MREMAP_FIXED into a hole" is the check.
         guard.unmap_always(dest, new_pages);
-        guard.move_pages(start, dest, moved);
+        guard.move_pages(start, dest, moved)?;
         if new_pages > old_pages {
             // Growing: the added pages are made the same way the non-fixed
             // path makes them, out of the mapping's own kind.
@@ -519,7 +519,7 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
     // Moved, not copied: a page-table entry is a pointer to the backing and an
     // offset, so the pages themselves stay where they are and a file-backed
     // mapping moves as easily as an anonymous one.
-    guard.move_pages(start, dest, old_pages);
+    guard.move_pages(start, dest, old_pages)?;
     if let Err(e) = extend(&mut guard, dest + old_pages, extra_pages, mapping, &ext) {
         // The old range is gone and the new one is short. Report the failure
         // rather than half a mapping: the caller's old address is no longer
@@ -553,18 +553,18 @@ fn dont_unmap(guard: &mut WriteGuard, start: u64, dest: u64, pages: u64) -> Resu
     // The destination is replaced, as MAP_FIXED replaces; a hole is fine.
     guard.unmap_always(dest, pages);
     if mapping & ffi::P_ANONYMOUS != 0 && mapping & ffi::P_SHARED == 0 {
-        guard.move_pages(start, dest, pages);
-        if let Err(e) = guard.map_nothing(start, pages, mapping as c_uint) {
+        guard.move_pages(start, dest, pages)?;
+        if let Err(e) = guard.map_private(start, pages, mapping as c_uint) {
             // Put the pages back rather than leave the old range a hole the
             // caller was promised would stay mapped.
-            guard.move_pages(dest, start, pages);
+            guard.move_pages(dest, start, pages)?;
             return Err(e);
         }
     } else {
-        guard.duplicate_pages(start, dest, pages);
+        guard.duplicate_pages(start, dest, pages)?;
         if mapping & ffi::P_SHARED == 0 {
-            guard.change_meta(start, pages, ffi::P_COW, 0);
-            guard.change_meta(dest, pages, ffi::P_COW, 0);
+            guard.change_meta(start, pages, ffi::P_COW, 0)?;
+            guard.change_meta(dest, pages, ffi::P_COW, 0)?;
         }
     }
     Ok(())

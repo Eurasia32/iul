@@ -459,25 +459,30 @@ impl WriteGuard<'_> {
         self.space_mut().map_lazy(start, pages, flags)
     }
 
+    /// Private anonymous memory for the guest to use; see [`SpaceMut::map_private`].
+    pub fn map_private(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
+        self.space_mut().map_private(start, pages, flags)
+    }
+
     /// `mprotect`'s change to a range.
     pub fn set_flags(&mut self, start: u64, pages: u64, flags: c_int) -> Result<(), Errno> {
         self.space_mut().set_flags(start, pages, flags)
     }
 
     /// Set and clear meta bits over a range; see [`SpaceMut::change_meta`].
-    pub fn change_meta(&mut self, start: u64, pages: u64, set: u32, clear: u32) {
+    pub fn change_meta(&mut self, start: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
         self.space_mut().change_meta(start, pages, set, clear)
     }
 
     /// Relocate `pages` entries from `src` to `dst`. The two ranges must not
     /// overlap, and the destination must be a hole.
-    pub fn move_pages(&mut self, src: u64, dst: u64, pages: u64) {
+    pub fn move_pages(&mut self, src: u64, dst: u64, pages: u64) -> Result<(), Errno> {
         self.space_mut().move_pages(src, dst, pages)
     }
 
     /// Point `dst` at what `src` maps as well, leaving `src` mapped; see
     /// [`SpaceMut::duplicate_pages`].
-    pub fn duplicate_pages(&mut self, src: u64, dst: u64, pages: u64) {
+    pub fn duplicate_pages(&mut self, src: u64, dst: u64, pages: u64) -> Result<(), Errno> {
         self.space_mut().duplicate_pages(src, dst, pages)
     }
 

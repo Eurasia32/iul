@@ -9,7 +9,7 @@ const RWX: u32 = ffi::P_READ | ffi::P_WRITE | ffi::P_EXEC;
 /// The runs of pages with an entry, whichever mapping each is of.
 fn made(held: &impl Held, start: u64, pages: u64) -> Vec<(u64, u64)> {
     let mut runs: Vec<(u64, u64)> = Vec::new();
-    for x in held.extents(start, pages) {
+    for x in held.extents(start, pages).filter(|x| x.entry.is_some()) {
         match runs.last_mut() {
             Some((from, n)) if *from + *n == x.start => *n += x.pages,
             _ => runs.push((x.start, x.pages)),

@@ -304,15 +304,26 @@ impl<'a> Iterator for Mapped<'a> {
     }
 }
 
-/// Consecutive mapped pages that point at one mapping with one set of flags:
-/// the nearest thing this page table has to a Linux VMA, and the unit a check
+/// Consecutive pages that point at one mapping with one set of flags, or that are reserved
+/// with one: the nearest thing this page table has to a Linux VMA, and the unit a check
 /// that Linux makes per VMA is made over.
 #[derive(Clone, Copy)]
 pub struct Extent<'a> {
     pub start: u64,
     pub pages: u64,
     pub flags: u32,
-    pub data: &'a Arc<crate::Data>,
+    /// The entry of the first page. `None` where nothing has touched what is reserved.
+    pub entry: Option<&'a PtEntry>,
+}
+
+impl<'a> Extent<'a> {
+    pub fn end(&self) -> u64 {
+        self.start + self.pages
+    }
+
+    pub fn data(&self) -> Option<&'a Arc<crate::Data>> {
+        self.entry?.data()
+    }
 }
 
 /// The extents of a range, in order. The walk is per page, inside this crate
@@ -320,11 +331,30 @@ pub struct Extent<'a> {
 /// extent.
 pub struct Extents<'a> {
     pages: Mapped<'a>,
+    /// The next mapped one. What is reserved before it comes first.
+    mapped: Option<Extent<'a>>,
+    reservations: &'a [ffi::Reservation],
+    /// Everything before this has been answered.
+    at: u64,
 }
 
 impl<'a> Extents<'a> {
-    pub(crate) fn new(pages: Mapped<'a>) -> Extents<'a> {
-        Extents { pages }
+    pub(crate) fn new(mut pages: Mapped<'a>, reservations: &'a [ffi::Reservation]) -> Extents<'a> {
+        let at = pages.page;
+        Extents { mapped: pages.extent(), pages, reservations: ffi::ending_after(reservations, at), at }
+    }
+
+    /// What is reserved between what has been answered and the next mapped extent.
+    fn reserved(&mut self) -> Option<Extent<'a>> {
+        let end = self.mapped.map_or(self.pages.end, |x| x.start);
+        while let Some((first, rest)) = self.reservations.split_first() {
+            if first.end() > self.at {
+                let r = first.within(self.at, end)?;
+                return Some(Extent { start: r.start, pages: r.pages, flags: r.flags, entry: None });
+            }
+            self.reservations = rest;
+        }
+        None
     }
 }
 
@@ -332,21 +362,33 @@ impl<'a> Iterator for Extents<'a> {
     type Item = Extent<'a>;
 
     fn next(&mut self) -> Option<Extent<'a>> {
-        let (start, first) = self.pages.next()?;
+        let x = match self.reserved() {
+            Some(x) => x,
+            None => std::mem::replace(&mut self.mapped, self.pages.extent())?,
+        };
+        self.at = x.end();
+        Some(x)
+    }
+}
+
+impl<'a> Mapped<'a> {
+    /// The next pages that are one extent.
+    fn extent(&mut self) -> Option<Extent<'a>> {
+        let (start, first) = self.next()?;
         let data = first.data()?;
-        let mut extent = Extent { start, pages: 1, flags: first.flags(), data };
+        let mut extent = Extent { start, pages: 1, flags: first.flags(), entry: Some(first) };
         loop {
-            let rest = self.pages.slots.as_slice();
+            let rest = self.slots.as_slice();
             // An empty slot has no data and ends the extent as a different
             // mapping does; `Mapped` then skips it.
             let same = rest
                 .iter()
                 .take_while(|e| e.flags() == extent.flags && e.data().is_some_and(|d| Arc::ptr_eq(d, data)))
                 .count();
-            self.pages.slots = rest[same..].iter();
-            self.pages.page += same as u64;
+            self.slots = rest[same..].iter();
+            self.page += same as u64;
             extent.pages += same as u64;
-            if same < rest.len() || !self.pages.refill() || self.pages.page != extent.start + extent.pages {
+            if same < rest.len() || !self.refill() || self.page != extent.end() {
                 return Some(extent);
             }
         }

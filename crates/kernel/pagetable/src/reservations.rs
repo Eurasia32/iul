@@ -5,6 +5,7 @@ use std::ffi::c_uint;
 use guest_errno::Errno;
 use taskview::ffi;
 
+use crate::P_META;
 use crate::space::{Space, SpaceMut};
 use crate::tree::{self, LEAF_PAGES, below, index};
 
@@ -12,142 +13,103 @@ use crate::tree::{self, LEAF_PAGES, below, index};
 // Reservations
 // ---------------------------------------------------------------------------
 
-/// How many reserved pages an `mprotect` that lets them be used makes at once: 16 MB. A
-/// program that opens less is about to use it. V8 opens the 256 MB it reserves for code, all
-/// of it, and has a few there; each page had an entry until 2026-12-26, 65472 of the 74000
-/// that node had when it started, copied for each `fork`.
-pub(crate) const OPENED_AT_ONCE: u64 = 4096;
+/// Above how many pages private anonymous memory that is to be used is only promised, and
+/// made as it is touched: 16 MB. Of less, most is about to be used. V8 opens the 256 MB it
+/// reserves for code, all of it, and has a few there; each page had an entry until
+/// 2026-12-26, 65472 of the 74000 that node had when it started, copied for each `fork`.
+pub(crate) const MADE_AT_ONCE: u64 = 4096;
+
+/// How many pages a touch makes: a leaf of the page table, 256 KB, for one fault and one
+/// mapping of the host's.
+const DENSE: c_uint = LEAF_PAGES as c_uint;
+
+/// And of memory that the guest reserves and never said it would use: a page of the
+/// host's, which is what a touch costs whatever is asked. JSC reserves 512 GB and touches
+/// a page here and there; what is made counts against the budget of anonymous pages.
+const SPARSE: c_uint = 4;
+
+const NO_ROOM: fn(std::collections::TryReserveError) -> Errno = |_| Errno::ENOMEM;
 
 impl SpaceMut<'_> {
     /// An address range promised but not yet backed -- V8's heap cage,
     /// reserved `PROT_NONE` and committed a chunk at a time.
     ///
     /// **It replaces whatever the range held**, mapped or reserved, which is
-    /// `MAP_FIXED`'s rule and what keeps [`SpaceMut::remove_reservations`]'
-    /// premise: reservations do not overlap each other. Until 2026-12-25 it
-    /// only recorded the range, so a mapped page under it kept its bytes and
-    /// its protection, and an earlier reservation under it answered first.
+    /// `MAP_FIXED`'s rule. Until 2026-12-25 it only recorded the range, so a mapped page
+    /// under it kept its bytes and its protection, and an earlier reservation under it
+    /// answered first.
     ///
     /// Private memory only: each address space commits pages of its own, so a
     /// reservation has no page for two of them to share.
     pub fn map_lazy(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
-        debug_assert_eq!(flags & ffi::P_SHARED, 0, "a shared reservation");
-        // Room for this one and for the piece replacing may split off another,
-        // before anything is taken away.
-        if self.reservations.try_reserve(2).is_err() {
-            return Err(Errno::ENOMEM);
+        self.promise(start, pages, flags, SPARSE)
+    }
+
+    /// Private anonymous memory for the guest to use: made now, or as it is touched if it
+    /// is more than [`MADE_AT_ONCE`].
+    pub fn map_private(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
+        if pages <= MADE_AT_ONCE {
+            return self.map_nothing(start, pages, flags);
         }
+        self.promise(start, pages, flags, DENSE)
+    }
+
+    fn promise(&mut self, start: u64, pages: u64, flags: c_uint, at_once: c_uint) -> Result<(), Errno> {
+        debug_assert_eq!(flags & ffi::P_SHARED, 0, "a shared reservation");
+        // For this one and for the piece that replacing may split off another, before
+        // anything is taken away.
+        self.reservations.room(2).map_err(NO_ROOM)?;
         if !self.space().is_hole(start, pages) {
             self.unmap_always(start, pages);
         }
-        self.reserve(start, pages, flags | ffi::P_ANONYMOUS);
-        Ok(())
+        let flags = (flags | ffi::P_ANONYMOUS) & !ffi::P_GROWSDOWN;
+        self.reservations.add([ffi::Reservation { start, pages, flags, at_once }].into_iter()).map_err(NO_ROOM)
     }
 
-    /// Record `start..start + pages`, which nothing reserves, joining it to a
-    /// neighbour with the same protection. A guard page taken out of a
-    /// reservation and put back leaves the one it started with. Within the
-    /// capacity the caller has made sure of.
-    fn reserve(&mut self, start: u64, pages: u64, flags: c_uint) {
-        let mut new = ffi::Reservation { start, pages, flags };
-        self.reservations.retain(|r| {
-            let before = r.start + r.pages == new.start;
-            let after = new.start + new.pages == r.start;
-            if r.flags != flags || !(before || after) {
-                return true;
-            }
-            new.start = new.start.min(r.start);
-            new.pages += r.pages;
-            false
-        });
-        self.reservations.push(new);
-    }
-
-    /// `mprotect` of a range that is all reserved and nowhere mapped: there is still
-    /// nothing to back, and what the first touch is answered with changes. For no access at
-    /// all, or for more than is worth making at once: see [`OPENED_AT_ONCE`].
+    /// The part of an `mprotect` that is about what is reserved. Also of what lies under
+    /// pages that have been made: there it says nothing, and an edge at each such page
+    /// would be one more range.
     pub(crate) fn protect_reserved(&mut self, start: u64, pages: u64, flags: c_uint) -> Result<(), Errno> {
-        let flags = flags | ffi::P_ANONYMOUS;
-        if self.reservations.iter().all(|r| r.flags == flags || !r.overlaps(start, pages)) {
-            return Ok(());
-        }
-        if self.reservations.try_reserve(2).is_err() {
-            return Err(Errno::ENOMEM);
-        }
-        self.remove_reservations(start, pages);
-        self.reserve(start, pages, flags);
-        Ok(())
+        self.change_reserved(start, pages, |r| {
+            r.flags = flags | (r.flags & P_META);
+            r.at_once = DENSE;
+        })
     }
 
-    /// Make the reserved page `page`, which something has touched, and what is reserved and
-    /// not yet made of the 256 KB around it: a leaf of the page table, for one fault and
-    /// one mapping of the host's. Page by page each took 16 KB of the host's for its four.
-    /// Of a range with no access only the page: whoever touches that is refused.
+    pub(crate) fn change_reserved(&mut self, start: u64, pages: u64, f: impl Fn(&mut ffi::Reservation)) -> Result<(), Errno> {
+        self.reservations.change(start, pages, f).map_err(NO_ROOM)
+    }
+
+    /// Make `[start, end)`, all of it reserved and none of it made. `map_nothing` charges
+    /// what it maps. A refusal leaves the pages reserved, which is what they were.
+    pub(crate) fn make_reserved(&mut self, start: u64, end: u64) {
+        let mut at = start;
+        while let Some(r) = self.space().find_reservation(at).and_then(|r| r.within(at, end)) {
+            let _ = self.map_nothing(at, r.pages, r.flags);
+            at = r.end();
+        }
+    }
+
+    /// Make the reserved page `page`, which something has touched, and with it as many of
+    /// those around it as the reservation says, up to what has been made already. Of a
+    /// range that may not be touched only the page: whoever touches it is refused.
     ///
     /// Nothing if the page is not reserved any more, or has been made: the lock was down on
     /// the way here.
     pub(crate) fn commit_reserved(&mut self, page: u64) {
         let space = self.space();
-        let Some(ffi::Reservation { start, pages, flags }) = space.find_reservation(page).filter(|_| space.pt(page).is_none()) else {
+        let free = |p: &u64| space.pt(*p).is_none();
+        let Some(r) = space.find_reservation(page).filter(|_| free(&page)) else {
             return;
         };
-        let around = LEAF_PAGES as u64;
+        let around = if r.flags & (ffi::P_NOACCESS | ffi::P_GUARD) != 0 { 1 } else { u64::from(r.at_once) };
         let first = page - page % around;
-        let (low, high) = (first.max(start), (first + around).min(start + pages));
-        let (from, end) = if flags & ffi::P_NOACCESS != 0 {
-            (page, page + 1)
-        } else {
-            let free = |p: &u64| space.pt(*p).is_none();
-            ((low..page).rev().take_while(free).last().unwrap_or(page), (page + 1..high).take_while(free).last().map_or(page + 1, |p| p + 1))
-        };
+        let (low, high) = (first.max(r.start), (first + around).min(r.end()));
+        let from = (low..page).rev().take_while(free).last().unwrap_or(page);
+        let end = (page..high).take_while(free).last().map_or(page, |p| p + 1);
         // A refusal of the host's leaves the page absent, which the caller's lookup
         // then reports.
-        let _ = self.map_nothing(from, end - from, flags & !ffi::P_GROWSDOWN);
-    }
-
-    /// Drop, or split, every reservation the range touches.
-    pub(crate) fn remove_reservations(&mut self, start: u64, pages: u64) {
-        let end = start + pages;
-        // In place. A range that punches a hole in the middle of one
-        // reservation leaves two pieces of it, and that is the only way to gain
-        // an entry: reservations do not overlap each other, so one removal
-        // splits at most one of them.
-        let mut split_off = None;
-        self.reservations.retain_mut(|r| {
-            if !r.overlaps(start, pages) {
-                return true;
-            }
-            let r_end = r.start + r.pages;
-            // Whatever is left of it, either side of the hole.
-            let head = start.saturating_sub(r.start).min(r.pages);
-            let tail = (r_end > end).then(|| ffi::Reservation {
-                start: end,
-                pages: r_end - end,
-                ..*r
-            });
-            match (head > 0, tail) {
-                (true, tail) => {
-                    r.pages = head;
-                    split_off = tail;
-                    true
-                }
-                (false, Some(tail)) => {
-                    *r = tail;
-                    true
-                }
-                (false, None) => false,
-            }
-        });
-        // The one allocation, and a refusal loses the tail -- which is what a
-        // failed `malloc` of the node did before, and all a reservation is is a
-        // promise the guest has not yet taken up. A caller that puts another
-        // in its place has made room for both first.
-        if let Some(tail) = split_off
-            && self.reservations.try_reserve(1).is_ok()
-        {
-            self.reservations.push(tail);
-        }
-        self.changed();
+        let _ = self.map_nothing(from, end - from, r.flags);
     }
 
     /// Somewhere to put `size` pages, or `BAD_PAGE`.

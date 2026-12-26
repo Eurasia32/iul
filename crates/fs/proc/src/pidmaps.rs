@@ -31,12 +31,12 @@ struct Raw {
     counts: Counts,
 }
 
-/// What `smaps` reports about a region, counted page by page during the walk.
+/// What `smaps` reports about a region, counted during the walk.
 ///
 /// It is counted here rather than derived from `end - start` because the two
-/// differ: `mem_next_page` skips an empty *subtree*, so a region can span a
-/// hole of at least 512 pages and still read as one mapping. `Size` is the
-/// span; `rss` is what is actually there.
+/// differ: `Size` is the span, with what is reserved in it, and `rss` is what is
+/// actually there. A region also spanned holes until 2026-12-26, those that begin where a
+/// leaf of the page table does.
 ///
 /// Two questions per page, from the flags this kernel has:
 ///
@@ -119,94 +119,80 @@ fn mapping(pt: &pagetable::PtEntry) -> Option<&Arc<pagetable::Data>> {
 fn walk(held: &pagetable::memlock::ReadGuard<'_>) -> Vec<Raw> {
     let (start_brk, brk) = (held.image().start_brk, held.image().brk);
     let mut regions: Vec<Raw> = Vec::new();
-    let mut page: u64 = 0;
-    while page < ffi::MEM_PAGES {
-        // Find a region.
-        while page < ffi::MEM_PAGES && held.pt(page).is_none() {
-            held.next_page(&mut page);
-        }
-        if page >= ffi::MEM_PAGES {
-            break;
-        }
-        let start = page;
-        let start_pt = held.pt(start).expect("the loop above stopped on a mapped page");
-        let start_flags = start_pt.flags();
-        let data = mapping(start_pt);
+    // The mapping of the last region's first page.
+    let mut first: Option<&Arc<pagetable::Data>> = None;
+    for x in held.extents(0, ffi::MEM_PAGES) {
+        let (start, end) = (x.start << ffi::PAGE_BITS, x.end() << ffi::PAGE_BITS);
         let mut counts = Counts::default();
-
-        // Find the end of it.
-        while page < ffi::MEM_PAGES {
-            let Some(pt) = held.pt(page) else {
-                break;
-            };
-            let f = pt.flags();
+        count_pages(&mut counts, x.pages, x.flags, x.data());
+        let data = x.entry.and_then(mapping);
+        if let Some(last) = regions.last_mut().filter(|last| last.end == start) {
             // The bits Linux keeps on the vma: a change in any of them is a
             // vma boundary there, so a line boundary here. Not P_GUARD, which
             // Linux keeps in the page tables and does not split a vma for.
             const VMA: u32 = ffi::P_RWX | ffi::P_SEALED | ffi::P_LOCKED | ffi::P_DONTFORK | ffi::P_WIPEONFORK;
-            if f & VMA != start_flags & VMA {
-                break;
-            }
             // The region continues if the data is the same, or both are
             // anonymous.
-            let same = match (mapping(pt), data) {
+            let same = match (data, first) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
                 _ => false,
-            } || (f & ffi::P_ANONYMOUS != 0 && start_flags & ffi::P_ANONYMOUS != 0);
-            if !same {
-                break;
+            } || x.flags & last.flags & ffi::P_ANONYMOUS != 0;
+            if same && x.flags & VMA == last.flags & VMA {
+                last.end = end;
+                last.counts.add(&counts);
+                continue;
             }
-            count_page(&mut counts, f, pt.data());
-            held.next_page(&mut page);
         }
-        let end = page;
-        // Retained, because `resolve` runs with no lock held and the mapping
-        // can go in between.
-        let fd = data.and_then(|d| d.fd()).cloned();
-        let in_break = (start << ffi::PAGE_BITS) < brk && (end << ffi::PAGE_BITS) > start_brk;
-        let heap = (in_break && fd.is_none()).then_some(c"[heap]");
 
         // Report what was collected rather than nothing, if this cannot grow.
         if regions.try_reserve(1).is_err() {
             break;
         }
+        first = data;
         regions.push(Raw {
-            start: start << ffi::PAGE_BITS,
-            end: end << ffi::PAGE_BITS,
+            start,
+            end,
             // The offset of the region's first page, not of the mapping it
             // belongs to: the two differ once its front is unmapped or
             // remapped. Linux prints 0 for a mapping with no file.
-            file_offset: start_pt.file_page().map_or(0, |(d, offset)| d.file_offset() + offset) as u64,
-            flags: start_flags,
-            name: data.and_then(|d| d.name()).or(heap),
-            fd,
-            stack: start_flags & ffi::P_GROWSDOWN != 0,
+            file_offset: x.entry.and_then(|e| e.file_page()).map_or(0, |(d, offset)| d.file_offset() + offset) as u64,
+            flags: x.flags,
+            name: data.and_then(|d| d.name()),
+            // Retained, because `resolve` runs with no lock held and the mapping
+            // can go in between.
+            fd: data.and_then(|d| d.fd()).cloned(),
+            stack: x.flags & ffi::P_GROWSDOWN != 0,
             counts,
         });
+    }
+    for r in &mut regions {
+        if r.name.is_none() && r.fd.is_none() && r.start < brk && r.end > start_brk {
+            r.name = Some(c"[heap]");
+        }
     }
     regions
 }
 
-/// Add one present page to a region's counts.
+/// Add pages of one mapping to a region's counts.
 ///
-/// A reservation — an entry with no `data` behind it — is mapped but not
+/// What is reserved, which has no `data` behind it, is mapped but not
 /// resident, so it counts towards `Size` and towards nothing else. That is the
 /// same rule `vm_counts` applies for `statm`'s resident column.
-fn count_page(counts: &mut Counts, flags: u32, data: Option<&Arc<pagetable::Data>>) {
+fn count_pages(counts: &mut Counts, pages: u64, flags: u32, data: Option<&Arc<pagetable::Data>>) {
     let Some(data) = data else {
         return;
     };
-    counts.rss += 1;
+    counts.rss += pages;
     let shared = flags & ffi::P_SHARED != 0 || (flags & ffi::P_COW != 0 && sharers(true, data) > 1);
     let dirty = data.fd().is_none();
     match (shared, dirty) {
-        (true, true) => counts.shared_dirty += 1,
-        (true, false) => counts.shared_clean += 1,
-        (false, true) => counts.private_dirty += 1,
-        (false, false) => counts.private_clean += 1,
+        (true, true) => counts.shared_dirty += pages,
+        (true, false) => counts.shared_clean += pages,
+        (false, true) => counts.private_dirty += pages,
+        (false, false) => counts.private_clean += pages,
     }
-    let share = u64::from(ffi::PAGE_SIZE) / sharers(shared, data);
+    let share = pages * (u64::from(ffi::PAGE_SIZE) / sharers(shared, data));
     counts.pss += share;
     if dirty {
         counts.pss_dirty += share;
@@ -383,5 +369,22 @@ mod tests {
             m.map_nothing(0x28, 1, ffi::P_READ).unwrap();
         });
         assert_eq!(found, [(0x1f, 0x20, None), (0x20, 0x28, Some("[heap]")), (0x28, 0x29, None)]);
+    }
+
+    /// A region ran on over a hole that began where a leaf of the page table does, and
+    /// what was reserved had no line.
+    #[test]
+    fn a_region_is_what_is_mapped_or_reserved_and_nothing_else() {
+        let found = regions(|m| {
+            m.map_nothing(0x1000, 0x40, RW).unwrap();
+            m.map_nothing(0x1100, 0x40, RW).unwrap();
+            m.map_lazy(0x10_0000, 0x1_0000, RW).unwrap();
+            m.map_nothing(0x10_1000, 0x40, RW).unwrap();
+            m.set_flags(0x10_8000, 0x8000, ffi::P_NOACCESS as i32).unwrap();
+        });
+        assert_eq!(
+            found,
+            [(0x1000, 0x1040, None), (0x1100, 0x1140, None), (0x10_0000, 0x10_8000, None), (0x10_8000, 0x11_0000, None)]
+        );
     }
 }

@@ -69,42 +69,36 @@ impl<'a> Space<'a> {
     /// The extents of a range: what a check per mapping rather than per page
     /// walks; see [`Extent`].
     pub fn extents(self, start: u64, pages: u64) -> Extents<'a> {
-        Extents::new(self.mapped(start, pages))
+        Extents::new(self.mapped(start, pages), self.reservations)
     }
 
-    /// The first mapped page of a range with any of `mask` in its flags.
+    /// The first page of a range with any of `mask` in its flags.
     pub fn first_with_flags(self, start: u64, pages: u64, mask: u32) -> Option<u64> {
         self.extents(start, pages).find(|x| x.flags & mask != 0).map(|x| x.start)
     }
 
     /// Is every page of the range mapped or reserved?
     pub fn covered(self, start: u64, pages: u64) -> bool {
-        let end = start.saturating_add(pages);
         let mut expect = start;
         for x in self.extents(start, pages) {
-            if x.start != expect && !self.reserved(expect, x.start) {
+            if x.start != expect {
                 return false;
             }
-            expect = x.start + x.pages;
+            expect = x.end();
         }
-        self.reserved(expect, end)
-    }
-
-    /// Is every page of `[start, end)` inside some reservation?
-    pub fn reserved(self, start: u64, end: u64) -> bool {
-        self.reserved_until(start, end) == end
+        expect == start.saturating_add(pages)
     }
 
     /// The first page of `[start, end)` that no reservation covers, or `end`.
-    pub fn reserved_until(self, start: u64, end: u64) -> u64 {
+    pub(crate) fn reserved_until(self, start: u64, end: u64) -> u64 {
         let mut page = start;
-        while page < end {
-            match self.find_reservation(page) {
-                Some(r) => page = r.start + r.pages,
-                None => return page,
+        for r in ffi::ending_after(self.reservations, start) {
+            if page >= end || r.start > page {
+                break;
             }
+            page = r.end();
         }
-        end
+        page.min(end)
     }
 
     /// The first mapped page above `page`, or `None`.
@@ -124,46 +118,19 @@ impl<'a> Space<'a> {
     /// free, so the one caller that dropped the lock read the flags out first
     /// and said why. A value has no such window.
     pub fn find_reservation(self, page: u64) -> Option<ffi::Reservation> {
-        self.reservations
-            .iter()
-            .copied()
-            .find(|r| r.overlaps(page, 1))
+        ffi::ending_after(self.reservations, page).first().copied().filter(|r| r.start <= page)
     }
 
     /// Whether any reservation touches the range.
     pub(crate) fn overlaps_reservation(self, start: u64, pages: u64) -> bool {
-        self.reservations.iter().any(|r| r.overlaps(start, pages))
+        ffi::ending_after(self.reservations, start).first().is_some_and(|r| r.overlaps(start, pages))
     }
 
-    /// Is every page in the range unmapped and unreserved?
+    /// Is every page in the range unmapped and unreserved? Of a range that runs off the end
+    /// of the address space, or wraps, the part before the end is asked about: neither can
+    /// hold a mapping.
     pub fn is_hole(self, start: u64, pages: u64) -> bool {
-        if pages == 0 {
-            return true;
-        }
-        let mem_pages = ffi::MEM_PAGES;
-        let mut end = start + pages;
-        // A range that runs off the end of the address space, or wraps: neither
-        // can hold a mapping, and the lookup would alias high pages onto low
-        // ones.
-        if end > mem_pages || end < start {
-            end = mem_pages;
-        }
-        // `next_page` increments before it skips, so the first page is checked
-        // here rather than in the loop.
-        if start < end && self.pt(start).is_some() {
-            return false;
-        }
-        let mut page = start;
-        while page < end {
-            self.next_page(&mut page);
-            if page >= end {
-                break;
-            }
-            if self.pt(page).is_some() {
-                return false;
-            }
-        }
-        !self.overlaps_reservation(start, pages)
+        self.extents(start, pages).next().is_none()
     }
 
     /// Does the host have a physical page behind this guest page?
@@ -246,7 +213,7 @@ pub struct SpaceMut<'a> {
     pub(crate) root: &'a mut L0,
     pub(crate) pgdir_used: &'a mut c_int,
     pub(crate) mmap_hint: &'a mut u64,
-    pub(crate) reservations: &'a mut Vec<ffi::Reservation>,
+    pub(crate) reservations: &'a mut ffi::Reservations,
     /// As [`Space::image`], to change.
     pub image: &'a mut ffi::Image,
     changes: &'a AtomicU64,
