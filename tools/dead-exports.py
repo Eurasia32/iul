@@ -138,7 +138,7 @@ def run(*args: str) -> str:
 # with a C calling convention, which is what you write when something takes its
 # address (an `fd_ops` entry, an `atexit` handler) and is not an interface to C.
 NO_MANGLE = re.compile(
-    r'#\[(?:unsafe\(\s*)?no_mangle(?:\s*\))?\]'
+    r'#\[(?:cfg_attr\(\w+,\s*)?(?:unsafe\(\s*)?no_mangle(?:\s*\))*\]'
     r'(?:\s*(?:#\[[^\]]*\]|///[^\n]*))*'
     r'\s*(?:pub\s+)?(?:unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)'
 )
@@ -413,12 +413,32 @@ def c_declared() -> set[str]:
 
 
 def assembly_identifiers() -> set[str]:
-    """Anything the gadgets name, including through the NAME() macro."""
+    """Anything the gadgets name, including through the NAME() macro, and in the header
+    of their macros."""
     out = run(
         "rg", "-o", "--no-filename", r"\b[a-z_][a-z0-9_]*\b",
-        "--glob", "*.S", ".",
+        "--glob", "*.S", "--glob", "gadgets.h", ".",
     )
     return set(out.split())
+
+
+def assembly_undefined(defined: set[str]) -> set[str]:
+    """Names the gadgets take from outside of them and nothing exports.
+
+    The other direction, and of every configuration: a name inside an `#ifdef` that no
+    build here defines is a link error for whoever defines it. `-DENABLE_WRITE_WATCHPOINT`
+    was one until 2026-12-26.
+    """
+    named = set(run(
+        "rg", "-o", "--no-filename", r"^[^#]*\bNAME\((\w+)\)", "-r", "$1",
+        "--glob", "*.S", "--glob", "*.h", "asbestos",
+    ).split())
+    labels = set(run(
+        "rg", "-o", "--no-filename", r"\.glob(?:a)?l\s+NAME\((\w+)\)", "-r", "$1",
+        "--glob", "*.S", "--glob", "*.h", "asbestos",
+    ).split())
+    assert len(named) > 5, "the gadgets name almost nothing: the pattern stopped matching"
+    return named - labels - defined
 
 
 def rust_table_entries() -> set[str]:
@@ -662,6 +682,15 @@ def main() -> int:
     )
     print(f"{len(c_defs)} non-static C definitions in {'/, '.join(C_DIRS)}/")
     print(f"{len(c_dead)} that nothing names, declares or assembles against")
+
+    undefined = assembly_undefined(set(defined) | set(statics))
+    print(f"{len(undefined)} names in the assembly that nothing defines")
+    if undefined:
+        print()
+        print("Named by the gadgets and defined nowhere:")
+        for name in sorted(undefined):
+            print(f"  {name}")
+        return 1
 
     c_unjustified = {n: w for n, w in c_dead.items() if n not in C_ALLOWED}
     c_stale = [n for n in C_ALLOWED if n not in c_dead]
