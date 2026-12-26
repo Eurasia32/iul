@@ -103,15 +103,6 @@ impl Table {
             .max_by_key(|mount| mount.path.len())
     }
 
-    /// The mount a full guest byte path belongs to (for embedder-facing APIs
-    /// that have no `&ffi::mount`).
-    pub fn find_guest(&self, path: &[u8]) -> Option<&Mount> {
-        self.mounts
-            .iter()
-            .filter(|mount| bindpath::is_under_bytes(mount.guest_path.as_bytes(), path, mount.guest_case_insensitive))
-            .max_by_key(|mount| mount.guest_path.len())
-    }
-
     /// The mount a guest path belongs to: the longest prefix that contains it.
     pub fn find(&self, path: &str) -> Option<&Mount> {
         self.find_for(0, path.as_bytes())
@@ -123,14 +114,6 @@ impl Table {
         let mount = self.find_for(owner, path)?;
         let rest = bindpath::suffix_under_bytes(mount.path.as_bytes(), path, mount.guest_case_insensitive)
             .expect("find_for matched");
-        Some(join_bytes(mount.host_path.as_bytes(), rest))
-    }
-
-    /// Where a full guest byte path goes on the host.
-    pub fn translate_guest(&self, path: &[u8]) -> Option<Vec<u8>> {
-        let mount = self.find_guest(path)?;
-        let rest = bindpath::suffix_under_bytes(mount.guest_path.as_bytes(), path, mount.guest_case_insensitive)
-            .expect("find_guest matched");
         Some(join_bytes(mount.host_path.as_bytes(), rest))
     }
 

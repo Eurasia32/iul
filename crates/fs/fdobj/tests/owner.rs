@@ -156,6 +156,44 @@ fn every_path_through_an_owned_handle_balances() {
     assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 1);
 }
 
+/// What an embedder hands `fdtable_replace_range` is still its own after an
+/// error, and the table's after none. It was closed by both.
+#[test]
+fn a_refused_descriptor_is_still_the_callers() {
+    let _serial = serial();
+    CLOSE_CALLS.store(0, Ordering::SeqCst);
+    let table = ffi::fdtable::new(3, fs_fdobj::FDTABLE_OPS).unwrap();
+    let raw_table = std::sync::Arc::as_ptr(&table).cast_mut();
+    let untouched = std::ptr::dangling_mut::<std::ffi::c_void>();
+    let mut displaced = [untouched; 3];
+    let mut replace = |table, source: *mut ffi::fd, limit| {
+        // SAFETY: a table that is live or null, a reference this test has, and
+        // room for three.
+        let r = unsafe { fs_fdobj::fdtable_replace_range(table, source.cast(), 0, 3, 0, limit, displaced.as_mut_ptr()) };
+        (r, displaced)
+    };
+
+    let fd = fs_fdobj::NewFd::new(Some(&TEST_OPS)).publish();
+    // A table that is not there, and a limit below what is asked for.
+    assert_eq!(replace(std::ptr::null_mut(), fd, 1024), (guest_errno::c_int_::EBADF, [untouched; 3]));
+    assert_eq!(replace(raw_table, fd, 1), (guest_errno::c_int_::EMFILE, [untouched; 3]));
+    assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 0, "not closed for the caller");
+
+    assert_eq!(replace(raw_table, fd, 1024), (0, [std::ptr::null_mut(); 3]));
+    // Which displaces the three that are there, one reference each.
+    let next = fs_fdobj::NewFd::new(Some(&TEST_OPS)).publish();
+    let (r, displaced) = replace(raw_table, next, 1024);
+    assert_eq!((r, displaced), (0, [fd.cast(); 3]));
+    for closed_before in displaced {
+        assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 0, "the last of three closes it");
+        // SAFETY: a reference the call handed over.
+        unsafe { fs_fdobj::fd_close(closed_before.cast()) };
+    }
+    assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 1);
+    drop(table);
+    assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 2, "the table had the only references to the other");
+}
+
 /// A description dropped before it was published gives back the mount
 /// reference it took, runs no `close`, and was never counted as live.
 #[test]

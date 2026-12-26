@@ -348,14 +348,22 @@ fn service_thread() {
     }
 }
 
-fn ensure_started(svc: &mut Service) {
+/// Start the service thread, if it is not running. Asked when a timer is made
+/// and again when one is armed, because the host may refuse: a process may have
+/// only so many threads, and every guest thread is one. A timer then runs from
+/// the next one armed after there is room. It ended the emulator until
+/// 2026-12-25, for the first timer a guest made with its last threads.
+fn ensure_started(svc: &mut Service) -> bool {
+    ensure_started_with(svc, || std::thread::Builder::new().name("iul-timers".into()).spawn(service_thread))
+}
+
+/// [`ensure_started`], with what starts a thread: a test refuses here, and does
+/// not use up the machine's.
+fn ensure_started_with<T>(svc: &mut Service, thread: impl FnOnce() -> std::io::Result<T>) -> bool {
     if !svc.started {
-        svc.started = true;
-        std::thread::Builder::new()
-            .name("iul-timers".into())
-            .spawn(service_thread)
-            .expect("timer service thread");
+        svc.started = thread().is_ok();
     }
+    svc.started
 }
 
 // ---------------------------------------------------------------------------
@@ -412,7 +420,13 @@ pub fn timer_free(id: u64) {
 /// Arm, re-arm or disarm. `oldspec` gets what was there when requested.
 pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
     let old = with(|svc| {
-        let t = svc.timers.get_mut(&id)?;
+        let arming = !spec.value.is_zero();
+        if !ensure_started(svc) && arming {
+            return Err(-11);
+        }
+        let Some(t) = svc.timers.get_mut(&id) else {
+            return Err(-22);
+        };
         let n = now(t.clockid);
         // What was there; see `Timer::left` for a timer that is not armed.
         let was = Spec {
@@ -423,10 +437,13 @@ pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
         t.rested = Timespec { sec: i64::MIN, nsec: 0 };
         t.end = n.add(spec.value);
         t.interval = spec.interval;
-        t.active = !spec.value.is_zero();
-        Some(was)
+        t.active = arming;
+        Ok(was)
     });
-    let Some(was) = old else { return -22 };
+    let was = match old {
+        Ok(was) => was,
+        Err(e) => return e,
+    };
     if let Some(oldspec) = oldspec {
         *oldspec = was;
     }
@@ -448,6 +465,26 @@ pub fn timer_get(id: u64, out: &mut Spec) -> i32 {
             0
         }
         None => -22,
+    }
+}
+
+#[cfg(test)]
+mod no_thread {
+    use super::*;
+
+    /// A service of the test's own, whose thread is refused once.
+    #[test]
+    fn a_service_that_was_refused_a_thread_asks_again() {
+        let mut svc = Service::default();
+        let mut asked = 0;
+        for refused in [true, false, false] {
+            ensure_started_with(&mut svc, || {
+                asked += 1;
+                if refused { Err(std::io::ErrorKind::WouldBlock.into()) } else { Ok(()) }
+            });
+            assert_eq!(svc.started, !refused);
+        }
+        assert_eq!(asked, 2, "a service that runs has its thread");
     }
 }
 

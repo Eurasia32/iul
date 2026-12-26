@@ -415,7 +415,7 @@ pub fn boot(argv: &[String]) -> Result<(), Failed> {
 
     // Last, and only on success: from here the exit handler is what removes the
     // backing directory.
-    exitcalls::set_exit_hook(exit_handler);
+    exitcalls::set_exit_hook(Some(exit_handler));
     dev.keep();
     Ok(())
 }

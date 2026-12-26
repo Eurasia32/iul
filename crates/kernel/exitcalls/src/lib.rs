@@ -94,14 +94,12 @@ static EXIT_HOOK: OnceLock<extern "C" fn(c_int, c_int)> = OnceLock::new();
 /// pointer asked the embedder to call back into `task_pid` while the task was
 /// mid-exit, and that pid was the exiting *thread*'s, which is not the session's
 /// when the leader exited first.
+///
+/// It runs from [`Deferred`]'s drop, holding no lock.
 #[unsafe(no_mangle)]
-pub extern "C" fn set_exit_hook(hook: extern "C" fn(pid: c_int, status: c_int)) {
-    let _ = EXIT_HOOK.set(hook);
-}
-
-fn run_exit_hook(pid: c_int, status: c_int) {
-    if let Some(hook) = EXIT_HOOK.get() {
-        hook(pid, status);
+pub extern "C" fn set_exit_hook(hook: Option<extern "C" fn(pid: c_int, status: c_int)>) {
+    if let Some(hook) = hook {
+        let _ = EXIT_HOOK.set(hook);
     }
 }
 
@@ -225,6 +223,15 @@ pub struct Deferred {
     itimer: std::cell::Cell<u64>,
     /// The group's POSIX timer table.
     posix: std::cell::Cell<Option<Box<kernel_posixtimers::Timers>>>,
+    /// The process this exit was the end of.
+    exited: std::cell::Cell<Option<Exited>>,
+}
+
+/// A process that has ended, for the embedder's hook.
+struct Exited {
+    pid: c_int,
+    /// What `wait` would say, or says.
+    status: c_int,
 }
 
 impl Deferred {
@@ -241,6 +248,11 @@ impl Deferred {
         let previous = self.posix.replace(timers);
         debug_assert!(previous.is_none(), "two groups' timer tables in one Deferred");
     }
+
+    /// The exiting thread was the last of process `pid`.
+    fn exited(&self, pid: c_int, status: c_int) {
+        self.exited.set(Some(Exited { pid, status }));
+    }
 }
 
 impl Drop for Deferred {
@@ -255,6 +267,29 @@ impl Drop for Deferred {
         }
         // Taken out of a dead group under `pids_lock`; dropped here, without it.
         drop(self.posix.take());
+        if let Some(exited) = self.exited.take() {
+            tell_embedder(&exited);
+        }
+    }
+}
+
+/// The exit hook, and what init's exit means.
+///
+/// **With no lock held.** It is the embedder's code, and what an embedder does
+/// when its command has finished is close the session: `iul_leave_terminal`,
+/// `iul_kill_session` and `tty_hangup` each take `pids_lock`. The hook ran under
+/// it until 2026-12-25, so any of them stopped the engine for good -- as did a
+/// lock of the embedder's own that another of its threads held across a call
+/// into here. A parent may have reaped the process by now; the hook is told a
+/// number and not a task, so that takes nothing from it.
+fn tell_embedder(exited: &Exited) {
+    // Reaped means freed, and nothing the hook calls may find it as `current`.
+    taskview::clear_current();
+    if let Some(hook) = EXIT_HOOK.get() {
+        hook(exited.pid, exited.status);
+    }
+    if exited.pid == 1 {
+        end_the_guest();
     }
 }
 
@@ -572,73 +607,48 @@ fn release_guest_memory() {
 }
 
 // ---------------------------------------------------------------------------
-// Halting
+// Init has gone
 // ---------------------------------------------------------------------------
 
-/// init has gone, so the guest is over. Never returns.
+/// How long [`end_the_guest`] waits for a process that does not go.
+const LAST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// init has gone, so the guest is over: `SIGKILL` to every process left, and
+/// again to what they forked meanwhile, until there are none. Linux's
+/// `zap_pid_ns_processes`.
 ///
-/// Three passes over every process: `SIGTERM`, then `SIGKILL`, then a host
-/// `SIGTERM` to the thread itself. The first two go through the guest's own
-/// signal machinery and need the thread to run; the third does not.
-fn halt_system() -> ! {
-    let mut max_iterations = 10; // Ten seconds.
-    for state in 0..3 {
-        let mut tasks_found = 0;
-        for pid in 2..ffi::MAX_PID {
-            // Held across the lookup *and* the use. `PidsGuard`'s own contract
-            // is that a task found through the registry can exit and be freed
-            // the moment the lock is dropped, and until 2026-09-16 this loop
-            // held it for neither -- so the shutdown sweep could signal a task
-            // another thread had just destroyed. Per iteration rather than
-            // around the loop, because the loop sleeps a second between passes.
+/// The host process goes on. It is the embedder's, with a user in front of it,
+/// and what it does about a guest that has ended is the exit hook's to start:
+/// the CLI's ends the process there and never gets this far. This ended it
+/// with `_exit(0)` until 2026-12-25, or was meant to -- it was called holding
+/// `pids_lock` and took it again, so an app whose init exited stopped instead,
+/// at its next call into here.
+///
+/// The mounts stay, for the embedder to take down with `do_umount`: with no
+/// root there is no path for it to name, and asking for one panics.
+fn end_the_guest() {
+    let give_up = std::time::Instant::now() + LAST_WAIT;
+    let left = loop {
+        let left = {
             let pids = Pids::take();
-            let Some(task) = pids.find_live(pid as i32) else {
-                continue;
-            };
-            tasks_found += 1;
-            let to = signaldeliver::Target::Task(task);
-            match state {
-                0 => signaldeliver::deliver_signal(to, ffi::SIGTERM_ as c_int, ffi::siginfo_::default()),
-                1 => signaldeliver::deliver_signal(to, ffi::SIGKILL_ as c_int, ffi::siginfo_::default()),
-                _ => task.kill_host_thread(libc::SIGTERM),
-            }
+            let tasks = (2..ffi::MAX_PID as c_int).filter_map(|pid| pids.find_live(pid));
+            tasks
+                .inspect(|&t| {
+                    signaldeliver::send_process_signal(t, ffi::SIGKILL_ as c_int, signaldeliver::receive::kernel_info());
+                })
+                .count()
+        };
+        if left == 0 || std::time::Instant::now() >= give_up {
+            break left;
         }
-        if tasks_found == 0 {
-            break;
-        }
-        if state != 2 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            max_iterations -= 1;
-            if max_iterations <= 0 {
-                printk(&format!(
-                    "halt_system: timeout after 10 seconds, {tasks_found} tasks remaining"
-                ));
-                break;
-            }
-        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    if left != 0 {
+        // Inside a host call nothing interrupts, or a native handler that was
+        // asked to stop and has not.
+        printk(&format!("init has gone and {left} threads of the guest have not"));
     }
-
-    // Unmount every filesystem. A mount still in use stays, and so does
-    // everything after it: this runs on the way out of the process, so give
-    // up rather than refusing to halt.
-    if let Err(point) = fs_mount::umount_all() {
-        printk(&format!(
-            "halt_system: {} is busy, leaving it mounted",
-            point.to_string_lossy()
-        ));
-    }
-
-    // The host terminal, and the last of the diagnostics. `_exit` runs no
-    // atexit handler, so this is where it has to happen.
-    unsafe {
-        restore_termios();
-        asbestos_diag::iul_dump_diagnostics_at_exit(true, false);
-        // Force exit the whole host process: orphaned guest threads, stuck in
-        // JIT loops after the do_exit_group force cleanup, would otherwise keep
-        // it alive indefinitely. _exit is safe here -- init dying means this is
-        // shutting down completely.
-        libc::_exit(0)
-    }
+    restore_termios();
 }
 
 // ---------------------------------------------------------------------------
@@ -650,18 +660,23 @@ fn halt_system() -> ! {
 /// something a guest can read.
 pub fn sys_exit(status: u32) -> u32 {
     strace!("exit({status})");
-    // Shifted into the wait(2) word's high byte: what a parent reads back is
-    // `status << 8`, and the low byte is how the process died.
     // SAFETY: on a guest thread, from the syscall table; this thread does not
     // run again.
-    unsafe { do_exit((status as c_int) << 8) }
+    unsafe { do_exit(wait_word(status)) }
 }
 
 /// As [`sys_exit`].
 pub fn sys_exit_group(status: u32) -> u32 {
     strace!("exit_group({status})");
     // SAFETY: as `sys_exit`.
-    unsafe { do_exit_group((status as c_int) << 8) }
+    unsafe { do_exit_group(wait_word(status)) }
+}
+
+/// What `wait` says of a process that exited with `status`: its low byte, in the
+/// word's second. The first is how a process died, and there is nothing above
+/// the two; until 2026-12-26 the rest of `status` was there.
+fn wait_word(status: u32) -> c_int {
+    ((status & 0xff) << 8) as c_int
 }
 
 #[cfg(test)]
@@ -673,20 +688,18 @@ mod tests {
         // wait(2) packs the status into bits 8..15 and how the process died
         // into 0..7. Forgetting the shift makes `exit(1)` look like death by
         // signal 1.
-        let word = |status: u32| (status as c_int) << 8;
-        assert_eq!(word(0), 0);
-        assert_eq!(word(1), 0x100);
-        assert_eq!(word(31), 0x1f00);
-        assert_eq!(word(255), 0xff00);
+        assert_eq!(wait_word(0), 0);
+        assert_eq!(wait_word(1), 0x100);
+        assert_eq!(wait_word(31), 0x1f00);
+        assert_eq!(wait_word(255), 0xff00);
     }
 
     #[test]
     fn a_status_above_a_byte_keeps_only_what_wait_can_report() {
-        // Linux truncates: exit(256) is reported as 0. The shift is where that
-        // happens here, and a caller reading `word >> 8 & 0xff` sees it.
-        let word = |status: u32| (status as c_int) << 8;
-        assert_eq!((word(256) >> 8) & 0xff, 0);
-        assert_eq!((word(257) >> 8) & 0xff, 1);
+        // Linux truncates: exit(256) is reported as 0, in the whole word.
+        assert_eq!(wait_word(256), 0);
+        assert_eq!(wait_word(257), 0x100);
+        assert_eq!(wait_word(u32::MAX), 0xff00);
     }
 
     #[test]

@@ -125,16 +125,25 @@ fn protocol(raw: c_int) -> Option<Protocol> {
 /// `domain`, `ty` and `protocol` are the host's, already translated; `ty` may
 /// carry the host's type flags.
 pub(crate) fn socket(domain: c_int, ty: c_int, proto: c_int) -> HostResult<OwnedFd> {
-    rustix::net::socket(AddressFamily::from_raw(domain as _), SocketType::from_raw(ty as u32), protocol(proto))
+    let fd = rustix::net::socket(
+        AddressFamily::from_raw(domain as _),
+        SocketType::from_raw(ty as u32),
+        protocol(proto),
+    )?;
+    let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
+    Ok(fd)
 }
 
 pub(crate) fn socketpair(domain: c_int, ty: c_int, proto: c_int) -> HostResult<(OwnedFd, OwnedFd)> {
-    rustix::net::socketpair(
+    let (a, b) = rustix::net::socketpair(
         AddressFamily::from_raw(domain as _),
         SocketType::from_raw(ty as u32),
         SocketFlags::empty(),
         protocol(proto),
-    )
+    )?;
+    let _ = rustix::io::fcntl_setfd(&a, rustix::io::FdFlags::CLOEXEC);
+    let _ = rustix::io::fcntl_setfd(&b, rustix::io::FdFlags::CLOEXEC);
+    Ok((a, b))
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +214,7 @@ pub(crate) fn accept(fd: BorrowedFd<'_>) -> HostResult<(OwnedFd, AddrBuf)> {
     let n = check(unsafe { libc::accept(fd.as_raw_fd(), addr, len) } as isize)?;
     // SAFETY: `accept` just made it, and nothing else has the number.
     let client = unsafe { OwnedFd::from_raw_fd(n as c_int) };
+    let _ = rustix::io::fcntl_setfd(&client, rustix::io::FdFlags::CLOEXEC);
     rustix::fs::fcntl_setfl(&client, rustix::fs::OFlags::empty())?;
     Ok((client, peer))
 }
