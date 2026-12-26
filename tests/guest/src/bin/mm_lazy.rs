@@ -169,7 +169,10 @@ fn advise(at: usize, len: usize, advice: i32) -> i32 {
 
 /// The permissions of the line of `/proc/self/maps` that `at` is in.
 fn listed(at: usize) -> Option<String> {
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    listed_in(&std::fs::read_to_string("/proc/self/maps").unwrap_or_default(), at)
+}
+
+fn listed_in(maps: &str, at: usize) -> Option<String> {
     maps.lines().find_map(|line| {
         let (range, rest) = line.split_once(' ')?;
         let (lo, hi) = range.split_once('-')?;
@@ -383,13 +386,24 @@ fn below_the_stack(h: &mut Harness) {
 /// `/proc/self/maps` says where nothing is mapped, also between two mappings alike.
 fn holes(h: &mut Harness) {
     h.group("a-hole-is-not-listed");
+    // From here to where the rest is unmapped nothing is allocated: the hole is as good a
+    // place for that as any, and it was the kernel's choice under one of two layouts.
+    let mut buf = vec![0; 1 << 16];
     let at = map(0, 16 * MB, RW, ANON);
     let hole = at.next_multiple_of(4 * MB) + 4 * MB;
     unmap(hole, 4 * MB);
-    let said = [hole - PAGE, hole, hole + 4 * MB - PAGE, hole + 4 * MB].map(listed);
+    let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY) };
+    let mut len = 0;
+    while let n @ 1.. = sys::read(fd, &mut buf[len..]) {
+        len += n as usize;
+    }
+    sys::close(fd);
+    unmap(at, hole - at);
+    unmap(hole + 4 * MB, at + 16 * MB - (hole + 4 * MB));
+    let maps = String::from_utf8_lossy(&buf[..len]);
+    let said = [hole - PAGE, hole, hole + 4 * MB - PAGE, hole + 4 * MB].map(|at| listed_in(&maps, at));
     let said = said.each_ref().map(|s| s.as_deref());
     check!(h, said == [Some("rw-p"), None, None, Some("rw-p")], "before it, in it twice, and after it: {said:?}");
-    unmap(at, 16 * MB);
 }
 
 /// What the page's *contents* answer is the architecture's: an execute-only
