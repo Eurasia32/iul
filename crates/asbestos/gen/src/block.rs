@@ -5,14 +5,12 @@
 //! allocation, `fiber_block::alloc`, made by `gen_end` once the code is known,
 //! and freed by `fiber_block::free`.
 //!
-//! # The jump slots are recorded as indices and become pointers here
+//! # The jump slots are recorded as indices
 //!
 //! A block that ends in a branch emits the destination as a *value* with bit
 //! 63 set, and the block cache overwrites that word with a pointer to the
-//! next block's code when it chains the two. To find the word again it needs a
-//! pointer to it, and it cannot have one while the block is still being built:
-//! the block does not exist yet. So the decoder records an **index** and this
-//! turns it into a pointer once it does.
+//! next block's code when it chains the two. The header says which word that is
+//! and what was in it.
 
 use crate::ffi;
 use crate::gadgets::*;
@@ -22,34 +20,21 @@ use offloadprebuilt::SpecFn;
 /// resolved, the address of its own code filled in where a call gadget needs it,
 /// and the address range it covers recorded. `None` if the allocation fails.
 pub(crate) fn gen_end(st: &crate::State) -> Option<std::ptr::NonNull<ffi::fiber_block>> {
-    let header = ffi::fiber_block {
-        addr: st.addr,
-        // A block that compiled nothing covers one address; otherwise it ends
-        // at the last byte it consumed, which is one before where the decoder
-        // stopped.
-        end_addr: if st.addr != st.ip { st.ip - 1 } else { st.addr },
-        used: 0,
-        jump_ip: [std::ptr::null_mut(); 2],
-        old_jump_ip: [0; 2],
-        node: u32::MAX,
-        is_jetsam: false.into(),
-        code: [],
-    };
+    // A block that compiled nothing covers one address; otherwise it ends at the last
+    // byte it consumed, which is one before where the decoder stopped.
+    let end = if st.addr != st.ip { st.ip - 1 } else { st.addr };
+    let mut header = ffi::fiber_block::new(st.addr, end);
+    for (i, &at) in st.jump_ip.iter().enumerate() {
+        if at != 0 {
+            header.set_exit(i, at as usize, st.code[at as usize]);
+        }
+    }
     let block = ffi::fiber_block::alloc(header, &st.code)?;
-    let b = block.as_ptr();
-    let code = ffi::fiber_block::code(b);
-    // SAFETY: `b` is fresh and nothing else has it; every index below is one
-    // the decoder recorded into `st.code`, so inside the block.
-    unsafe {
-        for (i, &at) in st.jump_ip.iter().enumerate() {
-            if at != 0 {
-                (*b).jump_ip[i] = code.add(at as usize);
-                (*b).old_jump_ip[i] = st.code[at as usize];
-            }
-        }
-        if st.block_patch_ip != 0 {
-            *code.add(st.block_patch_ip as usize) = code as usize as u64;
-        }
+    if st.block_patch_ip != 0 {
+        let code = ffi::fiber_block::code(block.as_ptr());
+        // SAFETY: the block is fresh and nothing else has it, and the index is one the
+        // decoder recorded into `st.code`, so inside it.
+        unsafe { *code.add(st.block_patch_ip as usize) = code as usize as u64 };
     }
     Some(block)
 }
@@ -65,6 +50,5 @@ pub(crate) fn gen_end(st: &crate::State) -> Option<std::ptr::NonNull<ffi::fiber_
 /// is a word; the gadget is what calls it.
 pub(crate) fn gen_prebuilt_block(b: &mut crate::Builder, spec_fn: SpecFn) {
     let mut g = b.decoder();
-    g.gadget(gadget_prebuilt_entry);
-    g.emit(spec_fn as usize as u64);
+    g.start(gadget_prebuilt_entry, spec_fn as usize as u64);
 }

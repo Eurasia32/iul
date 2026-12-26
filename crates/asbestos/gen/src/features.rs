@@ -124,13 +124,11 @@ fn simd_fp(g: &mut Gen, insn: u32) -> Option<c_int> {
     // SDOT and UDOT (FEAT_DotProd), vector: `0 Q U 01110 10 0 Rm 100101 Rn Rd`,
     // and by element: `0 Q U 01111 10 L M Rm 1110 H 0 Rn Rd`. U picks unsigned.
     if insn & 0x9fe0_fc00 == 0x0e80_9400 {
-        g.gadget(if insn >> 29 & 1 != 0 { gadget_udot_vec } else { gadget_sdot_vec });
-        g.emit(insn as u64);
+        g.start(if insn >> 29 & 1 != 0 { gadget_udot_vec } else { gadget_sdot_vec }, insn as u64);
         return Some(DECODED);
     }
     if insn & 0x9fc0_f400 == 0x0f80_e000 {
-        g.gadget(if insn >> 29 & 1 != 0 { gadget_udot_elem } else { gadget_sdot_elem });
-        g.emit(insn as u64);
+        g.start(if insn >> 29 & 1 != 0 { gadget_udot_elem } else { gadget_sdot_elem }, insn as u64);
         return Some(DECODED);
     }
     // Half-precision arithmetic (FEAT_FP16), before FCMA's `size = 01` refusal.
@@ -206,8 +204,7 @@ fn i8mm(g: &mut Gen, insn: u32) -> Option<c_int> {
     } else {
         return None;
     };
-    g.gadget(gadget);
-    g.emit(insn as u64);
+    g.start(gadget, insn as u64);
     Some(DECODED)
 }
 
@@ -242,8 +239,7 @@ fn fcma(g: &mut Gen, insn: u32) -> Option<c_int> {
         (2, true) if l == 0 && q == 1 => single,
         _ => return Some(g.undefined()),
     };
-    g.gadget(gadget);
-    g.emit(insn as u64);
+    g.start(gadget, insn as u64);
     Some(DECODED)
 }
 
@@ -273,8 +269,7 @@ fn rdm(g: &mut Gen, insn: u32) -> Option<c_int> {
     if size != 1 && size != 2 {
         return Some(g.undefined());
     }
-    g.gadget(if size == 1 { gadget_rdm_h } else { gadget_rdm_s });
-    g.emit(insn as u64 | (mode as u64) << 32);
+    g.start(if size == 1 { gadget_rdm_h } else { gadget_rdm_s }, insn as u64 | (mode as u64) << 32);
     Some(DECODED)
 }
 
@@ -297,19 +292,16 @@ fn system(g: &mut Gen, insn: u32) -> Option<c_int> {
         _ => {
             // MSR DIT, #imm (`CRm` 0 or 1).
             if insn & 0xffff_feff == 0xd503_405f {
-                g.gadget(gadget_dit_set);
-                g.emit(((insn >> 8) & 1) as u64);
+                g.start(gadget_dit_set, ((insn >> 8) & 1) as u64);
                 return Some(DECODED);
             }
             // MSR DIT, Xt and MRS Xt, DIT: S3_3_C4_C2_5.
             if insn & 0xffff_ffe0 == 0xd51b_42a0 {
-                g.gadget(gadget_dit_msr);
-                g.emit(rt);
+                g.start(gadget_dit_msr, rt);
                 return Some(DECODED);
             }
             if insn & 0xffff_ffe0 == 0xd53b_42a0 {
-                g.gadget(gadget_dit_mrs);
-                g.emit(rt);
+                g.start(gadget_dit_mrs, rt);
                 return Some(DECODED);
             }
             // DC CVAP and DC CVADP (FEAT_DPB, FEAT_DPB2): clean to the point
@@ -322,7 +314,7 @@ fn system(g: &mut Gen, insn: u32) -> Option<c_int> {
             return None;
         }
     };
-    g.gadget(gadget);
+    g.start(gadget, 0);
     Some(DECODED)
 }
 
@@ -331,15 +323,13 @@ fn system(g: &mut Gen, insn: u32) -> Option<c_int> {
 fn flagm_reg(g: &mut Gen, insn: u32) -> Option<c_int> {
     let rn = ((insn >> 5) & 0x1f) as u64;
     if insn & 0xffff_bc1f == 0x3a00_080d {
-        g.gadget(gadget_flagm_setf);
-        g.emit(rn | (((insn >> 14) & 1) as u64) << 8);
+        g.start(gadget_flagm_setf, rn | (((insn >> 14) & 1) as u64) << 8);
         return Some(DECODED);
     }
     if insn & 0xffe0_7c10 == 0xba00_0400 {
         let shift = ((insn >> 15) & 0x3f) as u64;
         let mask = (insn & 0xf) as u64;
-        g.gadget(gadget_flagm_rmif);
-        g.emit(rn | shift << 8 | mask << 16);
+        g.start(gadget_flagm_rmif, rn | shift << 8 | mask << 16);
         return Some(DECODED);
     }
     None

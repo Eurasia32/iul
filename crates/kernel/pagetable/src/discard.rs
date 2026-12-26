@@ -437,7 +437,7 @@ mod tests {
             let _read = unsafe { ReadGuard::new(parent) };
             assert!(unsafe { crate::mmu_mark_code_page(parent_mmu, page) } >= 0);
             let addr = page << ffi::PAGE_BITS;
-            let header = ffi::fiber_block { addr, end_addr: addr + 3, ..Default::default() };
+            let header = ffi::fiber_block::new(addr, addr + 3);
             let block = ffi::fiber_block::alloc(header, &[0; 8]).unwrap();
             // SAFETY: a block nothing else has.
             unsafe { jit.cache().insert(block.as_ptr()) };

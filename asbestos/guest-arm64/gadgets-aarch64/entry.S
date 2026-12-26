@@ -109,9 +109,7 @@ leave:
  * Code stream: [gadget_set_pc addr][guest_pc (64-bit)]
  */
 .gadget set_pc
-    ldr x8, [_pc]
-    str x8, [_cpu, #CPU_pc]
-    add _pc, _pc, #8
+    str _ops, [_cpu, #CPU_pc]
     gret
 
 /*
@@ -121,14 +119,13 @@ leave:
 // gadget_interrupt - Generate an interrupt and exit
 // Code stream: [gadget_interrupt addr][interrupt type (32-bit)]
 .gadget interrupt
-    ldr w0, [_pc]          // Load interrupt type from code stream
+    mov w0, w22
     b fiber_exit
 
 // gadget_exit - Exit the block and return to dispatcher
 // Code stream: [gadget_exit addr][next IP (64-bit)]
 .gadget exit
-    ldr x8, [_pc]          // Load next IP from code stream (64-bit)
-    str x8, [_cpu, #CPU_pc] // Store as guest PC
+    str _ops, [_cpu, #CPU_pc] // Store as guest PC
     mvn w0, wzr            // Return INT_NONE (-1)
     b fiber_exit
 
@@ -139,8 +136,7 @@ leave:
 // is what `crates/asbestos/diag`'s `jit_trace_regs` says about the no-op it
 // calls. Kept deliberately, like `calc_addr_imm_fast` in memory.S.
 .gadget trace
-    ldr x8, [_pc]              // Load guest PC from stream
-    str x8, [_cpu, #CPU_pc]    // Update guest PC for the trace function
+    str _ops, [_cpu, #CPU_pc]  // Update guest PC for the trace function
 
     // Save callee-saved registers (gadgets use x19-x28)
     stp x19, x20, [sp, #-0x60]!
@@ -163,7 +159,6 @@ leave:
     ldp x21, x22, [sp, #0x10]
     ldp x19, x20, [sp], #0x60
 
-    add _pc, _pc, #8           // Skip past the 64-bit guest PC data
     gret
 
 /*

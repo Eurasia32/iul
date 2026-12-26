@@ -370,6 +370,7 @@ run "mmap and mremap semantics" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -f /tmp/mremap-probe; /tmp/mmap_semantics /tmp'
 run "self-modifying code" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/self_modifying'
 run "fault pc" "$IUL" -r "$ROOTFS" /tmp/fault_pc
+run "accesses at the edges of pages" "$IUL" -r "$ROOTFS" /tmp/page_edges
 run "repeated and declined faults" "$IUL" -r "$ROOTFS" /tmp/fault_repeat
 run "a signal against a thread about to block" "$IUL" -r "$ROOTFS" /tmp/signal_wake_race
 run "instruction semantics" "$IUL" -r "$ROOTFS" /tmp/insn_semantics

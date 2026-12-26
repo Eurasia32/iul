@@ -85,10 +85,12 @@ impl Vectors {
     /// [`slot`]'s, and the third source goes where an immediate does.
     pub fn run(&self, g: &mut Gen, found: Found, first: u64, second: u64, dest: u64, imm: u16) {
         let (start, each) = self.at[found.shape as usize];
-        g.emit(start + each * found.index as u64);
         // A vector register's place is in sixteens, and a general one's in eights.
-        let dest = if found.shape == Shape::ToGeneral { dest } else { dest / 2 };
-        g.emit(slot::ops(first, second / 2, dest, imm));
+        let general = found.shape == Shape::ToGeneral;
+        let ops = slot::ops(first, second / 2, if general { dest } else { dest / 2 }, imm);
+        // SAFETY: `found.index` is one of the gadgets there are of this shape.
+        unsafe { g.start_at(start + each * found.index as u64, ops) };
+        g.left_in_value(general.then_some(dest));
     }
 
     /// Run the instruction that `insn` is, on its own registers.

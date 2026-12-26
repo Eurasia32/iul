@@ -50,7 +50,7 @@ pub(super) unsafe fn name_the_faulting_instruction(frame: *mut Frame, tlb: *mut 
     if block.is_null() {
         return;
     }
-    let (pc, used) = unsafe { ((*block).addr, (*block).used) };
+    let (pc, used) = unsafe { ((*block).addr, (*block).used()) };
     let offset = cursor.wrapping_sub(Block::code(block) as u64) as usize / size_of::<u64>();
     let at = if (1..used).contains(&offset) {
         unsafe { asbestos_gen::compile::guest_pc_at_offset(pc, tlb, offset) }

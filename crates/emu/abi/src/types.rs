@@ -226,17 +226,26 @@ pub struct asbestos {
     _unused: [u8; 0],
 }
 
+/// A compiled block: this, and its code after it. There is one for every four or five
+/// instructions a guest has run, so it is as small as what it says allows: 32 bytes,
+/// where it was 64 until 2026-12-26.
 #[repr(C)]
 #[derive(Debug)]
 pub struct fiber_block {
     pub addr: addr_t,
-    pub end_addr: addr_t,
-    pub used: usize,
-    pub jump_ip: [*mut std::ffi::c_ulong; 2usize],
-    pub old_jump_ip: [std::ffi::c_ulong; 2usize],
+    /// Where each exit goes, from `addr` on: see [`fiber_block::set_exit`]. A branch
+    /// reaches 128 MB.
+    exit_to: [i32; 2],
+    /// Which word of the code each exit is, or 0 for one that is not: the first word is
+    /// a gadget.
+    exit_at: [u16; 2],
     /// Which node of its cache is this block's, or `u32::MAX` for one that is in
     /// none. The cache's alone, under its lock.
     pub node: u32,
+    /// How many words of code there are.
+    used: u16,
+    /// Where the last byte of its instructions is, from `addr` on: less than a page.
+    last: u16,
     /// Set under the cache lock when the block is invalidated, and read
     /// **without** it by the dispatch loop before it tries to chain -- so an
     /// atomic since 2026-10-17. It was a `bool`, and that read raced the
@@ -249,62 +258,24 @@ impl Default for fiber_block {
     fn default() -> Self {
         Self {
             addr: 0,
-            end_addr: 0,
-            used: 0,
-            jump_ip: [std::ptr::null_mut(); 2],
-            old_jump_ip: [0; 2],
+            exit_to: [0; 2],
+            exit_at: [0; 2],
             node: u32::MAX,
+            used: 0,
+            last: 0,
             is_jetsam: std::sync::atomic::AtomicBool::new(false),
             code: [],
         }
     }
 }
 const _: () = {
-    assert!(
-        std::mem::size_of::<fiber_block>() == 64,
-        "Size of fiber_block"
-    );
-    assert!(
-        std::mem::align_of::<fiber_block>() == 8,
-        "Alignment of fiber_block"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_block, addr) == 0,
-        "Offset of field: fiber_block::addr"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_block, end_addr) == 8,
-        "Offset of field: fiber_block::end_addr"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_block, used) == 16,
-        "Offset of field: fiber_block::used"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_block, jump_ip) == 24,
-        "Offset of field: fiber_block::jump_ip"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_block, old_jump_ip) == 40,
-        "Offset of field: fiber_block::old_jump_ip"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_block, node) == 56,
-        "Offset of field: fiber_block::node"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_block, is_jetsam) == 60,
-        "Offset of field: fiber_block::is_jetsam"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_block, code) == 64,
-        "Offset of field: fiber_block::code"
-    );
+    assert!(std::mem::size_of::<fiber_block>() == 32, "32 bytes a block, for every block there is");
+    // What the assembly reads: from the code to the address, `out_of_blocks`.
+    assert!(std::mem::offset_of!(fiber_block, addr) == 0);
     // The code follows the header with no padding, which `fiber_block::layout`
     // relies on.
     assert!(std::mem::offset_of!(fiber_block, code) == std::mem::size_of::<fiber_block>());
 };
-
 /// A block is one allocation: the header, then `used` code words. Made here
 /// and freed here, so the two agree on the layout; `used` is what `free`
 /// recovers it from, and nothing writes it after `alloc`.
@@ -321,6 +292,56 @@ const _: () = assert!(
 );
 
 impl fiber_block {
+    /// What an exit's word has beside the guest address it goes to, until it is chained
+    /// and the word is where the other block's code is. An address has 48 bits.
+    pub const UNCHAINED: u64 = 1 << 63;
+
+    /// The most words of code there may be. An instruction has some tens, at the worst.
+    pub const MAX_CODE: usize = u16::MAX as usize;
+
+    /// A header for the instructions from `addr` to the one that ends at `end_addr`, the
+    /// address of its last byte.
+    pub fn new(addr: addr_t, end_addr: addr_t) -> Self {
+        let last = u16::try_from(end_addr - addr).expect("a block is less than a page long");
+        fiber_block { addr, last, node: u32::MAX, ..Default::default() }
+    }
+
+    /// The address of the last byte of its instructions.
+    pub fn end_addr(&self) -> addr_t {
+        self.addr + self.last as u64
+    }
+
+    /// How many words of code there are.
+    pub fn used(&self) -> usize {
+        self.used as usize
+    }
+
+    /// Say that the word at `at` is one of the two exits, and goes to `target`.
+    pub fn set_exit(&mut self, exit: usize, at: usize, target: addr_t) {
+        assert!(at != 0, "exit slot cannot be at offset 0");
+        // Of 48 bits, as an address has, and is taken out of the word again with. A
+        // branch at one end of the address space may name the other.
+        let to = (target.wrapping_sub(self.addr) << 16) as i64 >> 16;
+        self.exit_to[exit] = i32::try_from(to).expect("a branch reaches 128 MB");
+        self.exit_at[exit] = u16::try_from(at).expect("in a block's code");
+    }
+
+    /// Whether the block can go on to another without the dispatch loop.
+    pub fn has_exits(&self) -> bool {
+        self.exit_at != [0, 0]
+    }
+
+    /// The word of an exit, if there is one, and what it is while it is not chained.
+    ///
+    /// # Safety
+    /// `b` is live.
+    pub unsafe fn exit(b: *mut Self, exit: usize) -> Option<(*mut std::ffi::c_ulong, u64)> {
+        // SAFETY: the caller's contract. Nothing writes these after the block is made.
+        let (at, to, addr) = unsafe { ((*b).exit_at[exit], (*b).exit_to[exit], (*b).addr) };
+        let target = addr.wrapping_add(to as i64 as u64);
+        (at != 0).then(|| (Self::code(b).wrapping_add(at as usize), target | Self::UNCHAINED))
+    }
+
     fn layout(words: usize) -> std::alloc::Layout {
         let code = std::alloc::Layout::array::<std::ffi::c_ulong>(words).expect("block size");
         std::alloc::Layout::new::<Self>().extend(code).expect("block size").0
@@ -329,8 +350,8 @@ impl fiber_block {
     /// `header` followed by `code`, with `used` set to `code.len()`. `None` if
     /// the allocation fails.
     pub fn alloc(mut header: Self, code: &[std::ffi::c_ulong]) -> Option<std::ptr::NonNull<Self>> {
-        header.used = code.len();
-        // SAFETY: the layout is never zero-sized: the header is 64 bytes.
+        header.used = u16::try_from(code.len()).expect("the compiler stops before MAX_CODE");
+        // SAFETY: the layout is never zero-sized: the header is not.
         let b = std::ptr::NonNull::new(unsafe { std::alloc::alloc(Self::layout(code.len())) }.cast::<Self>())?;
         // SAFETY: `b` is fresh, sized for the header and `code.len()` words.
         unsafe {
@@ -358,7 +379,7 @@ impl fiber_block {
     /// it any more.
     pub unsafe fn free(b: *mut Self) {
         // SAFETY: the caller's contract; `used` is what `alloc` sized it by.
-        unsafe { std::alloc::dealloc(b.cast(), Self::layout((*b).used)) }
+        unsafe { std::alloc::dealloc(b.cast(), Self::layout((*b).used())) }
     }
 }
 
@@ -451,3 +472,40 @@ impl Default for fiber_frame {
 }
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An exit is kept as how far it goes, and comes back as where: forward, back, and
+    /// over either end of the address space, which a branch in the first page or the
+    /// last one can name.
+    #[test]
+    fn an_exit_goes_where_the_branch_did() {
+        const TOP: u64 = 1 << 48;
+        for (addr, target) in [
+            (0x5555_0000_1000, 0x5555_0000_1000),
+            (0x5555_0000_1000, 0x5555_0800_0ffc),
+            (0x5555_0000_1000, 0x5554_f800_1000),
+            (0x1000, 0x1000u64.wrapping_sub(0x800_0000)),
+            (TOP - 0x1000, TOP + 0x100),
+        ] {
+            let mut header = fiber_block::new(addr, addr + 0xfff);
+            assert!(!header.has_exits());
+            header.set_exit(1, 2, target);
+            assert!(header.has_exits());
+            assert_eq!(header.end_addr(), addr + 0xfff);
+            let block = fiber_block::alloc(header, &[7, 8, 9]).unwrap().as_ptr();
+            // SAFETY: just made, and freed here.
+            unsafe {
+                assert_eq!((*block).used(), 3);
+                assert_eq!(fiber_block::exit(block, 0), None);
+                let (word, unchained) = fiber_block::exit(block, 1).unwrap();
+                assert_eq!(*word, 9);
+                assert_ne!(unchained & fiber_block::UNCHAINED, 0);
+                assert_eq!(unchained % TOP, target % TOP, "{addr:#x} to {target:#x}");
+                fiber_block::free(block);
+            }
+        }
+    }
+}

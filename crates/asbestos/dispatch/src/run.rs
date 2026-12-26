@@ -28,7 +28,7 @@ struct Fresh(std::ptr::NonNull<Block>);
 
 impl compile::Compiled for Fresh {
     fn end_page(&self) -> ffi::page_t {
-        page_of(unsafe { (*self.0.as_ptr()).end_addr })
+        page_of(unsafe { (*self.0.as_ptr()).end_addr() })
     }
 }
 
@@ -502,7 +502,7 @@ fn chain(run: &Run<'_>, last: *mut Block, block: *mut Block) {
     let usable = unsafe {
         !(*last).is_jetsam.load(Ordering::Relaxed)
             && !(*block).is_jetsam.load(Ordering::Relaxed)
-            && (!(*last).jump_ip[0].is_null() || !(*last).jump_ip[1].is_null())
+            && (*last).has_exits()
     };
     if !usable {
         return;
@@ -666,7 +666,7 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
 
         if util_iulenv::env().block_prof_file.is_some() {
             // SAFETY: as in `block_for`.
-            let (addr, end) = unsafe { ((*block).addr, (*block).end_addr) };
+            let (addr, end) = unsafe { ((*block).addr, (*block).end_addr()) };
             asbestos_diag::diag_block_prof(addr, (end - addr) >> 2);
         }
         run.count(&S_DISPATCH_ITERATIONS);
@@ -724,7 +724,7 @@ pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_in
         let last = run.last_block();
         if util_iulenv::env().pc_hist && !last.is_null() {
             // SAFETY: as in `block_for`.
-            let (addr, end) = unsafe { ((*last).addr, (*last).end_addr) };
+            let (addr, end) = unsafe { ((*last).addr, (*last).end_addr()) };
             asbestos_diag::diag_pc_hist(addr, ((end - addr) >> 2).max(1));
         }
     }

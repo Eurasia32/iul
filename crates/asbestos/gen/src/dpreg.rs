@@ -146,7 +146,10 @@ fn logical_shifted(g: &mut Gen, insn: u32) -> c_int {
         (_, _, true) => gadget_bics_64,
         (_, _, false) => gadget_bics_32,
     };
-    g.op(gadget, slot::source(rn), second, dest, 0);
+    // All of them but BIC, ORN and BICS are the same the other way round.
+    let first = slot::source(rn);
+    let (first, second) = if n == 0 || opc == 2 { g.either_first(first, second) } else { (first, second) };
+    g.op(gadget, first, second, dest, 0);
     DECODED
 }
 
@@ -194,6 +197,7 @@ fn add_sub(g: &mut Gen, wide: bool, op: u32, s: u32, first: u64, second: u64, de
         (true, true, true) => gadget_subs_64,
         (true, true, false) => gadget_subs_32,
     };
+    let (first, second) = if op == 0 { g.either_first(first, second) } else { (first, second) };
     g.op(gadget, first, second, dest, 0);
     DECODED
 }
@@ -402,8 +406,9 @@ fn cond_compare(g: &mut Gen, insn: u32) -> c_int {
             0,
         ),
     };
-    g.op(family[cond as usize], first, second, 0, imm as u16);
+    g.start(family[cond as usize], slot::ops(first, second, 0, imm as u16));
     g.emit((nzcv as u64) << 28);
+    g.left_in_value(Some(first));
     DECODED
 }
 
@@ -444,8 +449,8 @@ fn cond_select(g: &mut Gen, insn: u32) -> c_int {
         g.op(if sf != 0 { gadget_move_64 } else { gadget_move_32 }, slot::source(rn), 0, slot::dest(rd), 0);
         return DECODED;
     }
-    g.gadget(SELECT[((op << 1) | op2) as usize][cond as usize]);
-    g.emit(slot::source(rd) | slot::source(rn) << 16 | slot::source(rm) << 32);
+    let gadget = SELECT[((op << 1) | op2) as usize][cond as usize];
+    g.op(gadget, slot::source(rn), slot::source(rm), slot::dest(rd), 0);
     g.emit(if sf != 0 { u64::MAX } else { 0xffff_ffff });
     DECODED
 }
@@ -606,7 +611,8 @@ fn three_source(g: &mut Gen, insn: u32) -> c_int {
 
     // The accumulator is a third source, which goes where an immediate does. The
     // multiplies without one do not look.
-    g.op(gadget, slot::source(rn), slot::source(rm), slot::dest(rd), (slot::source(ra) / 8) as u16);
+    let (first, second) = g.either_first(slot::source(rn), slot::source(rm));
+    g.op(gadget, first, second, slot::dest(rd), (slot::source(ra) / 8) as u16);
     DECODED
 }
 
@@ -766,7 +772,7 @@ mod tests {
         let x5 = std::mem::offset_of!(crate::ffi::cpu_state, regs) as u64 + 40;
         assert_eq!(cset, [
             crate::gadgets::gadget_csinc_ne as *const () as usize as u64,
-            x5 | zero << 16 | zero << 32,
+            crate::slot::ops(zero, zero, x5, 0),
             0xffff_ffff,
         ]);
         assert!(words(0x9a82_003f).is_empty(), "csel xzr, x1, x2, eq is nothing");

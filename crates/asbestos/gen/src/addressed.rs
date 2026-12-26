@@ -89,17 +89,24 @@ pub(super) fn reg_offset(g: &mut Gen, insn: u32) -> c_int {
         return DECODED; // PRFM
     }
 
-    let (access, _) = access(size, v, opc);
+    let (access, log2) = access(size, v, opc);
     let gadgets = if s != 0 { &access.scaled } else { &access.index };
-    let index = slot::source(rm);
+    let (base, index) = (slot::base(rn), slot::source(rm));
+    let moved = moved(v, is_load(v, opc), rt);
     // Of the four extensions `UXTX` and `SXTX` extend nothing. An index that is a
     // word is loaded as one, whose place the gadget has in fours.
-    let (gadget, index) = match option {
-        2 => (gadgets[1], 2 * index),
-        6 => (gadgets[2], 2 * index),
-        _ => (gadgets[0], index),
+    let (gadget, base, index) = match option {
+        2 => (gadgets[1], base, 2 * index),
+        6 => (gadgets[2], base, 2 * index),
+        // An index that is neither extended nor scaled might as well be the base.
+        _ if s == 0 || log2 == 0 => {
+            let (base, index) = g.either_first(base, index);
+            (gadgets[0], base, index)
+        }
+        _ => (gadgets[0], base, index),
     };
-    g.op(gadget, slot::base(rn), index, moved(v, is_load(v, opc), rt), 0);
+    g.start(gadget, moved.ops(base, index, 0));
+    g.left_in_value(moved.left(base, false));
     DECODED
 }
 
@@ -226,7 +233,15 @@ pub(super) fn pair(g: &mut Gen, insn: u32) -> c_int {
         store
     };
     let offset = (imm7 << pair.log2) as i16;
+    let base = slot::base(rn);
+    let (one, two) = match (v, load) {
+        (1, _) => (slot::vector(rt) / 2, slot::vector(rt2) / 2),
+        (_, true) => (slot::dest(rt), slot::dest(rt2)),
+        (_, false) => (slot::source(rt), slot::source(rt2)),
+    };
+    g.start(gadgets[how as usize], slot::ops(base, two, one, offset as u16));
     // As for one register, a base that is loaded has the base in it afterwards.
-    g.op(gadgets[how as usize], slot::base(rn), moved(v, load, rt2), moved(v, load, rt), offset as u16);
+    let left = if load && v == 0 { two } else { base };
+    g.left_in_value((how == Mode::Offset || left != base).then_some(left));
     DECODED
 }

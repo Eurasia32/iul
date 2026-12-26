@@ -11,13 +11,8 @@
 .text
 
 /* Code stream: [gadget][where Xt is] */
-.macro written_register
-    ldr x8, [_pc], #8
-    ldr x10, [_cpu, x8]
-.endm
 .macro read_register
-    ldr x8, [_pc], #8
-    str x10, [_cpu, x8]
+    str _value, [_cpu, _ops]
     gret
 .endm
 
@@ -26,13 +21,13 @@
  * what `mrs` and a signal frame's pstate read back.
  */
 .gadget msr_nzcv
-    written_register
+    first
     and w10, w10, #0xf0000000
     str w10, [_cpu, #CPU_nzcv]
     gret
 
 .gadget msr_fpcr
-    written_register
+    first
     // The fields of the CPU the guest is told about, and no others: the host may
     // have more, and a bit that is RES0 to the guest would switch one on. See
     // `emu_abi::FPCR_GUEST_BITS`. There was no constant here until 2026-12-25, on
@@ -65,7 +60,7 @@
  * reported an inexact or overflow that had actually happened.
  */
 .gadget msr_fpsr
-    written_register
+    first
     str w10, [_cpu, #CPU_fpsr]
     msr fpsr, x10
     gret

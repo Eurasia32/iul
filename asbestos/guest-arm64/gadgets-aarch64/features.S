@@ -10,8 +10,8 @@
  * anything newer, so that a sequence that only works on the machine it was
  * written on is a build error instead of a SIGILL on a phone.
  *
- * Code stream: every gadget reads the guest instruction word as its first
- * operand and picks the fields out itself, so the decoder does not repack them.
+ * Code stream: every gadget has the guest instruction word as its operand and picks
+ * the fields out itself, so the decoder does not repack them.
  */
 
 .arch armv8-a+crypto
@@ -59,8 +59,7 @@
 
 .macro dot_vec name, mul, mul2, padd
 .gadget \name
-    ldr w8, [_pc]
-    add _pc, _pc, #8
+    mov w8, w22
     dot_load_vd_vn
     tbz w8, #30, 1f
     ldr q0, [x10]
@@ -76,8 +75,7 @@
 
 .macro dot_elem name, mul, mul2, padd
 .gadget \name
-    ldr w8, [_pc]
-    add _pc, _pc, #8
+    mov w8, w22
     dot_load_vd_vn
     // The element is a group of four bytes: index H:L, replicated to all lanes.
     ubfx w13, w8, #21, #1
@@ -119,8 +117,7 @@ dot_elem udot_elem, umull, umull2, uaddlp
  */
 .macro rdm_gadget name, esz
 .gadget \name
-    ldr x8, [_pc]
-    add _pc, _pc, #8
+    mov x8, _ops
     lsr x13, x8, #32
     dot_load_vd_vn
     tbnz w13, #2, 10f
@@ -226,8 +223,7 @@ rdm_gadget rdm_s, 32
  * Code stream: [gadget addr][insn]
  */
 .macro complex_load elem
-    ldr w8, [_pc]
-    add _pc, _pc, #8
+    mov w8, w22
     dot_load_vd_vn
     tbz w8, #30, 1f
     ldr q0, [x10]
@@ -339,8 +335,8 @@ fcmla_s_compute:
  * FlagM and FlagM2: CFINV, AXFLAG, XAFLAG, SETF8/SETF16 and RMIF.
  *
  * The guest's flags live in `cpu->nzcv` (bits 31:28 = N Z C V) between gadgets,
- * so each of these is integer work on that word. Code stream: [gadget addr]
- * and, for SETF and RMIF, [operands].
+ * so each of these is integer work on that word. Code stream: [gadget addr][operands],
+ * which are nothing but for SETF and RMIF.
  */
 .gadget flagm_cfinv
     ldr w9, [_cpu, #CPU_nzcv]
@@ -383,8 +379,7 @@ fcmla_s_compute:
 // N = the top bit of the low byte or halfword, Z = that part is zero,
 // V = the bit above it differs from it, C is unchanged.
 .gadget flagm_setf
-    ldr x8, [_pc]
-    add _pc, _pc, #8
+    mov x8, _ops
     and x9, x8, #0x1f
     lsr x8, x8, #8
     mov w10, #0
@@ -414,8 +409,7 @@ fcmla_s_compute:
 // RMIF Xn, #shift, #mask. Code stream: [gadget addr][rn | shift << 8 | mask << 16].
 // The flags named by the mask take the low four bits of Xn rotated right by shift.
 .gadget flagm_rmif
-    ldr x8, [_pc]
-    add _pc, _pc, #8
+    mov x8, _ops
     and x9, x8, #0x1f
     ubfx x10, x8, #8, #6
     ubfx x11, x8, #16, #4
@@ -443,15 +437,13 @@ fcmla_s_compute:
 
 // MSR DIT, #imm. Code stream: [gadget addr][imm]
 .gadget dit_set
-    ldr x8, [_pc]
-    add _pc, _pc, #8
+    mov x8, _ops
     strb w8, [_cpu, #CPU_dit]
     gret
 
 // MSR DIT, Xt takes bit 24 of the register. Code stream: [gadget addr][rt]
 .gadget dit_msr
-    ldr x8, [_pc]
-    add _pc, _pc, #8
+    mov x8, _ops
     mov x10, #0
     cmp x8, #31
     b.eq 1f
@@ -463,8 +455,7 @@ fcmla_s_compute:
 
 // MRS Xt, DIT reads bit 24, everything else zero. Code stream: [gadget addr][rt]
 .gadget dit_mrs
-    ldr x8, [_pc]
-    add _pc, _pc, #8
+    mov x8, _ops
     ldrb w10, [_cpu, #CPU_dit]
     lsl x10, x10, #24
     cmp x8, #31
@@ -490,8 +481,7 @@ fcmla_s_compute:
  */
 .macro mixed_dot name, elem, next, mext
 .gadget \name
-    ldr w8, [_pc]
-    add _pc, _pc, #8
+    mov w8, w22
     dot_load_vd_vn
   .if \elem
     ubfx w13, w8, #21, #1
@@ -551,8 +541,7 @@ mixed_dot sudot_elem, 1, s, u
 
 .macro mmla name, mul, mul2, padd
 .gadget \name
-    ldr w8, [_pc]
-    add _pc, _pc, #8
+    mov w8, w22
     dot_load_vd_vn
     ldr q0, [x10]
     ldr q1, [x11]
@@ -579,8 +568,7 @@ mmla ummla, umull, umull2, uaddlp
 
 // USMMLA: Vn unsigned, Vm signed, so the products go through 16-bit `mul`.
 .gadget usmmla
-    ldr w8, [_pc]
-    add _pc, _pc, #8
+    mov w8, w22
     dot_load_vd_vn
     ldr q0, [x10]
     ldr q1, [x11]

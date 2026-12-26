@@ -130,8 +130,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
 
 /// Both halves of the register at `place`.
 fn set(g: &mut Gen, place: u64, lo: u64, hi: u64) -> c_int {
-    g.gadget(gadget_vector_constant);
-    g.emit(place);
+    g.start(gadget_vector_constant, place);
     g.emit(lo);
     g.emit(hi);
     DECODED

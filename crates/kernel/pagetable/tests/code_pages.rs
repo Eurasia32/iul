@@ -43,7 +43,7 @@ fn a_store_waits_for_the_block_that_is_being_compiled() {
         });
         std::thread::sleep(Duration::from_millis(100));
         assert!(!stored.load(Ordering::SeqCst), "the store has gone ahead of the block");
-        let header = ffi::fiber_block { addr: AT, end_addr: AT + 7, ..Default::default() };
+        let header = ffi::fiber_block::new(AT, AT + 7);
         let block = ffi::fiber_block::alloc(header, &[0; 4]).unwrap();
         // SAFETY: just made, and nothing else has it.
         unsafe { cache.insert(block.as_ptr()) };

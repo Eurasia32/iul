@@ -202,20 +202,49 @@ fn access(size: u32, v: u32, opc: u32) -> (&'static Access, u32) {
     (&VECTOR[log2 as usize][opc as usize & 1], log2)
 }
 
-/// Where what is moved goes, or comes from, as [`slot::ops`] has it.
-fn moved(v: u32, load: bool, rt: u32) -> u64 {
+/// Where what is moved goes, or comes from.
+#[derive(Clone, Copy)]
+enum Moved {
+    Loaded(u64),
+    Stored(u64),
+    Vector(u64),
+}
+
+fn moved(v: u32, load: bool, rt: u32) -> Moved {
     match (v, load) {
-        // In eights, and a vector register's place is in sixteens.
-        (1, _) => slot::vector(rt) / 2,
-        (_, true) => slot::dest(rt),
-        (_, false) => slot::source(rt),
+        (1, _) => Moved::Vector(slot::vector(rt)),
+        (_, true) => Moved::Loaded(slot::dest(rt)),
+        (_, false) => Moved::Stored(slot::source(rt)),
+    }
+}
+
+impl Moved {
+    /// The operand word of the access, as `memory.S` has it: a general register that is
+    /// stored is the first source, and the base is, otherwise.
+    fn ops(self, base: u64, index: u64, offset: u16) -> u64 {
+        match self {
+            Moved::Loaded(place) => slot::ops(base, index, place, offset),
+            Moved::Stored(place) => slot::ops(place, index, base, offset),
+            // In sixteens, where the others are in eights.
+            Moved::Vector(place) => slot::ops(base, index, place / 2, offset),
+        }
+    }
+
+    /// Which place `_value` is still the same as after the access: the general register's
+    /// or the base's, unless the base has been written since.
+    fn left(self, base: u64, writeback: bool) -> Option<u64> {
+        let place = match self {
+            Moved::Loaded(place) | Moved::Stored(place) => place,
+            Moved::Vector(_) => base,
+        };
+        (!writeback || place != base).then_some(place)
     }
 }
 
 impl Gen<'_> {
     /// An access at `rn + offset`. `at` is where it is a base, and what is there
     /// is written back in the modes that do.
-    fn access_at(&mut self, access: &Access, mode: Mode, at: u64, offset: i64, moved: u64) {
+    fn access_at(&mut self, access: &Access, mode: Mode, at: u64, offset: i64, moved: Moved) {
         let (at, offset) = match i16::try_from(offset) {
             Ok(offset) => (at, offset),
             // Sixteen bytes times four thousand. The writeback of a sum is of nine
@@ -227,12 +256,13 @@ impl Gen<'_> {
                 (slot::TEMP, 0)
             }
         };
-        self.op(access.offset[mode as usize], at, 0, moved, offset as u16);
+        self.start(access.offset[mode as usize], moved.ops(at, 0, offset as u16));
+        self.left_in_value(moved.left(at, mode != Mode::Offset));
     }
 
     /// The address `rn` is, for an access that is a call: into `_addr`.
     pub(super) fn address(&mut self, rn: u32) {
-        self.op(gadget_address, slot::base(rn), 0, 0, 0);
+        self.start(gadget_address, slot::ops(slot::base(rn), 0, 0, 0));
     }
 
     /// `Xn += bytes`, after an access.
@@ -241,9 +271,11 @@ impl Gen<'_> {
         self.op(gadget_add_imm_64, rn, 0, rn, bytes as u16);
     }
 
-    /// A barrier, for the acquire and release forms.
-    pub(super) fn barrier(&mut self) {
-        self.gadget(gadget_dmb);
+    /// A barrier. It moves nothing.
+    pub(crate) fn barrier(&mut self) {
+        let value = self.s().in_value;
+        self.start(gadget_dmb, 0);
+        self.left_in_value(value);
     }
 }
 

@@ -133,7 +133,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
             }
             let lane = u64::MAX >> (64 - bits);
             let taken = if left { lane << amount & lane } else { lane.checked_shr(amount).unwrap_or(0) };
-            g.op(SHIFT_INSERT[if scalar { 6 } else { 2 * size + q } as usize], n, 0, d / 2, by as u16);
+            g.start(SHIFT_INSERT[if scalar { 6 } else { 2 * size + q } as usize], slot::ops(n, 0, d / 2, by as u16));
             g.emit((0..64 / bits).fold(0, |v, i| v | taken << (i * bits)));
         }
     }

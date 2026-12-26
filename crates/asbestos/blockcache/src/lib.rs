@@ -310,8 +310,22 @@ mod tests {
     /// A block with nothing in its code, which is all these tests need: the
     /// cache never reads `code`, only the gadgets do.
     fn block(addr: u64, end: u64) -> *mut Block {
-        let header = Block { addr, end_addr: end, ..Default::default() };
-        Block::alloc(header, &[0; 8]).expect("allocation").as_ptr()
+        Block::alloc(Block::new(addr, end), &[0; 8]).expect("allocation").as_ptr()
+    }
+
+    const FAKE: u64 = Block::UNCHAINED;
+
+    /// One whose first words after a gadget's are its exits, as `gen_end` would leave it,
+    /// and where they are.
+    fn block_to(addr: u64, end: u64, targets: &[u64]) -> (*mut Block, *mut u64) {
+        let mut header = Block::new(addr, end);
+        let mut code = vec![0];
+        for (i, &target) in targets.iter().enumerate() {
+            header.set_exit(i, code.len(), target);
+            code.push(FAKE | target);
+        }
+        let b = Block::alloc(header, &code).expect("allocation").as_ptr();
+        (b, Block::code(b).wrapping_add(1))
     }
 
     #[test]
@@ -456,16 +470,10 @@ mod tests {
     /// writes into nothing that has been freed.
     #[test]
     fn a_chain_is_undone_from_either_end() {
-        const FAKE: u64 = 1 << 63;
         let mut c = Cache::new();
-        let (a, b) = (block(0x1000, 0x1020), block(0x2000, 0x2020));
+        let ((a, slot), b) = (block_to(0x1000, 0x1020, &[0x2000]), block(0x2000, 0x2020));
         let (ha, hb);
-        // `a` exits to 0x2000 through slot 0, as `gen_end` would leave it.
-        let slot = unsafe { (&raw mut (*a).code).cast::<u64>() };
         unsafe {
-            *slot = FAKE | 0x2000;
-            (*a).jump_ip[0] = slot;
-            (*a).old_jump_ip[0] = FAKE | 0x2000;
             ha = c.insert(a);
             hb = c.insert(b);
             c.try_chain(a, b);
@@ -493,24 +501,16 @@ mod tests {
     /// retired first.
     #[test]
     fn a_retired_block_jumps_into_nothing() {
-        const FAKE: u64 = 1 << 63;
         for a_first in [true, false] {
             let mut c = Cache::new();
-            let (a, b) = (block(0x1000, 0x101f), block(0x1020, 0x103f));
             // `a` exits to `b` and to itself, a loop that falls out into `b`.
-            let slots = unsafe { (&raw mut (*a).code).cast::<u64>() };
+            let ((a, slots), b) = (block_to(0x1000, 0x101f, &[0x1020, 0x1000]), block(0x1020, 0x103f));
             unsafe {
-                for (i, target) in [0x1020u64, 0x1000].into_iter().enumerate() {
-                    let slot = slots.add(i);
-                    *slot = FAKE | target;
-                    (*a).jump_ip[i] = slot;
-                    (*a).old_jump_ip[i] = FAKE | target;
-                }
                 let (ha, hb) = (c.insert(a), c.insert(b));
                 c.try_chain(a, b);
                 c.try_chain(a, a);
                 assert_eq!(*slots, (*b).code.as_ptr() as u64, "chained to b");
-                assert_eq!(*slots.add(1), slots as u64, "and to itself");
+                assert_eq!(*slots.add(1), Block::code(a) as u64, "and to itself");
                 for h in if a_first { [ha, hb] } else { [hb, ha] } {
                     c.retire(h);
                 }

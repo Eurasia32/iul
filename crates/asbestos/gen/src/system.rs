@@ -194,17 +194,17 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
         match op2 {
             // `CLREX`. See the module comment: not a no-op.
             2 => {
-                g.gadget(gadget_clrex);
+                g.start(gadget_clrex, 0);
                 return DECODED;
             }
             // `DSB` and `DMB`, at any domain and ordering.
             4 | 5 => {
-                g.gadget(gadget_dmb);
+                g.barrier();
                 return DECODED;
             }
             // `ISB`: the barrier, and the instructions after it fetched again.
             6 => {
-                g.gadget(gadget_dmb);
+                g.barrier();
                 return g.exit();
             }
             // `DSB nXS` (FEAT_XS), which is a `DSB` over a subset of what an
@@ -212,14 +212,14 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
             // than asked for and correct. `CRm` names the domain and its low
             // two bits are `10` for all four allocated values.
             1 if crm & 3 == 2 => {
-                g.gadget(gadget_dmb);
+                g.barrier();
                 return DECODED;
             }
             // `SB` (FEAT_SB), the speculation barrier. `features.rs` decodes it
             // first, as a real one (`dsb sy; isb`), and advertises it; this arm
             // is what it falls back to only if that decoder is not asked.
             7 if crm == 0 => {
-                g.gadget(gadget_dmb);
+                g.barrier();
                 return DECODED;
             }
             _ => return g.undefined(),
@@ -264,8 +264,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
         _ => None,
     };
     if let Some(gadget) = written {
-        g.gadget(gadget);
-        g.emit(slot::source(rt));
+        g.start(gadget, slot::source(rt));
         return DECODED;
     }
 
@@ -284,8 +283,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
                 return DECODED;
             }
             Some(Read::Live(gadget)) => {
-                g.gadget(gadget);
-                g.emit(slot::dest(rt));
+                g.start(gadget, slot::dest(rt));
                 return DECODED;
             }
             None => {}

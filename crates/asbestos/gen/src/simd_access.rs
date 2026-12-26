@@ -109,8 +109,7 @@ pub(super) fn simd_single(g: &mut Gen, insn: u32, post: bool) -> c_int {
             let vt = slot::vector((rt + i) % 32);
             element(g, [gadget_ld1r_8, gadget_ld1r_16, gadget_ld1r_32, gadget_ld1r_64][size as usize], rn, i * elem, vt);
             if q == 0 {
-                g.gadget(gadget_clear_upper);
-                g.emit(vt);
+                g.start(gadget_clear_upper, vt);
             }
         }
         if post {
@@ -174,5 +173,7 @@ pub(super) fn simd_single(g: &mut Gen, insn: u32, post: bool) -> c_int {
 /// One element, `offset` bytes from `Xn`, and where it goes in the frame. The offset
 /// is itself in the operand word, where the others have a place in eights.
 fn element(g: &mut Gen, gadget: Gadget, rn: u32, offset: u32, place: u64) {
-    g.op(gadget, slot::base(rn), 8 * offset as u64, 0, place as u16);
+    let base = slot::base(rn);
+    g.start(gadget, slot::ops(base, 8 * offset as u64, 0, place as u16));
+    g.left_in_value(Some(base));
 }
