@@ -49,6 +49,8 @@ impl SpaceMut<'_> {
         // which still answers `errno_map()`.
         let data = Data::new(memory, pages as usize * ffi::PAGE_SIZE as usize + offset);
 
+        // What was promised here counts by its entries from now on, if they do.
+        anonbudget::anon_pages_sub(self.space().promised(start, pages));
         let mut replaced = false;
         for page in start..start + pages {
             // Replaced, and not given back to the address space, so the hole
@@ -122,6 +124,7 @@ impl SpaceMut<'_> {
     /// Unmap whatever of the range is mapped. Cannot fail.
     pub fn unmap_always(&mut self, start: u64, pages: u64) {
         self.search_from(start + pages - 1, start);
+        anonbudget::anon_pages_sub(self.space().promised(start, pages));
         self.reservations.remove(start, pages);
 
         let mut page = start;
@@ -410,8 +413,8 @@ impl SpaceMut<'_> {
             let reserved = self.space().reserved_until(page, hole_end);
             // Reservation-only: V8 reserved this chunk of its heap cage
             // PROT_NONE and the guest is now mprotecting it RW. Materialise it,
-            // unless it is more than will be used soon, which is made as it is
-            // touched.
+            // and open it as anything that is mapped, unless it is more than will
+            // be used soon, which is made as it is touched.
             //
             // Coalesced, so the host mmap allocates one VM region rather than
             // one per page: V8 mprotects a whole 128 MB cage in one syscall,
@@ -419,9 +422,8 @@ impl SpaceMut<'_> {
             // 64k) and answers ENOMEM well before physical memory is tight.
             // That was the primary npm segfault on iPhone 8. A cage that size is
             // made 256 KB at a time now, which is 512 regions if all of it is used.
-            if flags & ffi::P_RWX != 0 && reserved - page <= MADE_AT_ONCE {
-                self.protect_reserved(page, reserved - page, flags)?;
-                self.make_reserved(page, reserved);
+            if flags & ffi::P_RWX != 0 && reserved - page <= MADE_AT_ONCE && self.make_reserved(page, reserved) {
+                continue;
             }
             page = reserved;
             *reached = page;
@@ -519,6 +521,7 @@ impl SpaceMut<'_> {
                 anonbudget::anon_pages_add(1);
             }
         }
+        anonbudget::anon_pages_add(self.space().promised(dst, pages));
         self.changed();
         Ok(())
     }
@@ -623,6 +626,7 @@ impl SpaceMut<'_> {
             .filter(|r| r.flags & ffi::P_DONTFORK == 0)
             .map(|r| ffi::Reservation { flags: r.flags & !ffi::P_LOCKED, ..r });
         let _ = dst.reservations.add(kept);
+        anonbudget::anon_pages_add(dst.space().promised(start, pages));
         // What is above the parent's hint has no room in the child either.
         *dst.mmap_hint = *self.mmap_hint;
         self.changed();

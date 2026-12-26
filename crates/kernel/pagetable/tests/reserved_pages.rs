@@ -154,7 +154,8 @@ fn what_is_moved_takes_with_it_what_is_reserved() {
             (to + 0x20, 0x40, RW, true),
             (to + 0x60, 0x80, RW, false),
             (to + 0xe0, 0x10, ffi::P_READ, true),
-            (to + 0xf0, 0x10, RW, false)
+            // The rest of the leaf that the 16 pages before it are in.
+            (to + 0xf0, 0x10, RW, true)
         ]
     );
     assert!(space.read().is_hole(START + 0x120, 0x100), "and it is not where it was");

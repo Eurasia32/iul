@@ -408,6 +408,11 @@ pub(crate) fn uniform_flags(held: &impl Held, start: u64, pages: u64) -> Option<
     remap::uniform(flags).filter(|_| expect == start + pages)
 }
 
+/// Whether a mapping with these flags is memory of this address space's own.
+fn private_memory(flags: u32) -> bool {
+    flags & (ffi::P_ANONYMOUS | ffi::P_SHARED) == ffi::P_ANONYMOUS
+}
+
 /// What a growth of a range is made of: the decision from
 /// [`remap::backing`], and the descriptor to make a file extension from.
 pub(crate) struct Extension {
@@ -416,8 +421,9 @@ pub(crate) struct Extension {
     /// 2026-10-17: it borrowed the mapping's, which made "the mapping is still
     /// mapped" part of [`extend`]'s contract.
     fd: Option<fs_fdobj::Owned>,
-    /// The range is a promise, and not counted until it is touched. So is what it grows by.
-    reserved: bool,
+    /// The range is `MAP_NORESERVE`, and not counted until it is touched. So is what it
+    /// grows by.
+    noreserve: bool,
 }
 
 /// Read what backs the range that ends at `last`.
@@ -429,10 +435,11 @@ pub(crate) struct Extension {
 ///
 /// `last` is a page of a uniform range with `flags`, mapped or reserved.
 pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Extension> {
-    // Something else may have been mapped over a part of what is reserved.
-    let private = flags & (ffi::P_ANONYMOUS | ffi::P_SHARED) == ffi::P_ANONYMOUS;
-    if private && held.find_reservation(last).is_some() {
-        return Some(Extension { backing: remap::Backing::Anonymous, fd: None, reserved: true });
+    // The page may be reserved and not made. Or something else may have been mapped over a
+    // part of what is reserved.
+    if private_memory(flags) {
+        let noreserve = held.find_reservation(last).is_some_and(|r| r.flags & ffi::P_NORESERVE != 0);
+        return Some(Extension { backing: remap::Backing::Anonymous, fd: None, noreserve });
     }
     let entry = held.pt(last).expect("`last` is a mapped page");
     // A private copy grows the file mapping it was copied from.
@@ -444,7 +451,7 @@ pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Ex
     if matches!(backing, remap::Backing::File { .. }) && fd.is_none() {
         return None;
     }
-    Some(Extension { backing, fd, reserved: false })
+    Some(Extension { backing, fd, noreserve: false })
 }
 
 /// Map `pages` fresh pages at `at` as the continuation of the range `ext` was
@@ -462,7 +469,7 @@ pub(crate) fn extend(
     ext: &Extension,
 ) -> Result<(), guest_errno::Errno> {
     match ext.backing {
-        remap::Backing::Anonymous if ext.reserved => guard.map_lazy(at, pages, flags),
+        remap::Backing::Anonymous if ext.noreserve => guard.map_lazy(at, pages, flags),
         remap::Backing::Anonymous => {
             // Asked first, as `mmap` asks: the budget is what stands between a
             // guest and the host running out. Only for pages it counts --
@@ -471,7 +478,7 @@ pub(crate) fn extend(
             if flags & ffi::P_NOACCESS == 0 && !pagetable::anonbudget::anon_pages_would_fit(pages) {
                 return Err(guest_errno::Errno::ENOMEM);
             }
-            guard.map_nothing(at, pages, flags)
+            if private_memory(flags) { guard.map_private(at, pages, flags) } else { guard.map_nothing(at, pages, flags) }
         }
         remap::Backing::File { offset } => {
             let fd = ext.fd.as_ref().expect("`extension_of` refuses a file range with no descriptor");
