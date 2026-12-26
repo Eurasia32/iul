@@ -131,6 +131,14 @@ fn t_memfd(h: &mut Harness) {
     let later = map(fd, libc::PROT_READ);
     check!(h, later != libc::MAP_FAILED && unmap(later) == 0, "a mapping made after that, and gone");
     check!(h, seal(fd, 8) == libc::EBUSY, "F_SEAL_WRITE with the writable one still there");
+    // Which stays writable: closed and opened again. One made since is not to be opened.
+    let protect = |at, prot| unsafe { libc::mprotect(at, 4096, prot) };
+    let (r, rw) = (libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE);
+    let again = protect(writable, r) == 0 && protect(writable, rw) == 0;
+    check!(h, again, "mprotect of it to read and back: errno {}", sys::errno());
+    let later = map(fd, r);
+    check!(h, protect(later, rw) == -1 && sys::errno() == libc::EACCES, "and of a later one: errno {}", sys::errno());
+    unmap(later);
     unmap(writable);
     let read_only = map(ro, libc::PROT_READ);
     check!(h, read_only != libc::MAP_FAILED, "a mapping by a read-only description");

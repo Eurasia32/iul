@@ -119,6 +119,12 @@ impl Found {
 
     fn under(pids: PidsGuard, pid: ffi::pid_t_) -> Option<Found> {
         let task = pids.find(pid)?;
+        // A thread that the valve in `crates/kernel/exitcalls` gave up on keeps its number
+        // and is in its group no more, which may have been freed since. A leader that has
+        // left has its group for as long as it has a number.
+        if task.is_exiting() && !task.is_zombie() && task.pid() != task.tgid() {
+            return None;
+        }
         task.group()?;
         Some(Found { pid, pids })
     }

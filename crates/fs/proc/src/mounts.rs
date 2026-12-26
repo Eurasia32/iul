@@ -37,31 +37,30 @@ pub(crate) fn escaped(out: &mut Vec<u8>, bytes: &[u8], also: &[u8]) {
 /// What [`escaped`] escapes in a source besides.
 const SOURCE: &[u8] = b"#";
 
-/// The mount table `/proc/<pid>/mounts` lists: the task's namespace's. The
-/// ones at the top of `/proc` are the reader's, as `self/mounts` is.
+/// The mount table `/proc/<pid>/mounts` lists: the task's namespace's, and `EINVAL` for a
+/// task that has left it. The ones at the top of `/proc` are the reader's.
 ///
 /// The namespaces are cloned under `pids_lock` and the guard is dropped
 /// before the table is read: the task can exit meanwhile, and then this
 /// reader holds the last reference, so it -- and any filesystem teardown it
-/// leads to -- must drop without the lock (`map` consumes `found` first).
+/// leads to -- must drop without the lock (`and_then` consumes `found` first).
 ///
 /// By id, which is the order they were mounted in and Linux's: the root comes
 /// first and what covers a mount after it, which is how `umount -a` and `df`
 /// read the file. The table's own order is longest point first, for lookups,
 /// and is what both files listed until 2026-12-26.
-fn with_table<T>(e: &mut ffi::proc_entry, f: impl FnOnce(&[&ffi::mount]) -> T) -> T {
-    let theirs = (e.pid != 0)
-        .then(|| crate::pidsnap::Found::get(e).map(|found| found.task().task().nsproxy()))
-        .flatten();
+fn with_table<T>(e: &mut ffi::proc_entry, f: impl FnOnce(&[&ffi::mount]) -> T) -> Result<T, c_int> {
     let in_order = |mounts: &[&ffi::mount]| {
         let mut mounts = mounts.to_vec();
         mounts.sort_unstable_by_key(|m| m.id);
         f(&mounts)
     };
-    match theirs {
-        Some(ns) => fs_mounttable::with_mounts_in(&fs_mounttable::mounts_of(&ns.mnt), in_order),
-        None => fs_mounttable::with_mounts(in_order),
+    if e.pid == 0 {
+        return Ok(fs_mounttable::with_mounts(in_order));
     }
+    let theirs = crate::pidsnap::Found::get(e).and_then(|found| found.task().task().nsproxy_of_other());
+    let ns = theirs.ok_or(guest_errno::c_int_::EINVAL)?;
+    Ok(fs_mounttable::with_mounts_in(&fs_mounttable::mounts_of(&ns.mnt), in_order))
 }
 
 pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data) -> c_int {
@@ -75,7 +74,7 @@ pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data
     // read inside and *used* outside: `mount_race` aborted on a null
     // dereference within seconds. Holding it across the walk is what the C list
     // walk did and is the reason that one was safe.
-    with_table(e, |mounts| {
+    let listed = with_table(e, |mounts| {
         for mount in mounts {
             let point = mount.point.to_bytes();
             let point: &[u8] = if point.is_empty() { b"/" } else { point };
@@ -112,6 +111,9 @@ pub(crate) fn proc_mounts_show(e: &mut ffi::proc_entry, buf: &mut ffi::proc_data
             s.extend_from_slice(b" 0 0\n");
         }
     });
+    if let Err(err) = listed {
+        return err;
+    }
     buf.append(&s);
     0
 }
@@ -145,7 +147,7 @@ pub(crate) fn proc_mountinfo_show(
     // is read out of each mount is copied into a `Mount` here, so the
     // formatting below is a pure function of plain values and can be tested
     // without a mount table.
-    let rows: Vec<MountRow> = with_table(e, |mounts| {
+    let rows: Result<Vec<MountRow>, c_int> = with_table(e, |mounts| {
         mounts
             .iter()
             .map(|mount| {
@@ -166,7 +168,10 @@ pub(crate) fn proc_mountinfo_show(
             })
             .collect()
     });
-    buf.append(&mountinfo(&rows));
+    match rows {
+        Ok(rows) => buf.append(&mountinfo(&rows)),
+        Err(err) => return err,
+    }
     0
 }
 

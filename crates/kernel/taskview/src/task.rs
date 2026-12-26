@@ -601,6 +601,15 @@ impl task {
         std::sync::Arc::clone(&locks::locked!(&self.nsproxy))
     }
 
+    /// The same of a task that may be another's: `None` once it has left them, which a
+    /// zombie and a `main` that its process goes on without have.
+    ///
+    /// Until 2026-12-26 such a task was found in the first process's, so `/proc/<pid>/ns/mnt`
+    /// and a pidfd of one led out of a container.
+    pub fn nsproxy_of_other(&self) -> Option<std::sync::Arc<kernel_nsproxy::NsProxy>> {
+        Some(self.nsproxy()).filter(|ns| !ns.is_left())
+    }
+
     /// Replace this task's namespaces: on its own thread only, which is what
     /// keeps that thread's cache ([`crate::with_current_nsproxy`]) right. The
     /// old proxy is dropped after the lock is released.

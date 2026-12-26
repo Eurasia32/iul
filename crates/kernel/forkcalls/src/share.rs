@@ -284,7 +284,7 @@ pub fn sys_setns(fd: c_int, nstype: c_int) -> Result<(), Errno> {
         }
         let theirs = {
             let pids = Pids::take();
-            pids.find_by_ref(target.task).ok_or(Errno::ESRCH)?.task().nsproxy()
+            pids.find_by_ref(target.task).and_then(|t| t.task().nsproxy_of_other()).ok_or(Errno::ESRCH)?
         };
         Kind::ALL.into_iter().filter(|k| nstype & k.flag() != 0).map(|k| theirs.get(k)).collect()
     } else if let Some(file) = fs_fdobj::f_get(fd) {

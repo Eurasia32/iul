@@ -250,6 +250,13 @@ impl Data {
         debug_assert!(set.is_ok(), "backing set twice");
     }
 
+    /// Whether an `mprotect` may make this mapping writable, if it is a shared one of a
+    /// file: Linux's `VM_MAYWRITE`, decided when it was mapped. A memfd sealed since with
+    /// `F_SEAL_FUTURE_WRITE` is written through it all the same.
+    pub fn may_write(&self) -> bool {
+        !self.shared.load(Relaxed) || self.may_write.load(Relaxed)
+    }
+
     pub(crate) fn eof(&self) -> Option<&crate::eof::Eof> {
         self.eof.get()
     }

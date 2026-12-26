@@ -6,7 +6,7 @@
 //! Each was otherwise until 2026-12-25. The mounts at the end take root, and
 //! are left out without.
 
-use guest_tests::{Harness, check, cpath};
+use guest_tests::{Harness, check, cpath, sys};
 
 fn read(path: &str) -> String {
     String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
@@ -44,6 +44,40 @@ fn t_self(h: &mut Harness) {
     });
 }
 
+/// Whether `/proc/<who>` is of a task that is in no mount, IPC or UTS namespace any more,
+/// which one that has exited is not. Its user and pid namespaces are still told.
+///
+/// Until 2026-12-26 they were the first process's, and a program in a container could
+/// `setns` out of it by way of a zombie.
+fn no_namespaces(who: &str) -> bool {
+    let link = |name: &str| std::fs::read_link(format!("/proc/{who}/ns/{name}")).map_err(|e| e.raw_os_error());
+    let table = |name: &str| std::fs::read(format!("/proc/{who}/{name}")).map_err(|e| e.raw_os_error());
+    ["mnt", "ipc", "uts", "net", "cgroup", "pid_for_children"].iter().all(|n| link(n) == Err(Some(libc::ENOENT)))
+        && link("pid").is_ok()
+        && link("user").is_ok()
+        && ["mounts", "mountinfo"].iter().all(|n| table(n) == Err(Some(libc::EINVAL)))
+}
+
+/// The same of a zombie, and of a pidfd of one.
+fn t_namespaces_of_a_zombie(h: &mut Harness) {
+    h.group("a zombie's namespaces");
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe { libc::pause() };
+    }
+    let who = pid.to_string();
+    check!(h, !no_namespaces(&who), "a child has some");
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::waitid(libc::P_PID, pid as u32, &mut info, libc::WEXITED | libc::WNOWAIT) };
+    check!(h, no_namespaces(&who), "and none once it is dead");
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    let r = unsafe { libc::setns(fd, libc::CLONE_NEWUTS) };
+    check!(h, r == -1 && sys::errno() == libc::ESRCH, "setns to its pidfd: {r} errno {}", sys::errno());
+    unsafe { libc::close(fd) };
+    unsafe { libc::waitpid(pid, &mut 0, 0) };
+}
+
 /// `main` has called `pthread_exit` and the process goes on, as some daemons do. What its
 /// other thread finds under `/proc/self`, which is the process still.
 fn t_self_without_main(h: &mut Harness) {
@@ -77,6 +111,7 @@ fn t_self_without_main(h: &mut Harness) {
             field(&read(&format!("/proc/self/task/{tid}/status")), "Name") == "left-behind",
             read("/proc/thread-self/comm") == "left-behind\n",
             list("/proc").contains(&me.to_string()),
+            no_namespaces("self") && !no_namespaces("thread-self"),
         ];
         asked.iter().enumerate().map(|(i, ok)| i32::from(!ok) << i).sum()
     }
@@ -88,7 +123,7 @@ fn t_self_without_main(h: &mut Harness) {
     }
     let mut st = 0;
     unsafe { libc::waitpid(pid, &mut st, 0) };
-    let what = ["status", "Threads", "stat and comm", "task", "task/<tid>", "thread-self", "its place in /proc"];
+    let what = ["status", "Threads", "stat and comm", "task", "task/<tid>", "thread-self", "its place in /proc", "its namespaces"];
     for (i, what) in what.iter().enumerate() {
         check!(h, libc::WIFEXITED(st) && libc::WEXITSTATUS(st) >> i & 1 == 0, "{what}: {st:#x}");
     }
@@ -271,6 +306,7 @@ fn main() {
     std::fs::create_dir_all(&dir).expect("the scratch directory");
     t_self(&mut h);
     t_self_without_main(&mut h);
+    t_namespaces_of_a_zombie(&mut h);
     t_read_again(&mut h);
     use std::os::unix::process::CommandExt as _;
     let titled = std::process::Command::new("/proc/self/exe")
