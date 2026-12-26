@@ -439,15 +439,26 @@ impl Db {
     /// left by then, [`Db::open`] has removed. Until 2026-12-26 each of those closes was a
     /// write transaction.
     pub fn inode_orphaned(&self, inode: InodeT) {
-        match self.known().may_be_unnamed(inode) {
-            Some(false) => return,
-            Some(true) => {}
-            None => {
-                // Another connection wrote or the exact set overflowed: check read-only
-                // first so closing a still-named file takes no SQLite write lock.
-                let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if read_inode_has_path(&conn, inode) == Ok(true) {
-                    return;
+        {
+            // Check `PRAGMA data_version` under `inner` before trusting `Some(false)`
+            // so an external connection's unlink within the last 100 ms cannot be
+            // missed, while keeping lock order strictly `inner -> cache`.
+            let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.notice_others(&conn);
+            let state = self
+                .cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .may_be_unnamed(inode);
+            match state {
+                Some(false) => return,
+                Some(true) => {}
+                None => {
+                    // Another connection wrote or the exact set overflowed: check read-only
+                    // first so closing a still-named file takes no SQLite write lock.
+                    if read_inode_has_path(&conn, inode) == Ok(true) {
+                        return;
+                    }
                 }
             }
         }
