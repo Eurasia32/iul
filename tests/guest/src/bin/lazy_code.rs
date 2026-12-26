@@ -259,21 +259,25 @@ fn emptied(from: usize, pages: usize, advice: i32) -> i32 {
 
 const RWX: i32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 
-/// With a page in four gone: the host's are of four, and one that is discarded whole is
-/// given back to it with every thread of the process stopped.
+/// With a page in four of shared memory, which this does nothing to: the host's pages are
+/// of four, and one that is discarded whole is given back to it with every thread of the
+/// process stopped.
 fn discarded(_: usize) -> i32 {
     const PAGES: usize = 256;
-    // SAFETY: a mapping of its own, and pages of it.
-    let from = unsafe { libc::mmap(std::ptr::null_mut(), PAGES * PAGE, RWX, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) } as usize;
-    for hole in (0..PAGES).step_by(4) {
-        // SAFETY: as above.
-        assert_eq!(unsafe { libc::munmap((from + hole * PAGE) as *mut _, PAGE) }, 0);
+    // SAFETY: a mapping of its own.
+    let from = unsafe { libc::mmap(std::ptr::null_mut(), PAGES * PAGE, RWX, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+    assert_ne!(from, libc::MAP_FAILED);
+    for page in 0..PAGES {
+        let at = from.wrapping_byte_add(page * PAGE);
+        // SAFETY: a page of that. One nothing has been written to has nothing to discard.
+        unsafe {
+            if page % 4 == 0 {
+                assert_eq!(libc::mmap(at, PAGE, RWX, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0), at);
+            }
+            at.cast::<u8>().write_volatile(1);
+        }
     }
-    for page in (0..PAGES).filter(|page| page % 4 != 0) {
-        // SAFETY: as above. A page nothing has been written to has nothing to discard.
-        unsafe { ((from + page * PAGE) as *mut u8).write_volatile(1) };
-    }
-    answer(&[(emptied(from, PAGES, libc::MADV_DONTNEED), 0)])
+    answer(&[(emptied(from as usize, PAGES, libc::MADV_DONTNEED), 0)])
 }
 
 fn removed(_: usize) -> i32 {
