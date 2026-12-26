@@ -415,10 +415,18 @@ pub(crate) fn realfs_truncate(mount: &ffi::mount,
 /// in a database precisely because iOS gives an app no real ownership to set —
 /// so a passthrough mount cannot enforce it and reporting failure would break
 /// every archive extraction that restores ownership. Any other error is real.
-fn chown_result(res: Result<()>) -> c_int {
+///
+/// A host user may give a file of theirs to another group they are in and to no other
+/// user, and a call that asks for both is refused for both. The group is then changed
+/// without the user, as it was while they were two calls.
+fn host_chown(to: ffi::Owner, chown: impl Fn(Option<Uid>, Option<Gid>) -> Result<()>) -> c_int {
+    let (uid, gid) = (to.uid.map(Uid::from_raw), to.gid.map(Gid::from_raw));
+    let mut res = chown(uid, gid);
+    if res == Err(errno::EPERM) && uid.is_some() && gid.is_some() {
+        res = chown(None, gid);
+    }
     match res {
-        Ok(_) => 0,
-        Err(errno::EPERM) => 0,
+        Ok(()) | Err(errno::EPERM) => 0,
         Err(e) => e,
     }
 }
@@ -460,24 +468,17 @@ pub fn realfs_setattr(mount: &ffi::mount,
     // flag serves both directions.
     const NOFOLLOW: AtFlags = AtFlags::SYMLINK_NOFOLLOW;
     match attr {
-        ffi::Attr::Uid(uid) => chown_result(rx(fs::chownat(
-            root,
-            at_path(path),
-            Some(Uid::from_raw(uid)),
-            None,
-            NOFOLLOW,
-        ))),
-        // -1, not the gid, in the owner argument. The C passed the gid
-        // there and -1 as the group, so a chgrp changed the owner instead
-        // of the group — and then swallowed the EPERM that came back,
-        // reporting success for an operation that did nothing at all.
-        ffi::Attr::Gid(gid) => chown_result(rx(fs::chownat(
-            root,
-            at_path(path),
-            None,
-            Some(Gid::from_raw(gid)),
-            NOFOLLOW,
-        ))),
+        ffi::Attr::Owner(to) => {
+            if let Some(mode) = to.mode {
+                let err = status(chmod_result(mode.into(), |m| {
+                    rx(fs::chmodat(root, at_path(path), m, NOFOLLOW))
+                }));
+                if err < 0 {
+                    return err;
+                }
+            }
+            host_chown(to, |uid, gid| rx(fs::chownat(root, at_path(path), uid, gid, NOFOLLOW)))
+        }
         ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| {
             rx(fs::chmodat(root, at_path(path), m, AtFlags::empty()))
         })),
@@ -494,17 +495,15 @@ pub fn realfs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         Err(e) => return e,
     };
     match attr {
-        ffi::Attr::Uid(uid) => chown_result(rx(fs::fchown(
-            host,
-            Some(Uid::from_raw(uid)),
-            None,
-        ))),
-        // See realfs_setattr: the group goes in the group argument.
-        ffi::Attr::Gid(gid) => chown_result(rx(fs::fchown(
-            host,
-            None,
-            Some(Gid::from_raw(gid)),
-        ))),
+        ffi::Attr::Owner(to) => {
+            if let Some(mode) = to.mode {
+                let err = status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m))));
+                if err < 0 {
+                    return err;
+                }
+            }
+            host_chown(to, |uid, gid| rx(fs::fchown(host, uid, gid)))
+        }
         ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m)))),
         ffi::Attr::Size(size) => status(
             u64::try_from(size)
@@ -605,6 +604,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A host that lets a file go to group 20 and to no other user, as macOS does for a
+    /// user who is not root.
+    #[test]
+    fn a_group_the_host_allows_is_given_without_the_user_it_refuses() {
+        let given = std::cell::RefCell::new(Vec::new());
+        let host = |uid: Option<Uid>, gid: Option<Gid>| {
+            if uid.is_some() || gid.is_some_and(|g| g != Gid::from_raw(20)) {
+                return Err(errno::EPERM);
+            }
+            given.borrow_mut().push(gid.map(Gid::as_raw));
+            Ok(())
+        };
+        let chown = |uid, gid| (host_chown(ffi::Owner { uid, gid, mode: None }, host), given.take());
+        assert_eq!(chown(Some(0), Some(20)), (0, vec![Some(20)]));
+        assert_eq!(chown(Some(0), None), (0, vec![]));
+        assert_eq!(chown(None, Some(0)), (0, vec![]));
+        assert_eq!(chown(None, Some(20)), (0, vec![Some(20)]));
+        // Any other refusal is the guest's to hear, and nothing is asked twice.
+        let calls = std::cell::Cell::new(0);
+        let gone = |_, _| {
+            calls.set(calls.get() + 1);
+            Err(guest_errno::c_int_::ENOENT)
+        };
+        assert_eq!(host_chown(ffi::Owner { uid: Some(0), gid: Some(20), mode: None }, gone), guest_errno::c_int_::ENOENT);
+        assert_eq!(calls.get(), 1);
     }
 
     /// This machine has `mkfifoat`, so the lookup finds it -- which is the

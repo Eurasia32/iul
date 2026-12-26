@@ -41,7 +41,7 @@ fn a_walk_asks_the_host_only_about_what_is_the_hosts() {
     let of = |s: ffi::statbuf| (s.mode, s.uid, s.gid);
 
     assert_eq!(fs_generic::mkdir_at(PWD, c"/d", 0o711), 0);
-    assert_eq!(fakefs.0.setattr(&mount, c"/d", ffi::Attr::Uid(1000)), 0);
+    assert_eq!(fakefs.0.setattr(&mount, c"/d", ffi::Attr::Owner(ffi::Owner { uid: Some(1000), gid: None, mode: None })), 0);
     assert_eq!(fs_generic::symlink_at(c"d", PWD, c"/l"), 0);
     for path in [c"", c"/d", c"/l"] {
         assert_eq!(walk(path).map(of), stat(path).map(of), "{path:?}");

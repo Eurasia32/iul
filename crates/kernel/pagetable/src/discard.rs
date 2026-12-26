@@ -212,12 +212,12 @@ fn runs<'a>(
         let data = entry.data().expect("a mapped page has a mapping");
         let closed = entry.flags() & ffi::P_RWX == 0;
         match &mut run {
-            Some(r) if Arc::ptr_eq(r.data, data) && r.offset + r.len == entry.offset => {
+            Some(r) if Arc::ptr_eq(r.data, data) && r.offset + r.len == entry.offset() => {
                 r.len += PAGE;
                 r.closed |= closed;
             }
             _ => {
-                if let Some(done) = run.replace(Run { data, offset: entry.offset, len: PAGE, closed }) {
+                if let Some(done) = run.replace(Run { data, offset: entry.offset(), len: PAGE, closed }) {
                     f(done)?;
                 }
             }

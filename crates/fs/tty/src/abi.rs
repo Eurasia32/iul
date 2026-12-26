@@ -157,8 +157,13 @@ pub fn pty_slave_info(num: c_int) -> Option<(u32, u32, u32)> {
     pty::attrs(num)
 }
 
-pub fn pty_slave_set(num: c_int, which: c_int, value: u32) -> bool {
-    pty::set_attr(num, which, value)
+pub fn pty_slave_update_attrs(
+    num: c_int,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    perms: Option<u32>,
+) -> bool {
+    pty::update_attrs(num, uid, gid, perms)
 }
 
 pub fn pty_slave_next(from: c_int) -> c_int {

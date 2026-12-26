@@ -307,7 +307,7 @@ pub mod share {
             return None;
         }
         let fd = data.fd()?.clone();
-        let first = data.file_offset() as u64 + entry.offset as u64;
+        let first = data.file_offset() as u64 + entry.offset() as u64;
         Some((fd, first))
     }
 
@@ -331,7 +331,7 @@ pub mod share {
                 entry.data().is_some_and(|data| {
                     data.shared()
                         && data.fd().is_some_and(|of| std::ptr::eq(of.as_ptr(), fd.as_ptr()))
-                        && data.file_offset() as u64 + entry.offset as u64 == i << PAGE_BITS
+                        && data.file_offset() as u64 + entry.offset() as u64 == i << PAGE_BITS
                 })
             })
         };
@@ -465,6 +465,27 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
         if dest < start + old_pages && start < dest + new_pages {
             return Err(Errno::EINVAL);
         }
+        // Before the destination goes. A move that changes no length may take holes with
+        // it, behind the first page, and one that does is of one mapping. Nothing was
+        // asked until 2026-12-26: the destination was unmapped and its address answered.
+        if !guard.covered(start, 1) || new_pages != old_pages && uniform_flags(&guard, start, old_pages).is_none() {
+            return Err(Errno::EFAULT);
+        }
+        let growth = if new_pages > old_pages {
+            let Some(mapping) = uniform_flags(&guard, start, old_pages) else {
+                return Err(Errno::EFAULT);
+            };
+            let Some(ext) = extension_of(&guard, start + old_pages - 1, mapping) else {
+                return Err(Errno::ENOMEM);
+            };
+            let reclaimed = guard.charged_pages(dest, new_pages);
+            if !mm::extension_would_fit((new_pages - old_pages).saturating_sub(reclaimed), mapping, &ext) {
+                return Err(Errno::ENOMEM);
+            }
+            Some((mapping, ext))
+        } else {
+            None
+        };
         let moved = old_pages.min(new_pages);
         // Shrinking: the tail goes before the move, so what is moved is
         // exactly the new length.
@@ -477,19 +498,10 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
         // -- so a move into free address space answered EFAULT until
         // 2026-11-11; mm_seal_guard's "MREMAP_FIXED into a hole" is the check.
         guard.unmap_always(dest, new_pages);
-        guard.move_pages(start, dest, moved);
-        if new_pages > old_pages {
-            // Growing: the added pages are made the same way the non-fixed
-            // path makes them, out of the mapping's own kind.
-            let Some(mapping) = uniform_flags(&guard, dest, old_pages) else {
-                return Err(Errno::EFAULT);
-            };
-            let Some(ext) = extension_of(&guard, dest + old_pages - 1, mapping)
-            else {
-                return Err(Errno::ENOMEM);
-            };
+        guard.move_pages(start, dest, moved)?;
+        if let Some((mapping, ext)) = growth {
             if let Err(e) = extend(&mut guard, dest + old_pages, new_pages - old_pages, mapping, &ext) {
-                guard.unmap_always(dest, old_pages);
+                let _ = guard.move_pages(dest, start, old_pages);
                 return Err(e);
             }
         }
@@ -540,6 +552,9 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
     if flags & MREMAP_MAYMOVE == 0 {
         return Err(Errno::ENOMEM);
     }
+    if !mm::extension_would_fit(extra_pages, mapping, &ext) {
+        return Err(Errno::ENOMEM);
+    }
     let dest = guard.find_hole(new_pages);
     if dest == BAD_PAGE {
         return Err(Errno::ENOMEM);
@@ -547,13 +562,10 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
     // Moved, not copied: a page-table entry is a pointer to the backing and an
     // offset, so the pages themselves stay where they are and a file-backed
     // mapping moves as easily as an anonymous one.
-    guard.move_pages(start, dest, old_pages);
+    guard.move_pages(start, dest, old_pages)?;
     if let Err(e) = extend(&mut guard, dest + old_pages, extra_pages, mapping, &ext) {
-        // The old range is gone and the new one is short. Report the failure
-        // rather than half a mapping: the caller's old address is no longer
-        // valid either way, and leaving the moved pages mapped at `dest` with
-        // no way to name them would leak them for the life of the process.
-        guard.unmap_always(dest, old_pages);
+        // Put the original mapping back so a failed mremap leaves it intact.
+        let _ = guard.move_pages(dest, start, old_pages);
         return Err(e);
     }
     Ok((dest << PAGE_BITS) as i64)
@@ -578,21 +590,37 @@ fn dont_unmap(guard: &mut WriteGuard, start: u64, dest: u64, pages: u64) -> Resu
     if dest == BAD_PAGE {
         return Err(Errno::ENOMEM);
     }
+    let private_anon = mapping & ffi::P_ANONYMOUS != 0 && mapping & ffi::P_SHARED == 0;
+    let noreserve = private_anon
+        && guard.find_reservation(start).is_some_and(|r| r.flags & ffi::P_NORESERVE != 0);
+    let reclaimed = guard.charged_pages(dest, pages);
+    if private_anon
+        && !noreserve
+        && mapping & ffi::P_NOACCESS == 0
+        && !pagetable::anonbudget::anon_pages_would_fit(pages.saturating_sub(reclaimed))
+    {
+        return Err(Errno::ENOMEM);
+    }
     // The destination is replaced, as MAP_FIXED replaces; a hole is fine.
     guard.unmap_always(dest, pages);
-    if mapping & ffi::P_ANONYMOUS != 0 && mapping & ffi::P_SHARED == 0 {
-        guard.move_pages(start, dest, pages);
-        if let Err(e) = guard.map_nothing(start, pages, mapping as c_uint) {
+    if private_anon {
+        guard.move_pages(start, dest, pages)?;
+        let fresh = if noreserve {
+            guard.map_lazy(start, pages, mapping as c_uint)
+        } else {
+            guard.map_private(start, pages, mapping as c_uint)
+        };
+        if let Err(e) = fresh {
             // Put the pages back rather than leave the old range a hole the
             // caller was promised would stay mapped.
-            guard.move_pages(dest, start, pages);
+            let _ = guard.move_pages(dest, start, pages);
             return Err(e);
         }
     } else {
-        guard.duplicate_pages(start, dest, pages);
+        guard.duplicate_pages(start, dest, pages)?;
         if mapping & ffi::P_SHARED == 0 {
-            guard.change_meta(start, pages, ffi::P_COW, 0);
-            guard.change_meta(dest, pages, ffi::P_COW, 0);
+            guard.change_meta(start, pages, ffi::P_COW, 0)?;
+            guard.change_meta(dest, pages, ffi::P_COW, 0)?;
         }
     }
     Ok(())

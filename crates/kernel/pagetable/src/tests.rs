@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::mapping::charged;
-use crate::tree::{Interior, Leaf, PT_ENTRIES, index};
+use crate::tree::{L0, L1, L2, L3, Leaf, below, index};
 
 /// The anonymous-page budget counts a page the guest can reach, and the
 /// same test decides the charge and the refund.
@@ -53,53 +53,38 @@ fn an_mprotect_charges_the_difference() {
 }
 
 #[test]
-fn the_four_levels_index_nine_bits_each() {
-    // A 36-bit page number, nine bits per level, most significant first.
-    // Getting the shift backwards makes the tree work and the walk skip
-    // the wrong subtree, which mem_next_page turns into a lost mapping.
-    let page = 0b111111111_000000001_000000010_000000011u64;
-    assert_eq!(index(page, 0), 0b111111111);
-    assert_eq!(index(page, 1), 0b000000001);
-    assert_eq!(index(page, 2), 0b000000010);
-    assert_eq!(index(page, 3), 0b000000011);
-}
-
-#[test]
-fn page_zero_indexes_zero_at_every_level() {
-    for level in 0..4 {
+fn each_level_indexes_its_own_bits() {
+    // A 36-bit page number, most significant bits first. Getting a shift wrong
+    // makes the tree work and the walk skip the wrong subtree, which
+    // `next_page` turns into a lost mapping.
+    let page = 0b1_1111_1111 << 27 | 1 << 18 | 2 << 12 | 3 << 6 | 4;
+    let at: [usize; 5] = std::array::from_fn(|level| index(page, level));
+    assert_eq!(at, [0b111111111, 1, 2, 3, 4]);
+    // What a child of each level covers, in pages.
+    assert_eq!([0, 1, 2, 3, 4].map(below), [27, 18, 12, 6, 0]);
+    for level in 0..5 {
         assert_eq!(index(0, level), 0);
+        assert_eq!(index((1 << below(level)) - 1, level), 0);
+        assert_eq!(index(1 << below(level), level), 1);
     }
 }
 
 #[test]
 fn the_whole_low_four_gigabytes_is_one_l0_child_and_four_l1_children() {
     // Which is why the stack and mmap live there: a walk for a low address
-    // touches one L0 node and one of four L1 nodes, and those five stay
-    // hot. `kernel/memory.h` says "the first two levels are always index
-    // 0", and that is true of the low **gigabyte** -- an L1 child covers
-    // 2^18 pages. The looser claim is what matters and is what this
-    // asserts; the tighter one is what the first version of this test
-    // asserted, and it failed.
+    // touches one L0 node and one L1 node, and those stay hot.
     let pages_in_4gb = (4u64 << 30) >> 12;
-    let mut l1_seen = std::collections::BTreeSet::new();
-    for page in [0, 1, 1 << 17, 1 << 18, pages_in_4gb - 1] {
-        assert_eq!(index(page, 0), 0, "page {page:#x}");
-        l1_seen.insert(index(page, 1));
-    }
-    assert_eq!(l1_seen, [0, 1, 3].into_iter().collect());
-    assert_eq!(index(pages_in_4gb - 1, 1), 3, "the last of the four");
+    let children: std::collections::BTreeSet<_> = (0..pages_in_4gb).step_by(1 << 12).map(|page| (index(page, 0), index(page, 1))).collect();
+    assert_eq!(children, (0..4).map(|i| (0, i)).collect());
     assert_eq!(index(pages_in_4gb, 1), 4, "and the first one past it");
 }
 
+/// What a program pays for having pages in many places. An empty child is a null pointer.
 #[test]
-fn an_interior_node_is_five_hundred_and_twelve_null_pointers() {
-    // Which is what makes it the same shape as the C's calloc'd
-    // `void *children[512]`: an Option<Box<T>> is null when it is None.
-    assert_eq!(PT_ENTRIES, 512);
-    assert_eq!(
-        size_of::<Interior<Leaf>>(),
-        PT_ENTRIES * size_of::<*mut ()>()
-    );
+fn the_nodes_near_the_leaves_are_small() {
+    assert_eq!((size_of::<L0>(), size_of::<L1>()), (4096, 4096));
+    assert_eq!((size_of::<L2>(), size_of::<L3>()), (512, 576));
+    assert_eq!(size_of::<Leaf>(), 1024, "the allocator has nothing between this and 1536");
     assert_eq!(size_of::<Option<Box<Leaf>>>(), size_of::<*mut ()>());
 }
 
