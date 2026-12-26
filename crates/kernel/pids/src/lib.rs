@@ -875,6 +875,14 @@ impl<'a> Task<'a> {
         self.task.exiting.get()
     }
 
+    /// It has given up its address space, its descriptors and its credentials' use: a
+    /// zombie, a thread on its last steps, or a leader whose process goes on without it --
+    /// `pthread_exit` in `main` -- which is reaped with the last of the others. Linux
+    /// calls all three `EXIT_ZOMBIE`.
+    pub fn has_left(&self) -> bool {
+        self.is_zombie() || self.is_exiting()
+    }
+
     /// The status its own `exit` recorded, which is final once it is a zombie.
     pub fn exit_code(&self) -> u32 {
         self.task.exit_code.load(Ordering::Relaxed)

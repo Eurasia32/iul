@@ -44,6 +44,56 @@ fn t_self(h: &mut Harness) {
     });
 }
 
+/// `main` has called `pthread_exit` and the process goes on, as some daemons do. What its
+/// other thread finds under `/proc/self`, which is the process still.
+fn t_self_without_main(h: &mut Harness) {
+    h.group("/proc/self after main has gone");
+    /// Which of the questions had another answer, as the bits of an exit status.
+    fn wrong(me: i32) -> i32 {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        unsafe { libc::prctl(libc::PR_SET_NAME, c"left-behind".as_ptr()) };
+        let status = || read("/proc/self/status");
+        for _ in 0..500 {
+            if field(&status(), "State").starts_with('Z') {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let status = status();
+        let list = |path: &str| -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(path)
+                .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            names.sort_by_key(|n| n.parse::<i64>().unwrap_or(0));
+            names
+        };
+        let stat = read("/proc/self/stat");
+        let after = stat.rfind(')').map_or("", |i| &stat[i + 2..]);
+        let asked = [
+            field(&status, "State").starts_with('Z') && field(&status, "Pid") == me.to_string(),
+            field(&status, "Threads") == "2" && after.split(' ').nth(17) == Some("2"),
+            after.starts_with("Z ") && !read("/proc/self/comm").is_empty(),
+            list("/proc/self/task") == [me.to_string(), tid.to_string()],
+            field(&read(&format!("/proc/self/task/{tid}/status")), "Name") == "left-behind",
+            read("/proc/thread-self/comm") == "left-behind\n",
+            list("/proc").contains(&me.to_string()),
+        ];
+        asked.iter().enumerate().map(|(i, ok)| i32::from(!ok) << i).sum()
+    }
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let me = unsafe { libc::getpid() };
+        std::thread::spawn(move || unsafe { libc::_exit(wrong(me)) });
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+    }
+    let mut st = 0;
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    let what = ["status", "Threads", "stat and comm", "task", "task/<tid>", "thread-self", "its place in /proc"];
+    for (i, what) in what.iter().enumerate() {
+        check!(h, libc::WIFEXITED(st) && libc::WEXITSTATUS(st) >> i & 1 == 0, "{what}: {st:#x}");
+    }
+}
+
 fn t_read_again(h: &mut Harness) {
     h.group("read again");
     let fd = unsafe { libc::open(c"/proc/uptime".as_ptr(), libc::O_RDONLY) };
@@ -220,6 +270,7 @@ fn main() {
     let dir = args.get(1).cloned().unwrap_or_else(|| "/tmp/proc-views".into());
     std::fs::create_dir_all(&dir).expect("the scratch directory");
     t_self(&mut h);
+    t_self_without_main(&mut h);
     t_read_again(&mut h);
     use std::os::unix::process::CommandExt as _;
     let titled = std::process::Command::new("/proc/self/exe")

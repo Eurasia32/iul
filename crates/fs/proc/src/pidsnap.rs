@@ -62,15 +62,19 @@ pub const MAX_GROUPS: usize = 32;
 /// return forgets is a lock held for ever. A guard cannot be forgotten, and
 /// [`Found::task`] lends a handle whose borrow cannot outlive the guard.
 ///
-/// `None` when there is no such task or when it is mid-exit: between `exiting`
-/// and `zombie` a thread is giving up its address space, its descriptors and
-/// its signal state, and nothing here may look at them. **A zombie is
-/// answered**, since 2026-09-04. It has none of those things either, and every
-/// reader below says what it answers without them -- which is what Linux
+/// `None` when there is no such task. **A zombie is answered**, since
+/// 2026-09-04. It has no address space, no descriptors and no signal state, and
+/// every reader below says what it answers without them -- which is what Linux
 /// answers: a `Z` in `stat`, an empty `cmdline`, an `ESRCH` from `environ`. It
 /// was rejected before, so an unreaped child was not in `/proc` at all, `ps`
 /// could not show a `<defunct>` process, and the obvious test for the
 /// zombie-reaping bug passed against the bug.
+///
+/// So is a task that is `exiting` and no zombie, since 2026-12-26: it has given up
+/// the same things before it says so (`exitcalls::do_exit`), each under the lock
+/// it is read with here. A leader that has left a process that goes on is one for
+/// as long as that takes, and `/proc/self` names it, so a program whose `main` had
+/// called `pthread_exit` had no `/proc/self`.
 ///
 /// One definition, shared by every `/proc/<pid>` entry — which tasks this
 /// answers for is one rule.
@@ -115,9 +119,7 @@ impl Found {
 
     fn under(pids: PidsGuard, pid: ffi::pid_t_) -> Option<Found> {
         let task = pids.find(pid)?;
-        if (task.is_exiting() && !task.is_zombie()) || task.group().is_none() {
-            return None;
-        }
+        task.group()?;
         Some(Found { pid, pids })
     }
 
@@ -151,7 +153,7 @@ pub(crate) fn dump_owner(pid: ffi::pid_t_, mode: u32) -> Option<(u32, u32)> {
     const SUID_DUMP_USER: c_int = 1;
     let found = Found::for_pid(pid)?;
     let task = found.task();
-    let hidden = task.is_zombie() || found.group().tgroup().attr.dumpable() != SUID_DUMP_USER;
+    let hidden = task.has_left() || found.group().tgroup().attr.dumpable() != SUID_DUMP_USER;
     if mode != PER_PROCESS_DIR && hidden {
         return Some((0, 0));
     }
@@ -159,11 +161,16 @@ pub(crate) fn dump_owner(pid: ffi::pid_t_, mode: u32) -> Option<(u32, u32)> {
     Some((creds.euid(), creds.egid()))
 }
 
-/// How many threads `stat` and `status` report. A zombie has left its group's
-/// thread list and is still one thread, which is what Linux's `nr_threads`
-/// says for it until it is reaped.
+/// How many threads `stat` and `status` report. A leader that has left its group's
+/// thread list is still one of them, which is what Linux's `nr_threads` says for it
+/// until it is reaped.
 fn thread_count(group: Group<'_>) -> i64 {
-    i64::from(group.thread_count()).max(1)
+    i64::from(group.thread_count()) + i64::from(leader_left(group).is_some())
+}
+
+/// The leader, if it is no longer in its group's list: it is reaped after all of that.
+pub(crate) fn leader_left(group: Group<'_>) -> Option<Task<'_>> {
+    group.leader_task().filter(|leader| group.threads().all(|t| t.pid() != leader.pid()))
 }
 
 /// How many threads `pid`'s process has, for `task`'s link count.
@@ -194,7 +201,7 @@ pub(crate) fn general_of(found: &Found) -> General<'_> {
 /// that is neither a zombie nor stopped reports `R`.
 fn state_of(found: &Found) -> u8 {
     let ptrace = found.task().ptrace();
-    if found.task().is_zombie() {
+    if found.task().has_left() {
         b'Z'
     } else if ptrace.is_some_and(|p| { let s = p.lock(); s.stopped || s.listening }) {
         // `t`, tracing stop: a ptrace stop, or a seized tracee listening in

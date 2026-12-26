@@ -361,16 +361,15 @@ fn root_readlink(entry: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
 /// listed the leader alone, as a symlink to `/proc/<pid>`, so `top -H`,
 /// `ps -T` and anything else that enumerates a process's threads saw one.
 ///
-/// A zombie has left its group's list and is listed on its own, which is the
-/// one thread Linux still counts for it.
+/// A leader that has left its group's list is listed all the same, before the
+/// others if there are any: Linux counts it until it is reaped.
 fn task_readdir(entry: &mut ffi::proc_entry, index: &mut c_ulong) -> Option<ffi::proc_entry> {
     let found = Found::get(entry)?;
     let i = *index;
-    let task = found.task();
-    let thread = if task.is_zombie() {
-        (i == 0).then_some(task)
-    } else {
-        u32::try_from(i).ok().and_then(|i| found.group().thread(i))
+    let group = found.group();
+    let thread = match (crate::pidsnap::leader_left(group), i) {
+        (Some(leader), 0) => Some(leader),
+        (left, i) => u32::try_from(i - c_ulong::from(left.is_some())).ok().and_then(|i| group.thread(i)),
     };
     let tid = thread.map_or(0, |t| t.pid());
     drop(found);
@@ -393,8 +392,8 @@ fn thread_entry(tid: c_int) -> ffi::proc_entry {
 fn task_lookup(entry: &ffi::proc_entry, name: &[u8]) -> Option<ffi::proc_entry> {
     let tid = pid_from_name(name)?;
     let found = Found::get(entry)?;
-    let task = found.task();
-    let there = if task.is_zombie() { tid == task.pid() } else { found.group().threads().any(|t| t.pid() == tid) };
+    let group = found.group();
+    let there = group.leader_pid() == tid || group.threads().any(|t| t.pid() == tid);
     there.then(|| thread_entry(tid))
 }
 
