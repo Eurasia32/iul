@@ -88,10 +88,9 @@ impl Times {
 struct State {
     /// This group's threads that have already exited.
     own: Times,
-    /// The children this group has reaped, and the ones it released without
-    /// waiting for — a parent asked for those times the moment it calls
-    /// `getrusage(RUSAGE_CHILDREN)`, and releasing a child early is not a
-    /// reason to lose them.
+    /// The children this group has reaped, each with the children *it* had
+    /// reaped. One released without a wait is not here, which is Linux's rule
+    /// and was measured; see `crates/kernel/exitcalls`' `reaping`.
     children: Times,
 }
 
@@ -130,6 +129,21 @@ impl GroupRusage {
 
     pub fn children(&self) -> Times {
         self.with(|s| s.children)
+    }
+
+    /// What a wait for this group reports and credits its parent with: its own
+    /// time and its reaped children's, `wait_task_zombie`'s
+    /// `tgutime + sig->cutime` and `RUSAGE_BOTH`.
+    ///
+    /// The second half was left out until 2026-12-25, so a process that only
+    /// waited for others -- `make`, `sh -c 'a; b'` -- was reaped having used
+    /// nothing, and `time make` said so.
+    pub fn reaped_with(&self) -> Times {
+        self.with(|s| {
+            let mut total = s.own;
+            total.add(s.children.utime(), s.children.stime());
+            total
+        })
     }
 
     /// What this group's **exited threads** consumed, and what its **reaped
@@ -208,6 +222,23 @@ mod tests {
         assert_eq!(g.own().stime(), tv(2, 0));
         assert_eq!(g.children().utime(), tv(10, 0));
         assert_eq!(g.children().stime(), tv(20, 0));
+    }
+
+    /// A process is reaped with what it reaped, however deep: each level adds
+    /// its own time to what came up from below, and nothing is counted twice.
+    #[test]
+    fn a_wait_carries_the_grandchildren_up() {
+        let (grandchild, child, parent) = (GroupRusage::new(), GroupRusage::new(), GroupRusage::new());
+        grandchild.add_own(tv(3, 0), tv(0, 300));
+        child.add_own(tv(0, 5), tv(0, 0));
+        for (reaped, by) in [(&grandchild, &child), (&child, &parent)] {
+            let t = reaped.reaped_with();
+            by.add_children(t.utime(), t.stime());
+        }
+        assert_eq!(child.own().utime(), tv(0, 5), "what it reaped is not its own time");
+        assert_eq!(parent.children().utime(), tv(3, 5));
+        assert_eq!(parent.children().stime(), tv(0, 300));
+        assert_eq!(parent.own(), Times::default());
     }
 
     /// `add_own` answers the new total, which is what the exiting thread hands

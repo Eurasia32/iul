@@ -28,6 +28,7 @@ name = "asbestos-diag"
 version = "0.1.2"
 dependencies = [
  "asbestos-jitstate",
+ "emu-abi",
  "iul-buildcfg",
  "libc",
  "util-currentpid",
@@ -189,9 +190,6 @@ dependencies = [
 [[package]]
 name = "dirent"
 version = "0.1.2"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "elf"
@@ -981,16 +979,10 @@ dependencies = [
  "fs-pollset",
  "fs-tty",
  "iul-buildcfg",
- "kernel-creds",
- "kernel-groupexit",
  "kernel-grouprusage",
  "kernel-groupstop",
- "kernel-hostthreads",
  "kernel-itimer",
- "kernel-offloadreg",
- "kernel-procattr",
  "kernel-siginfo",
- "kernel-syscallrestart",
  "ldisc",
  "libc",
  "util-errno",
@@ -1291,11 +1283,15 @@ dependencies = [
 name = "kernel-forkcalls"
 version = "0.1.2"
 dependencies = [
+ "asbestos-gadgets",
  "fdtable",
  "fs-fdobj",
  "fs-generic",
  "fs-mounttable",
+ "iul",
+ "kernel-boot",
  "kernel-creds",
+ "kernel-exitcalls",
  "kernel-fdcalls",
  "kernel-fsinfo",
  "kernel-futexcalls",
@@ -1303,6 +1299,7 @@ dependencies = [
  "kernel-mmapcalls",
  "kernel-observe",
  "kernel-pagetable",
+ "kernel-pidfd",
  "kernel-pidfdcalls",
  "kernel-pids",
  "kernel-proctree",
@@ -1315,7 +1312,9 @@ dependencies = [
  "kernel-tgroup",
  "kernel-usercopy",
  "kernel-vforkhandoff",
+ "kernel-waitcalls",
  "libc",
+ "realfs",
  "util-errno",
  "util-strace",
 ]
@@ -1336,6 +1335,8 @@ dependencies = [
  "kernel-sigqueue",
  "util-errno",
  "util-guestlock",
+ "util-synctypes",
+ "util-waitfor",
 ]
 
 [[package]]
@@ -1515,10 +1516,13 @@ dependencies = [
 name = "kernel-mmapcalls"
 version = "0.1.2"
 dependencies = [
+ "asbestos-gadgets",
  "fs-fdobj",
+ "iul",
  "kernel-memfdcalls",
  "kernel-mmapabi",
  "kernel-pagetable",
+ "kernel-taskcalls",
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
@@ -1610,7 +1614,6 @@ name = "kernel-offloadtest"
 version = "0.1.2"
 dependencies = [
  "asbestos-offloadsym",
- "kernel-taskview",
  "libc",
 ]
 
@@ -1815,7 +1818,6 @@ dependencies = [
  "kernel-proctree",
  "kernel-rlimit",
  "kernel-schedabi",
- "kernel-taskcalls",
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
@@ -1852,7 +1854,6 @@ dependencies = [
  "inotify",
  "kernel-copyloop",
  "kernel-errno",
- "kernel-inotifycalls",
  "kernel-taskview",
  "kernel-usercopy",
  "kernel-v8mute",
@@ -1988,7 +1989,10 @@ name = "kernel-syscalldispatch"
 version = "0.1.2"
 dependencies = [
  "asbestos-diag",
+ "asbestos-gadgets",
  "fs-fdobj",
+ "iul",
+ "kernel-boot",
  "kernel-creds",
  "kernel-exitcalls",
  "kernel-groupexit",
@@ -2000,6 +2004,7 @@ dependencies = [
  "kernel-proctree",
  "kernel-ptrace",
  "kernel-seccomp",
+ "kernel-sigdisp",
  "kernel-sighand",
  "kernel-signaldeliver",
  "kernel-sigqueue",
@@ -2010,6 +2015,7 @@ dependencies = [
  "kernel-usercopy",
  "libc",
  "proc",
+ "realfs",
  "util-errno",
  "util-iulenv",
  "util-logline",
@@ -2162,7 +2168,6 @@ dependencies = [
  "kernel-pids",
  "kernel-procattr",
  "kernel-proctree",
- "kernel-ptrace",
  "kernel-rlimit",
  "kernel-seccomp",
  "kernel-sighand",
@@ -2362,8 +2367,6 @@ dependencies = [
 name = "ldisc"
 version = "0.1.2"
 dependencies = [
- "libc",
- "util-ioctlarg",
  "util-plain",
 ]
 
@@ -2762,10 +2765,6 @@ dependencies = [
 [[package]]
 name = "util-iulenv"
 version = "0.1.0"
-dependencies = [
- "iul-buildcfg",
- "libc",
-]
 
 [[package]]
 name = "util-locks"
@@ -2844,7 +2843,6 @@ dependencies = [
  "util-errno",
  "util-locks",
  "util-synctypes",
- "util-timeabi",
 ]
 
 [[package]]

@@ -51,14 +51,21 @@ impl SpaceMut<'_> {
         // which still answers `errno_map()`.
         let data = Data::new(memory, pages as usize * ffi::PAGE_SIZE as usize + offset);
 
+        if pages > 0 {
+            self.remove_reservations(start, pages);
+        }
+        let mut replaced = false;
         for page in start..start + pages {
-            if self.space().pt(page).is_some() {
-                self.unmap_always(page, 1);
-            }
-            let pt = self.entry_new(page);
-            pt.set_data(&data);
-            pt.offset = (((page - start) << ffi::PAGE_BITS) + offset as u64) as usize;
-            pt.set_flags(flags);
+            // Replaced, and not given back to the address space, so the hole
+            // search's hint stays where it is: moving it here sent the next
+            // `mmap(NULL)` back over everything below a `MAP_FIXED`.
+            replaced |= self.clear_page(page);
+            let at = ((page - start) << ffi::PAGE_BITS) as usize + offset;
+            let was = self.put(page, Arc::clone(&data), at, flags);
+            debug_assert!(was.is_none(), "cleared above");
+        }
+        if replaced {
+            self.changed();
         }
         // The loop holds every reference there is. Dropping the last local one
         // here with `pages == 0` frees the mapping immediately, which is what the
@@ -75,14 +82,13 @@ impl SpaceMut<'_> {
     /// copy-on-write, moved where its later `mmap`s were placed.
     pub(crate) fn map_copy(&mut self, page: u64, slot: crate::copies::Slot, flags: c_uint) {
         let data = Data::in_slot(slot);
+        // A page of the vdso a store has copied is still the vdso's.
+        if let Some(name) = self.space().pt(page).and_then(|entry| entry.data()?.name()) {
+            data.set_name(name);
+        }
         let was = self.space().pt(page).map_or(0, |entry| entry.flags());
         self.invalidate(page, was);
-        let pt = self.entry_new(page);
-        let original = pt.take_data();
-        pt.set_data(&data);
-        pt.offset = 0;
-        pt.set_flags(flags);
-        drop(original);
+        drop(self.put(page, data, 0, flags));
         self.changed();
     }
 
@@ -121,41 +127,68 @@ pub(crate) fn charged(flags: u32) -> bool {
 impl SpaceMut<'_> {
     /// Unmap whatever of the range is mapped. Cannot fail.
     pub fn unmap_always(&mut self, start: u64, pages: u64) {
-        // The hint tells the hole search where to start looking. Reset it when the
-        // freed region is above it, so the next mmap(addr=0) can reuse the space.
-        if start + pages - 1 > *self.mmap_hint {
-            *self.mmap_hint = start + pages - 1;
+        if pages == 0 {
+            return;
+        }
+        self.search_from(start + pages - 1, start);
+        self.clear_range(start, pages);
+    }
+
+    /// Clear existing mappings and reservations in `start..start + pages`
+    /// without advancing `mmap_hint` (used when replacing a range in place).
+    pub(crate) fn clear_range(&mut self, start: u64, pages: u64) {
+        if pages == 0 {
+            return;
         }
         self.remove_reservations(start, pages);
 
         let mut any = false;
         let mut page = start;
         while page < start + pages {
-            let Some(pt) = self.space().pt(page) else {
-                self.space().next_page(&mut page);
-                continue;
-            };
-            let flags = pt.flags();
-            any = true;
-            self.invalidate(page, flags);
-            // Per page, for an anonymous mapping. That is what makes a partial
-            // unmap right: the mapping's reference count does not reach zero, but
-            // the guest page is gone.
-            if charged(flags) {
-                anonbudget::anon_pages_sub(1);
-            }
-            // The entry's reference, taken out and dropped here. When it is the
-            // last one this is where `Data::drop` runs -- `munmap`, the
-            // shared-mapping-gone notification and the descriptor's whole
-            // teardown, with `mem->lock` held for writing. See that destructor's
-            // comment, which is the only record of the order.
-            drop(tree::entry_del(self.root, page));
+            any |= self.clear_page(page);
             self.space().next_page(&mut page);
         }
         // An `mmap` unmaps where it is going to map, and there is mostly nothing.
         if any {
             self.changed();
         }
+    }
+
+    /// `first..=last` has been given back to the address space: the search for
+    /// a hole, which starts at the hint, is moved up to where it will find it.
+    ///
+    /// Only what that search could hand out. It stays below 4 GB and above it
+    /// `find_hole_high` keeps no hint, so an unmap up there -- a Go arena, a
+    /// piece of V8's cage -- has nothing to say to it. The hint was moved to
+    /// the top of the range by one until 2026-12-25, and the next `mmap(NULL)`
+    /// walked every mapping below. 0 is the top already.
+    fn search_from(&mut self, last: u64, first: u64) {
+        let top = ffi::MMAP_HOLE_START as u64;
+        if first <= top && *self.mmap_hint != 0 && last.min(top) > *self.mmap_hint {
+            *self.mmap_hint = last.min(top);
+        }
+    }
+
+    /// Forget what is mapped at `page`, if anything is. The caller bumps the
+    /// change generation, once for all it clears.
+    fn clear_page(&mut self, page: u64) -> bool {
+        let Some(flags) = self.space().pt(page).map(|entry| entry.flags()) else {
+            return false;
+        };
+        self.invalidate(page, flags);
+        // Per page, for an anonymous mapping. That is what makes a partial
+        // unmap right: the mapping's reference count does not reach zero, but
+        // the guest page is gone.
+        if charged(flags) {
+            anonbudget::anon_pages_sub(1);
+        }
+        // The entry's reference, taken out and dropped here. When it is the
+        // last one this is where `Data::drop` runs -- `munmap`, the
+        // shared-mapping-gone notification and the descriptor's whole
+        // teardown, with `mem->lock` held for writing. See that destructor's
+        // comment, which is the only record of the order.
+        drop(tree::entry_del(self.root, page));
+        true
     }
 
     /// Map anonymous memory over a range.
@@ -205,7 +238,11 @@ impl SpaceMut<'_> {
             anonbudget::anon_pages_add(pages);
         }
         // SAFETY: `memory` is the `size` bytes just mapped, handed over whole.
-        unsafe { self.map(start, pages, memory, 0, flags) }
+        unsafe { self.map(start, pages, memory, 0, flags) }?;
+        if !readable && let Some(data) = self.space().pt(start).and_then(|entry| entry.data()) {
+            data.set_opened(false);
+        }
+        Ok(())
     }
 }
 
@@ -213,7 +250,7 @@ impl SpaceMut<'_> {
 ///
 /// The host page can be larger than the guest's — 16 KB on Apple silicon
 /// against the guest's 4 KB — so the start rounds down and the end rounds up.
-fn protect_host_run(start: usize, len: usize, prot: c_int) -> c_int {
+pub(crate) fn protect_host_run(start: usize, len: usize, prot: c_int) -> c_int {
     // This crate's own static, read through its own accessor. It was
     // `ffi::real_page_size` -- a bindgen-generated `extern` declaration of a
     // symbol defined forty lines away in src/memlock.rs, which is an `unsafe`
@@ -319,10 +356,20 @@ impl SpaceMut<'_> {
                 // PROT_EXEC, and may lack PROT_WRITE, so applying it to a page that
                 // already had write could take it away.
                 //
-                // A copy-on-write page is never written where it is: a store
-                // breaks the copy first. Asking the host for write there is
-                // refused outright for a private file page, which is a shared
-                // read-only host mapping of the file (realfs's `map`).
+                // Any access at all on a page that had none is an increase, and
+                // execute alone is one: the host page behind a PROT_NONE page is
+                // PROT_NONE, and the interpreter and every system call *read* an
+                // executable page. Asking about read and write only left it so
+                // until 2026-12-25, and a `write(2)` from such a page was a
+                // SIGSEGV in the emulator.
+                //
+                // A private file page is never written where it is: a store
+                // breaks the copy first, and asking the host for write there
+                // is refused outright, since it is a shared read-only host
+                // mapping of the file (realfs's `map`). It is the one kind
+                // that is copy-on-write and not anonymous. A copy-on-write
+                // page of anonymous memory is written where it is once nobody
+                // else has it, by which time nobody asks the host again.
                 //
                 // And a copy's host page is never changed at all: it holds
                 // other mappings' copies too (`crate::copies`).
@@ -336,16 +383,21 @@ impl SpaceMut<'_> {
                 // store to a neighbour killed the emulator with SIGSEGV.
                 let data = entry.data();
                 let in_shared_host_page = data.is_some_and(|d| d.in_shared_host_page());
-                let err = if (flags & !old) & (ffi::P_READ | ffi::P_WRITE) != 0 && !in_shared_host_page {
+                let opened = (flags & !old) & (ffi::P_READ | ffi::P_WRITE) != 0
+                    || (old & ffi::P_RWX == 0 && flags & ffi::P_RWX != 0);
+                let err = if opened && !in_shared_host_page {
                     let host = entry.host().unwrap();
                     let file_writable = data
                         .and_then(|d| d.fd())
                         .is_some_and(|fd| fd.flags() & ffi::O_ACCMODE_ != ffi::O_RDONLY_);
                     let mut prot = libc::PROT_READ;
-                    if new & ffi::P_COW == 0
-                        && (flags & ffi::P_WRITE != 0 || new & ffi::P_ANONYMOUS != 0 || file_writable)
+                    if new & ffi::P_ANONYMOUS != 0
+                        || (new & ffi::P_COW == 0 && (flags & ffi::P_WRITE != 0 || file_writable))
                     {
                         prot |= libc::PROT_WRITE;
+                    }
+                    if let Some(data) = data {
+                        data.set_opened(true);
                     }
                     run.push(host, prot)
                 } else {
@@ -375,8 +427,12 @@ impl SpaceMut<'_> {
             // That was the primary npm segfault on iPhone 8.
             if flags & (ffi::P_READ | ffi::P_WRITE | ffi::P_EXEC) != 0 {
                 // `map_nothing` charges what it maps. A refusal leaves the
-                // pages reserved-only, which is what they were.
-                let _ = self.map_nothing(page, hole_end - page, flags | ffi::P_ANONYMOUS);
+                // pages reserved-only and returns the error to the caller.
+                self.map_nothing(page, hole_end - page, flags | ffi::P_ANONYMOUS)?;
+            } else {
+                // And one taken away. A guard page in a writable reservation
+                // nothing had touched was left writable until 2026-12-25.
+                self.close_reserved(page, hole_end - page, flags)?;
             }
             page = hole_end;
         }
@@ -439,18 +495,16 @@ impl SpaceMut<'_> {
             let Some(from) = self.space().pt(src + i) else {
                 continue; // a hole inside the range stays a hole
             };
-            // Everything read out of `from` before `entry_new` takes the tree
+            // Everything read out of `from` before `put` takes the tree
             // mutably -- which the borrow checker insists on: the two entries are
             // in one address space and may share a leaf.
-            let data = Arc::clone(from.data().expect("a mapped page has a mapping"));
+            let data = from.duplicate();
             let (offset, flags) = (from.offset, from.flags());
-            let to = self.entry_new(dst + i);
-            to.set_data(&data);
-            to.offset = offset;
             // P_CODE is not inherited: the destination pages have no compiled
             // blocks yet and asbestos re-marks on the first compile. Copying it
             // would leave pages marked as code that nothing has translated.
-            to.set_flags(flags & !ffi::P_CODE);
+            let was = self.put(dst + i, data, offset, flags & !ffi::P_CODE);
+            debug_assert!(was.is_none(), "the destination is a hole");
             if charged(flags) {
                 anonbudget::anon_pages_add(1);
             }
@@ -468,10 +522,9 @@ impl SpaceMut<'_> {
         assert!(offset + (pages << ffi::PAGE_BITS) as usize <= data.size(), "repoint past its object");
         self.unmap_always(start, pages);
         for i in 0..pages {
-            let to = self.entry_new(start + i);
-            to.set_data(data);
-            to.offset = offset + (i << ffi::PAGE_BITS) as usize;
-            to.set_flags(flags & !ffi::P_CODE);
+            let at = offset + (i << ffi::PAGE_BITS) as usize;
+            let was = self.put(start + i, Arc::clone(data), at, flags & !ffi::P_CODE);
+            debug_assert!(was.is_none(), "unmapped above");
             if charged(flags) {
                 anonbudget::anon_pages_add(1);
             }
@@ -494,12 +547,7 @@ impl SpaceMut<'_> {
         let was = entry.flags();
         let flags = (was | ffi::P_COW) & !ffi::P_CODE;
         self.invalidate(page, was);
-        let pt = self.entry_new(page);
-        let copy = pt.take_data();
-        pt.set_data(&data);
-        pt.offset = offset;
-        pt.set_flags(flags);
-        drop(copy);
+        drop(self.put(page, data, offset, flags));
         self.changed();
         true
     }
@@ -510,17 +558,11 @@ impl SpaceMut<'_> {
     pub fn copy_on_write_into(&mut self, dst: &mut SpaceMut<'_>, start: u64, pages: u64) {
         let src = self.space();
         let mut anon_copied: u64 = 0;
-        let mut page = start;
-        while page < start + pages {
-            let Some(entry) = src.pt(page) else {
-                src.next_page(&mut page);
-                continue;
-            };
-            dst.unmap_always(page, 1);
+        for (page, entry) in src.mapped(start, pages) {
+            dst.clear_page(page);
             let flags = entry.flags();
             // MADV_DONTFORK: the child has nothing here at all.
             if flags & ffi::P_DONTFORK != 0 {
-                src.next_page(&mut page);
                 continue;
             }
             // MADV_WIPEONFORK: the child has the mapping, zero-filled, and
@@ -531,7 +573,6 @@ impl SpaceMut<'_> {
             if flags & ffi::P_WIPEONFORK != 0 {
                 let keep = flags & !(ffi::P_CODE | ffi::P_COW | ffi::P_LOCKED);
                 let _ = dst.map_nothing(page, 1, keep);
-                src.next_page(&mut page);
                 continue;
             }
             // A shared mapping is not copied on write, which is what MAP_SHARED
@@ -539,13 +580,12 @@ impl SpaceMut<'_> {
             if entry.flags() & ffi::P_SHARED == 0 {
                 entry.add_flags(ffi::P_COW);
             }
-            let dst_entry = dst.entry_new(page);
-            dst_entry.set_data(entry.data().expect("a mapped page has a mapping"));
-            dst_entry.offset = entry.offset;
+            let data = entry.duplicate();
             // Not P_CODE: the child's asbestos has no blocks for this page yet
             // and re-marks on its own first compile. Not P_LOCKED: a lock is
             // the process's, and Linux clears VM_LOCKED in the child.
-            dst_entry.set_flags(entry.flags() & !(ffi::P_CODE | ffi::P_LOCKED));
+            let was = dst.put(page, data, entry.offset, entry.flags() & !(ffi::P_CODE | ffi::P_LOCKED));
+            debug_assert!(was.is_none(), "cleared above");
             // `charged()`, not `P_ANONYMOUS`. They are different questions -- the
             // budget counts *accessible* anonymous pages, because a PROT_NONE one
             // is address space and nothing else -- and this was the one of the
@@ -557,7 +597,6 @@ impl SpaceMut<'_> {
             if charged(entry.flags()) {
                 anon_copied += 1;
             }
-            src.next_page(&mut page);
         }
         // The child now has its own set of anonymous pages; they are decremented
         // per page when its mm is freed.
@@ -569,6 +608,8 @@ impl SpaceMut<'_> {
         if dst.reservations.try_reserve(src.reservations.len()).is_ok() {
             dst.reservations.extend_from_slice(src.reservations);
         }
+        // What is above the parent's hint has no room in the child either.
+        *dst.mmap_hint = *self.mmap_hint;
         self.changed();
         dst.changed();
     }

@@ -11,7 +11,7 @@
 //!
 //! # Two things that are not entries
 //!
-//! **A `MAP_NORESERVE` region is a reservation, not a mapping.** The JSC heap
+//! **A private `MAP_NORESERVE` region is a reservation, not a mapping.** The JSC heap
 //! cage and Go's page summaries ask for gigabytes of `PROT_NONE`; the range and
 //! its permissions are recorded and the pages are materialised on the fault
 //! that first touches them, because filling in a page table for four gigabytes
@@ -57,12 +57,13 @@ use taskview::ffi;
 
 pub mod anonbudget;
 mod copies;
+mod discard;
 mod eof;
 pub use eof::file_shrunk;
 pub mod fault;
 
 mod entry;
-pub use entry::{Data, PtEntry, mapping_live_count};
+pub use entry::{Data, FilePlace, PtEntry, mapping_live_count};
 
 mod hooks;
 mod hostmap;
@@ -142,26 +143,6 @@ const P_META: u32 = ffi::P_ANONYMOUS
     | ffi::P_LOCKED
     | ffi::P_DONTFORK
     | ffi::P_WIPEONFORK;
-
-/// [`mem_changed_pub`] for the calling task's own address space, which is
-/// live for as long as the task runs; nothing on a thread with no task.
-pub fn mem_changed_current() {
-    let mem = taskview::current_mem();
-    if !mem.is_null() {
-        // SAFETY: the calling task's own address space; see above.
-        unsafe { mem_changed_pub(mem) };
-    }
-}
-
-/// For a path that changes what backs a page without going through
-/// [`pt_map`]/[`pt_unmap`] — `madvise(MADV_DONTNEED)` zeroing one in place.
-///
-/// # Safety
-/// `mem` is live.
-pub unsafe fn mem_changed_pub(mem: *mut ffi::mem) {
-    // SAFETY: the caller's contract; one atomic field.
-    emu_tlb::space_changed(unsafe { &(*mem).mmu.changes });
-}
 
 // ---------------------------------------------------------------------------
 // The read-write lock `struct mem` embeds
