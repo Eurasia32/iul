@@ -199,6 +199,7 @@ members = [
     "crates/util/strace",
     "crates/kernel/syscalltable",
     "crates/util/logline",
+    "crates/util/mempressure",
     "crates/tools/iul",
     "crates/tools/fakefsredirect",
     "crates/util/waitfor",

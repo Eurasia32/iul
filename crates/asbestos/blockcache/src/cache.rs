@@ -438,6 +438,48 @@ impl Cache {
         }
     }
 
+    /// Free every block, retired or not, and shrink tables in place without fresh
+    /// allocations while the host is short of memory. Answers how many bytes were
+    /// released.
+    ///
+    /// # Safety
+    /// Nothing is executing any of them, or has a pointer to one that it does not check
+    /// against the generation first.
+    pub(super) unsafe fn give_back(&mut self) -> usize {
+        let live_blocks = self.count * size_of::<Block>() + self.mem_used * size_of::<u64>();
+        let retired_blocks: usize = self
+            .jetsam
+            .iter()
+            .map(|&b| size_of::<Block>() + self.header(b).used() * size_of::<u64>())
+            .sum();
+        let nodes_bytes = self.nodes.capacity() * size_of::<Node>();
+        let jetsam_bytes = self.jetsam.capacity() * size_of::<Held>();
+        let addr_before = self.by_addr.capacity();
+
+        for block in self.nodes.iter().filter_map(|n| n.block).chain(self.jetsam.drain(..)) {
+            // SAFETY: the caller's contract and `Held`'s invariant.
+            unsafe { Block::free(block.as_ptr()) };
+        }
+        self.nodes = Vec::new();
+        self.jetsam = Vec::new();
+        self.free = NONE;
+        self.count = 0;
+        self.mem_used = 0;
+
+        let initial = ffi::FIBER_INITIAL_HASH_SIZE as usize;
+        if self.by_addr.len() > initial {
+            self.by_addr.truncate(initial);
+            self.by_addr.shrink_to_fit();
+        }
+        self.by_addr.fill(NONE);
+        self.by_page.fill(NONE);
+        for o in self.occupied.iter() {
+            o.store(false, Ordering::Release);
+        }
+        let addr_freed = addr_before.saturating_sub(self.by_addr.capacity()) * size_of::<u32>();
+        live_blocks + retired_blocks + nodes_bytes + jetsam_bytes + addr_freed
+    }
+
     /// Patch `from`'s exit to jump straight into `to`, for each of the two
     /// slots that still holds `to`'s *address*.
     ///
@@ -689,6 +731,34 @@ mod table_tests {
             c.retire(ha);
             c.retire(hc);
             c.free_jetsam();
+        }
+    }
+
+    #[test]
+    fn give_back_counts_live_and_retired_blocks() {
+        let block_bytes = size_of::<Block>() + 8 * size_of::<u64>();
+
+        // Mix of one live block and one retired block.
+        let mut c = Cache::new();
+        unsafe {
+            let _live = c.insert(block(0x1000, 0x1003));
+            let retired = c.insert(block(0x2000, 0x2003));
+            c.retire(retired);
+            let overhead = c.nodes.capacity() * size_of::<Node>() + c.jetsam.capacity() * size_of::<Held>();
+            assert_eq!(c.give_back(), 2 * block_bytes + overhead);
+            assert_eq!(c.size(), (0, 0));
+            assert!(!c.has_jetsam());
+        }
+
+        // All blocks retired (count == 0, mem_used == 0): retired block bytes still counted.
+        let mut c = Cache::new();
+        unsafe {
+            let retired = c.insert(block(0x3000, 0x3003));
+            c.retire(retired);
+            let overhead = c.nodes.capacity() * size_of::<Node>() + c.jetsam.capacity() * size_of::<Held>();
+            assert_eq!(c.give_back(), block_bytes + overhead);
+            assert_eq!(c.size(), (0, 0));
+            assert!(!c.has_jetsam());
         }
     }
 }

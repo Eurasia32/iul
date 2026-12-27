@@ -88,9 +88,34 @@ static SPACES: Mutex<Vec<SpacePtr>> = Mutex::new(Vec::new());
 
 struct SpacePtr(*const ffi::mmu);
 
-// SAFETY: only its `changes` atomic is touched, and only under `SPACES`,
-// which `mem_destroy` takes to remove it before the `mmu` goes.
+// SAFETY: only its `changes` atomic and the block cache, which has a lock, are touched,
+// and only under `SPACES`, which `mem_destroy` takes to remove it before either goes.
 unsafe impl Send for SpacePtr {}
+
+/// Run `f` over every live address space's `mmu`, of which it uses what other threads may.
+fn each_space(mut f: impl FnMut(&ffi::mmu)) {
+    for space in SPACES.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        // SAFETY: see `SPACES`.
+        f(unsafe { &*space.0 });
+    }
+}
+
+/// Give back what is kept for the guest's threads to run faster, of every process whose
+/// threads are all in system calls: the blocks, a quarter of what `node` or `python` has when
+/// it waits, and what each thread has cached of the page table. Both are made again, block
+/// by block and page by page, as it goes on. Answers how many bytes there were.
+pub fn give_back() -> usize {
+    let mut bytes = 0;
+    each_space(|mmu| {
+        // SAFETY: made before the space was entered here, and freed after it is taken out.
+        if let Some(asbestos) = unsafe { asbestos_blockcache::Asbestos::of(mmu.asbestos) } {
+            // SAFETY: no thread is in the interpreter in this space while `also` runs.
+            bytes += asbestos.give_back(|| unsafe { emu_tlb::give_back(mmu) });
+        }
+    });
+    bytes += emu_tlb::give_back_spares();
+    bytes
+}
 
 pub(crate) fn space_created(mmu: *const ffi::mmu) {
     SPACES.lock().unwrap_or_else(PoisonError::into_inner).push(SpacePtr(mmu));
@@ -138,10 +163,7 @@ pub fn file_shrunk(dev: u64, ino: u64, size: u64) {
     // Before the TLBs: a miss that follows the bump below must find the
     // bounds stale.
     SHRINKS.fetch_add(1, Ordering::AcqRel);
-    for space in SPACES.lock().unwrap_or_else(PoisonError::into_inner).iter() {
-        // SAFETY: see `SPACES`.
-        emu_tlb::space_changed(unsafe { &(*space.0).changes });
-    }
+    each_space(|mmu| emu_tlb::space_changed(&mmu.changes));
 }
 
 /// The file whose size bounds a mapping's pages, and what is known of it.

@@ -1,0 +1,10 @@
+[package]
+name = "util-mempressure"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "util_mempressure"
+crate-type = ["rlib"]
