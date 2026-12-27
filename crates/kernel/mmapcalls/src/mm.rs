@@ -487,13 +487,6 @@ pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Ex
     Some(Extension { backing, fd, noreserve: false })
 }
 
-/// Map `pages` fresh pages at `at` as the continuation of the range `ext` was
-/// read from, with nothing mapped on failure.
-///
-/// `at..at + pages` is a hole: what `mremap` checked before calling. A
-/// correctness rule rather than a safety one -- mapping over occupied pages
-/// replaces them, which is wrong and not unsound -- so this is not `unsafe`
-/// since 2026-10-17, when the descriptor half of its contract went.
 /// Whether extending a range by `pages` with `flags` and `ext` fits in the
 /// anonymous-page budget (checked before moving/unmapping existing pages).
 pub(crate) fn extension_would_fit(pages: u64, flags: u32, ext: &Extension) -> bool {
@@ -510,6 +503,13 @@ pub(crate) fn extension_would_fit(pages: u64, flags: u32, ext: &Extension) -> bo
     }
 }
 
+/// Map `pages` fresh pages at `at` as the continuation of the range `ext` was
+/// read from, with nothing mapped on failure.
+///
+/// `at..at + pages` is a hole: what `mremap` checked before calling. A
+/// correctness rule rather than a safety one -- mapping over occupied pages
+/// replaces them, which is wrong and not unsound -- so this is not `unsafe`
+/// since 2026-10-17, when the descriptor half of its contract went.
 pub(crate) fn extend(
     guard: &mut WriteGuard,
     at: u64,

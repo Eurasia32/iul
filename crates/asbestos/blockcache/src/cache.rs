@@ -736,7 +736,7 @@ mod table_tests {
 
     #[test]
     fn give_back_counts_live_and_retired_blocks() {
-        let block_bytes = size_of::<Block>() + 8 * size_of::<u64>();
+        let block_bytes = size_of::<Block>() + size_of::<[u64; 8]>();
 
         // Mix of one live block and one retired block.
         let mut c = Cache::new();

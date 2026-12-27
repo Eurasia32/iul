@@ -539,13 +539,6 @@ pub unsafe extern "C" fn generic_open(
     }
 }
 
-/// Opening a link onto an open file with no name -- `/proc/<pid>/fd/<n>` on a
-/// pipe, which is `/dev/stdin` -- opens that file again, as Linux's
-/// `proc_fd_link` does: a new description, with the access this call asks
-/// for. A pipe can be; a socket or an anonymous inode is ENXIO, the driver's
-/// default. So can a file that has lost its name, where the driver keeps it in
-/// a way that gives it a second position (`FdOps::reopens_nameless`). Checked
-/// against the file's own mode, as any open is.
 /// Whether the path in `buf` currently resolves to the same `(dev, inode)` as `fd`.
 fn path_leads_to(fd: &ffi::fd, buf: &[u8]) -> bool {
     let Ok(path) = CStr::from_bytes_until_nul(buf) else {
@@ -556,6 +549,13 @@ fn path_leads_to(fd: &ffi::fd, buf: &[u8]) -> bool {
         && fs_fdobj::fd_fstat(fd).is_ok_and(|own| (own.dev, own.inode) == (there.dev, there.inode))
 }
 
+/// Opening a link onto an open file with no name -- `/proc/<pid>/fd/<n>` on a
+/// pipe, which is `/dev/stdin` -- opens that file again, as Linux's
+/// `proc_fd_link` does: a new description, with the access this call asks
+/// for. A pipe can be; a socket or an anonymous inode is ENXIO, the driver's
+/// default. So can a file that has lost its name, where the driver keeps it in
+/// a way that gives it a second position (`FdOps::reopens_nameless`). Checked
+/// against the file's own mode, as any open is.
 fn reopen(file: &ffi::fd, flags: c_int) -> Result<fs_fdobj::Owned, Errno> {
     let path_only = flags & ffi::O_PATH_ as c_int != 0;
     let st = fs_fdobj::fd_fstat(file).map_err(Errno::from_negative_or_eio)?;

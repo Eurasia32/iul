@@ -162,14 +162,7 @@ fn growsdown_to(space: Space<'_>, page: u64) -> Option<u64> {
 /// then landed on unmapped memory and silently corrupted the frame.
 const MAX_GROW: u64 = 256;
 
-/// Give the guest the page at `page`, if it is entitled to one.
-///
-/// Answers whether the caller should carry on with the entry now there. The
-/// read lock is held on entry and on return; in between it is given up for the
-/// write lock, and the page is re-checked after, because another thread may
-/// have resolved the same fault.
-///
-/// As [`growsdown_to`], on a guest thread.
+/// Whether an access of `kind` may make a page that is reserved with these flags.
 pub(crate) fn reservation_allows(flags: u32, kind: c_int) -> bool {
     let write = kind == ffi::MEM_WRITE as c_int || kind == ffi::MEM_WRITE_PTRACE as c_int;
     let ptrace = kind == ffi::MEM_WRITE_PTRACE as c_int;
@@ -185,13 +178,19 @@ pub(crate) fn reservation_allows(flags: u32, kind: c_int) -> bool {
     true
 }
 
+/// Give the guest the page at `page`, if it is entitled to one.
+///
+/// Answers whether the caller should carry on with the entry now there. The
+/// read lock is held on entry and on return; in between it is given up for the
+/// write lock, and the page is re-checked after, because another thread may
+/// have resolved the same fault.
+///
+/// As [`growsdown_to`], on a guest thread.
 fn resolve_absent(held: &mut ReadHeld, page: u64, kind: c_int) -> bool {
     // Under the read lock: decide what kind of absence this is.
     let reservation = held.space().find_reservation(page);
-    if let Some(r) = reservation {
-        if !reservation_allows(r.flags, kind) {
-            return false;
-        }
+    if reservation.is_some_and(|r| !reservation_allows(r.flags, kind)) {
+        return false;
     }
     let grow_to = if reservation.is_some() { None } else { growsdown_to(held.space(), page) };
     if grow_to.is_none() && reservation.is_none() {
