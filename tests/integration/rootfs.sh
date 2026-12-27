@@ -104,11 +104,11 @@ case "${1:-}" in
   rocky)
     # `.latest.` in the name, because Rocky publishes the versioned file with an
     # `.oci.` infix and a build date this would have to chase. The digest below
-    # is what that URL served on 2026-08-21; when Rocky publishes a new build it
-    # stops matching, and the failure says so rather than running an unknown
-    # tree.
+    # is Rocky-9-Container-Base-9.9-20261112.0.aarch64.oci.tar.xz; when Rocky
+    # publishes a new build it stops matching, and the failure says so rather
+    # than running an unknown tree.
     URL="https://dl.rockylinux.org/pub/rocky/9/images/aarch64/Rocky-9-Container-Base.latest.aarch64.tar.xz"
-    SHA=254dc06377bb63a5ab390cea33c2f26d71c4e0ff6ae1bc8a0fb0fbb86d992e89
+    SHA=db077e440c8808e4f94a500d96490758c0112fb79eec53f17f1669e61a38a1b2
     LAYOUT=oci
     ;;
   ubuntu)

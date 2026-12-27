@@ -33,7 +33,15 @@ ds = json.load(sys.stdin)["devices"]
 phones = [(rt, d) for rt, l in ds.items() if ".iOS-" in rt
           for d in l if d["name"].startswith("iPhone")]
 booted = [d for _, d in phones if d["state"] == "Booted"]
-key = lambda p: [int(x) for x in p[0].rsplit(".iOS-", 1)[1].split("-")]
+def key(p):
+    parts = p[0].rsplit(".iOS-", 1)[1].split("-")
+    nums = []
+    for x in parts:
+        if x.isdigit():
+            nums.append(int(x))
+        else:
+            break
+    return (nums, len(nums) == len(parts))
 pick = booted[0] if booted else (max(phones, key=key)[1] if phones else None)
 print(pick["udid"] if pick else "")
 ')}
