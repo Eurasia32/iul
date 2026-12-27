@@ -65,7 +65,7 @@
 //! one that was single stays so, because only this space could share it again.
 
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use guest_errno::Errno;
 use taskview::ffi;
@@ -157,6 +157,7 @@ impl Run<'_> {
         (to > from).then(|| (from, to - from))
     }
 
+    /// `give_back` is for whoever holds the write lock, and only then.
     fn zero(&self, give_back: bool) -> Result<(), Errno> {
         let at = self.data.host().cast::<u8>().wrapping_add(self.offset);
         if self.closed
@@ -175,20 +176,20 @@ impl Run<'_> {
                 self.data.take_back(at, len);
             }
         }
-        // SAFETY: mapped pages of memory this crate mapped, under the lock that
-        // keeps them so, and open to the host: `opened`, or raised just above.
-        // Atomic 32-bit stores avoid a data race against concurrent block
-        // compilation reading the same page via `&CodePage` (`&[AtomicU32]`).
-        debug_assert!(self.len.is_multiple_of(std::mem::size_of::<std::sync::atomic::AtomicU32>()));
-        debug_assert!((at as usize).is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU32>()));
-        let words = unsafe {
-            std::slice::from_raw_parts(
-                at.cast::<std::sync::atomic::AtomicU32>(),
-                self.len / std::mem::size_of::<std::sync::atomic::AtomicU32>(),
-            )
-        };
-        for word in words {
-            word.store(0, Ordering::Relaxed);
+        if give_back {
+            // Under the write lock, so nothing is being compiled from these pages.
+            // SAFETY: mapped pages of memory this crate mapped, under the lock that
+            // keeps them so, and open to the host: `opened`, or raised just above.
+            unsafe { at.write_bytes(0, self.len) };
+        } else {
+            // Another thread may be compiling from them, which reads them as
+            // `&[AtomicU32]`. Only here: done so for every page, discarding 64 MB
+            // over and over took 1.6 times the CPU time (macOS arm64, 2026-12-27).
+            debug_assert!(self.len.is_multiple_of(size_of::<AtomicU32>()));
+            debug_assert!(at.cast::<AtomicU32>().is_aligned());
+            // SAFETY: as above.
+            let words = unsafe { std::slice::from_raw_parts(at.cast::<AtomicU32>(), self.len / size_of::<AtomicU32>()) };
+            words.iter().for_each(|word| word.store(0, Ordering::Relaxed));
         }
         if let Some((offset, len)) = whole
             && give_back_to_host(self.data.host().cast::<u8>().wrapping_add(offset), len)
