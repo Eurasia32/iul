@@ -184,7 +184,7 @@ impl Run<'_> {
         } else {
             // Another thread may be compiling from them, which reads them as
             // `&[AtomicU32]`. Only here: done so for every page, discarding 64 MB
-            // over and over took 1.6 times the CPU time (macOS arm64, 2026-12-27).
+            // over and over took 1.4 times the CPU time (macOS arm64, 2026-12-27).
             debug_assert!(self.len.is_multiple_of(size_of::<AtomicU32>()));
             debug_assert!(at.cast::<AtomicU32>().is_aligned());
             // SAFETY: as above.
