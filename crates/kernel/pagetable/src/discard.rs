@@ -156,60 +156,6 @@ impl Run<'_> {
         let to = if end == self.data.size() { end.next_multiple_of(host_page) } else { end / host_page * host_page };
         (to > from).then(|| (from, to - from))
     }
-
-    /// Zero the run and, under [`ZeroLock::Write`], give any whole host pages
-    /// back to the host. Called only by [`zero`], which has verified every page
-    /// in the run against `lock`.
-    fn zero(&self, lock: ZeroLock<'_, '_>) -> Result<(), Errno> {
-        let at = self.data.host().cast::<u8>().wrapping_add(self.offset);
-        if self.closed
-            && !self.data.in_shared_host_page()
-            && protect_host_run(at as usize, self.len, libc::PROT_READ | libc::PROT_WRITE) < 0
-        {
-            return Err(Errno::EAGAIN);
-        }
-        // Written, so taken back -- but for what is to be given back below.
-        let end = self.offset + self.len;
-        let whole = self.host_pages().filter(|_| lock.give_back());
-        // `whole` may run past the end, to that of the mapping's last host page.
-        let (from, to) = whole.map_or((end, end), |(from, len)| (from, end.min(from + len)));
-        for (at, len) in [(self.offset, from - self.offset), (to, end - to)] {
-            if len > 0 {
-                self.data.take_back(at, len);
-            }
-        }
-        match lock {
-            ZeroLock::Write(_) => {
-                // SAFETY: mapped pages of memory this crate mapped, open to the host
-                // (`opened`, or raised just above). `ZeroLock::Write` proves this thread
-                // holds `mem->lock` for writing -- excluding all same-space readers,
-                // writers and block compilers -- and `zero` verified `only_owner()` on
-                // every page in the run, so no other address space maps these bytes.
-                unsafe { at.write_bytes(0, self.len) };
-            }
-            ZeroLock::Read(_) => {
-                // Another thread may be compiling from them, which reads them as
-                // `&[AtomicU32]`, or another space may map them (`zero_shared`).
-                // Only here: done so for every page, discarding 64 MB over and over
-                // took 1.4 times the CPU time (macOS arm64, 2026-12-27).
-                debug_assert!(self.len.is_multiple_of(size_of::<AtomicU32>()));
-                debug_assert!(at.cast::<AtomicU32>().is_aligned());
-                // SAFETY: mapped pages of memory this crate mapped, kept mapped by
-                // `mem->lock` (read side) and open to the host (`opened`, or raised just
-                // above); 4 KB page alignment and length satisfy `AtomicU32` layout, and
-                // relaxed atomic stores avoid data races against concurrent `&CodePage`
-                // and atomic accesses.
-                let words = unsafe { std::slice::from_raw_parts(at.cast::<AtomicU32>(), self.len / size_of::<AtomicU32>()) };
-                words.iter().for_each(|word| word.store(0, Ordering::Relaxed));
-            }
-        }
-        if let Some((offset, len)) = whole
-            && give_back_to_host(self.data.host().cast::<u8>().wrapping_add(offset), len)
-        {
-            self.data.gave_back(offset, len);
-        }
-        Ok(())
-    }
 }
 
 /// Tell the host the zeroes at `at` need not be kept, answering whether it
@@ -263,7 +209,7 @@ enum ZeroLock<'a, 'b> {
     Write(&'a SpaceMut<'b>),
 }
 
-impl<'a, 'b> ZeroLock<'a, 'b> {
+impl<'a> ZeroLock<'a, '_> {
     fn space(self) -> Space<'a> {
         match self {
             ZeroLock::Read(held) => held.space(),
@@ -277,7 +223,13 @@ impl<'a, 'b> ZeroLock<'a, 'b> {
 
     fn unmark_code(self, page: u64, entry: &PtEntry) -> bool {
         match self {
-            ZeroLock::Read(held) => unmark_read(held, page, entry),
+            ZeroLock::Read(held) => {
+                assert!(
+                    entry.flags() & ffi::P_ANONYMOUS != 0 && entry.data().is_some_and(|d| d.opened()),
+                    "read-side zero on a non-anonymous or unopened page {page:#x}"
+                );
+                unmark_read(held, page, entry)
+            }
             ZeroLock::Write(space) => {
                 // `ZeroLock::Write` uses non-atomic `write_bytes`, which is only
                 // sound when no other address space maps the page and the mapping
@@ -322,7 +274,58 @@ fn zero(lock: ZeroLock<'_, '_>, pages: impl Iterator<Item = u64> + Clone) -> Res
         lock.changed();
         fence(Ordering::SeqCst);
     }
-    runs(entries.map(|(_, entry)| entry), |run| run.zero(lock))
+    runs(entries.map(|(_, entry)| entry), |run| {
+        let at = run.data.host().cast::<u8>().wrapping_add(run.offset);
+        if run.closed
+            && !run.data.in_shared_host_page()
+            && protect_host_run(at as usize, run.len, libc::PROT_READ | libc::PROT_WRITE) < 0
+        {
+            return Err(Errno::EAGAIN);
+        }
+        // Written, so taken back -- but for what is to be given back below.
+        let end = run.offset + run.len;
+        let whole = run.host_pages().filter(|_| lock.give_back());
+        // `whole` may run past the end, to that of the mapping's last host page.
+        let (from, to) = whole.map_or((end, end), |(from, len)| (from, end.min(from + len)));
+        for (at, len) in [(run.offset, from - run.offset), (to, end - to)] {
+            if len > 0 {
+                run.data.take_back(at, len);
+            }
+        }
+        match lock {
+            ZeroLock::Write(_) => {
+                // SAFETY: mapped anonymous pages within `run.data` (`offset + len <= size`),
+                // writable on the host (each page either has `P_RWX != 0`, lives in a RW
+                // `copies::Slot`, or had `run.closed` and was just raised to RW above).
+                // `ZeroLock::Write` proves `mem->lock` is held for writing -- excluding all
+                // same-space readers, writers and block compilers -- and `unmark_code` above
+                // asserted `only_owner()` on every page, so no other space maps these bytes.
+                unsafe { at.write_bytes(0, run.len) };
+            }
+            ZeroLock::Read(_) => {
+                // Another thread may be compiling from them, which reads them as
+                // `&[AtomicU32]`, or another space may map them (`zero_shared`).
+                // Only here: done so for every page, discarding 64 MB over and over
+                // took 1.4 times the CPU time (macOS arm64, 2026-12-27).
+                debug_assert!(run.len.is_multiple_of(size_of::<AtomicU32>()));
+                debug_assert!(at.cast::<AtomicU32>().is_aligned());
+                // SAFETY: mapped anonymous pages within `run.data`, kept mapped by
+                // `mem->lock` (read side) and writable on the host (each page either has
+                // `P_RWX != 0`, lives in a RW `copies::Slot`, or had `run.closed` and was
+                // just raised to RW above); 4 KB page alignment and length satisfy
+                // `AtomicU32` layout, and relaxed atomic stores avoid data races against
+                // concurrent `&CodePage` and atomic accesses.
+                let words = unsafe { std::slice::from_raw_parts(at.cast::<AtomicU32>(), run.len / size_of::<AtomicU32>()) };
+                words.iter().for_each(|word| word.store(0, Ordering::Relaxed));
+            }
+        }
+        if let Some((offset, len)) = whole
+            && give_back_to_host(run.data.host().cast::<u8>().wrapping_add(offset), len)
+        {
+            run.data.gave_back(offset, len);
+        }
+        Ok(())
+    })
 }
 
 /// Atomically retire any compiled blocks on `page` and clear `P_CODE` under the
