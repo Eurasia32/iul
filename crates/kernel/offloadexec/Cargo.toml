@@ -39,6 +39,8 @@ kernel-creds = { path = "../../kernel/creds" }
 fs-fdobj = { path = "../../fs/fdobj" }
 # A write to a guest pipe that does not wait.
 fs-pipecalls = { path = "../../fs/pipecalls" }
+# And to a terminal.
+fs-tty = { path = "../../fs/tty" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 libc.workspace = true
@@ -56,3 +58,4 @@ kernel-sigdisp = { path = "../sigdisp" }
 realfs = { path = "../../fs/realfs" }
 tmpfs = { path = "../../fs/tmpfs" }
 fs-mount = { path = "../../fs/mount" }
+fs-ttydev = { path = "../../fs/ttydev" }
