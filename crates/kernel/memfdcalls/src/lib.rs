@@ -432,13 +432,13 @@ pub fn memfd_add_seals(fd: &ffi::fd, seals: c_uint) -> Result<(), Errno> {
     let executable = callbacks::mode_of(fd)
         .map(|m| m & 0o111 != 0)
         .unwrap_or(false);
-    // `fetch_update`'s closure can only say "no", so the reason comes back out
+    // `try_update`'s closure can only say "no", so the reason comes back out
     // through this rather than through its Err -- which carries the value the
     // load saw and not why the rule refused.
     let mut refused = None;
     let updated = m
         .seals
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             match add_seals(
                 cur,
                 seals,
@@ -463,7 +463,7 @@ pub fn memfd_add_seals(fd: &ffi::fd, seals: c_uint) -> Result<(), Errno> {
 pub fn fd_shared_mapping_gone(fd: &ffi::fd, may_write: bool) {
     if let Some(m) = state(fd) {
         let one_less = |count: &AtomicU32| {
-            let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            let _ = count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
         };
         one_less(&m.shared_maps);
         if may_write {

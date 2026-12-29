@@ -68,7 +68,7 @@ fn default_slots(threads: u32, cpus: u32) -> u32 {
 /// every `CLONE_THREAD`.
 pub fn thread_created(state: &AtomicU32, threads: u32) {
     let want = DEFAULT | default_slots(threads, rescalls::sched_online_cpus());
-    let _ = state.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| match cur & !SLOTS_MASK {
+    let _ = state.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| match cur & !SLOTS_MASK {
         NONE => Some(want),
         DEFAULT if slots_of(cur) < slots_of(want) => Some(want),
         _ => None,

@@ -16,7 +16,6 @@ kernel-taskcalls = { path = "../taskcalls" }
 util-logline = { path = "../../util/logline" }
 kernel-vdso = { path = "../../kernel/vdso" }
 asbestos-dispatch = { path = "../../asbestos/dispatch" }
-kernel-ptrace = { path = "../../kernel/ptrace" }
 kernel-creds = { path = "../../kernel/creds" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
