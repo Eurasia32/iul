@@ -157,8 +157,10 @@ impl Run<'_> {
         (to > from).then(|| (from, to - from))
     }
 
-    /// `give_back` is for whoever holds the write lock, and only then.
-    fn zero(&self, give_back: bool) -> Result<(), Errno> {
+    /// Zero the run and, under [`ZeroLock::Write`], give any whole host pages
+    /// back to the host. Called only by [`zero`], which has verified every page
+    /// in the run against `lock`.
+    fn zero(&self, lock: ZeroLock<'_, '_>) -> Result<(), Errno> {
         let at = self.data.host().cast::<u8>().wrapping_add(self.offset);
         if self.closed
             && !self.data.in_shared_host_page()
@@ -168,7 +170,7 @@ impl Run<'_> {
         }
         // Written, so taken back -- but for what is to be given back below.
         let end = self.offset + self.len;
-        let whole = self.host_pages().filter(|_| give_back);
+        let whole = self.host_pages().filter(|_| lock.give_back());
         // `whole` may run past the end, to that of the mapping's last host page.
         let (from, to) = whole.map_or((end, end), |(from, len)| (from, end.min(from + len)));
         for (at, len) in [(self.offset, from - self.offset), (to, end - to)] {
@@ -176,20 +178,30 @@ impl Run<'_> {
                 self.data.take_back(at, len);
             }
         }
-        if give_back {
-            // Under the write lock, so nothing is being compiled from these pages.
-            // SAFETY: mapped pages of memory this crate mapped, under the lock that
-            // keeps them so, and open to the host: `opened`, or raised just above.
-            unsafe { at.write_bytes(0, self.len) };
-        } else {
-            // Another thread may be compiling from them, which reads them as
-            // `&[AtomicU32]`. Only here: done so for every page, discarding 64 MB
-            // over and over took 1.4 times the CPU time (macOS arm64, 2026-12-27).
-            debug_assert!(self.len.is_multiple_of(size_of::<AtomicU32>()));
-            debug_assert!(at.cast::<AtomicU32>().is_aligned());
-            // SAFETY: as above.
-            let words = unsafe { std::slice::from_raw_parts(at.cast::<AtomicU32>(), self.len / size_of::<AtomicU32>()) };
-            words.iter().for_each(|word| word.store(0, Ordering::Relaxed));
+        match lock {
+            ZeroLock::Write(_) => {
+                // SAFETY: mapped pages of memory this crate mapped, open to the host
+                // (`opened`, or raised just above). `ZeroLock::Write` proves this thread
+                // holds `mem->lock` for writing -- excluding all same-space readers,
+                // writers and block compilers -- and `zero` verified `only_owner()` on
+                // every page in the run, so no other address space maps these bytes.
+                unsafe { at.write_bytes(0, self.len) };
+            }
+            ZeroLock::Read(_) => {
+                // Another thread may be compiling from them, which reads them as
+                // `&[AtomicU32]`, or another space may map them (`zero_shared`).
+                // Only here: done so for every page, discarding 64 MB over and over
+                // took 1.4 times the CPU time (macOS arm64, 2026-12-27).
+                debug_assert!(self.len.is_multiple_of(size_of::<AtomicU32>()));
+                debug_assert!(at.cast::<AtomicU32>().is_aligned());
+                // SAFETY: mapped pages of memory this crate mapped, kept mapped by
+                // `mem->lock` (read side) and open to the host (`opened`, or raised just
+                // above); 4 KB page alignment and length satisfy `AtomicU32` layout, and
+                // relaxed atomic stores avoid data races against concurrent `&CodePage`
+                // and atomic accesses.
+                let words = unsafe { std::slice::from_raw_parts(at.cast::<AtomicU32>(), self.len / size_of::<AtomicU32>()) };
+                words.iter().for_each(|word| word.store(0, Ordering::Relaxed));
+            }
         }
         if let Some((offset, len)) = whole
             && give_back_to_host(self.data.host().cast::<u8>().wrapping_add(offset), len)
@@ -239,8 +251,57 @@ fn runs<'a>(
     run.map_or(Ok(()), f)
 }
 
-/// Zero `pages`, under whichever side of the lock `invalidate` and `changed`
-/// are methods of.
+/// Which side of `mem->lock` the caller holds while zeroing pages.
+///
+/// Carried as a type rather than a `bool`: [`ZeroLock::Write`] is what makes
+/// non-atomic `write_bytes` and `MADV_FREE_REUSABLE` sound (no other thread of
+/// this space is running or compiling, and every page is verified to belong to
+/// this space alone).
+#[derive(Clone, Copy)]
+enum ZeroLock<'a, 'b> {
+    Read(&'a ReadHeld),
+    Write(&'a SpaceMut<'b>),
+}
+
+impl<'a, 'b> ZeroLock<'a, 'b> {
+    fn space(self) -> Space<'a> {
+        match self {
+            ZeroLock::Read(held) => held.space(),
+            ZeroLock::Write(space) => space.space(),
+        }
+    }
+
+    fn give_back(self) -> bool {
+        matches!(self, ZeroLock::Write(_))
+    }
+
+    fn unmark_code(self, page: u64, entry: &PtEntry) -> bool {
+        match self {
+            ZeroLock::Read(held) => unmark_read(held, page, entry),
+            ZeroLock::Write(space) => {
+                // `ZeroLock::Write` uses non-atomic `write_bytes`, which is only
+                // sound when no other address space maps the page and the mapping
+                // is open to the host.
+                assert!(
+                    entry.only_owner() && entry.data().is_some_and(|d| d.opened()),
+                    "exclusive zero on a shared or unopened page {page:#x}"
+                );
+                let had = entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
+                space.invalidate(page, had);
+                had & ffi::P_CODE != 0
+            }
+        }
+    }
+
+    fn changed(self) {
+        match self {
+            ZeroLock::Read(held) => held.changed(),
+            ZeroLock::Write(space) => space.changed(),
+        }
+    }
+}
+
+/// Zero `pages`, under whichever side of `mem->lock` `lock` witnesses.
 ///
 /// The pages and not a question about them, since it goes over them twice: one
 /// that is zeroed is one whose blocks went.
@@ -248,25 +309,20 @@ fn runs<'a>(
 /// Compiled blocks of a page go before its bytes do, in the order `mem_ptr`
 /// has for a store and for its reason: a compile racing with this has either
 /// inserted its block, which is invalidated, or will find the mark gone.
-fn zero(
-    space: Space<'_>,
-    pages: impl Iterator<Item = u64> + Clone,
-    give_back: bool,
-    unmark_code: impl Fn(u64, &PtEntry) -> bool,
-    changed: impl Fn(),
-) -> Result<(), Errno> {
+fn zero(lock: ZeroLock<'_, '_>, pages: impl Iterator<Item = u64> + Clone) -> Result<(), Errno> {
+    let space = lock.space();
     let entries = pages.filter_map(move |page| Some((page, space.pt(page)?)));
     let mut code = false;
     for (page, entry) in entries.clone() {
-        code |= unmark_code(page, entry);
+        code |= lock.unmark_code(page, entry);
     }
     // A translation a store could use must not outlive the giving back either:
     // under the write lock, so no thread runs on one until it is let go.
-    if code || give_back {
-        changed();
+    if code || lock.give_back() {
+        lock.changed();
         fence(Ordering::SeqCst);
     }
-    runs(entries.map(|(_, entry)| entry), |run| run.zero(give_back))
+    runs(entries.map(|(_, entry)| entry), |run| run.zero(lock))
 }
 
 /// Atomically retire any compiled blocks on `page` and clear `P_CODE` under the
@@ -288,13 +344,7 @@ fn unmark_read(held: &ReadHeld, page: u64, entry: &PtEntry) -> bool {
 /// for this, so what there is of each page goes once more when the zeroes are there --
 /// those that got them, if not all did.
 fn zero_while_read(held: &ReadHeld, pages: impl Iterator<Item = u64> + Clone) -> Result<(), Errno> {
-    let done = zero(
-        held.space(),
-        pages.clone(),
-        false,
-        |page, entry| unmark_read(held, page, entry),
-        || held.changed(),
-    );
+    let done = zero(ZeroLock::Read(held), pages.clone());
     pages.for_each(|page| held.code_changed(page));
     done
 }
@@ -364,17 +414,7 @@ impl SpaceMut<'_> {
     /// Do what [`decide`] said, under the write lock it was said under.
     fn carry_out(&mut self, decided: &[(u64, Need)]) -> Result<(), Errno> {
         let alone = those(decided, Need::Zero);
-        zero(
-            self.space(),
-            alone,
-            true,
-            |page, entry| {
-                let had = entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
-                self.invalidate(page, had);
-                had & ffi::P_CODE != 0
-            },
-            || self.changed(),
-        )?;
+        zero(ZeroLock::Write(self), alone)?;
         for page in those(decided, Need::Revert) {
             self.revert_copy(page);
         }
