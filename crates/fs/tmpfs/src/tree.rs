@@ -141,9 +141,7 @@ pub(crate) fn account_bytes(before: usize, after: usize) {
         TMPFS_BYTES.fetch_add((after - before) as u64, Ordering::Relaxed);
     } else {
         let freed = (before - after) as u64;
-        let _ = TMPFS_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(v.saturating_sub(freed))
-        });
+        TMPFS_BYTES.update(Ordering::Relaxed, Ordering::Relaxed, |v| v.saturating_sub(freed));
     }
 }
 

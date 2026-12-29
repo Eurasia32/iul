@@ -503,11 +503,11 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
         // 2026-11-11; mm_seal_guard's "MREMAP_FIXED into a hole" is the check.
         guard.unmap_always(dest, new_pages);
         guard.move_pages(start, dest, moved)?;
-        if let Some((mapping, ext)) = growth {
-            if let Err(e) = extend(&mut guard, dest + old_pages, new_pages - old_pages, mapping, &ext) {
-                let _ = guard.move_pages(dest, start, old_pages);
-                return Err(e);
-            }
+        if let Some((mapping, ext)) = growth
+            && let Err(e) = extend(&mut guard, dest + old_pages, new_pages - old_pages, mapping, &ext)
+        {
+            let _ = guard.move_pages(dest, start, old_pages);
+            return Err(e);
         }
         return Ok(new_addr as i64);
     }

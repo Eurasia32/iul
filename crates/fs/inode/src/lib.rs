@@ -290,7 +290,7 @@ use guest_errno::c_int_::ETXTBSY;
 /// The four take `&inode_data` since 2026-10-01; they were `unsafe fn`s over a
 /// nullable pointer, and every caller had a description holding the inode.
 pub fn inode_get_write_access(inode: &ffi::inode_data) -> c_int {
-    match inode.writers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+    match inode.writers.try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
         (w >= 0).then_some(w + 1)
     }) {
         Ok(_) => 0,
@@ -307,7 +307,7 @@ pub fn inode_put_write_access(inode: &ffi::inode_data) {
 /// descriptor holds it open for writing.
 ///
 pub fn inode_deny_write_access(inode: &ffi::inode_data) -> c_int {
-    match inode.writers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+    match inode.writers.try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
         (w <= 0).then_some(w - 1)
     }) {
         Ok(_) => 0,
@@ -352,7 +352,7 @@ pub fn mark_nosec(inode: &ffi::inode_data, generation: u32) {
 /// Called **after** the change, so a check that reads the old state cannot
 /// mark the inode with the new generation.
 pub fn privs_changed(inode: &ffi::inode_data) {
-    let _ = inode.nosec.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| Some((v | 1).wrapping_add(1)));
+    inode.nosec.update(Ordering::AcqRel, Ordering::Relaxed, |v| (v | 1).wrapping_add(1));
 }
 
 /// [`privs_changed`] for a path operation, which has the number and not the

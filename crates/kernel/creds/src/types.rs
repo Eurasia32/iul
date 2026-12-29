@@ -610,11 +610,13 @@ mod chown_mode_tests {
 
     #[test]
     fn mode_after_chown_uses_original_gid_then_resulting_gid() {
-        let mut c = Creds::default();
-        c.uid = Ids { real: 1000, eff: 1000, saved: 1000 };
-        c.gid = Ids { real: 100, eff: 100, saved: 100 };
-        c.fsuid = 1000;
-        c.fsgid = 100;
+        let mut c = Creds {
+            uid: Ids { real: 1000, eff: 1000, saved: 1000 },
+            gid: Ids { real: 100, eff: 100, saved: 100 },
+            fsuid: 1000,
+            fsgid: 100,
+            ..Creds::default()
+        };
         c.caps.effective = 0;
 
         const REG: u32 = 0o100000;
