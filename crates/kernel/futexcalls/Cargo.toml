@@ -14,7 +14,6 @@ util-errno = { path = "../../util/errno" }
 kernel-pids = { path = "../pids" }
 kernel-creds = { path = "../creds" }
 util-logline = { path = "../../util/logline" }
-kernel-mmapcalls = { path = "../../kernel/mmapcalls" }
 kernel-pagetable = { path = "../../kernel/pagetable" }
 kernel-procattr = { path = "../../kernel/procattr" }
 kernel-proctree = { path = "../../kernel/proctree" }
